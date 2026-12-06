@@ -218,19 +218,25 @@ mod imp {
 
     const WM_CANCELMODE: u32 = 0x001F;
 
+    const TIP_IDLE: &str = "MashClient";
+    const TIP_RUNNING: &str = "MashClient — En jeu (clic pour ouvrir)";
+
     struct TrayWndState {
         proxy: EventLoopProxy<AppEvent>,
         h_icon: HICON,
         owns_icon: bool,
         taskbar_created_msg: u32,
-        current_tip: String,
+        current_tip: &'static str,
         menu_open: bool,
         pending_destroy: bool,
         shutting_down: bool,
     }
 
     fn encode_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(core::iter::once(0)).collect()
+        let mut v = Vec::with_capacity(s.len() + 1);
+        v.extend(s.encode_utf16());
+        v.push(0);
+        v
     }
 
     fn write_tip(dst: &mut [u16; 128], text: &str) {
@@ -347,56 +353,37 @@ mod imp {
 
         if EMBEDDED_ICO.len() >= 22 {
             let count = u16::from_le_bytes([EMBEDDED_ICO[4], EMBEDDED_ICO[5]]) as usize;
-            let mut chosen_offset = 0usize;
-            let mut chosen_size = 0usize;
-            for idx in 0..count {
-                let Some(entry_off) = idx.checked_mul(16).and_then(|v| v.checked_add(6)) else {
-                    break;
-                };
-                let Some(entry_end) = entry_off.checked_add(16) else {
-                    break;
-                };
-                if entry_end > EMBEDDED_ICO.len() {
-                    break;
-                }
-                let w = EMBEDDED_ICO[entry_off];
-                let size = u32::from_le_bytes([
-                    EMBEDDED_ICO[entry_off + 8],
-                    EMBEDDED_ICO[entry_off + 9],
-                    EMBEDDED_ICO[entry_off + 10],
-                    EMBEDDED_ICO[entry_off + 11],
-                ]) as usize;
-                let offset = u32::from_le_bytes([
-                    EMBEDDED_ICO[entry_off + 12],
-                    EMBEDDED_ICO[entry_off + 13],
-                    EMBEDDED_ICO[entry_off + 14],
-                    EMBEDDED_ICO[entry_off + 15],
-                ]) as usize;
+            let mut chosen = (0usize, 0usize);
+            for entry in EMBEDDED_ICO[6..].as_chunks::<16>().0.iter().take(count) {
+                let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+                let offset =
+                    u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
                 if size > 0
                     && offset
                         .checked_add(size)
                         .is_some_and(|end| end <= EMBEDDED_ICO.len())
-                    && (w == 32 || chosen_size == 0)
+                    && (entry[0] == 32 || chosen.1 == 0)
                 {
-                    chosen_offset = offset;
-                    chosen_size = size;
-                    if w == 32 {
+                    chosen = (offset, size);
+                    if entry[0] == 32 {
                         break;
                     }
                 }
             }
-            if chosen_size > 0 && chosen_size <= u32::MAX as usize {
-                let icon = CreateIconFromResourceEx(
-                    EMBEDDED_ICO[chosen_offset..].as_ptr(),
-                    chosen_size as u32,
-                    1,
-                    0x0003_0000,
-                    32,
-                    32,
-                    0,
-                );
-                if !icon.is_null() {
-                    return (icon, true);
+            if let Ok(res_size) = u32::try_from(chosen.1) {
+                if res_size > 0 {
+                    let icon = CreateIconFromResourceEx(
+                        EMBEDDED_ICO[chosen.0..].as_ptr(),
+                        res_size,
+                        1,
+                        0x0003_0000,
+                        32,
+                        32,
+                        0,
+                    );
+                    if !icon.is_null() {
+                        return (icon, true);
+                    }
                 }
             }
         }
@@ -407,7 +394,7 @@ mod imp {
         )
     }
 
-    unsafe fn make_nid(hwnd: HWND, h_icon: HICON, tip: &str) -> NOTIFYICONDATAW {
+    unsafe fn notify_tray(action: u32, hwnd: HWND, h_icon: HICON, tip: &str) {
         let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
         nid.cb_size = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.h_wnd = hwnd;
@@ -416,7 +403,7 @@ mod imp {
         nid.u_callback_message = WM_TRAY_CALLBACK;
         nid.h_icon = h_icon;
         write_tip(&mut nid.sz_tip, tip);
-        nid
+        let _ = Shell_NotifyIconW(action, &mut nid);
     }
 
     unsafe fn show_tray_context_menu(hwnd: HWND, proxy: &EventLoopProxy<AppEvent>) {
@@ -464,104 +451,99 @@ mod imp {
     ) -> isize {
         let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWndState;
         if !state_ptr.is_null() {
-            if msg == WM_TRAY_CALLBACK {
-                let evt = (l_param as u32) & 0xFFFF;
-                match evt {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
-                        let st = &*state_ptr;
-                        if !st.shutting_down {
-                            let _ = st.proxy.send_event(AppEvent::TrayRestore);
-                        }
-                    }
-                    WM_RBUTTONUP | WM_CONTEXTMENU => {
-                        let proxy = {
-                            let st = &mut *state_ptr;
-                            if st.menu_open || st.shutting_down {
-                                return 0;
+            match msg {
+                WM_TRAY_CALLBACK => {
+                    match (l_param as u32) & 0xFFFF {
+                        WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
+                            let st = &*state_ptr;
+                            if !st.shutting_down {
+                                let _ = st.proxy.send_event(AppEvent::TrayRestore);
                             }
-                            st.menu_open = true;
-                            st.proxy.clone()
-                        };
-                        // Emprunt de `TrayWndState` entièrement relâché avant la boucle modale TrackPopupMenu
-                        // afin d'éviter tout aliasing `&mut` si Windows ré-entre dans `tray_wnd_proc`.
-                        show_tray_context_menu(hwnd, &proxy);
-                        let post_ptr =
-                            GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWndState;
-                        if !post_ptr.is_null() {
-                            let should_destroy = {
-                                let st = &mut *post_ptr;
-                                st.menu_open = false;
-                                let pending = st.pending_destroy;
-                                st.pending_destroy = false;
-                                pending
+                        }
+                        WM_RBUTTONUP | WM_CONTEXTMENU => {
+                            let proxy = {
+                                let st = &mut *state_ptr;
+                                if st.menu_open || st.shutting_down {
+                                    return 0;
+                                }
+                                st.menu_open = true;
+                                st.proxy.clone()
                             };
-                            if should_destroy {
-                                let _ = DestroyWindow(hwnd);
+                            // Emprunt de `TrayWndState` entièrement relâché avant la boucle modale TrackPopupMenu
+                            // afin d'éviter tout aliasing `&mut` si Windows ré-entre dans `tray_wnd_proc`.
+                            show_tray_context_menu(hwnd, &proxy);
+                            let post_ptr =
+                                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWndState;
+                            if !post_ptr.is_null() {
+                                let should_destroy = {
+                                    let st = &mut *post_ptr;
+                                    st.menu_open = false;
+                                    core::mem::take(&mut st.pending_destroy)
+                                };
+                                if should_destroy {
+                                    let _ = DestroyWindow(hwnd);
+                                }
                             }
                         }
-                    }
-                    _ => {}
-                }
-                return 0;
-            } else if msg == WM_TRAY_WAKE_EXISTING {
-                let st = &*state_ptr;
-                if !st.shutting_down {
-                    let _ = st.proxy.send_event(AppEvent::TrayRestore);
-                }
-                return 0;
-            } else if msg == WM_TRAY_SET_GAME_RUNNING {
-                let st = &mut *state_ptr;
-                if !st.shutting_down {
-                    st.current_tip = "MashClient — En jeu (clic pour ouvrir)".to_owned();
-                    let mut nid = make_nid(hwnd, st.h_icon, &st.current_tip);
-                    let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
-                }
-                return 0;
-            } else if msg == WM_TRAY_SET_IDLE {
-                let st = &mut *state_ptr;
-                if !st.shutting_down {
-                    st.current_tip = "MashClient".to_owned();
-                    let mut nid = make_nid(hwnd, st.h_icon, &st.current_tip);
-                    let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
-                }
-                return 0;
-            } else if msg == WM_TRAY_SHUTDOWN {
-                let (h_icon, menu_open) = {
-                    let st = &mut *state_ptr;
-                    st.shutting_down = true;
-                    if st.menu_open {
-                        st.pending_destroy = true;
-                    }
-                    (st.h_icon, st.menu_open)
-                };
-                let mut nid = make_nid(hwnd, h_icon, "");
-                let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
-                if menu_open {
-                    let _ = EndMenu();
-                    let _ = PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
-                } else {
-                    let _ = DestroyWindow(hwnd);
-                }
-                return 0;
-            } else {
-                let taskbar_msg = (&*state_ptr).taskbar_created_msg;
-                if taskbar_msg != 0 && msg == taskbar_msg {
-                    let st = &*state_ptr;
-                    if !st.shutting_down {
-                        let mut nid = make_nid(hwnd, st.h_icon, &st.current_tip);
-                        let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
+                        _ => {}
                     }
                     return 0;
-                } else if msg == WM_DESTROY {
+                }
+                WM_TRAY_WAKE_EXISTING => {
+                    let st = &*state_ptr;
+                    if !st.shutting_down {
+                        let _ = st.proxy.send_event(AppEvent::TrayRestore);
+                    }
+                    return 0;
+                }
+                WM_TRAY_SET_GAME_RUNNING | WM_TRAY_SET_IDLE => {
+                    let st = &mut *state_ptr;
+                    if !st.shutting_down {
+                        st.current_tip = if msg == WM_TRAY_SET_GAME_RUNNING {
+                            TIP_RUNNING
+                        } else {
+                            TIP_IDLE
+                        };
+                        notify_tray(NIM_MODIFY, hwnd, st.h_icon, st.current_tip);
+                    }
+                    return 0;
+                }
+                WM_TRAY_SHUTDOWN => {
+                    let (h_icon, menu_open) = {
+                        let st = &mut *state_ptr;
+                        st.shutting_down = true;
+                        if st.menu_open {
+                            st.pending_destroy = true;
+                        }
+                        (st.h_icon, st.menu_open)
+                    };
+                    notify_tray(NIM_DELETE, hwnd, h_icon, "");
+                    if menu_open {
+                        let _ = EndMenu();
+                        let _ = PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+                    } else {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return 0;
+                }
+                WM_DESTROY => {
                     let h_icon = {
                         let st = &mut *state_ptr;
                         st.shutting_down = true;
                         st.h_icon
                     };
-                    let mut nid = make_nid(hwnd, h_icon, "");
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                    notify_tray(NIM_DELETE, hwnd, h_icon, "");
                     PostQuitMessage(0);
                     return 0;
+                }
+                _ => {
+                    let st = &*state_ptr;
+                    if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
+                        if !st.shutting_down {
+                            notify_tray(NIM_ADD, hwnd, st.h_icon, st.current_tip);
+                        }
+                        return 0;
+                    }
                 }
             }
         }
@@ -610,13 +592,12 @@ mod imp {
                 }
 
                 let (h_icon, owns_icon) = load_mash_tray_icon(h_instance);
-                let initial_tip = "MashClient".to_owned();
                 let state = Box::new(TrayWndState {
                     proxy,
                     h_icon,
                     owns_icon,
                     taskbar_created_msg,
-                    current_tip: initial_tip.clone(),
+                    current_tip: TIP_IDLE,
                     menu_open: false,
                     pending_destroy: false,
                     shutting_down: false,
@@ -624,9 +605,7 @@ mod imp {
                 let state_raw = Box::into_raw(state);
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize);
 
-                let mut nid = make_nid(hwnd, h_icon, &initial_tip);
-                let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
-
+                notify_tray(NIM_ADD, hwnd, h_icon, TIP_IDLE);
                 let _ = tx.send(hwnd as usize);
 
                 let mut msg: MSG = core::mem::zeroed();
@@ -644,8 +623,7 @@ mod imp {
                     let _ = DispatchMessageW(&msg);
                 }
 
-                let mut del_nid = make_nid(hwnd, h_icon, "");
-                let _ = Shell_NotifyIconW(NIM_DELETE, &mut del_nid);
+                notify_tray(NIM_DELETE, hwnd, h_icon, "");
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if loop_error {
                     let _ = DestroyWindow(hwnd);
