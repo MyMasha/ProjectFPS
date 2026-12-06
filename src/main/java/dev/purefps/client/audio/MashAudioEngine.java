@@ -94,7 +94,7 @@ public final class MashAudioEngine {
 
     private static boolean isOpenALReady() {
         try {
-            return AL.isCreated();
+            return AL.isCreated() && AL.getContext() != null;
         } catch (Exception | LinkageError ignored) {
             return false;
         }
@@ -140,9 +140,9 @@ public final class MashAudioEngine {
             Arrays.fill(alBuffers, 0);
             alAmbientSource = 0;
             alUiRoundRobin = 0;
+            alAmbientPlaying = false;
+            menuAmbientLastDispatched = false;
         }
-        alAmbientPlaying = false;
-        menuAmbientLastDispatched = false;
     }
 
     /**
@@ -160,7 +160,7 @@ public final class MashAudioEngine {
                 && PureFPSConfig.blackHoleMenuSound;
         byte[] data = pcmAmbientLoop;
         if (shouldPlay && data != null && !alAmbientPlaying) {
-            alAmbientPlaying = startOpenALAmbientImmediate(data);
+            startOpenALAmbientImmediate(data);
         }
     }
 
@@ -195,7 +195,7 @@ public final class MashAudioEngine {
             if (!alAmbientPlaying) {
                 byte[] data = pcmAmbientLoop;
                 if (data != null) {
-                    alAmbientPlaying = startOpenALAmbientImmediate(data);
+                    startOpenALAmbientImmediate(data);
                 }
             }
             return;
@@ -254,12 +254,19 @@ public final class MashAudioEngine {
             return;
         }
         closeFallbackAmbientClip();
+        Clip clip = null;
         try {
-            Clip clip = AudioSystem.getClip();
+            clip = AudioSystem.getClip();
             clip.open(STEREO_16, data, 0, data.length);
             clip.loop(Clip.LOOP_CONTINUOUSLY);
             activeAmbientClip = clip;
         } catch (Exception | LinkageError ignored) {
+            if (clip != null) {
+                try {
+                    clip.close();
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
             activeAmbientClip = null;
         }
     }
@@ -267,29 +274,36 @@ public final class MashAudioEngine {
     private static boolean startOpenALAmbientImmediate(byte[] pcm) {
         synchronized (OPENAL_LOCK) {
             if (!isOpenALReady()) {
+                alAmbientPlaying = false;
                 return false;
             }
             try {
                 int buf = ensureOpenALBufferLocked(CLIP_AMBIENT_LOOP, pcm);
                 if (buf == 0) {
+                    alAmbientPlaying = false;
                     return false;
                 }
                 if (alAmbientSource == 0 || !AL10.alIsSource(alAmbientSource)) {
                     alAmbientSource = AL10.alGenSources();
                     if (alAmbientSource == 0) {
+                        alAmbientPlaying = false;
                         return false;
                     }
                     configure2DSourceLocked(alAmbientSource, true);
                 }
                 int state = AL10.alGetSourcei(alAmbientSource, AL10.AL_SOURCE_STATE);
                 if (state == AL10.AL_PLAYING) {
+                    alAmbientPlaying = true;
                     return true;
                 }
+                AL10.alSourceStop(alAmbientSource);
                 AL10.alSourcei(alAmbientSource, AL10.AL_BUFFER, buf);
                 AL10.alSourcei(alAmbientSource, AL10.AL_LOOPING, AL10.AL_TRUE);
                 AL10.alSourcePlay(alAmbientSource);
+                alAmbientPlaying = true;
                 return true;
             } catch (Exception | LinkageError ignored) {
+                alAmbientPlaying = false;
                 return false;
             }
         }
@@ -311,7 +325,7 @@ public final class MashAudioEngine {
             if (pcmEmergence == null) {
                 bakeInteractiveClips();
             }
-            dispatchFallbackClip(pcmEmergence);
+            dispatchOneShotAfterBake(CLIP_EMERGENCE, pcmEmergence);
         });
     }
 
@@ -332,7 +346,7 @@ public final class MashAudioEngine {
         if (isOpenALReady() && playOpenALOneShotImmediate(CLIP_HOVER, data)) {
             return;
         }
-        AUDIO_EXEC.execute(() -> dispatchFallbackClip(data));
+        AUDIO_EXEC.execute(() -> dispatchOneShotAfterBake(CLIP_HOVER, data));
     }
 
     public static void playClick() {
@@ -348,7 +362,7 @@ public final class MashAudioEngine {
             if (pcmClick == null) {
                 bakeInteractiveClips();
             }
-            dispatchFallbackClip(pcmClick);
+            dispatchOneShotAfterBake(CLIP_CLICK, pcmClick);
         });
     }
 
@@ -366,7 +380,7 @@ public final class MashAudioEngine {
             if (pcmToggleOn == null || pcmToggleOff == null) {
                 bakeInteractiveClips();
             }
-            dispatchFallbackClip(enabled ? pcmToggleOn : pcmToggleOff);
+            dispatchOneShotAfterBake(idx, enabled ? pcmToggleOn : pcmToggleOff);
         });
     }
 
@@ -383,7 +397,7 @@ public final class MashAudioEngine {
             if (pcmMenuOpen == null) {
                 bakeInteractiveClips();
             }
-            dispatchFallbackClip(pcmMenuOpen);
+            dispatchOneShotAfterBake(CLIP_MENU_OPEN, pcmMenuOpen);
         });
     }
 
@@ -400,7 +414,7 @@ public final class MashAudioEngine {
             if (pcmJoin == null) {
                 bakeInteractiveClips();
             }
-            dispatchFallbackClip(pcmJoin);
+            dispatchOneShotAfterBake(CLIP_JOIN, pcmJoin);
         });
     }
 
@@ -430,8 +444,12 @@ public final class MashAudioEngine {
         }
     }
 
-    private static void dispatchFallbackClip(byte[] pcm) {
-        if (pcm == null || pcm.length == 0 || !PureFPSConfig.sfxEnabled || isOpenALReady()) {
+    private static void dispatchOneShotAfterBake(int clipIdx, byte[] pcm) {
+        if (pcm == null || pcm.length == 0 || !PureFPSConfig.sfxEnabled) {
+            return;
+        }
+        if (isOpenALReady()) {
+            playOpenALOneShotImmediate(clipIdx, pcm);
             return;
         }
         playFallbackJavaSoundNow(pcm);
@@ -476,12 +494,20 @@ public final class MashAudioEngine {
         if (buf == 0) {
             return 0;
         }
-        ByteBuffer direct = ByteBuffer.allocateDirect(pcm.length).order(ByteOrder.nativeOrder());
-        direct.put(pcm);
-        direct.flip();
-        AL10.alBufferData(buf, AL10.AL_FORMAT_STEREO16, direct, SAMPLE_RATE_HZ);
-        alBuffers[clipIdx] = buf;
-        return buf;
+        try {
+            ByteBuffer direct = ByteBuffer.allocateDirect(pcm.length).order(ByteOrder.nativeOrder());
+            direct.put(pcm);
+            direct.flip();
+            AL10.alBufferData(buf, AL10.AL_FORMAT_STEREO16, direct, SAMPLE_RATE_HZ);
+            alBuffers[clipIdx] = buf;
+            return buf;
+        } catch (Exception | LinkageError t) {
+            try {
+                AL10.alDeleteBuffers(buf);
+            } catch (Exception | LinkageError ignored) {
+            }
+            return 0;
+        }
     }
 
     private static int acquireUiSourceLocked() {
@@ -523,19 +549,27 @@ public final class MashAudioEngine {
         if (pcm == null || pcm.length == 0 || !PureFPSConfig.sfxEnabled) {
             return;
         }
+        Clip clip = null;
         try {
-            final Clip clip = AudioSystem.getClip();
-            clip.addLineListener(evt -> {
+            final Clip c = AudioSystem.getClip();
+            clip = c;
+            c.addLineListener(evt -> {
                 if (evt.getType() == LineEvent.Type.STOP) {
                     try {
-                        clip.close();
+                        c.close();
                     } catch (Exception | LinkageError ignored) {
                     }
                 }
             });
-            clip.open(STEREO_16, pcm, 0, pcm.length);
-            clip.start();
+            c.open(STEREO_16, pcm, 0, pcm.length);
+            c.start();
         } catch (Exception | LinkageError ignored) {
+            if (clip != null) {
+                try {
+                    clip.close();
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
         }
     }
 
@@ -679,7 +713,7 @@ public final class MashAudioEngine {
             double t = i / (double) SAMPLE_RATE;
             double freq = 1320.0 - 420.0 * (i / (double) frames);
             phase += (2.0 * Math.PI * freq) / SAMPLE_RATE;
-            double env = Math.sin(Math.PI * Math.min(1.0, i / 45.0)) * Math.exp(-t * 210.0);
+            double env = Math.sin(0.5 * Math.PI * Math.min(1.0, i / 45.0)) * Math.exp(-t * 210.0);
             double s = Math.sin(phase) * env * 0.042;
             writeStereoFrame(out, i, s, s);
         }
@@ -761,6 +795,9 @@ public final class MashAudioEngine {
     }
 
     private static double smoothstep(double e0, double e1, double x) {
+        if (e1 == e0) {
+            return x < e0 ? 0.0 : 1.0;
+        }
         double t = (x - e0) / (e1 - e0);
         if (t < 0.0) t = 0.0;
         else if (t > 1.0) t = 1.0;

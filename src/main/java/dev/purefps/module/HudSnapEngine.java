@@ -89,7 +89,8 @@ public final class HudSnapEngine {
             }
         }
 
-        float bestDx = snapRadius + 0.001F;
+        boolean doSnap = snapRadius > 0.0F;
+        float bestDx = doSnap ? (snapRadius + 0.001F) : 0.0F;
         float snappedX = candidateX;
         boolean foundV = false;
         float vGuideX = 0.0F;
@@ -97,7 +98,7 @@ public final class HudSnapEngine {
         float vY1 = screenH;
         boolean vSpecial = false;
 
-        float bestDy = snapRadius + 0.001F;
+        float bestDy = doSnap ? (snapRadius + 0.001F) : 0.0F;
         float snappedY = candidateY;
         boolean foundH = false;
         float hGuideY = 0.0F;
@@ -109,7 +110,7 @@ public final class HudSnapEngine {
         float screenCx = screenW * 0.5F;
         float screenCy = screenH * 0.5F;
 
-        if (!lockAxisShift || Math.abs(rawX - dragOriginX) >= Math.abs(rawY - dragOriginY)) {
+        if (doSnap && (!lockAxisShift || Math.abs(rawX - dragOriginX) >= Math.abs(rawY - dragOriginY))) {
             float dCenter = Math.abs((candidateX + w * 0.5F) - screenCx);
             if (dCenter < bestDx) {
                 bestDx = dCenter;
@@ -142,7 +143,7 @@ public final class HudSnapEngine {
             }
         }
 
-        if (!lockAxisShift || Math.abs(rawY - dragOriginY) > Math.abs(rawX - dragOriginX)) {
+        if (doSnap && (!lockAxisShift || Math.abs(rawY - dragOriginY) > Math.abs(rawX - dragOriginX))) {
             float dCenterY = Math.abs((candidateY + h * 0.5F) - screenCy);
             if (dCenterY < bestDy) {
                 bestDy = dCenterY;
@@ -176,7 +177,7 @@ public final class HudSnapEngine {
         }
 
         // 2. Alignement & Collage magnétique inter-éléments (bord-sur-bord, centre, collage direct & collage gap 3px)
-        if (others != null) {
+        if (doSnap && others != null) {
             for (int i = 0; i < others.size(); i++) {
                 Box o = others.get(i);
                 if (o == null || (draggedId != null && draggedId.equals(o.id))) {

@@ -339,8 +339,13 @@ public class GuiPureMainMenu extends GuiScreen {
     }
 
     @Override
+    protected void keyTyped(char typedChar, int keyCode) throws IOException {
+        // Ne pas fermer/recréer le menu principal avec Échap (comportement identique à GuiMainMenu vanilla)
+    }
+
+    @Override
     protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws IOException {
-        if (mouseButton != 0 || this.lastUiAlpha < 0.35F) {
+        if (this.mc == null || mouseButton != 0 || this.lastUiAlpha < 0.35F) {
             super.mouseClicked(mouseX, mouseY, mouseButton);
             return;
         }

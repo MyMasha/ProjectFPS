@@ -52,7 +52,7 @@ public final class ResourcePackFolderEntry extends ResourcePackListEntry {
         GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
 
         String title = func_148312_b();
-        int maxW = 157;
+        int maxW = Math.max(40, listWidth - 42);
         if (this.mc.fontRendererObj.getStringWidth(title) > maxW) {
             title = this.mc.fontRendererObj.trimStringToWidth(title, maxW - this.mc.fontRendererObj.getStringWidth("...")) + "...";
         }
@@ -78,7 +78,7 @@ public final class ResourcePackFolderEntry extends ResourcePackListEntry {
         if (parentLink) {
             return "\u00a7e.. \u00a77(Dossier parent)";
         }
-        return targetFolder.getName();
+        return targetFolder != null ? targetFolder.getName() : "";
     }
 
     @Override

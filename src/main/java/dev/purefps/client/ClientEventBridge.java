@@ -49,6 +49,8 @@ public final class ClientEventBridge {
 
     private boolean wasSprintHeldByToggle = false;
     private boolean wasSneakHeldByToggle = false;
+    private int lastHeldSprintKey = 0;
+    private int lastHeldSneakKey = 0;
     private int savedThirdPersonBeforeFreelook = 0;
     private int savedThirdPersonBeforeSnaplook = 0;
     private int saveDebounceTicks = 0;
@@ -219,8 +221,11 @@ public final class ClientEventBridge {
             }
         }
         if (event.dwheel != 0 && ZoomController.shouldCaptureMouseWheel()) {
-            ZoomController.onMouseScroll(event.dwheel);
-            event.setCanceled(true);
+            Minecraft mc = Minecraft.getMinecraft();
+            if (mc != null && mc.currentScreen == null) {
+                ZoomController.onMouseScroll(event.dwheel);
+                event.setCanceled(true);
+            }
         }
     }
 
@@ -248,11 +253,13 @@ public final class ClientEventBridge {
     }
 
     private static void handleIngameBindPress(Minecraft mc, int code) {
-        if (MashFlags.toggleSprintEnabled && code == mc.gameSettings.keyBindSprint.getKeyCode()) {
+        int sprintCode = mc.gameSettings.keyBindSprint.getKeyCode();
+        if (MashFlags.toggleSprintEnabled && sprintCode != 0 && code == sprintCode) {
             PureFPSConfig.sprintToggledActive = !PureFPSConfig.sprintToggledActive;
             PureFPSConfig.markDirty();
         }
-        if (MashFlags.toggleSneakEnabled && code == mc.gameSettings.keyBindSneak.getKeyCode()) {
+        int sneakCode = mc.gameSettings.keyBindSneak.getKeyCode();
+        if (MashFlags.toggleSneakEnabled && sneakCode != 0 && code == sneakCode) {
             MashFlags.sneakerActive = !MashFlags.sneakerActive;
         }
         if (MashModules.isOn("hud_stopwatch")) {
@@ -270,7 +277,7 @@ public final class ClientEventBridge {
         if (code == 0) return false;
         if (code <= -85) {
             int btn = code + 100;
-            return btn >= 0 && btn < 16 && Mouse.isCreated() && Mouse.isButtonDown(btn);
+            return btn >= 0 && btn < 16 && Mouse.isCreated() && btn < Mouse.getButtonCount() && Mouse.isButtonDown(btn);
         }
         return code > 0 && code < 256 && Keyboard.isCreated() && Keyboard.isKeyDown(code);
     }
@@ -291,14 +298,18 @@ public final class ClientEventBridge {
         syncSingleBinding(gs.keyBindJump);
 
         int sprintCode = gs.keyBindSprint.getKeyCode();
-        boolean holdSprint = (PureFPSConfig.enabled && MashFlags.toggleSprintEnabled && PureFPSConfig.sprintToggledActive)
-                || isKeybindPhysicallyDown(sprintCode);
-        KeyBinding.setKeyBindState(sprintCode, holdSprint);
+        if (sprintCode != 0) {
+            boolean holdSprint = (PureFPSConfig.enabled && MashFlags.toggleSprintEnabled && PureFPSConfig.sprintToggledActive)
+                    || isKeybindPhysicallyDown(sprintCode);
+            KeyBinding.setKeyBindState(sprintCode, holdSprint);
+        }
 
         int sneakCode = gs.keyBindSneak.getKeyCode();
-        boolean holdSneak = (PureFPSConfig.enabled && MashFlags.toggleSneakEnabled && MashFlags.sneakerActive)
-                || isKeybindPhysicallyDown(sneakCode);
-        KeyBinding.setKeyBindState(sneakCode, holdSneak);
+        if (sneakCode != 0) {
+            boolean holdSneak = (PureFPSConfig.enabled && MashFlags.toggleSneakEnabled && MashFlags.sneakerActive)
+                    || isKeybindPhysicallyDown(sneakCode);
+            KeyBinding.setKeyBindState(sneakCode, holdSneak);
+        }
     }
 
     private static void syncSingleBinding(KeyBinding kb) {
@@ -408,25 +419,41 @@ public final class ClientEventBridge {
 
         // 2. Toggle Sprint
         int sprintKey = mc.gameSettings.keyBindSprint.getKeyCode();
+        if (wasSprintHeldByToggle && lastHeldSprintKey != 0 && lastHeldSprintKey != sprintKey) {
+            KeyBinding.setKeyBindState(lastHeldSprintKey, isKeybindPhysicallyDown(lastHeldSprintKey));
+            lastHeldSprintKey = 0;
+            wasSprintHeldByToggle = false;
+        }
         boolean shouldHoldSprint = PureFPSConfig.enabled
                 && MashFlags.toggleSprintEnabled
                 && PureFPSConfig.sprintToggledActive
+                && sprintKey != 0
                 && mc.thePlayer != null
                 && mc.currentScreen == null;
 
         if (shouldHoldSprint) {
             KeyBinding.setKeyBindState(sprintKey, true);
             wasSprintHeldByToggle = true;
+            lastHeldSprintKey = sprintKey;
         } else if (wasSprintHeldByToggle) {
-            KeyBinding.setKeyBindState(sprintKey, isKeybindPhysicallyDown(sprintKey));
+            if (lastHeldSprintKey != 0) {
+                KeyBinding.setKeyBindState(lastHeldSprintKey, isKeybindPhysicallyDown(lastHeldSprintKey));
+            }
             wasSprintHeldByToggle = false;
+            lastHeldSprintKey = 0;
         }
 
         // 4. Toggle Sneak (100% safe : se coupe dès qu'un écran s'ouvre)
         int sneakKey = mc.gameSettings.keyBindSneak.getKeyCode();
+        if (wasSneakHeldByToggle && lastHeldSneakKey != 0 && lastHeldSneakKey != sneakKey) {
+            KeyBinding.setKeyBindState(lastHeldSneakKey, isKeybindPhysicallyDown(lastHeldSneakKey));
+            lastHeldSneakKey = 0;
+            wasSneakHeldByToggle = false;
+        }
         boolean shouldHoldSneak = PureFPSConfig.enabled
                 && MashFlags.toggleSneakEnabled
                 && MashFlags.sneakerActive
+                && sneakKey != 0
                 && mc.thePlayer != null
                 && mc.currentScreen == null
                 && !mc.thePlayer.capabilities.isFlying;
@@ -434,9 +461,13 @@ public final class ClientEventBridge {
         if (shouldHoldSneak) {
             KeyBinding.setKeyBindState(sneakKey, true);
             wasSneakHeldByToggle = true;
+            lastHeldSneakKey = sneakKey;
         } else if (wasSneakHeldByToggle) {
-            KeyBinding.setKeyBindState(sneakKey, isKeybindPhysicallyDown(sneakKey));
+            if (lastHeldSneakKey != 0) {
+                KeyBinding.setKeyBindState(lastHeldSneakKey, isKeybindPhysicallyDown(lastHeldSneakKey));
+            }
             wasSneakHeldByToggle = false;
+            lastHeldSneakKey = 0;
         }
     }
 }

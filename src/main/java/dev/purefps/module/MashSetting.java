@@ -143,11 +143,17 @@ public abstract class MashSetting {
         }
 
         public void setFraction(float frac) {
+            if (Float.isNaN(frac)) {
+                return;
+            }
             float clamped = frac < 0.0F ? 0.0F : (frac > 1.0F ? 1.0F : frac);
             set(min + clamped * (max - min));
         }
 
         public void set(float raw) {
+            if (Float.isNaN(raw)) {
+                return;
+            }
             float snapped = snapAndClamp(raw);
             if (Math.abs(this.value - snapped) > 0.0001F) {
                 this.value = snapped;
@@ -156,10 +162,16 @@ public abstract class MashSetting {
         }
 
         public void setSilent(float raw) {
+            if (Float.isNaN(raw)) {
+                return;
+            }
             this.value = snapAndClamp(raw);
         }
 
         private float snapAndClamp(float raw) {
+            if (Float.isNaN(raw)) {
+                return min;
+            }
             float c = raw < min ? min : (raw > max ? max : raw);
             float steps = Math.round((c - min) / step);
             float s = min + steps * step;
@@ -195,7 +207,10 @@ public abstract class MashSetting {
             JsonElement el = in.get(id);
             if (el != null && el.isJsonPrimitive()) {
                 try {
-                    this.value = snapAndClamp(el.getAsFloat());
+                    float parsed = el.getAsFloat();
+                    if (!Float.isNaN(parsed) && !Float.isInfinite(parsed)) {
+                        this.value = snapAndClamp(parsed);
+                    }
                 } catch (Exception | LinkageError ignored) {
                 }
             }
@@ -315,7 +330,7 @@ public abstract class MashSetting {
             if (!chroma) {
                 return argb;
             }
-            float h = ((nowMs + phaseOffsetMs) % 3600L) / 3600.0F;
+            float h = Math.floorMod(nowMs + (long) phaseOffsetMs, 3600L) / 3600.0F;
             int rgb = Color.HSBtoRGB(h, 0.78F, 0.98F) & 0x00FFFFFF;
             return (argb & 0xFF000000) | rgb;
         }
@@ -364,6 +379,9 @@ public abstract class MashSetting {
         }
 
         private static float clamp01(float v) {
+            if (Float.isNaN(v)) {
+                return 0.0F;
+            }
             return v < 0.0F ? 0.0F : (v > 1.0F ? 1.0F : v);
         }
 

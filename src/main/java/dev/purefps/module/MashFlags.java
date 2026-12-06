@@ -148,6 +148,7 @@ public final class MashFlags {
     public static boolean witherDragonMuteEnabled = true;
     public static float witherDragonVolScale = 0.35F;
     public static boolean mysteryDustMuteEnabled = false;
+    public static float mysteryDustVolScale = 0.25F;
     public static boolean hitConfirmSoundEnabled = false;
     public static float hitConfirmPitch = 1.0F;
     public static float muteUnfocusedBgVol = 0.0F;

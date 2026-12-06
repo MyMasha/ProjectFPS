@@ -48,6 +48,13 @@ public final class GlUiBatchRenderer {
      * directement dans le tampon de quads en cours.
      */
     public static void addRoundedCard(WorldRenderer wr, float x, float y, float w, float h, int fillArgb, int borderArgb) {
+        if (wr == null || w <= 0.0F || h <= 0.0F) {
+            return;
+        }
+        if (w < 4.0F || h < 4.0F) {
+            addQuad(wr, x, y, x + w, y + h, fillArgb);
+            return;
+        }
         // Corps central + bandes haut/bas (coins adoucis de 2px)
         addQuad(wr, x + 2.0F, y + 1.0F, x + w - 2.0F, y + 2.0F, fillArgb);
         addQuad(wr, x + 1.0F, y + 2.0F, x + w - 1.0F, y + h - 2.0F, fillArgb);
