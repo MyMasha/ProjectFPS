@@ -50,6 +50,54 @@ public final class HudSnapEngine {
     private HudSnapEngine() {
     }
 
+    private static final class AxisBest {
+        float bestDist;
+        float snapped;
+        boolean found;
+        float guidePos;
+        float spanMin;
+        float spanMax;
+        boolean special;
+
+        AxisBest(float initialPos, float maxRadius, float defaultSpanMax) {
+            this.bestDist = maxRadius;
+            this.snapped = initialPos;
+            this.spanMax = defaultSpanMax;
+        }
+
+        void consider(float dist, float newSnapped, float newGuide, float minSpan, float maxSpan, boolean isSpecial) {
+            if (dist < bestDist) {
+                bestDist = dist;
+                snapped = newSnapped;
+                found = true;
+                guidePos = newGuide;
+                spanMin = minSpan;
+                spanMax = maxSpan;
+                special = isSpecial;
+            }
+        }
+
+        void snapToScreen(float cand, float size, float screenSize, float crossMax) {
+            float screenCenter = screenSize * 0.5F;
+            consider(Math.abs((cand + size * 0.5F) - screenCenter), screenCenter - size * 0.5F, screenCenter, 0.0F, crossMax, true);
+            consider(Math.abs(cand - SCREEN_MARGIN), SCREEN_MARGIN, SCREEN_MARGIN, 0.0F, crossMax, false);
+            float farMargin = screenSize - SCREEN_MARGIN;
+            consider(Math.abs((cand + size) - farMargin), farMargin - size, farMargin, 0.0F, crossMax, false);
+        }
+
+        void snapToBox(float cand, float size, float o0, float o1, float crossMin, float crossMax) {
+            float oc = (o0 + o1) * 0.5F;
+            float halfGap = GLUE_GAP * 0.5F;
+            consider(Math.abs(cand - o0), o0, o0, crossMin, crossMax, false);
+            consider(Math.abs((cand + size) - o1), o1 - size, o1, crossMin, crossMax, false);
+            consider(Math.abs((cand + size * 0.5F) - oc), oc - size * 0.5F, oc, crossMin, crossMax, true);
+            consider(Math.abs(cand - o1), o1, o1, crossMin, crossMax, true);
+            consider(Math.abs(cand - (o1 + GLUE_GAP)), o1 + GLUE_GAP, o1 + halfGap, crossMin, crossMax, true);
+            consider(Math.abs((cand + size) - o0), o0 - size, o0, crossMin, crossMax, true);
+            consider(Math.abs((cand + size) - (o0 - GLUE_GAP)), o0 - GLUE_GAP - size, o0 - halfGap, crossMin, crossMax, true);
+        }
+    }
+
     public static SnapResult computeSnap(
             String draggedId,
             float rawX,
@@ -65,14 +113,13 @@ public final class HudSnapEngine {
             float snapRadius
     ) {
         SnapResult res = new SnapResult();
-
         float candidateX = rawX;
         float candidateY = rawY;
+        float dragDx = Math.abs(rawX - dragOriginX);
+        float dragDy = Math.abs(rawY - dragOriginY);
 
         if (lockAxisShift) {
-            float dx = Math.abs(rawX - dragOriginX);
-            float dy = Math.abs(rawY - dragOriginY);
-            if (dx >= dy) {
+            if (dragDx >= dragDy) {
                 candidateY = dragOriginY;
                 res.hasHorizontalGuide = true;
                 res.horizontalLineY = dragOriginY + h * 0.5F;
@@ -90,280 +137,60 @@ public final class HudSnapEngine {
         }
 
         boolean doSnap = snapRadius > 0.0F;
-        float bestDx = doSnap ? (snapRadius + 0.001F) : 0.0F;
-        float snappedX = candidateX;
-        boolean foundV = false;
-        float vGuideX = 0.0F;
-        float vY0 = 0.0F;
-        float vY1 = screenH;
-        boolean vSpecial = false;
+        boolean allowX = !lockAxisShift || dragDx >= dragDy;
+        boolean allowY = !lockAxisShift || dragDy > dragDx;
+        float initRadius = doSnap ? (snapRadius + 0.001F) : 0.0F;
 
-        float bestDy = doSnap ? (snapRadius + 0.001F) : 0.0F;
-        float snappedY = candidateY;
-        boolean foundH = false;
-        float hGuideY = 0.0F;
-        float hX0 = 0.0F;
-        float hX1 = screenW;
-        boolean hSpecial = false;
+        AxisBest xBest = new AxisBest(candidateX, initRadius, screenH);
+        AxisBest yBest = new AxisBest(candidateY, initRadius, screenW);
 
         // 1. Axes centraux et marges de l'écran
-        float screenCx = screenW * 0.5F;
-        float screenCy = screenH * 0.5F;
+        if (doSnap) {
+            if (allowX) {
+                xBest.snapToScreen(candidateX, w, screenW, screenH);
+            }
+            if (allowY) {
+                yBest.snapToScreen(candidateY, h, screenH, screenW);
+            }
 
-        if (doSnap && (!lockAxisShift || Math.abs(rawX - dragOriginX) >= Math.abs(rawY - dragOriginY))) {
-            float dCenter = Math.abs((candidateX + w * 0.5F) - screenCx);
-            if (dCenter < bestDx) {
-                bestDx = dCenter;
-                snappedX = screenCx - w * 0.5F;
-                foundV = true;
-                vGuideX = screenCx;
-                vY0 = 0.0F;
-                vY1 = screenH;
-                vSpecial = true;
-            }
-            float dLeftMargin = Math.abs(candidateX - SCREEN_MARGIN);
-            if (dLeftMargin < bestDx) {
-                bestDx = dLeftMargin;
-                snappedX = SCREEN_MARGIN;
-                foundV = true;
-                vGuideX = SCREEN_MARGIN;
-                vY0 = 0.0F;
-                vY1 = screenH;
-                vSpecial = false;
-            }
-            float dRightMargin = Math.abs((candidateX + w) - (screenW - SCREEN_MARGIN));
-            if (dRightMargin < bestDx) {
-                bestDx = dRightMargin;
-                snappedX = screenW - SCREEN_MARGIN - w;
-                foundV = true;
-                vGuideX = screenW - SCREEN_MARGIN;
-                vY0 = 0.0F;
-                vY1 = screenH;
-                vSpecial = false;
-            }
-        }
+            // 2. Alignement & Collage magnétique inter-éléments (bord-sur-bord, centre, collage direct & collage gap 3px)
+            if (others != null) {
+                for (int i = 0; i < others.size(); i++) {
+                    Box o = others.get(i);
+                    if (o == null || (draggedId != null && draggedId.equals(o.id))) {
+                        continue;
+                    }
+                    float ox0 = o.x;
+                    float ox1 = o.x + o.w;
+                    float oy0 = o.y;
+                    float oy1 = o.y + o.h;
 
-        if (doSnap && (!lockAxisShift || Math.abs(rawY - dragOriginY) > Math.abs(rawX - dragOriginX))) {
-            float dCenterY = Math.abs((candidateY + h * 0.5F) - screenCy);
-            if (dCenterY < bestDy) {
-                bestDy = dCenterY;
-                snappedY = screenCy - h * 0.5F;
-                foundH = true;
-                hGuideY = screenCy;
-                hX0 = 0.0F;
-                hX1 = screenW;
-                hSpecial = true;
-            }
-            float dTopMargin = Math.abs(candidateY - SCREEN_MARGIN);
-            if (dTopMargin < bestDy) {
-                bestDy = dTopMargin;
-                snappedY = SCREEN_MARGIN;
-                foundH = true;
-                hGuideY = SCREEN_MARGIN;
-                hX0 = 0.0F;
-                hX1 = screenW;
-                hSpecial = false;
-            }
-            float dBotMargin = Math.abs((candidateY + h) - (screenH - SCREEN_MARGIN));
-            if (dBotMargin < bestDy) {
-                bestDy = dBotMargin;
-                snappedY = screenH - SCREEN_MARGIN - h;
-                foundH = true;
-                hGuideY = screenH - SCREEN_MARGIN;
-                hX0 = 0.0F;
-                hX1 = screenW;
-                hSpecial = false;
-            }
-        }
-
-        // 2. Alignement & Collage magnétique inter-éléments (bord-sur-bord, centre, collage direct & collage gap 3px)
-        if (doSnap && others != null) {
-            for (int i = 0; i < others.size(); i++) {
-                Box o = others.get(i);
-                if (o == null || (draggedId != null && draggedId.equals(o.id))) {
-                    continue;
-                }
-                float ox0 = o.x;
-                float ox1 = o.x + o.w;
-                float ocx = o.x + o.w * 0.5F;
-                float oy0 = o.y;
-                float oy1 = o.y + o.h;
-                float ocy = o.y + o.h * 0.5F;
-
-                if (!lockAxisShift || Math.abs(rawX - dragOriginX) >= Math.abs(rawY - dragOriginY)) {
-                    // Gauche == Gauche
-                    float d = Math.abs(candidateX - ox0);
-                    if (d < bestDx) {
-                        bestDx = d;
-                        snappedX = ox0;
-                        foundV = true;
-                        vGuideX = ox0;
-                        vY0 = Math.min(candidateY, oy0) - 8.0F;
-                        vY1 = Math.max(candidateY + h, oy1) + 8.0F;
-                        vSpecial = false;
+                    if (allowX) {
+                        xBest.snapToBox(candidateX, w, ox0, ox1, Math.min(candidateY, oy0) - 8.0F, Math.max(candidateY + h, oy1) + 8.0F);
                     }
-                    // Droite == Droite
-                    d = Math.abs((candidateX + w) - ox1);
-                    if (d < bestDx) {
-                        bestDx = d;
-                        snappedX = ox1 - w;
-                        foundV = true;
-                        vGuideX = ox1;
-                        vY0 = Math.min(candidateY, oy0) - 8.0F;
-                        vY1 = Math.max(candidateY + h, oy1) + 8.0F;
-                        vSpecial = false;
-                    }
-                    // Centre X == Centre X
-                    d = Math.abs((candidateX + w * 0.5F) - ocx);
-                    if (d < bestDx) {
-                        bestDx = d;
-                        snappedX = ocx - w * 0.5F;
-                        foundV = true;
-                        vGuideX = ocx;
-                        vY0 = Math.min(candidateY, oy0) - 8.0F;
-                        vY1 = Math.max(candidateY + h, oy1) + 8.0F;
-                        vSpecial = true;
-                    }
-                    // Collage bord gauche sur bord droit (0px et +3px)
-                    d = Math.abs(candidateX - ox1);
-                    if (d < bestDx) {
-                        bestDx = d;
-                        snappedX = ox1;
-                        foundV = true;
-                        vGuideX = ox1;
-                        vY0 = Math.min(candidateY, oy0) - 8.0F;
-                        vY1 = Math.max(candidateY + h, oy1) + 8.0F;
-                        vSpecial = true;
-                    }
-                    d = Math.abs(candidateX - (ox1 + GLUE_GAP));
-                    if (d < bestDx) {
-                        bestDx = d;
-                        snappedX = ox1 + GLUE_GAP;
-                        foundV = true;
-                        vGuideX = ox1 + GLUE_GAP * 0.5F;
-                        vY0 = Math.min(candidateY, oy0) - 8.0F;
-                        vY1 = Math.max(candidateY + h, oy1) + 8.0F;
-                        vSpecial = true;
-                    }
-                    // Collage bord droit sur bord gauche (0px et -3px)
-                    d = Math.abs((candidateX + w) - ox0);
-                    if (d < bestDx) {
-                        bestDx = d;
-                        snappedX = ox0 - w;
-                        foundV = true;
-                        vGuideX = ox0;
-                        vY0 = Math.min(candidateY, oy0) - 8.0F;
-                        vY1 = Math.max(candidateY + h, oy1) + 8.0F;
-                        vSpecial = true;
-                    }
-                    d = Math.abs((candidateX + w) - (ox0 - GLUE_GAP));
-                    if (d < bestDx) {
-                        bestDx = d;
-                        snappedX = ox0 - GLUE_GAP - w;
-                        foundV = true;
-                        vGuideX = ox0 - GLUE_GAP * 0.5F;
-                        vY0 = Math.min(candidateY, oy0) - 8.0F;
-                        vY1 = Math.max(candidateY + h, oy1) + 8.0F;
-                        vSpecial = true;
-                    }
-                }
-
-                if (!lockAxisShift || Math.abs(rawY - dragOriginY) > Math.abs(rawX - dragOriginX)) {
-                    // Haut == Haut
-                    float d = Math.abs(candidateY - oy0);
-                    if (d < bestDy) {
-                        bestDy = d;
-                        snappedY = oy0;
-                        foundH = true;
-                        hGuideY = oy0;
-                        hX0 = Math.min(snappedX, ox0) - 8.0F;
-                        hX1 = Math.max(snappedX + w, ox1) + 8.0F;
-                        hSpecial = false;
-                    }
-                    // Bas == Bas
-                    d = Math.abs((candidateY + h) - oy1);
-                    if (d < bestDy) {
-                        bestDy = d;
-                        snappedY = oy1 - h;
-                        foundH = true;
-                        hGuideY = oy1;
-                        hX0 = Math.min(snappedX, ox0) - 8.0F;
-                        hX1 = Math.max(snappedX + w, ox1) + 8.0F;
-                        hSpecial = false;
-                    }
-                    // Centre Y == Centre Y
-                    d = Math.abs((candidateY + h * 0.5F) - ocy);
-                    if (d < bestDy) {
-                        bestDy = d;
-                        snappedY = ocy - h * 0.5F;
-                        foundH = true;
-                        hGuideY = ocy;
-                        hX0 = Math.min(snappedX, ox0) - 8.0F;
-                        hX1 = Math.max(snappedX + w, ox1) + 8.0F;
-                        hSpecial = true;
-                    }
-                    // Collage haut sous bas (0px et +3px)
-                    d = Math.abs(candidateY - oy1);
-                    if (d < bestDy) {
-                        bestDy = d;
-                        snappedY = oy1;
-                        foundH = true;
-                        hGuideY = oy1;
-                        hX0 = Math.min(snappedX, ox0) - 8.0F;
-                        hX1 = Math.max(snappedX + w, ox1) + 8.0F;
-                        hSpecial = true;
-                    }
-                    d = Math.abs(candidateY - (oy1 + GLUE_GAP));
-                    if (d < bestDy) {
-                        bestDy = d;
-                        snappedY = oy1 + GLUE_GAP;
-                        foundH = true;
-                        hGuideY = oy1 + GLUE_GAP * 0.5F;
-                        hX0 = Math.min(snappedX, ox0) - 8.0F;
-                        hX1 = Math.max(snappedX + w, ox1) + 8.0F;
-                        hSpecial = true;
-                    }
-                    // Collage bas sur haut (0px et -3px)
-                    d = Math.abs((candidateY + h) - oy0);
-                    if (d < bestDy) {
-                        bestDy = d;
-                        snappedY = oy0 - h;
-                        foundH = true;
-                        hGuideY = oy0;
-                        hX0 = Math.min(snappedX, ox0) - 8.0F;
-                        hX1 = Math.max(snappedX + w, ox1) + 8.0F;
-                        hSpecial = true;
-                    }
-                    d = Math.abs((candidateY + h) - (oy0 - GLUE_GAP));
-                    if (d < bestDy) {
-                        bestDy = d;
-                        snappedY = oy0 - GLUE_GAP - h;
-                        foundH = true;
-                        hGuideY = oy0 - GLUE_GAP * 0.5F;
-                        hX0 = Math.min(snappedX, ox0) - 8.0F;
-                        hX1 = Math.max(snappedX + w, ox1) + 8.0F;
-                        hSpecial = true;
+                    if (allowY) {
+                        yBest.snapToBox(candidateY, h, oy0, oy1, Math.min(xBest.snapped, ox0) - 8.0F, Math.max(xBest.snapped + w, ox1) + 8.0F);
                     }
                 }
             }
         }
 
-        res.x = clamp(snappedX, 1.0F, Math.max(1.0F, screenW - w - 1.0F));
-        res.y = clamp(snappedY, 1.0F, Math.max(1.0F, screenH - h - 1.0F));
+        res.x = clamp(xBest.snapped, 1.0F, Math.max(1.0F, screenW - w - 1.0F));
+        res.y = clamp(yBest.snapped, 1.0F, Math.max(1.0F, screenH - h - 1.0F));
 
-        if (foundV) {
+        if (xBest.found) {
             res.hasVerticalGuide = true;
-            res.verticalLineX = vGuideX;
-            res.vMinY = Math.max(0.0F, vY0);
-            res.vMaxY = Math.min(screenH, vY1);
-            res.verticalIsGlueOrCenter = vSpecial;
+            res.verticalLineX = xBest.guidePos;
+            res.vMinY = Math.max(0.0F, xBest.spanMin);
+            res.vMaxY = Math.min(screenH, xBest.spanMax);
+            res.verticalIsGlueOrCenter = xBest.special;
         }
-        if (foundH) {
+        if (yBest.found) {
             res.hasHorizontalGuide = true;
-            res.horizontalLineY = hGuideY;
-            res.hMinX = Math.max(0.0F, hX0);
-            res.hMaxX = Math.min(screenW, hX1);
-            res.horizontalIsGlueOrCenter = hSpecial;
+            res.horizontalLineY = yBest.guidePos;
+            res.hMinX = Math.max(0.0F, yBest.spanMin);
+            res.hMaxX = Math.min(screenW, yBest.spanMax);
+            res.horizontalIsGlueOrCenter = yBest.special;
         }
 
         return res;

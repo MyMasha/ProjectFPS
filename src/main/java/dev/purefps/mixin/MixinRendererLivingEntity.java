@@ -3,7 +3,6 @@ package dev.purefps.mixin;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastFontCaches;
 import dev.purefps.module.MashFlags;
-import dev.purefps.module.MashSetting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.entity.RendererLivingEntity;
 import net.minecraft.entity.Entity;

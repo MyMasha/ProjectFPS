@@ -5,7 +5,6 @@ import com.google.gson.JsonObject;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /**
  * Représentation d'un module MashClient 4.1 (HUD déplaçable ou Module Client/PvP/Visuel/Hypixel/Monde/Moteur) :
@@ -15,6 +14,19 @@ import java.util.Locale;
  *   universels de style (échelle, fond, opacité, arrondi, bordure, ombre texte, couleur texte/accent, chroma).
  */
 public final class MashModule {
+
+    private static final String[] EMPTY_STRINGS = new String[0];
+    private static final String[][] UK_US_SPELLINGS = {
+            {"armour", "armor"},
+            {"colour", "color"},
+            {"centred", "center"},
+            {"centered", "center"},
+            {"centre", "center"},
+            {"minimise", "minimize"},
+            {"customise", "customize"},
+            {"optimise", "optimize"},
+            {"favourite", "favorite"}
+    };
 
     private final String id;
     private final String name;
@@ -296,25 +308,15 @@ public final class MashModule {
         if (q.isEmpty()) {
             return 1;
         }
-        String qCompact = removeSpaces(q);
-        int score = 0;
+        return scoreNormalizedQuery(q, removeSpaces(q), splitWords(q));
+    }
 
-        // 1. Correspondances directes sur les titres anglais, français et l'identifiant
-        if (normEnglish.equals(q) || (!qCompact.isEmpty() && compactEnglish.equals(qCompact))) {
-            score += 1500;
-        } else if (normEnglish.startsWith(q) || (qCompact.length() >= 2 && compactEnglish.startsWith(qCompact))) {
-            score += 950;
-        } else if (normEnglish.contains(q) || (qCompact.length() >= 3 && compactEnglish.contains(qCompact))) {
-            score += 680;
+    int scoreNormalizedQuery(String q, String qCompact, String[] qTokens) {
+        if (q == null || q.isEmpty()) {
+            return 1;
         }
-
-        if (normFrench.equals(q) || (!qCompact.isEmpty() && compactFrench.equals(qCompact))) {
-            score += 1450;
-        } else if (normFrench.startsWith(q) || (qCompact.length() >= 2 && compactFrench.startsWith(qCompact))) {
-            score += 900;
-        } else if (normFrench.contains(q) || (qCompact.length() >= 3 && compactFrench.contains(qCompact))) {
-            score += 640;
-        }
+        int score = scoreTitle(normEnglish, compactEnglish, q, qCompact, 1500, 950, 680)
+                + scoreTitle(normFrench, compactFrench, q, qCompact, 1450, 900, 640);
 
         if (normId.equals(q) || (!qCompact.isEmpty() && compactId.equals(qCompact))) {
             score += 1350;
@@ -328,10 +330,8 @@ public final class MashModule {
         }
 
         // 2. Analyse multi-mots (indépendante de l'ordre, tolérante aux pluriels, mots soudés et fautes de frappe)
-        String[] qTokens = splitWords(q);
         int matchedCoreTokens = 0;
         int requiredCoreTokens = 0;
-
         for (int i = 0; i < qTokens.length; i++) {
             String tok = qTokens[i];
             if (tok.isEmpty()) {
@@ -341,7 +341,6 @@ public final class MashModule {
             if (!optionalModifier) {
                 requiredCoreTokens++;
             }
-
             int tokScore = matchSingleToken(tok);
             if (tokScore > 0) {
                 score += tokScore;
@@ -353,112 +352,79 @@ public final class MashModule {
             }
         }
 
-        if (requiredCoreTokens == 0 && score == 0) {
-            return 0;
-        }
-        if (requiredCoreTokens > 0 && matchedCoreTokens == 0 && !compoundInFull) {
+        if ((requiredCoreTokens == 0 && score == 0) || (requiredCoreTokens > 0 && matchedCoreTokens == 0 && !compoundInFull)) {
             return 0;
         }
         return Math.max(score, 1);
     }
 
+    private static int scoreTitle(String norm, String compact, String q, String qCompact, int exact, int prefix, int contains) {
+        if (norm.equals(q) || (!qCompact.isEmpty() && compact.equals(qCompact))) {
+            return exact;
+        }
+        if (norm.startsWith(q) || (qCompact.length() >= 2 && compact.startsWith(qCompact))) {
+            return prefix;
+        }
+        if (norm.contains(q) || (qCompact.length() >= 3 && compact.contains(qCompact))) {
+            return contains;
+        }
+        return 0;
+    }
+
     private int matchSingleToken(String tok) {
         int len = tok.length();
-        // 1. Correspondances exactes sur mot entier (priorité absolue : Titre EN > Titre FR > Alias/Mots-clés EN/FR)
-        if (containsExactWord(tok, englishWords)) {
-            return 280;
-        }
-        if (containsExactWord(tok, frenchWords)) {
-            return 260;
-        }
-        if (containsExactWord(tok, aliasWords)) {
-            return 230;
-        }
+        // 1. Correspondances exactes sur mot entier (Titre EN > Titre FR > Alias/Mots-clés EN/FR)
+        if (containsExactWord(tok, englishWords)) return 280;
+        if (containsExactWord(tok, frenchWords)) return 260;
+        if (containsExactWord(tok, aliasWords)) return 230;
 
         // 2. Préfixe de mot ou mot composé soudé dans le titre anglais / français / alias
-        int enPrefix = matchPrefixInWordList(tok, englishWords, 195);
-        if (enPrefix > 0) {
-            return enPrefix;
-        }
-        if (len >= 3 && compactEnglish.contains(tok)) {
-            return 175;
-        }
-
-        int frPrefix = matchPrefixInWordList(tok, frenchWords, 180);
-        if (frPrefix > 0) {
-            return frPrefix;
-        }
-        if (len >= 3 && compactFrench.contains(tok)) {
-            return 155;
-        }
-
-        int aliasPrefix = matchPrefixInWordList(tok, aliasWords, 145);
-        if (aliasPrefix > 0) {
-            return aliasPrefix;
-        }
-        if (len >= 3 && compactAliases.contains(tok)) {
-            return 130;
-        }
+        if (hasPrefixInWordList(tok, englishWords)) return 195;
+        if (len >= 3 && compactEnglish.contains(tok)) return 175;
+        if (hasPrefixInWordList(tok, frenchWords)) return 180;
+        if (len >= 3 && compactFrench.contains(tok)) return 155;
+        if (hasPrefixInWordList(tok, aliasWords)) return 145;
+        if (len >= 3 && compactAliases.contains(tok)) return 130;
 
         // 3. Description et index complet
-        if (containsExactWord(tok, fullWords)) {
-            return 105;
-        }
-        int fullPrefix = matchPrefixInWordList(tok, fullWords, 75);
-        if (fullPrefix > 0) {
-            return fullPrefix;
-        }
-        if (len >= 3 && (normFull.contains(tok) || compactId.contains(tok))) {
-            return 60;
-        }
+        if (containsExactWord(tok, fullWords)) return 105;
+        if (hasPrefixInWordList(tok, fullWords)) return 75;
+        if (len >= 3 && (normFull.contains(tok) || compactId.contains(tok))) return 60;
 
         // 4. Racine singulier / pluriel anglais & français ("hitboxes" -> "hitbox", "potions" -> "potion")
         if (len >= 4 && tok.charAt(len - 1) == 's') {
-            String stem1 = tok.substring(0, len - 1);
-            if (containsExactWord(stem1, englishWords) || matchPrefixInWordList(stem1, englishWords, 1) > 0) {
-                return 165;
-            }
-            if (containsExactWord(stem1, frenchWords) || containsExactWord(stem1, aliasWords)) {
-                return 135;
-            }
-            if (containsExactWord(stem1, fullWords)) {
-                return 90;
-            }
+            int stemScore = matchStem(tok.substring(0, len - 1), true);
+            if (stemScore > 0) return stemScore;
             if (len >= 5 && tok.endsWith("es")) {
-                String stem2 = tok.substring(0, len - 2);
-                if (containsExactWord(stem2, englishWords) || matchPrefixInWordList(stem2, englishWords, 1) > 0) {
-                    return 165;
-                }
-                if (containsExactWord(stem2, frenchWords) || containsExactWord(stem2, aliasWords)) {
-                    return 135;
-                }
+                stemScore = matchStem(tok.substring(0, len - 2), false);
+                if (stemScore > 0) return stemScore;
             }
         }
 
         // 5. Tolérance d'une faute de frappe (distance d'édition <= 1) sur les mots d'au moins 5 lettres
         if (len >= 5) {
-            for (int i = 0; i < englishWords.length; i++) {
-                if (englishWords[i].length() >= 4 && isWithinOneEdit(tok, englishWords[i])) {
-                    return 115;
-                }
-            }
-            for (int i = 0; i < frenchWords.length; i++) {
-                if (frenchWords[i].length() >= 4 && isWithinOneEdit(tok, frenchWords[i])) {
-                    return 105;
-                }
-            }
-            for (int i = 0; i < aliasWords.length; i++) {
-                if (aliasWords[i].length() >= 5 && isWithinOneEdit(tok, aliasWords[i])) {
-                    return 85;
-                }
-            }
-            for (int i = 0; i < fullWords.length; i++) {
-                if (fullWords[i].length() >= 5 && isWithinOneEdit(tok, fullWords[i])) {
-                    return 50;
-                }
-            }
+            if (hasWordWithinOneEdit(tok, englishWords, 4)) return 115;
+            if (hasWordWithinOneEdit(tok, frenchWords, 4)) return 105;
+            if (hasWordWithinOneEdit(tok, aliasWords, 5)) return 85;
+            if (hasWordWithinOneEdit(tok, fullWords, 5)) return 50;
         }
         return 0;
+    }
+
+    private int matchStem(String stem, boolean checkFull) {
+        if (containsExactWord(stem, englishWords) || hasPrefixInWordList(stem, englishWords)) return 165;
+        if (containsExactWord(stem, frenchWords) || containsExactWord(stem, aliasWords)) return 135;
+        if (checkFull && containsExactWord(stem, fullWords)) return 90;
+        return 0;
+    }
+
+    private static boolean hasWordWithinOneEdit(String tok, String[] words, int minWordLen) {
+        for (int i = 0; i < words.length; i++) {
+            if (words[i].length() >= minWordLen && isWithinOneEdit(tok, words[i])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean containsExactWord(String tok, String[] words) {
@@ -470,13 +436,13 @@ public final class MashModule {
         return false;
     }
 
-    private static int matchPrefixInWordList(String tok, String[] words, int prefixScore) {
+    private static boolean hasPrefixInWordList(String tok, String[] words) {
         for (int i = 0; i < words.length; i++) {
             if (words[i].startsWith(tok)) {
-                return prefixScore;
+                return true;
             }
         }
-        return 0;
+        return false;
     }
 
     private static boolean isGenericUiModifier(String tok) {
@@ -513,11 +479,8 @@ public final class MashModule {
                     // Transposition adjacente (ex: "croshiar" / "perspetcive")
                     if (i + 1 < la && a.charAt(i) == b.charAt(i + 1) && a.charAt(i + 1) == b.charAt(i)) {
                         i++;
-                        mismatches++;
-                    } else {
-                        mismatches++;
                     }
-                    if (mismatches > 1) {
+                    if (++mismatches > 1) {
                         return false;
                     }
                 }
@@ -574,41 +537,11 @@ public final class MashModule {
         if (obj == null) {
             return;
         }
-        JsonElement en = obj.get("enabled");
-        if (en != null && en.isJsonPrimitive()) {
-            try {
-                this.enabled = en.getAsBoolean();
-            } catch (Exception | LinkageError ignored) {
-            }
-        }
-        JsonElement fav = obj.get("favorite");
-        if (fav != null && fav.isJsonPrimitive()) {
-            try {
-                this.favorite = fav.getAsBoolean();
-            } catch (Exception | LinkageError ignored) {
-            }
-        }
+        this.enabled = readJsonBool(obj, "enabled", this.enabled);
+        this.favorite = readJsonBool(obj, "favorite", this.favorite);
         if (hudWidget) {
-            JsonElement xEl = obj.get("x");
-            JsonElement yEl = obj.get("y");
-            if (xEl != null && xEl.isJsonPrimitive()) {
-                try {
-                    float parsedX = xEl.getAsFloat();
-                    if (!Float.isNaN(parsedX) && !Float.isInfinite(parsedX)) {
-                        this.hudX = Math.max(0.0F, Math.min(3840.0F, parsedX));
-                    }
-                } catch (Exception | LinkageError ignored) {
-                }
-            }
-            if (yEl != null && yEl.isJsonPrimitive()) {
-                try {
-                    float parsedY = yEl.getAsFloat();
-                    if (!Float.isNaN(parsedY) && !Float.isInfinite(parsedY)) {
-                        this.hudY = Math.max(0.0F, Math.min(2160.0F, parsedY));
-                    }
-                } catch (Exception | LinkageError ignored) {
-                }
-            }
+            this.hudX = readJsonClampedFloat(obj, "x", this.hudX, 0.0F, 3840.0F);
+            this.hudY = readJsonClampedFloat(obj, "y", this.hudY, 0.0F, 2160.0F);
         }
         JsonElement cfgEl = obj.get("settings");
         if (cfgEl != null && cfgEl.isJsonObject()) {
@@ -617,6 +550,31 @@ public final class MashModule {
                 settings.get(i).readJson(cfg);
             }
         }
+    }
+
+    private static boolean readJsonBool(JsonObject obj, String key, boolean fallback) {
+        JsonElement el = obj.get(key);
+        if (el != null && el.isJsonPrimitive()) {
+            try {
+                return el.getAsBoolean();
+            } catch (Exception | LinkageError ignored) {
+            }
+        }
+        return fallback;
+    }
+
+    private static float readJsonClampedFloat(JsonObject obj, String key, float fallback, float min, float max) {
+        JsonElement el = obj.get(key);
+        if (el != null && el.isJsonPrimitive()) {
+            try {
+                float parsed = el.getAsFloat();
+                if (Float.isFinite(parsed)) {
+                    return Math.max(min, Math.min(max, parsed));
+                }
+            } catch (Exception | LinkageError ignored) {
+            }
+        }
+        return fallback;
     }
 
     private static String stripCategoryPrefix(String id) {
@@ -635,7 +593,7 @@ public final class MashModule {
         return Character.toUpperCase(base.charAt(0)) + base.substring(1);
     }
 
-    private static String removeSpaces(String s) {
+    static String removeSpaces(String s) {
         if (s == null || s.isEmpty() || s.indexOf(' ') < 0) {
             return s != null ? s : "";
         }
@@ -649,9 +607,9 @@ public final class MashModule {
         return sb.toString();
     }
 
-    private static String[] splitWords(String normalized) {
+    static String[] splitWords(String normalized) {
         if (normalized == null || normalized.isEmpty()) {
-            return new String[0];
+            return EMPTY_STRINGS;
         }
         return normalized.split(" ");
     }
@@ -687,15 +645,9 @@ public final class MashModule {
         if (clean.isEmpty()) {
             return "";
         }
-        clean = replaceLiteralFast(clean, "armour", "armor");
-        clean = replaceLiteralFast(clean, "colour", "color");
-        clean = replaceLiteralFast(clean, "centred", "center");
-        clean = replaceLiteralFast(clean, "centered", "center");
-        clean = replaceLiteralFast(clean, "centre", "center");
-        clean = replaceLiteralFast(clean, "minimise", "minimize");
-        clean = replaceLiteralFast(clean, "customise", "customize");
-        clean = replaceLiteralFast(clean, "optimise", "optimize");
-        clean = replaceLiteralFast(clean, "favourite", "favorite");
+        for (int i = 0; i < UK_US_SPELLINGS.length; i++) {
+            clean = replaceLiteralFast(clean, UK_US_SPELLINGS[i][0], UK_US_SPELLINGS[i][1]);
+        }
         return clean;
     }
 

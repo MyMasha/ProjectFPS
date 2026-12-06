@@ -38,12 +38,14 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.nio.FloatBuffer;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
@@ -106,6 +108,15 @@ public abstract class MixinRenderChunk {
     @Shadow(remap = false)
     protected abstract RegionRenderCache createRegionRenderCache(World worldIn, BlockPos from, BlockPos to, int subtract);
 
+    @Unique
+    private static void purefps$releaseVbSlot(VertexBuffer vb) {
+        if (vb != null) {
+            FastVertexBuffer fvb = (FastVertexBuffer) vb;
+            fvb.purefps$releaseArenaSlot();
+            fvb.purefps$setVertexCount(0);
+        }
+    }
+
     @Inject(method = "<init>", at = @At("RETURN"))
     private void purefps$bindVertexBuffersToChunk(
             World worldIn,
@@ -131,12 +142,7 @@ public abstract class MixinRenderChunk {
         if (this.vertexBuffers != null && (this.position == null || !this.position.equals(pos))) {
             int limit = Math.min(3, this.vertexBuffers.length);
             for (int i = 0; i < limit; i++) {
-                VertexBuffer vb = this.vertexBuffers[i];
-                if (vb != null) {
-                    FastVertexBuffer fvb = (FastVertexBuffer) vb;
-                    fvb.purefps$releaseArenaSlot();
-                    fvb.purefps$setVertexCount(0);
-                }
+                purefps$releaseVbSlot(this.vertexBuffers[i]);
             }
         }
     }
@@ -155,12 +161,7 @@ public abstract class MixinRenderChunk {
         int limit = Math.min(3, this.vertexBuffers.length);
         for (int i = 0; i < limit; i++) {
             if (compiledChunkIn == null || compiledChunkIn == CompiledChunk.DUMMY || compiledChunkIn.isLayerEmpty(layers[i])) {
-                VertexBuffer vb = this.vertexBuffers[i];
-                if (vb != null) {
-                    FastVertexBuffer fvb = (FastVertexBuffer) vb;
-                    fvb.purefps$releaseArenaSlot();
-                    fvb.purefps$setVertexCount(0);
-                }
+                purefps$releaseVbSlot(this.vertexBuffers[i]);
             }
         }
     }
@@ -251,11 +252,9 @@ public abstract class MixinRenderChunk {
             HashSet<TileEntity> globalTileEntities = null;
             if (!regionCache.extendedLevelsInChunkCache()) {
                 ++renderChunksUpdated;
-                boolean useCoreCull = PureFPSConfig.enabled && PureFPSConfig.islandCoreCulling;
-                IslandCoreCuller.Context coreCtx = null;
-                if (useCoreCull) {
-                    coreCtx = IslandCoreCuller.analyzeWorldSubchunk(regionCache, bx0, by0, bz0, x, y, z);
-                }
+                IslandCoreCuller.Context coreCtx = (PureFPSConfig.enabled && PureFPSConfig.islandCoreCulling)
+                        ? IslandCoreCuller.analyzeWorldSubchunk(regionCache, bx0, by0, bz0, x, y, z)
+                        : null;
 
                 if (coreCtx != null && coreCtx.emptySubchunk) {
                     compiledchunk.setVisibility(IslandCoreCuller.allOpenVisibility());
@@ -266,7 +265,7 @@ public abstract class MixinRenderChunk {
                 } else {
                     boolean reuseOpaqueForVis = (coreCtx != null);
                     VisGraph visGraph = reuseOpaqueForVis ? null : new VisGraph();
-                    boolean[] layerUsed = new boolean[4];
+                    int layerUsedMask = 0;
                     EnumWorldBlockLayer[] layers = EnumCaches.BLOCK_LAYERS;
                     RegionRenderCacheBuilder builder = generator.getRegionRenderCacheBuilder();
                     WorldRenderer wr0 = builder.getWorldRendererByLayerId(0);
@@ -329,8 +328,7 @@ public abstract class MixinRenderChunk {
                                         continue;
                                     }
 
-                                    int renderType = block.getRenderType();
-                                    if (renderType != -1) {
+                                    if (block.getRenderType() != -1) {
                                         for (int i = 0; i < 4; i++) {
                                             EnumWorldBlockLayer layer = layers[i];
                                             if (!block.canRenderInLayer(layer)) {
@@ -345,7 +343,9 @@ public abstract class MixinRenderChunk {
                                                 compiledchunk.setLayerStarted(layer);
                                                 this.preRenderBlocks(wr, basePos);
                                             }
-                                            layerUsed[i] |= blockDispatcher.renderBlock(state, mpos, regionCache, wr);
+                                            if (blockDispatcher.renderBlock(state, mpos, regionCache, wr)) {
+                                                layerUsedMask |= (1 << i);
+                                            }
                                         }
                                     }
                                 }
@@ -354,7 +354,7 @@ public abstract class MixinRenderChunk {
 
                         for (int i = 0; i < 4; i++) {
                             EnumWorldBlockLayer layer = layers[i];
-                            if (layerUsed[i]) {
+                            if ((layerUsedMask & (1 << i)) != 0) {
                                 ((MixinCompiledChunkAccessor) compiledchunk).purefps$setLayerUsed(layer);
                             }
                             if (compiledchunk.isLayerStarted(layer)) {
@@ -393,7 +393,7 @@ public abstract class MixinRenderChunk {
         }
     }
 
-    @org.spongepowered.asm.mixin.Unique
+    @Unique
     private void purefps$syncGlobalTileEntities(HashSet<TileEntity> globalTileEntities) {
         this.lockCompileTask.lock();
         try {
@@ -403,7 +403,7 @@ public abstract class MixinRenderChunk {
                         : Sets.<TileEntity>newHashSet();
                 Set<TileEntity> removed = Sets.newHashSet(this.setTileEntities);
                 added.removeAll(this.setTileEntities);
-                removed.removeAll(globalTileEntities != null ? globalTileEntities : java.util.Collections.<TileEntity>emptySet());
+                removed.removeAll(globalTileEntities != null ? globalTileEntities : Collections.<TileEntity>emptySet());
                 this.setTileEntities.clear();
                 if (globalTileEntities != null) {
                     this.setTileEntities.addAll(globalTileEntities);

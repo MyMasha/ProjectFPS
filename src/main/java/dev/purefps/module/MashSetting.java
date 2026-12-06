@@ -2,6 +2,7 @@ package dev.purefps.module;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import dev.purefps.config.PureFPSConfig;
 import org.lwjgl.input.Keyboard;
 
 import java.awt.Color;
@@ -32,13 +33,13 @@ public abstract class MashSetting {
     }
 
     public String getName() {
-        return dev.purefps.config.PureFPSConfig.isEnglish()
+        return PureFPSConfig.isEnglish()
                 ? MashEnglishCatalog.translateSettingName(id, name)
                 : name;
     }
 
     public String getDescription() {
-        return dev.purefps.config.PureFPSConfig.isEnglish()
+        return PureFPSConfig.isEnglish()
                 ? MashEnglishCatalog.translateSettingDesc(id, description)
                 : description;
     }
@@ -107,6 +108,9 @@ public abstract class MashSetting {
         private final float defaultValue;
         private final String suffix;
         private float value;
+        private float cachedFmtVal = Float.NaN;
+        private boolean cachedFmtEn = false;
+        private String cachedFmtStr = null;
 
         public NumberSetting(String id, String name, String description, float defaultValue, float min, float max, float step, String suffix) {
             super(id, name, description);
@@ -162,10 +166,9 @@ public abstract class MashSetting {
         }
 
         public void setSilent(float raw) {
-            if (Float.isNaN(raw)) {
-                return;
+            if (!Float.isNaN(raw)) {
+                this.value = snapAndClamp(raw);
             }
-            this.value = snapAndClamp(raw);
         }
 
         private float snapAndClamp(float raw) {
@@ -179,17 +182,23 @@ public abstract class MashSetting {
         }
 
         public String formatValue() {
-            String sfx = suffix;
-            if (" cœurs".equals(sfx) && dev.purefps.config.PureFPSConfig.isEnglish()) {
-                sfx = " hearts";
+            boolean en = PureFPSConfig.isEnglish();
+            if (cachedFmtStr != null && cachedFmtVal == value && cachedFmtEn == en) {
+                return cachedFmtStr;
             }
+            String sfx = (" cœurs".equals(suffix) && en) ? " hearts" : suffix;
+            String formatted;
             if (step >= 0.99F) {
-                return Math.round(value) + sfx;
+                formatted = Math.round(value) + sfx;
+            } else if (step >= 0.09F) {
+                formatted = String.format(Locale.US, "%.1f", value) + sfx;
+            } else {
+                formatted = String.format(Locale.US, "%.2f", value) + sfx;
             }
-            if (step >= 0.09F) {
-                return String.format(Locale.US, "%.1f", value) + sfx;
-            }
-            return String.format(Locale.US, "%.2f", value) + sfx;
+            cachedFmtVal = value;
+            cachedFmtEn = en;
+            cachedFmtStr = formatted;
+            return formatted;
         }
 
         @Override
@@ -235,7 +244,7 @@ public abstract class MashSetting {
 
         public String getMode() {
             String raw = options[index];
-            return dev.purefps.config.PureFPSConfig.isEnglish()
+            return PureFPSConfig.isEnglish()
                     ? MashEnglishCatalog.translateModeOption(raw)
                     : raw;
         }
@@ -287,6 +296,8 @@ public abstract class MashSetting {
     }
 
     public static final class ColorSetting extends MashSetting {
+        private static final ThreadLocal<float[]> HSB_SCRATCH = ThreadLocal.withInitial(() -> new float[3]);
+
         private final int defaultArgb;
         private final boolean defaultChroma;
         private int argb;
@@ -369,10 +380,7 @@ public abstract class MashSetting {
 
         private void syncHsbFromArgb(int c) {
             this.argb = c;
-            int r = (c >>> 16) & 0xFF;
-            int g = (c >>> 8) & 0xFF;
-            int b = c & 0xFF;
-            float[] hsb = Color.RGBtoHSB(r, g, b, null);
+            float[] hsb = Color.RGBtoHSB((c >>> 16) & 0xFF, (c >>> 8) & 0xFF, c & 0xFF, HSB_SCRATCH.get());
             this.hue = hsb[0];
             this.saturation = hsb[1];
             this.brightness = hsb[2];
@@ -437,7 +445,7 @@ public abstract class MashSetting {
         }
 
         public String getDisplayString() {
-            boolean en = dev.purefps.config.PureFPSConfig.isEnglish();
+            boolean en = PureFPSConfig.isEnglish();
             if (keyCode == 0) {
                 return en ? "NONE" : "AUCUNE";
             }

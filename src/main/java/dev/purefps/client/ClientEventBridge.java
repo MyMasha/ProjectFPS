@@ -1,5 +1,6 @@
 package dev.purefps.client;
 
+import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.SeamlessLaunchTransition;
 import dev.purefps.gui.GuiMashClientMenu;
@@ -28,6 +29,8 @@ import org.lwjgl.input.Keyboard;
 import org.lwjgl.input.Mouse;
 import org.lwjgl.opengl.Display;
 
+import java.util.Locale;
+
 /**
  * Pont d'événements client MashClient :
  * - Right Shift : ouvre le Studio MashClient (modules + HUD translucide magnétique intégré)
@@ -47,13 +50,35 @@ public final class ClientEventBridge {
     private static volatile String pendingAutoGgMessage = null;
     private static volatile long pendingAutoGgSendAtMs = 0L;
 
-    private boolean wasSprintHeldByToggle = false;
-    private boolean wasSneakHeldByToggle = false;
-    private int lastHeldSprintKey = 0;
-    private int lastHeldSneakKey = 0;
+    private final ToggleHold sprintHold = new ToggleHold();
+    private final ToggleHold sneakHold = new ToggleHold();
     private int savedThirdPersonBeforeFreelook = 0;
     private int savedThirdPersonBeforeSnaplook = 0;
     private int saveDebounceTicks = 0;
+
+    private static final class ToggleHold {
+        private boolean heldByToggle = false;
+        private int lastHeldKey = 0;
+
+        void update(int keyCode, boolean shouldHold) {
+            if (heldByToggle && lastHeldKey != 0 && lastHeldKey != keyCode) {
+                KeyBinding.setKeyBindState(lastHeldKey, isKeybindPhysicallyDown(lastHeldKey));
+                lastHeldKey = 0;
+                heldByToggle = false;
+            }
+            if (shouldHold) {
+                KeyBinding.setKeyBindState(keyCode, true);
+                heldByToggle = true;
+                lastHeldKey = keyCode;
+            } else if (heldByToggle) {
+                if (lastHeldKey != 0) {
+                    KeyBinding.setKeyBindState(lastHeldKey, isKeybindPhysicallyDown(lastHeldKey));
+                }
+                heldByToggle = false;
+                lastHeldKey = 0;
+            }
+        }
+    }
 
     /**
      * Vérifie que l'adresse serveur correspond à un hôte Hypixel officiel (`hypixel.net` ou `*.hypixel.net`).
@@ -62,7 +87,7 @@ public final class ClientEventBridge {
         if (rawServerIp == null) {
             return false;
         }
-        String host = rawServerIp.trim().toLowerCase(java.util.Locale.ROOT);
+        String host = rawServerIp.trim().toLowerCase(Locale.ROOT);
         int colon = host.indexOf(':');
         if (colon >= 0) {
             host = host.substring(0, colon);
@@ -100,6 +125,12 @@ public final class ClientEventBridge {
         return null;
     }
 
+    private static String resolveLastServerDisplayName() {
+        return (PureFPSConfig.lastServerName != null && !PureFPSConfig.lastServerName.isEmpty())
+                ? PureFPSConfig.lastServerName
+                : PureFPSConfig.lastServerIp;
+    }
+
     @SubscribeEvent
     public void onGuiOpen(GuiOpenEvent event) {
         if (event.gui != null) {
@@ -107,13 +138,10 @@ public final class ClientEventBridge {
             MashModules.saveAsyncIfDirty();
             PureFPSConfig.saveIfDirty();
         }
-        if (event.gui != null && event.gui.getClass() == GuiMainMenu.class) {
-            if (PureFPSConfig.enabled && PureFPSConfig.customMainMenu) {
-                if (GuiPureMainMenu.consumeBypassFlag()) {
-                    return;
-                }
-                event.gui = new GuiPureMainMenu();
-            }
+        if (event.gui != null && event.gui.getClass() == GuiMainMenu.class
+                && PureFPSConfig.enabled && PureFPSConfig.customMainMenu
+                && !GuiPureMainMenu.consumeBypassFlag()) {
+            event.gui = new GuiPureMainMenu();
         }
     }
 
@@ -122,36 +150,29 @@ public final class ClientEventBridge {
         if (!PureFPSConfig.enabled || !(event.gui instanceof GuiDisconnected) || !MashModules.isOn("wld_server_reconnect")) {
             return;
         }
-        if (PureFPSConfig.lastServerIp == null || PureFPSConfig.lastServerIp.trim().isEmpty()) {
+        if (PureFPSConfig.lastServerIp == null || PureFPSConfig.lastServerIp.trim().isEmpty() || event.buttonList == null) {
             return;
         }
         int baseY = event.gui.height / 2 + 24;
-        if (event.buttonList != null) {
-            for (Object obj : event.buttonList) {
-                if (obj instanceof GuiButton) {
-                    GuiButton btn = (GuiButton) obj;
-                    if (btn.id == 0) {
-                        baseY = Math.min(event.gui.height - 26, btn.yPosition + 24);
-                        break;
-                    }
-                }
+        for (Object obj : event.buttonList) {
+            if (obj instanceof GuiButton && ((GuiButton) obj).id == 0) {
+                baseY = Math.min(event.gui.height - 26, ((GuiButton) obj).yPosition + 24);
+                break;
             }
-            String labelName = (PureFPSConfig.lastServerName != null && !PureFPSConfig.lastServerName.isEmpty())
-                    ? PureFPSConfig.lastServerName
-                    : PureFPSConfig.lastServerIp;
-            if (labelName.length() > 24) {
-                labelName = labelName.substring(0, 22) + "..";
-            }
-            //noinspection unchecked
-            event.buttonList.add(new GuiButton(
-                    RECONNECT_BTN_ID,
-                    event.gui.width / 2 - 100,
-                    baseY,
-                    200,
-                    20,
-                    "\u00a7e" + (PureFPSConfig.isEnglish() ? "Reconnect" : "Reconnecter") + " \u00a77(" + labelName + ")"
-            ));
         }
+        String labelName = resolveLastServerDisplayName();
+        if (labelName.length() > 24) {
+            labelName = labelName.substring(0, 22) + "..";
+        }
+        //noinspection unchecked
+        event.buttonList.add(new GuiButton(
+                RECONNECT_BTN_ID,
+                event.gui.width / 2 - 100,
+                baseY,
+                200,
+                20,
+                "\u00a7e" + (PureFPSConfig.isEnglish() ? "Reconnect" : "Reconnecter") + " \u00a77(" + labelName + ")"
+        ));
     }
 
     @SubscribeEvent
@@ -163,10 +184,7 @@ public final class ClientEventBridge {
             event.setCanceled(true);
             Minecraft mc = Minecraft.getMinecraft();
             if (mc != null) {
-                String name = (PureFPSConfig.lastServerName != null && !PureFPSConfig.lastServerName.isEmpty())
-                        ? PureFPSConfig.lastServerName
-                        : PureFPSConfig.lastServerIp;
-                ServerData data = new ServerData(name, PureFPSConfig.lastServerIp, false);
+                ServerData data = new ServerData(resolveLastServerDisplayName(), PureFPSConfig.lastServerIp, false);
                 mc.displayGuiScreen(new GuiConnecting(new GuiMultiplayer(new GuiMainMenu()), mc, data));
             }
         }
@@ -191,11 +209,9 @@ public final class ClientEventBridge {
 
     @SubscribeEvent
     public void onRenderOverlayPost(RenderGameOverlayEvent.Post event) {
-        if (event.type != RenderGameOverlayEvent.ElementType.ALL) {
-            return;
+        if (event.type == RenderGameOverlayEvent.ElementType.ALL) {
+            MashHudRenderer.renderOverlay(Minecraft.getMinecraft(), event.resolution, false, null, false);
         }
-        Minecraft mc = Minecraft.getMinecraft();
-        MashHudRenderer.renderOverlay(mc, event.resolution, false, null, false);
     }
 
     @SubscribeEvent
@@ -216,8 +232,7 @@ public final class ClientEventBridge {
             }
             Minecraft mc = Minecraft.getMinecraft();
             if (mc != null && mc.currentScreen == null && PureFPSConfig.enabled && mc.gameSettings != null) {
-                int mouseKeyCode = -100 + event.button;
-                handleIngameBindPress(mc, mouseKeyCode);
+                handleIngameBindPress(mc, -100 + event.button);
             }
         }
         if (event.dwheel != 0 && ZoomController.shouldCaptureMouseWheel()) {
@@ -243,7 +258,7 @@ public final class ClientEventBridge {
             return;
         }
         if (key == Keyboard.KEY_RSHIFT && mc.currentScreen == null) {
-            dev.purefps.client.audio.MashAudioEngine.playMenuOpen();
+            MashAudioEngine.playMenuOpen();
             mc.displayGuiScreen(new GuiMashClientMenu(null));
             return;
         }
@@ -313,12 +328,11 @@ public final class ClientEventBridge {
     }
 
     private static void syncSingleBinding(KeyBinding kb) {
-        if (kb == null) {
-            return;
-        }
-        int code = kb.getKeyCode();
-        if (code != 0) {
-            KeyBinding.setKeyBindState(code, isKeybindPhysicallyDown(code));
+        if (kb != null) {
+            int code = kb.getKeyCode();
+            if (code != 0) {
+                KeyBinding.setKeyBindState(code, isKeybindPhysicallyDown(code));
+            }
         }
     }
 
@@ -417,57 +431,12 @@ public final class ClientEventBridge {
         // 1. Freelook & Snaplook
         updateCameraPerspectiveKeys(mc);
 
-        // 2. Toggle Sprint
+        // 2. Toggle Sprint & Toggle Sneak (100% safe : se coupe dès qu'un écran s'ouvre)
+        boolean activeInWorld = PureFPSConfig.enabled && mc.thePlayer != null && mc.currentScreen == null;
         int sprintKey = mc.gameSettings.keyBindSprint.getKeyCode();
-        if (wasSprintHeldByToggle && lastHeldSprintKey != 0 && lastHeldSprintKey != sprintKey) {
-            KeyBinding.setKeyBindState(lastHeldSprintKey, isKeybindPhysicallyDown(lastHeldSprintKey));
-            lastHeldSprintKey = 0;
-            wasSprintHeldByToggle = false;
-        }
-        boolean shouldHoldSprint = PureFPSConfig.enabled
-                && MashFlags.toggleSprintEnabled
-                && PureFPSConfig.sprintToggledActive
-                && sprintKey != 0
-                && mc.thePlayer != null
-                && mc.currentScreen == null;
+        sprintHold.update(sprintKey, activeInWorld && MashFlags.toggleSprintEnabled && PureFPSConfig.sprintToggledActive && sprintKey != 0);
 
-        if (shouldHoldSprint) {
-            KeyBinding.setKeyBindState(sprintKey, true);
-            wasSprintHeldByToggle = true;
-            lastHeldSprintKey = sprintKey;
-        } else if (wasSprintHeldByToggle) {
-            if (lastHeldSprintKey != 0) {
-                KeyBinding.setKeyBindState(lastHeldSprintKey, isKeybindPhysicallyDown(lastHeldSprintKey));
-            }
-            wasSprintHeldByToggle = false;
-            lastHeldSprintKey = 0;
-        }
-
-        // 4. Toggle Sneak (100% safe : se coupe dès qu'un écran s'ouvre)
         int sneakKey = mc.gameSettings.keyBindSneak.getKeyCode();
-        if (wasSneakHeldByToggle && lastHeldSneakKey != 0 && lastHeldSneakKey != sneakKey) {
-            KeyBinding.setKeyBindState(lastHeldSneakKey, isKeybindPhysicallyDown(lastHeldSneakKey));
-            lastHeldSneakKey = 0;
-            wasSneakHeldByToggle = false;
-        }
-        boolean shouldHoldSneak = PureFPSConfig.enabled
-                && MashFlags.toggleSneakEnabled
-                && MashFlags.sneakerActive
-                && sneakKey != 0
-                && mc.thePlayer != null
-                && mc.currentScreen == null
-                && !mc.thePlayer.capabilities.isFlying;
-
-        if (shouldHoldSneak) {
-            KeyBinding.setKeyBindState(sneakKey, true);
-            wasSneakHeldByToggle = true;
-            lastHeldSneakKey = sneakKey;
-        } else if (wasSneakHeldByToggle) {
-            if (lastHeldSneakKey != 0) {
-                KeyBinding.setKeyBindState(lastHeldSneakKey, isKeybindPhysicallyDown(lastHeldSneakKey));
-            }
-            wasSneakHeldByToggle = false;
-            lastHeldSneakKey = 0;
-        }
+        sneakHold.update(sneakKey, activeInWorld && MashFlags.toggleSneakEnabled && MashFlags.sneakerActive && sneakKey != 0 && !mc.thePlayer.capabilities.isFlying);
     }
 }

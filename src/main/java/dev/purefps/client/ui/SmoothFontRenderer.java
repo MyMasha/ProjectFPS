@@ -313,29 +313,7 @@ public final class SmoothFontRenderer {
         if (text == null || text.isEmpty()) {
             return 0.0F;
         }
-        text = FastFontCaches.applyNickHider(text);
-        if (!this.metricsBaked) {
-            bakeAtlasImage();
-        }
-        int cached = this.widthCache.get(text);
-        if (cached >= 0) {
-            return cached * (1.0F / 64.0F);
-        }
-        float width = 0.0F;
-        int len = text.length();
-        for (int i = 0; i < len; i++) {
-            char c = text.charAt(i);
-            if (c == '\u00a7' && i + 1 < len) {
-                i++;
-                continue;
-            }
-            Glyph g = lookupGlyph(c);
-            if (g != null) {
-                width += g.advanceGui;
-            }
-        }
-        this.widthCache.put(text, Math.max(0, Math.round(width * 64.0F)));
-        return width;
+        return getStringWidthRaw(FastFontCaches.applyNickHider(text));
     }
 
     public String trimToWidth(String text, float maxWidthGui) {
@@ -367,6 +345,24 @@ public final class SmoothFontRenderer {
             cut = i + 1;
         }
         return text.substring(0, cut) + "...";
+    }
+
+    private static void enableClientPointers() {
+        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+        GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
+        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERT_STRIDE, 0L);
+        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERT_STRIDE, 12L);
+        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERT_STRIDE, 20L);
+    }
+
+    private static void drawIndexedTriangles(boolean useBaseVertex, int idxCount, int baseVert) {
+        if (useBaseVertex) {
+            GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
+        } else {
+            GL11.glDrawElements(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L);
+        }
     }
 
     private static boolean ensureRingVboReady() {
@@ -407,13 +403,7 @@ public final class SmoothFontRenderer {
                 GL30.glBindVertexArray(ringVaoId);
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-                OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-                GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-                GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-                GL11.glVertexPointer(3, GL11.GL_FLOAT, VERT_STRIDE, 0L);
-                GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERT_STRIDE, 12L);
-                GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERT_STRIDE, 20L);
+                enableClientPointers();
                 GL30.glBindVertexArray(0);
             }
         }
@@ -482,11 +472,7 @@ public final class SmoothFontRenderer {
             if (ringVaoId > 0) {
                 GL30.glBindVertexArray(ringVaoId);
                 vaoBound = true;
-                if (useBaseVertex) {
-                    GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
-                } else {
-                    GL11.glDrawElements(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L);
-                }
+                drawIndexedTriangles(useBaseVertex, idxCount, baseVert);
             } else {
                 int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_BATCH_VERTS);
                 if (eboId <= 0) {
@@ -494,19 +480,9 @@ public final class SmoothFontRenderer {
                 }
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
                 eboBound = true;
-                OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-                GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-                GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
+                enableClientPointers();
                 clientStatesEnabled = true;
-                GL11.glVertexPointer(3, GL11.GL_FLOAT, VERT_STRIDE, 0L);
-                GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERT_STRIDE, 12L);
-                GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERT_STRIDE, 20L);
-                if (useBaseVertex) {
-                    GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
-                } else {
-                    GL11.glDrawElements(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L);
-                }
+                drawIndexedTriangles(useBaseVertex, idxCount, baseVert);
             }
         } finally {
             if (clientStatesEnabled) {
@@ -522,6 +498,27 @@ public final class SmoothFontRenderer {
             }
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             CPU_VERTS.clear();
+        }
+    }
+
+    private static void setupGlAndResetBatch(SmoothFontRenderer font, boolean setBlendFunc) {
+        GlStateManager.enableBlend();
+        GlStateManager.disableAlpha();
+        if (setBlendFunc) {
+            GlStateManager.tryBlendFuncSeparate(
+                    GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
+                    GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA
+            );
+        }
+        GlStateManager.enableTexture2D();
+        GlStateManager.bindTexture(font.textureId);
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        if (font.batchUsingVbo) {
+            queuedQuads = 0;
+            cpuWriteOff = 0;
+            CPU_VERTS.clear();
+        } else {
+            Tessellator.getInstance().getWorldRenderer().begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX_COLOR);
         }
     }
 
@@ -541,25 +538,8 @@ public final class SmoothFontRenderer {
             this.suspendedBatchFont = null;
         }
         ensureUploaded();
-        GlStateManager.enableBlend();
-        GlStateManager.disableAlpha();
-        GlStateManager.tryBlendFuncSeparate(
-                GL11.GL_SRC_ALPHA,
-                GL11.GL_ONE_MINUS_SRC_ALPHA,
-                GL11.GL_ONE,
-                GL11.GL_ONE_MINUS_SRC_ALPHA
-        );
-        GlStateManager.enableTexture2D();
-        GlStateManager.bindTexture(this.textureId);
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         this.batchUsingVbo = ensureRingVboReady();
-        if (this.batchUsingVbo) {
-            queuedQuads = 0;
-            cpuWriteOff = 0;
-            CPU_VERTS.clear();
-        } else {
-            Tessellator.getInstance().getWorldRenderer().begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX_COLOR);
-        }
+        setupGlAndResetBatch(this, true);
         this.batching = true;
         activeBatchFont = this;
     }
@@ -580,18 +560,7 @@ public final class SmoothFontRenderer {
         } finally {
             if (prev != null && prev.batching) {
                 activeBatchFont = prev;
-                GlStateManager.enableBlend();
-                GlStateManager.disableAlpha();
-                GlStateManager.enableTexture2D();
-                GlStateManager.bindTexture(prev.textureId);
-                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-                if (prev.batchUsingVbo) {
-                    queuedQuads = 0;
-                    cpuWriteOff = 0;
-                    CPU_VERTS.clear();
-                } else {
-                    Tessellator.getInstance().getWorldRenderer().begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX_COLOR);
-                }
+                setupGlAndResetBatch(prev, false);
             } else {
                 if (activeBatchFont == this) {
                     activeBatchFont = null;
@@ -606,40 +575,14 @@ public final class SmoothFontRenderer {
         if (text == null || text.isEmpty()) {
             return;
         }
-        text = FastFontCaches.applyNickHider(text);
-        if (this.batching) {
-            emitVertices(text, x, y, 1.0F, argb, false);
-            return;
-        }
-        beginBatch();
-        emitVertices(text, x, y, 1.0F, argb, false);
-        endBatch();
+        drawRawScaled(FastFontCaches.applyNickHider(text), x, y, 1.0F, argb, false);
     }
 
     public void drawStringWithShadow(String text, float x, float y, int argb) {
         if (text == null || text.isEmpty()) {
             return;
         }
-        text = FastFontCaches.applyNickHider(text);
-        int baseAlpha = ((argb >>> 24) & 0xFF);
-        if (baseAlpha == 0) {
-            baseAlpha = 255;
-            argb |= 0xFF000000;
-        }
-        int shadowAlpha = (baseAlpha * 115) / 255;
-        int shadowArgb = (shadowAlpha << 24) | 0x05070D;
-        float shOff = 1.65F / this.scaleDivisor;
-
-        if (this.batching) {
-            emitVertices(text, x + shOff, y + shOff, 1.0F, shadowArgb, true);
-            emitVertices(text, x, y, 1.0F, argb, false);
-            return;
-        }
-
-        beginBatch();
-        emitVertices(text, x + shOff, y + shOff, 1.0F, shadowArgb, true);
-        emitVertices(text, x, y, 1.0F, argb, false);
-        endBatch();
+        drawRawScaled(FastFontCaches.applyNickHider(text), x, y, 1.0F, argb, true);
     }
 
     /**
@@ -652,36 +595,7 @@ public final class SmoothFontRenderer {
         text = FastFontCaches.applyNickHider(text);
         float s = scale > 0.01F ? scale : 1.0F;
         float drawX = centered ? (x - getStringWidthRaw(text) * 0.5F * s) : x;
-        if (!shadow) {
-            if (this.batching) {
-                emitVertices(text, drawX, y, s, argb, false);
-                return;
-            }
-            beginBatch();
-            emitVertices(text, drawX, y, s, argb, false);
-            endBatch();
-            return;
-        }
-
-        int baseAlpha = ((argb >>> 24) & 0xFF);
-        if (baseAlpha == 0) {
-            baseAlpha = 255;
-            argb |= 0xFF000000;
-        }
-        int shadowAlpha = (baseAlpha * 115) / 255;
-        int shadowArgb = (shadowAlpha << 24) | 0x05070D;
-        float shOff = (1.65F / this.scaleDivisor) * s;
-
-        if (this.batching) {
-            emitVertices(text, drawX + shOff, y + shOff, s, shadowArgb, true);
-            emitVertices(text, drawX, y, s, argb, false);
-            return;
-        }
-
-        beginBatch();
-        emitVertices(text, drawX + shOff, y + shOff, s, shadowArgb, true);
-        emitVertices(text, drawX, y, s, argb, false);
-        endBatch();
+        drawRawScaled(text, drawX, y, s, argb, shadow);
     }
 
     public void drawCentered(String text, float centerX, float y, int argb, boolean shadow) {
@@ -689,12 +603,7 @@ public final class SmoothFontRenderer {
             return;
         }
         text = FastFontCaches.applyNickHider(text);
-        float w = getStringWidthRaw(text);
-        if (shadow) {
-            drawStringWithShadowRaw(text, centerX - w * 0.5F, y, argb);
-        } else {
-            drawStringRaw(text, centerX - w * 0.5F, y, argb);
-        }
+        drawRawScaled(text, centerX - getStringWidthRaw(text) * 0.5F, y, 1.0F, argb, shadow);
     }
 
     private float getStringWidthRaw(String text) {
@@ -722,34 +631,25 @@ public final class SmoothFontRenderer {
         return width;
     }
 
-    private void drawStringRaw(String text, float x, float y, int argb) {
-        if (this.batching) {
-            emitVertices(text, x, y, 1.0F, argb, false);
-            return;
+    private void drawRawScaled(String text, float x, float y, float scale, int argb, boolean shadow) {
+        boolean autoBatch = !this.batching;
+        if (autoBatch) {
+            beginBatch();
         }
-        beginBatch();
-        emitVertices(text, x, y, 1.0F, argb, false);
-        endBatch();
-    }
-
-    private void drawStringWithShadowRaw(String text, float x, float y, int argb) {
-        int baseAlpha = ((argb >>> 24) & 0xFF);
-        if (baseAlpha == 0) {
-            baseAlpha = 255;
-            argb |= 0xFF000000;
+        if (shadow) {
+            int baseAlpha = (argb >>> 24) & 0xFF;
+            if (baseAlpha == 0) {
+                baseAlpha = 255;
+                argb |= 0xFF000000;
+            }
+            int shadowArgb = (((baseAlpha * 115) / 255) << 24) | 0x05070D;
+            float shOff = (1.65F / this.scaleDivisor) * scale;
+            emitVertices(text, x + shOff, y + shOff, scale, shadowArgb, true);
         }
-        int shadowAlpha = (baseAlpha * 115) / 255;
-        int shadowArgb = (shadowAlpha << 24) | 0x05070D;
-        float shOff = 1.65F / this.scaleDivisor;
-        if (this.batching) {
-            emitVertices(text, x + shOff, y + shOff, 1.0F, shadowArgb, true);
-            emitVertices(text, x, y, 1.0F, argb, false);
-            return;
+        emitVertices(text, x, y, scale, argb, false);
+        if (autoBatch) {
+            endBatch();
         }
-        beginBatch();
-        emitVertices(text, x + shOff, y + shOff, 1.0F, shadowArgb, true);
-        emitVertices(text, x, y, 1.0F, argb, false);
-        endBatch();
     }
 
     private void emitVertices(String text, float x, float y, float scale, int argb, boolean ignoreColorCodes) {

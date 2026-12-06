@@ -177,25 +177,23 @@ public final class MashModules {
         return count;
     }
 
+    private static boolean matchesFilters(MashModule m, MashCategory category, boolean onlyEnabled, boolean onlyFavorites) {
+        if (category != null && category != MashCategory.ALL && m.getCategory() != category) {
+            return false;
+        }
+        return (!onlyEnabled || m.isEnabled()) && (!onlyFavorites || m.isFavorite());
+    }
+
     public static List<MashModule> filter(MashCategory category, boolean onlyEnabled, boolean onlyFavorites, String rawQuery) {
         ensureRegistered();
         String normQ = MashModule.normalizeSearch(rawQuery);
-        boolean hasQuery = !normQ.isEmpty();
-
-        if (!hasQuery) {
+        if (normQ.isEmpty()) {
             List<MashModule> out = new ArrayList<>(ALL_MODULES.size());
             for (int i = 0; i < ALL_MODULES.size(); i++) {
                 MashModule m = ALL_MODULES.get(i);
-                if (category != null && category != MashCategory.ALL && m.getCategory() != category) {
-                    continue;
+                if (matchesFilters(m, category, onlyEnabled, onlyFavorites)) {
+                    out.add(m);
                 }
-                if (onlyEnabled && !m.isEnabled()) {
-                    continue;
-                }
-                if (onlyFavorites && !m.isFavorite()) {
-                    continue;
-                }
-                out.add(m);
             }
             return out;
         }
@@ -212,19 +210,15 @@ public final class MashModules {
             }
         }
 
+        String qCompact = MashModule.removeSpaces(normQ);
+        String[] qTokens = MashModule.splitWords(normQ);
         List<Scored> scoredList = new ArrayList<>(64);
         for (int i = 0; i < ALL_MODULES.size(); i++) {
             MashModule m = ALL_MODULES.get(i);
-            if (category != null && category != MashCategory.ALL && m.getCategory() != category) {
+            if (!matchesFilters(m, category, onlyEnabled, onlyFavorites)) {
                 continue;
             }
-            if (onlyEnabled && !m.isEnabled()) {
-                continue;
-            }
-            if (onlyFavorites && !m.isFavorite()) {
-                continue;
-            }
-            int sc = m.scoreQuery(rawQuery);
+            int sc = m.scoreNormalizedQuery(normQ, qCompact, qTokens);
             if (sc > 0) {
                 scoredList.add(new Scored(m, sc, i));
             }
@@ -290,6 +284,20 @@ public final class MashModules {
         }
     }
 
+    private static void applyModulesFromRoot(JsonObject root) {
+        JsonElement modsEl = root.get("modules");
+        if (modsEl != null && modsEl.isJsonObject()) {
+            JsonObject modsObj = modsEl.getAsJsonObject();
+            for (int i = 0; i < ALL_MODULES.size(); i++) {
+                MashModule m = ALL_MODULES.get(i);
+                JsonElement el = modsObj.get(m.getId());
+                if (el != null && el.isJsonObject()) {
+                    m.fromJson(el.getAsJsonObject());
+                }
+            }
+        }
+    }
+
     public static void loadNow() {
         ensureRegistered();
         if (modulesFile == null || !modulesFile.isFile()) {
@@ -306,17 +314,7 @@ public final class MashModules {
                 if (root.has("version") && root.get("version").isJsonPrimitive()) {
                     loadedVersion = root.get("version").getAsString();
                 }
-                JsonElement modsEl = root.get("modules");
-                if (modsEl != null && modsEl.isJsonObject()) {
-                    JsonObject modsObj = modsEl.getAsJsonObject();
-                    for (int i = 0; i < ALL_MODULES.size(); i++) {
-                        MashModule m = ALL_MODULES.get(i);
-                        JsonElement mEl = modsObj.get(m.getId());
-                        if (mEl != null && mEl.isJsonObject()) {
-                            m.fromJson(mEl.getAsJsonObject());
-                        }
-                    }
-                }
+                applyModulesFromRoot(root);
             }
         } catch (Exception | LinkageError ignored) {
         } finally {
@@ -377,17 +375,7 @@ public final class MashModules {
         try {
             JsonElement parsed = new JsonParser().parse(json);
             if (parsed != null && parsed.isJsonObject()) {
-                JsonElement modsEl = parsed.getAsJsonObject().get("modules");
-                if (modsEl != null && modsEl.isJsonObject()) {
-                    JsonObject modsObj = modsEl.getAsJsonObject();
-                    for (int i = 0; i < ALL_MODULES.size(); i++) {
-                        MashModule m = ALL_MODULES.get(i);
-                        JsonElement el = modsObj.get(m.getId());
-                        if (el != null && el.isJsonObject()) {
-                            m.fromJson(el.getAsJsonObject());
-                        }
-                    }
-                }
+                applyModulesFromRoot(parsed.getAsJsonObject());
             }
         } finally {
             suppressCallbacks = false;
@@ -716,11 +704,9 @@ public final class MashModules {
 
         MashFlags.timeChangerEnabled = isOn("vis_time_changer");
         int timePreset = modeIdx("vis_time_changer", "preset", 0);
-        if (timePreset == 0) MashFlags.customWorldTime = 6000L;
-        else if (timePreset == 1) MashFlags.customWorldTime = 13000L;
-        else if (timePreset == 2) MashFlags.customWorldTime = 18000L;
-        else if (timePreset == 3) MashFlags.customWorldTime = 23250L;
-        else MashFlags.customWorldTime = Math.round(num("vis_time_changer", "exact_time", 6000.0F));
+        MashFlags.customWorldTime = (timePreset >= 0 && timePreset < TIME_PRESET_TICKS.length)
+                ? TIME_PRESET_TICKS[timePreset]
+                : Math.round(num("vis_time_changer", "exact_time", 6000.0F));
 
         MashFlags.weatherChangerEnabled = isOn("vis_weather_changer");
         MashFlags.weatherMode = modeIdx("vis_weather_changer", "mode", 0);
@@ -736,9 +722,7 @@ public final class MashModules {
 
         MashFlags.nickHiderEnabled = isOn("hyp_nick_hider");
         int nickIdx = modeIdx("hyp_nick_hider", "alias", 0);
-        String[] aliases = PureFPSConfig.isEnglish()
-                ? new String[]{"MashPlayer", "You", "Mash", "Player"}
-                : new String[]{"MashPlayer", "Vous", "Mash", "Joueur"};
+        String[] aliases = PureFPSConfig.isEnglish() ? NICK_ALIASES_EN : NICK_ALIASES_FR;
         MashFlags.nickReplacement = aliases[Math.max(0, Math.min(aliases.length - 1, nickIdx))];
 
         MashFlags.uhcGoldScale = isOn("hyp_uhc_overlay");
@@ -804,8 +788,18 @@ public final class MashModules {
         rebuildEnabledHudModules();
     }
 
+    private static final long[] TIME_PRESET_TICKS = {6000L, 13000L, 18000L, 23250L};
+    private static final String[] NICK_ALIASES_EN = {"MashPlayer", "You", "Mash", "Player"};
+    private static final String[] NICK_ALIASES_FR = {"MashPlayer", "Vous", "Mash", "Joueur"};
+
     private static float clamp01Flag(float v) {
         return v < 0.0F ? 0.0F : (v > 1.0F ? 1.0F : v);
+    }
+
+    private static MashSetting findSetting(String modId, String settingId) {
+        if (!registered) ensureRegistered();
+        MashModule m = BY_ID.get(modId);
+        return m != null ? m.findSetting(settingId) : null;
     }
 
     public static boolean isOn(String modId) {
@@ -815,58 +809,37 @@ public final class MashModules {
     }
 
     public static boolean bool(String modId, String settingId, boolean def) {
-        if (!registered) ensureRegistered();
-        MashModule m = BY_ID.get(modId);
-        if (m == null) return def;
-        MashSetting s = m.findSetting(settingId);
+        MashSetting s = findSetting(modId, settingId);
         return (s instanceof MashSetting.BooleanSetting) ? ((MashSetting.BooleanSetting) s).get() : def;
     }
 
     public static float num(String modId, String settingId, float def) {
-        if (!registered) ensureRegistered();
-        MashModule m = BY_ID.get(modId);
-        if (m == null) return def;
-        MashSetting s = m.findSetting(settingId);
+        MashSetting s = findSetting(modId, settingId);
         return (s instanceof MashSetting.NumberSetting) ? ((MashSetting.NumberSetting) s).get() : def;
     }
 
     public static int modeIdx(String modId, String settingId, int def) {
-        if (!registered) ensureRegistered();
-        MashModule m = BY_ID.get(modId);
-        if (m == null) return def;
-        MashSetting s = m.findSetting(settingId);
+        MashSetting s = findSetting(modId, settingId);
         return (s instanceof MashSetting.ModeSetting) ? ((MashSetting.ModeSetting) s).getIndex() : def;
     }
 
     public static int col(String modId, String settingId, long nowMs, int def) {
-        if (!registered) ensureRegistered();
-        MashModule m = BY_ID.get(modId);
-        if (m == null) return def;
-        MashSetting s = m.findSetting(settingId);
+        MashSetting s = findSetting(modId, settingId);
         return (s instanceof MashSetting.ColorSetting) ? ((MashSetting.ColorSetting) s).resolveArgb(nowMs, 0) : def;
     }
 
     public static int rawCol(String modId, String settingId, int def) {
-        if (!registered) ensureRegistered();
-        MashModule m = BY_ID.get(modId);
-        if (m == null) return def;
-        MashSetting s = m.findSetting(settingId);
+        MashSetting s = findSetting(modId, settingId);
         return (s instanceof MashSetting.ColorSetting) ? ((MashSetting.ColorSetting) s).getRawArgb() : def;
     }
 
     public static boolean isChroma(String modId, String settingId) {
-        if (!registered) ensureRegistered();
-        MashModule m = BY_ID.get(modId);
-        if (m == null) return false;
-        MashSetting s = m.findSetting(settingId);
+        MashSetting s = findSetting(modId, settingId);
         return (s instanceof MashSetting.ColorSetting) && ((MashSetting.ColorSetting) s).isChroma();
     }
 
     public static int key(String modId, String settingId, int def) {
-        if (!registered) ensureRegistered();
-        MashModule m = BY_ID.get(modId);
-        if (m == null) return def;
-        MashSetting s = m.findSetting(settingId);
+        MashSetting s = findSetting(modId, settingId);
         return (s instanceof MashSetting.KeybindSetting) ? ((MashSetting.KeybindSetting) s).getKeyCode() : def;
     }
 
@@ -881,6 +854,17 @@ public final class MashModules {
         return m;
     }
 
+    private static MashModule regHudBadge(
+            String id, String name, String desc, String kw,
+            boolean defEn, float x, float y, float w, float h, boolean defShowPrefix
+    ) {
+        MashModule m = regHud(id, name, desc, kw, defEn, x, y, w, h);
+        m.addSetting(new MashSetting.BooleanSetting("show_prefix", "Afficher le libellé", "Affiche le nom à côté de la valeur", defShowPrefix));
+        m.addSetting(new MashSetting.BooleanSetting("brackets", "Crochets", "Entoure le texte de crochets", false));
+        m.addSetting(new MashSetting.BooleanSetting("dot_indicator", "Point d'accent", "Affiche un point coloré à gauche", true));
+        return m;
+    }
+
     private static MashModule regMod(
             String id, String name, String desc, String kw,
             MashCategory cat, boolean defEn
@@ -889,12 +873,6 @@ public final class MashModules {
         ALL_MODULES.add(m);
         BY_ID.put(id, m);
         return m;
-    }
-
-    private static void addCommonHudBadgeOptions(MashModule m, boolean defShowPrefix, boolean defBrackets) {
-        m.addSetting(new MashSetting.BooleanSetting("show_prefix", "Afficher le libellé", "Affiche le nom à côté de la valeur", defShowPrefix));
-        m.addSetting(new MashSetting.BooleanSetting("brackets", "Crochets", "Entoure le texte de crochets", defBrackets));
-        m.addSetting(new MashSetting.BooleanSetting("dot_indicator", "Point d'accent", "Affiche un point coloré à gauche", true));
     }
 
     // =========================================================================
@@ -908,16 +886,13 @@ public final class MashModules {
         m.addSetting(new MashSetting.ModeSetting("style", "Format", "Texte affiché", 0, "MashClient", "MASH • FPS", "MASH"));
         m.addSetting(new MashSetting.BooleanSetting("show_fps_inline", "Afficher les FPS", "Ajoute les FPS à côté du nom", false));
 
-        m = regHud("hud_fps", "FPS", "Images par seconde en direct", "fps framerate images", true, 8, 30, 78, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        m = regHudBadge("hud_fps", "FPS", "Images par seconde en direct", "fps framerate images", true, 8, 30, 78, 19, true);
         m.addSetting(new MashSetting.BooleanSetting("fast_color", "Couleur selon FPS", "Vert >144, jaune >60, rouge <60", false));
 
-        m = regHud("hud_cps", "CPS", "Clics par seconde gauche et droit", "cps clicks clics", true, 8, 52, 86, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        m = regHudBadge("hud_cps", "CPS", "Clics par seconde gauche et droit", "cps clicks clics", true, 8, 52, 86, 19, true);
         m.addSetting(new MashSetting.BooleanSetting("right_cps", "Clic droit", "Affiche aussi le CPS clic droit", true));
 
-        m = regHud("hud_ping", "Ping", "Latence serveur en millisecondes", "ping ms latency latence", true, 8, 74, 78, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        m = regHudBadge("hud_ping", "Ping", "Latence serveur en millisecondes", "ping ms latency latence", true, 8, 74, 78, 19, true);
         m.addSetting(new MashSetting.NumberSetting("warn_ms", "Seuil jaune", "Colore le ping au-delà de ce seuil", 120.0F, 40.0F, 300.0F, 10.0F, "ms"));
 
         m = regHud("hud_sprint", "État du sprint", "Indique si le sprint ou sneak maintenu est actif", "sprint sneak status course", true, 8, 96, 98, 19);
@@ -949,12 +924,10 @@ public final class MashModules {
         m.addSetting(new MashSetting.ModeSetting("style", "Style", "Ruban ou badge simple", 0, "Ruban", "Cardinal"));
 
         // 11..20
-        m = regHud("hud_reach", "Portée (Reach)", "Distance exacte du dernier coup porté", "reach portee blocs hit", false, 92, 30, 84, 19);
-        addCommonHudBadgeOptions(m, false, false);
+        m = regHudBadge("hud_reach", "Portée (Reach)", "Distance exacte du dernier coup porté", "reach portee blocs hit", false, 92, 30, 84, 19, false);
         m.addSetting(new MashSetting.NumberSetting("decay_sec", "Remise à zéro", "Délai d'effacement", 3.5F, 1.0F, 10.0F, 0.5F, "s"));
 
-        m = regHud("hud_combo", "Combo", "Coups d'affilée portés sans être touché", "combo hits pvp", false, 92, 52, 84, 19);
-        addCommonHudBadgeOptions(m, false, false);
+        m = regHudBadge("hud_combo", "Combo", "Coups d'affilée portés sans être touché", "combo hits pvp", false, 92, 52, 84, 19, false);
         m.addSetting(new MashSetting.NumberSetting("reset_sec", "Expiration", "Délai sans coup avant remise à zéro", 4.0F, 1.5F, 10.0F, 0.5F, "s"));
 
         m = regHud("hud_speed", "Vitesse", "Vitesse de déplacement en blocs/s", "speedometer vitesse bps kmh", false, 92, 74, 88, 19);
@@ -965,14 +938,12 @@ public final class MashModules {
         m.addSetting(new MashSetting.BooleanSetting("format_24h", "Format 24h", "Affiche sur 24 heures", true));
         m.addSetting(new MashSetting.BooleanSetting("show_sec", "Secondes", "Affiche les secondes", false));
 
-        m = regHud("hud_game_time", "Heure du monde", "Cycle jour/nuit de la carte", "world time heure jeu soleil", false, 180, 30, 86, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_game_time", "Heure du monde", "Cycle jour/nuit de la carte", "world time heure jeu soleil", false, 180, 30, 86, 19, true);
 
         m = regHud("hud_memory", "Mémoire RAM", "Mémoire Java utilisée", "memory ram memoire jvm", false, 180, 52, 94, 19);
         m.addSetting(new MashSetting.ModeSetting("display", "Format", "Pourcentage ou mégaoctets", 0, "RAM %", "Mo / Max"));
 
-        m = regHud("hud_frametime", "Frametime", "Durée de rendu d'une image en ms", "frametime ms fluidite", false, 180, 74, 88, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_frametime", "Frametime", "Durée de rendu d'une image en ms", "frametime ms fluidite", false, 180, 74, 88, 19, true);
 
         m = regHud("hud_fps_graph", "Courbe FPS", "Historique récent des FPS", "fps graph courbe", false, 8, 298, 112, 34);
         m.addSetting(new MashSetting.NumberSetting("target_fps", "Plafond du graphe", "Échelle verticale", 360.0F, 120.0F, 1000.0F, 20.0F, " FPS"));
@@ -980,90 +951,49 @@ public final class MashModules {
         m = regHud("hud_cps_graph", "Courbe CPS", "Historique de la cadence de clic", "cps graph courbe clics", false, 8, 338, 112, 30);
         m.addSetting(new MashSetting.NumberSetting("max_cps", "Plafond CPS", "Échelle verticale", 20.0F, 10.0F, 30.0F, 2.0F, " CPS"));
 
-        m = regHud("hud_server_ip", "Serveur", "Adresse du serveur connecté", "server ip serveur hypixel", false, 180, 96, 108, 19);
-        addCommonHudBadgeOptions(m, false, false);
+        regHudBadge("hud_server_ip", "Serveur", "Adresse du serveur connecté", "server ip serveur hypixel", false, 180, 96, 108, 19, false);
 
         // 21..30
-        m = regHud("hud_tps", "TPS Serveur", "Estimation des ticks serveur par seconde", "tps server lag", false, 292, 30, 86, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_pack_display", "Pack actif", "Nom du pack de textures équipé", "pack resourcepack texture", false, 292, 52, 116, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_biome", "Biome", "Biome à la position actuelle", "biome plaines desert", false, 292, 74, 104, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_tps", "TPS Serveur", "Estimation des ticks serveur par seconde", "tps server lag", false, 292, 30, 86, 19, true);
+        regHudBadge("hud_pack_display", "Pack actif", "Nom du pack de textures équipé", "pack resourcepack texture", false, 292, 52, 116, 19, true);
+        regHudBadge("hud_biome", "Biome", "Biome à la position actuelle", "biome plaines desert", false, 292, 74, 104, 19, true);
 
         m = regHud("hud_held_item", "Objet tenu", "Icône et durabilité de l'objet en main", "held item main epee", false, 292, 96, 106, 22);
         m.addSetting(new MashSetting.BooleanSetting("show_name", "Nom de l'objet", "Affiche le nom à droite de l'icône", true));
 
-        m = regHud("hud_arrow_count", "Flèches", "Nombre total de flèches en inventaire", "arrow fleches arc bow", false, 404, 30, 74, 20);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_pot_count", "Potions de soin", "Potions Splash Instant Heal restantes", "potion count pots nodebuff", false, 404, 52, 82, 20);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_gapple_count", "Pommes d'or", "Pommes dorées dans l'inventaire", "gapple golden apple pommes or", false, 404, 74, 82, 20);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_pearl_count", "Ender Pearls", "Perles disponibles dans l'inventaire", "ender pearl perles", false, 404, 96, 80, 20);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_soup_count", "Soupes", "Soupes prêtes en inventaire", "soup soupes mushroom", false, 404, 118, 82, 20);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_totem_block", "Blocs", "Total des blocs posables en inventaire", "blocks blocs laine rush bedwars", false, 404, 140, 86, 20);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_arrow_count", "Flèches", "Nombre total de flèches en inventaire", "arrow fleches arc bow", false, 404, 30, 74, 20, true);
+        regHudBadge("hud_pot_count", "Potions de soin", "Potions Splash Instant Heal restantes", "potion count pots nodebuff", false, 404, 52, 82, 20, true);
+        regHudBadge("hud_gapple_count", "Pommes d'or", "Pommes dorées dans l'inventaire", "gapple golden apple pommes or", false, 404, 74, 82, 20, true);
+        regHudBadge("hud_pearl_count", "Ender Pearls", "Perles disponibles dans l'inventaire", "ender pearl perles", false, 404, 96, 80, 20, true);
+        regHudBadge("hud_soup_count", "Soupes", "Soupes prêtes en inventaire", "soup soupes mushroom", false, 404, 118, 82, 20, true);
+        regHudBadge("hud_totem_block", "Blocs", "Total des blocs posables en inventaire", "blocks blocs laine rush bedwars", false, 404, 140, 86, 20, true);
 
         // 31..40
-        m = regHud("hud_fireball_count", "Fireballs & TNT", "Explosifs BedWars en inventaire", "fireball tnt bedwars", false, 404, 162, 88, 20);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_fireball_count", "Fireballs & TNT", "Explosifs BedWars en inventaire", "fireball tnt bedwars", false, 404, 162, 88, 20, true);
 
         m = regHud("hud_bw_resources", "Ressources BedWars", "Fer, or, diamant et émeraude portés", "bedwars resources fer or diamant emeraude", false, 8, 374, 134, 21);
         m.addSetting(new MashSetting.BooleanSetting("hide_zero", "Masquer à zéro", "Cache les ressources absentes", false));
 
-        m = regHud("hud_session_timer", "Session", "Temps écoulé depuis le lancement", "session time play timer", false, 492, 30, 92, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_session_timer", "Session", "Temps écoulé depuis le lancement", "session time play timer", false, 492, 30, 92, 19, true);
 
         m = regHud("hud_stopwatch", "Chronomètre", "Chronomètre déclenché au clavier", "stopwatch chronometre speedrun", false, 492, 52, 92, 19);
         m.addSetting(new MashSetting.KeybindSetting("toggle_key", "Démarrer / Pause", "Lance ou met en pause", Keyboard.KEY_P));
         m.addSetting(new MashSetting.KeybindSetting("reset_key", "Remise à zéro", "Réinitialise à 00:00", Keyboard.KEY_O));
 
-        m = regHud("hud_pitch_yaw", "Angles caméra", "Angles Yaw et Pitch de visée", "yaw pitch angle f3", false, 492, 74, 106, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_light_level", "Luminosité", "Niveau de lumière sur le bloc actuel (0-15)", "light lumiere torches", false, 492, 96, 86, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_saturation", "Saturation", "Réserve de saturation alimentaire", "saturation food faim", false, 492, 118, 86, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_absorption", "Absorption", "Demi-cœurs dorés actifs", "absorption coeurs or", false, 492, 140, 90, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_xp_info", "Niveau XP", "Niveau et progression d'expérience", "xp experience niveau", false, 492, 162, 90, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_day_counter", "Jour", "Jour écoulé dans le monde", "day jour monde survie", false, 492, 184, 82, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_pitch_yaw", "Angles caméra", "Angles Yaw et Pitch de visée", "yaw pitch angle f3", false, 492, 74, 106, 19, true);
+        regHudBadge("hud_light_level", "Luminosité", "Niveau de lumière sur le bloc actuel (0-15)", "light lumiere torches", false, 492, 96, 86, 19, true);
+        regHudBadge("hud_saturation", "Saturation", "Réserve de saturation alimentaire", "saturation food faim", false, 492, 118, 86, 19, true);
+        regHudBadge("hud_absorption", "Absorption", "Demi-cœurs dorés actifs", "absorption coeurs or", false, 492, 140, 90, 19, true);
+        regHudBadge("hud_xp_info", "Niveau XP", "Niveau et progression d'expérience", "xp experience niveau", false, 492, 162, 90, 19, true);
+        regHudBadge("hud_day_counter", "Jour", "Jour écoulé dans le monde", "day jour monde survie", false, 492, 184, 82, 19, true);
 
         // 41..50
-        m = regHud("hud_chunk_coords", "Position chunk", "Indices de chunk et position locale", "chunk coords region", false, 492, 206, 104, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_entity_count", "Entités visibles", "Entités rendues et ignorées", "entities culling entites", false, 492, 228, 108, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_vbo_stats", "Régions GPU", "Lots de chunks envoyés au GPU", "vbo gpu multidraw chunks", false, 492, 250, 112, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_cps_ratio", "Ratio G/D", "Répartition clics gauche et droit", "cps ratio butterfly", false, 492, 272, 92, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_hit_counter", "Coups portés", "Nombre de coups réussis en session", "hits coups attaques", false, 492, 294, 88, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_damage_taken", "Dernier dégât", "Dégâts reçus sur le dernier impact", "damage degats coeurs", false, 492, 316, 94, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_chunk_coords", "Position chunk", "Indices de chunk et position locale", "chunk coords region", false, 492, 206, 104, 19, true);
+        regHudBadge("hud_entity_count", "Entités visibles", "Entités rendues et ignorées", "entities culling entites", false, 492, 228, 108, 19, true);
+        regHudBadge("hud_vbo_stats", "Régions GPU", "Lots de chunks envoyés au GPU", "vbo gpu multidraw chunks", false, 492, 250, 112, 19, true);
+        regHudBadge("hud_cps_ratio", "Ratio G/D", "Répartition clics gauche et droit", "cps ratio butterfly", false, 492, 272, 92, 19, true);
+        regHudBadge("hud_hit_counter", "Coups portés", "Nombre de coups réussis en session", "hits coups attaques", false, 492, 294, 88, 19, true);
+        regHudBadge("hud_damage_taken", "Dernier dégât", "Dégâts reçus sur le dernier impact", "damage degats coeurs", false, 492, 316, 94, 19, true);
 
         m = regHud("hud_target_hud", "Cible", "Nom, vie et distance du joueur visé", "target hud cible vie", false, 380, 320, 128, 34);
         m.addSetting(new MashSetting.BooleanSetting("show_hearts", "Barre de vie", "Affiche les PV de la cible", true));
@@ -1072,42 +1002,23 @@ public final class MashModules {
         m = regHud("hud_mouse_stroker", "Mouvement souris", "Trace le déplacement instantané de la souris", "mouse stroker radar mouvement", false, 130, 120, 52, 52);
         m.addSetting(new MashSetting.NumberSetting("sens_vis", "Amplitude", "Échelle du tracé", 1.0F, 0.3F, 3.0F, 0.1F, "x"));
 
-        m = regHud("hud_wasd_mini", "Touches compactes", "Touches directionnelles en format réduit", "mini wasd zqsd fleches", false, 190, 120, 44, 30);
-        addCommonHudBadgeOptions(m, false, false);
-
-        m = regHud("hud_sneak_badge", "Accroupi", "Indique l'état Sneak actif", "sneak bridge shift", false, 190, 156, 86, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_wasd_mini", "Touches compactes", "Touches directionnelles en format réduit", "mini wasd zqsd fleches", false, 190, 120, 44, 30, false);
+        regHudBadge("hud_sneak_badge", "Accroupi", "Indique l'état Sneak actif", "sneak bridge shift", false, 190, 156, 86, 19, true);
 
         // 51..65
-        m = regHud("hud_fly_speed", "Vitesse de vol", "Multiplicateur de vol créatif ou spectateur", "fly speed vol", false, 190, 178, 84, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_fly_speed", "Vitesse de vol", "Multiplicateur de vol créatif ou spectateur", "fly speed vol", false, 190, 178, 84, 19, true);
 
         m = regHud("hud_ping_graph", "Courbe Ping", "Évolution récente de la latence", "ping graph reseau", false, 126, 298, 108, 30);
         m.addSetting(new MashSetting.NumberSetting("ceil_ms", "Plafond ms", "Échelle maximale du graphe", 200.0F, 50.0F, 500.0F, 25.0F, "ms"));
 
-        m = regHud("hud_packet_rate", "Cadence client", "Régularité des 20 ticks client", "tick rate stabilite", false, 190, 200, 92, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_weather_badge", "Météo", "Météo active sur la carte", "weather meteo pluie", false, 190, 222, 86, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_moon_phase", "Phase lunaire", "Phase actuelle de la lune", "moon lune slime", false, 190, 244, 98, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_durability_helmet", "Casque", "Durabilité restante du casque", "helmet casque durabilite", false, 608, 30, 82, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_durability_chest", "Plastron", "Durabilité restante du plastron", "chestplate plastron durabilite", false, 608, 52, 82, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_durability_legs", "Jambières", "Durabilité restante des jambières", "leggings jambieres durabilite", false, 608, 74, 82, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_durability_boots", "Bottes", "Durabilité restante des bottes", "boots bottes durabilite", false, 608, 96, 82, 19);
-        addCommonHudBadgeOptions(m, true, false);
-
-        m = regHud("hud_weapon_dura", "Arme", "Durabilité de l'objet tenu en main", "weapon sword durabilite epee", false, 608, 118, 92, 19);
-        addCommonHudBadgeOptions(m, true, false);
+        regHudBadge("hud_packet_rate", "Cadence client", "Régularité des 20 ticks client", "tick rate stabilite", false, 190, 200, 92, 19, true);
+        regHudBadge("hud_weather_badge", "Météo", "Météo active sur la carte", "weather meteo pluie", false, 190, 222, 86, 19, true);
+        regHudBadge("hud_moon_phase", "Phase lunaire", "Phase actuelle de la lune", "moon lune slime", false, 190, 244, 98, 19, true);
+        regHudBadge("hud_durability_helmet", "Casque", "Durabilité restante du casque", "helmet casque durabilite", false, 608, 30, 82, 19, true);
+        regHudBadge("hud_durability_chest", "Plastron", "Durabilité restante du plastron", "chestplate plastron durabilite", false, 608, 52, 82, 19, true);
+        regHudBadge("hud_durability_legs", "Jambières", "Durabilité restante des jambières", "leggings jambieres durabilite", false, 608, 74, 82, 19, true);
+        regHudBadge("hud_durability_boots", "Bottes", "Durabilité restante des bottes", "boots bottes durabilite", false, 608, 96, 82, 19, true);
+        regHudBadge("hud_weapon_dura", "Arme", "Durabilité de l'objet tenu en main", "weapon sword durabilite epee", false, 608, 118, 92, 19, true);
 
         m = regHud("hud_hotbar_mirror", "Barre rapide", "Répète les 9 slots de la hotbar", "hotbar mirror barre rapide", false, 290, 410, 166, 22);
         m.addSetting(new MashSetting.BooleanSetting("highlight_slot", "Encadrer le slot", "Met en valeur le slot sélectionné", true));

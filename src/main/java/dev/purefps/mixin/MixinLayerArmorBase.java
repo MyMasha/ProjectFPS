@@ -3,7 +3,6 @@ package dev.purefps.mixin;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.config.PureFPSProfile;
 import dev.purefps.core.FastArmorCache;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.entity.layers.LayerArmorBase;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;

@@ -7,7 +7,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiScreen;
-import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.renderer.GlStateManager;
 
 import java.util.Locale;
@@ -27,6 +26,11 @@ public final class HypixelChatTabsHelper {
             0xFF34D399, // TEAM - Emerald Green
             0xFFA855F7  // PARTY - Royal Purple
     };
+
+    private static final int[] TAB_XS_SCRATCH = new int[CHANNEL_LABELS.length];
+    private static final int[] TAB_WS_SCRATCH = new int[CHANNEL_LABELS.length];
+    private static final int[] TEXT_WS_SCRATCH = new int[CHANNEL_LABELS.length];
+    private static final boolean[] HOVERED_SCRATCH = new boolean[CHANNEL_LABELS.length];
 
     private static int activeChannel = CHANNEL_ALL;
 
@@ -71,11 +75,6 @@ public final class HypixelChatTabsHelper {
         int barH = 12;
         int curX = 2;
 
-        int[] tabXs = new int[CHANNEL_LABELS.length];
-        int[] tabWs = new int[CHANNEL_LABELS.length];
-        int[] textWs = new int[CHANNEL_LABELS.length];
-        boolean[] hoveredFlags = new boolean[CHANNEL_LABELS.length];
-
         // Passe 1 : tous les fonds & accents
         for (int i = 0; i < CHANNEL_LABELS.length; i++) {
             String label = CHANNEL_LABELS[i];
@@ -84,10 +83,10 @@ public final class HypixelChatTabsHelper {
             boolean selected = (activeChannel == i);
             boolean hovered = mouseX >= curX && mouseX < curX + tabW && mouseY >= barY && mouseY < barY + barH;
 
-            tabXs[i] = curX;
-            tabWs[i] = tabW;
-            textWs[i] = textW;
-            hoveredFlags[i] = hovered;
+            TAB_XS_SCRATCH[i] = curX;
+            TAB_WS_SCRATCH[i] = tabW;
+            TEXT_WS_SCRATCH[i] = textW;
+            HOVERED_SCRATCH[i] = hovered;
 
             int bg = selected ? 0xE6141D2E : (hovered ? 0xCC182234 : 0xB00B0F17);
             Gui.drawRect(curX, barY, curX + tabW, barY + barH, bg);
@@ -118,11 +117,10 @@ public final class HypixelChatTabsHelper {
         try {
             for (int i = 0; i < CHANNEL_LABELS.length; i++) {
                 boolean selected = (activeChannel == i);
-                boolean hovered = hoveredFlags[i];
+                boolean hovered = HOVERED_SCRATCH[i];
                 int textColor = selected ? 0xFFFFFFFF : (hovered ? 0xFFE2E8F0 : 0xFF94A3B8);
-                int textX = tabXs[i] + (tabWs[i] - textWs[i]) / 2;
-                int textY = barY + 2;
-                font.drawStringWithShadow(CHANNEL_LABELS[i], textX, textY, textColor);
+                int textX = TAB_XS_SCRATCH[i] + (TAB_WS_SCRATCH[i] - TEXT_WS_SCRATCH[i]) / 2;
+                font.drawStringWithShadow(CHANNEL_LABELS[i], textX, barY + 2, textColor);
             }
             font.drawStringWithShadow(statusText, curX + 6, barY + 2, 0xFFCBD5E1);
         } finally {
@@ -150,8 +148,7 @@ public final class HypixelChatTabsHelper {
 
         int curX = 2;
         for (int i = 0; i < CHANNEL_LABELS.length; i++) {
-            int textW = font.getStringWidth(CHANNEL_LABELS[i]);
-            int tabW = textW + 14;
+            int tabW = font.getStringWidth(CHANNEL_LABELS[i]) + 14;
             if (mouseX >= curX && mouseX < curX + tabW) {
                 if (activeChannel != i) {
                     activeChannel = i;
@@ -212,10 +209,7 @@ public final class HypixelChatTabsHelper {
             return singleplayer ? ("[Party] " + rawMessage) : ("/pc " + rawMessage);
         }
         if (activeChannel == CHANNEL_TEAM) {
-            if (singleplayer) {
-                return "[Team] " + rawMessage;
-            }
-            return "/tc " + rawMessage;
+            return singleplayer ? ("[Team] " + rawMessage) : ("/tc " + rawMessage);
         }
         return rawMessage;
     }
@@ -267,20 +261,5 @@ public final class HypixelChatTabsHelper {
                     && !low.startsWith("[guild]"));
         }
         return true;
-    }
-
-    private static boolean isHypixelServer(Minecraft mc) {
-        try {
-            if (mc == null) {
-                return false;
-            }
-            ServerData data = mc.getCurrentServerData();
-            if (data == null || data.serverIP == null) {
-                return false;
-            }
-            return data.serverIP.toLowerCase(Locale.ROOT).contains("hypixel");
-        } catch (Exception | LinkageError ignored) {
-            return false;
-        }
     }
 }
