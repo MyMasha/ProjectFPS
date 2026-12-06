@@ -85,9 +85,10 @@ pub fn classify_windows_build(major: u32, minor: u32, build: u32) -> WindowsVers
 }
 
 #[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
 mod imp {
     use super::{classify_windows_build, SystemHardwareInfo, WindowsVersionInfo};
-    use core::ffi::c_void;
+    use core::ffi::{c_char, c_void, CStr};
     use std::ptr::{null, null_mut};
 
     type HWND = *mut c_void;
@@ -125,6 +126,8 @@ mod imp {
     const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
     const GCLP_HBRBACKGROUND: i32 = -10;
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    const LWJGL_UTF16: [u16; 5] = [b'L' as u16, b'W' as u16, b'J' as u16, b'G' as u16, b'L' as u16];
 
     #[repr(C)]
     struct OsVersionInfoExW {
@@ -173,7 +176,7 @@ mod imp {
             dwFlags: u32,
         ) -> HMODULE;
         fn FreeLibrary(hLibModule: HMODULE) -> i32;
-        fn GetProcAddress(hModule: HMODULE, lpProcName: *const u8) -> *const c_void;
+        fn GetProcAddress(hModule: HMODULE, lpProcName: *const c_char) -> *const c_void;
         fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
         fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> HANDLE;
         fn GlobalLock(hMem: HANDLE) -> *mut c_void;
@@ -251,7 +254,10 @@ mod imp {
     }
 
     fn wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(core::iter::once(0)).collect()
+        let mut v = Vec::with_capacity(s.len() + 1);
+        v.extend(s.encode_utf16());
+        v.push(0);
+        v
     }
 
     fn utf16_slice_to_string(buf: &[u16]) -> String {
@@ -259,24 +265,89 @@ mod imp {
         String::from_utf16_lossy(&buf[..len]).trim().to_owned()
     }
 
+    unsafe fn get_loaded_proc(module: &str, proc: &CStr) -> Option<*const c_void> {
+        let mod_w = wide_z(module);
+        let hmod = GetModuleHandleW(mod_w.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let ptr = GetProcAddress(hmod, proc.as_ptr());
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    /// Charge exclusivement une DLL système depuis `System32` et la libère automatiquement (RAII).
+    struct SystemDll(HMODULE);
+
+    impl SystemDll {
+        unsafe fn load_system32(name: &str) -> Option<Self> {
+            let wide = wide_z(name);
+            let h = LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            (!h.is_null()).then_some(Self(h))
+        }
+
+        unsafe fn proc(&self, name: &CStr) -> Option<*const c_void> {
+            let ptr = GetProcAddress(self.0, name.as_ptr());
+            (!ptr.is_null()).then_some(ptr)
+        }
+    }
+
+    impl Drop for SystemDll {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+
+    struct ClipboardGuard;
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    unsafe fn read_reg_sz(root: HKEY, subkey: &str, value_name_w: &[u16]) -> Option<String> {
+        let wide = wide_z(subkey);
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut val_type: u32 = 0;
+        let mut buf = [0u16; 128];
+        let mut byte_len = core::mem::size_of_val(&buf) as u32;
+        let qres = RegQueryValueExW(
+            hkey,
+            value_name_w.as_ptr(),
+            null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut byte_len,
+        );
+        let _ = RegCloseKey(hkey);
+        if qres == 0 && val_type == REG_SZ && byte_len >= 2 {
+            let units = (byte_len as usize / core::mem::size_of::<u16>()).min(buf.len());
+            Some(utf16_slice_to_string(&buf[..units]))
+        } else {
+            None
+        }
+    }
+
     pub fn detect_windows_version() -> WindowsVersionInfo {
         unsafe {
-            let ntdll_name = wide_z("ntdll.dll");
-            let h_ntdll = GetModuleHandleW(ntdll_name.as_ptr());
-            if !h_ntdll.is_null() {
-                let proc_ptr = GetProcAddress(h_ntdll, b"RtlGetVersion\0".as_ptr());
-                if !proc_ptr.is_null() {
-                    type RtlGetVersionFn = unsafe extern "system" fn(*mut OsVersionInfoExW) -> i32;
-                    let rtl_get_version: RtlGetVersionFn = core::mem::transmute(proc_ptr);
-                    let mut info: OsVersionInfoExW = core::mem::zeroed();
-                    info.dw_os_version_info_size = core::mem::size_of::<OsVersionInfoExW>() as u32;
-                    if rtl_get_version(&mut info) == 0 {
-                        return classify_windows_build(
-                            info.dw_major_version,
-                            info.dw_minor_version,
-                            info.dw_build_number,
-                        );
-                    }
+            if let Some(proc_ptr) = get_loaded_proc("ntdll.dll", c"RtlGetVersion") {
+                type RtlGetVersionFn = unsafe extern "system" fn(*mut OsVersionInfoExW) -> i32;
+                let rtl_get_version: RtlGetVersionFn = core::mem::transmute(proc_ptr);
+                let mut info: OsVersionInfoExW = core::mem::zeroed();
+                info.dw_os_version_info_size = core::mem::size_of::<OsVersionInfoExW>() as u32;
+                if rtl_get_version(&mut info) == 0 {
+                    return classify_windows_build(
+                        info.dw_major_version,
+                        info.dw_minor_version,
+                        info.dw_build_number,
+                    );
                 }
             }
         }
@@ -285,35 +356,21 @@ mod imp {
 
     pub fn enable_process_dpi_awareness() {
         unsafe {
-            let user32_name = wide_z("user32.dll");
-            let h_user32 = GetModuleHandleW(user32_name.as_ptr());
-            if !h_user32.is_null() {
-                let p = GetProcAddress(h_user32, b"SetProcessDpiAwarenessContext\0".as_ptr());
-                if !p.is_null() {
-                    type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
-                    let func: SetDpiCtxFn = core::mem::transmute(p);
-                    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-                    if func(-4) != 0 {
-                        return;
-                    }
-                    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = -3
-                    if func(-3) != 0 {
-                        return;
-                    }
+            if let Some(p) = get_loaded_proc("user32.dll", c"SetProcessDpiAwarenessContext") {
+                type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
+                let func: SetDpiCtxFn = core::mem::transmute(p);
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4), puis PER_MONITOR_AWARE (-3)
+                if func(-4) != 0 || func(-3) != 0 {
+                    return;
                 }
             }
-            let shcore_name = wide_z("shcore.dll");
-            let h_shcore =
-                LoadLibraryExW(shcore_name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if !h_shcore.is_null() {
-                let p = GetProcAddress(h_shcore, b"SetProcessDpiAwareness\0".as_ptr());
-                if !p.is_null() {
+            if let Some(shcore) = SystemDll::load_system32("shcore.dll") {
+                if let Some(p) = shcore.proc(c"SetProcessDpiAwareness") {
                     type SetDpiAwareFn = unsafe extern "system" fn(i32) -> i32;
                     let func: SetDpiAwareFn = core::mem::transmute(p);
                     // PROCESS_PER_MONITOR_DPI_AWARE = 2
                     let _ = func(2);
                 }
-                let _ = FreeLibrary(h_shcore);
             }
         }
     }
@@ -331,57 +388,38 @@ mod imp {
                 let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, black_brush as isize);
             }
 
-            let dwm_name = wide_z("dwmapi.dll");
-            let h_dwm =
-                LoadLibraryExW(dwm_name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if h_dwm.is_null() {
+            let Some(dwm) = SystemDll::load_system32("dwmapi.dll") else {
                 return;
-            }
-            let p = GetProcAddress(h_dwm, b"DwmSetWindowAttribute\0".as_ptr());
-            if p.is_null() {
-                let _ = FreeLibrary(h_dwm);
+            };
+            let Some(p) = dwm.proc(c"DwmSetWindowAttribute") else {
                 return;
-            }
+            };
             type DwmSetAttrFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
             let dwm_set: DwmSetAttrFn = core::mem::transmute(p);
-
-            let dark_mode: i32 = 1;
-            let hr = dwm_set(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&dark_mode as *const i32).cast(),
-                core::mem::size_of::<i32>() as u32,
-            );
-            if hr != 0 {
-                let _ = dwm_set(
+            let set_attr = |attr: u32, val: &u32| -> i32 {
+                dwm_set(
                     hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
-                    (&dark_mode as *const i32).cast(),
-                    core::mem::size_of::<i32>() as u32,
-                );
+                    attr,
+                    (val as *const u32).cast(),
+                    core::mem::size_of::<u32>() as u32,
+                )
+            };
+
+            let dark_mode: u32 = 1;
+            if set_attr(DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode) != 0 {
+                let _ = set_attr(DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, &dark_mode);
             }
 
             if ver.is_windows_11 {
-                let corner_pref: u32 = if fullscreen {
+                let corner_pref = if fullscreen {
                     DWMWCP_DONOTROUND
                 } else {
                     DWMWCP_ROUND
                 };
-                let _ = dwm_set(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    (&corner_pref as *const u32).cast(),
-                    core::mem::size_of::<u32>() as u32,
-                );
-                let border_col: u32 = if fullscreen { 0xFFFF_FFFE } else { 0x001E_1A16 };
-                let _ = dwm_set(
-                    hwnd,
-                    DWMWA_BORDER_COLOR,
-                    (&border_col as *const u32).cast(),
-                    core::mem::size_of::<u32>() as u32,
-                );
+                let _ = set_attr(DWMWA_WINDOW_CORNER_PREFERENCE, &corner_pref);
+                let border_col = if fullscreen { 0xFFFF_FFFE } else { 0x001E_1A16 };
+                let _ = set_attr(DWMWA_BORDER_COLOR, &border_col);
             }
-            let _ = FreeLibrary(h_dwm);
         }
     }
 
@@ -402,79 +440,49 @@ mod imp {
         ];
         let val_name = wide_z("pv");
         unsafe {
-            for (root, path) in subkeys {
-                let wide = wide_z(path);
-                let mut hkey: HKEY = null_mut();
-                if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
-                    let mut val_type: u32 = 0;
-                    let mut buf = [0u16; 128];
-                    let mut byte_len = (buf.len() * core::mem::size_of::<u16>()) as u32;
-                    let qres = RegQueryValueExW(
-                        hkey,
-                        val_name.as_ptr(),
-                        null_mut(),
-                        &mut val_type,
-                        buf.as_mut_ptr().cast::<u8>(),
-                        &mut byte_len,
-                    );
-                    let _ = RegCloseKey(hkey);
-                    if qres == 0 && val_type == REG_SZ && byte_len >= 2 {
-                        let units =
-                            (byte_len as usize / core::mem::size_of::<u16>()).min(buf.len());
-                        let pv = utf16_slice_to_string(&buf[..units]);
-                        if !pv.is_empty() && pv != "0.0.0.0" {
-                            return true;
-                        }
-                    }
-                }
-            }
+            subkeys.into_iter().any(|(root, path)| {
+                read_reg_sz(root, path, &val_name).is_some_and(|pv| !pv.is_empty() && pv != "0.0.0.0")
+            })
         }
-        false
     }
 
     pub fn set_clipboard_unicode(text: &str) -> bool {
-        let utf16: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
+        let utf16 = wide_z(text);
         let Some(bytes) = utf16.len().checked_mul(core::mem::size_of::<u16>()) else {
             return false;
         };
         unsafe {
-            let mut opened = false;
-            for attempt in 0..5 {
+            let opened = (0..5).any(|attempt| {
                 if OpenClipboard(null_mut()) != 0 {
-                    opened = true;
-                    break;
+                    return true;
                 }
                 if attempt < 4 {
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
-            }
+                false
+            });
             if !opened {
                 return false;
             }
+            let _clip = ClipboardGuard;
             if EmptyClipboard() == 0 {
-                let _ = CloseClipboard();
                 return false;
             }
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
             if hmem.is_null() {
-                let _ = CloseClipboard();
                 return false;
             }
             let dst = GlobalLock(hmem) as *mut u16;
             if dst.is_null() {
                 let _ = GlobalFree(hmem);
-                let _ = CloseClipboard();
                 return false;
             }
             core::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
             let _ = GlobalUnlock(hmem);
-            let res = SetClipboardData(CF_UNICODETEXT, hmem);
-            if res.is_null() {
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
                 let _ = GlobalFree(hmem);
-                let _ = CloseClipboard();
                 return false;
             }
-            let _ = CloseClipboard();
             true
         }
     }
@@ -483,22 +491,22 @@ mod imp {
         let t = wide_z(title);
         let m = wide_z(message);
         unsafe {
-            let _ = MessageBoxW(null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR | MB_TOPMOST);
+            let _ = MessageBoxW(
+                null_mut(),
+                m.as_ptr(),
+                t.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_TOPMOST,
+            );
         }
     }
 
     pub fn is_hwnd_hung(hwnd_bits: usize) -> bool {
-        if hwnd_bits == 0 {
-            return false;
-        }
-        unsafe { IsHungAppWindow(hwnd_bits as HWND) != 0 }
+        hwnd_bits != 0 && unsafe { IsHungAppWindow(hwnd_bits as HWND) != 0 }
     }
 
     pub fn is_hwnd_valid(hwnd_bits: usize) -> bool {
-        if hwnd_bits == 0 {
-            return false;
-        }
-        unsafe { IsWindow(hwnd_bits as HWND) != 0 && IsWindowVisible(hwnd_bits as HWND) != 0 }
+        hwnd_bits != 0
+            && unsafe { IsWindow(hwnd_bits as HWND) != 0 && IsWindowVisible(hwnd_bits as HWND) != 0 }
     }
 
     struct EnumPidCtx {
@@ -521,8 +529,7 @@ mod imp {
         let n = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
         if n > 0 {
             let len = (n as usize).min(class_buf.len());
-            let cls = String::from_utf16_lossy(&class_buf[..len]);
-            if cls == "LWJGL" {
+            if class_buf[..len] == LWJGL_UTF16 {
                 ctx.lwjgl_hwnd = hwnd as usize;
                 return 0;
             }
@@ -545,13 +552,9 @@ mod imp {
         unsafe {
             let _ = EnumWindows(enum_pid_window_proc, (&mut ctx as *mut EnumPidCtx) as isize);
         }
-        if ctx.lwjgl_hwnd != 0 {
-            Some(ctx.lwjgl_hwnd)
-        } else if ctx.fallback_hwnd != 0 {
-            Some(ctx.fallback_hwnd)
-        } else {
-            None
-        }
+        (ctx.lwjgl_hwnd != 0)
+            .then_some(ctx.lwjgl_hwnd)
+            .or_else(|| (ctx.fallback_hwnd != 0).then_some(ctx.fallback_hwnd))
     }
 
     /// Active une fenêtre LWJGL de manière 100 % non-bloquante :
@@ -572,17 +575,9 @@ mod imp {
             if pid != 0 {
                 let _ = AllowSetForegroundWindow(pid);
             }
-            let async_flags = SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE;
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, async_flags);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_NOTOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
+            let base_flags = SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, base_flags | SWP_NOACTIVATE);
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, base_flags);
             let _ = SetForegroundWindow(hwnd);
             true
         }
@@ -633,17 +628,12 @@ mod imp {
 
     fn detect_system_dpi_scale_pct() -> u32 {
         unsafe {
-            let user32_name = wide_z("user32.dll");
-            let h_user32 = GetModuleHandleW(user32_name.as_ptr());
-            if !h_user32.is_null() {
-                let p = GetProcAddress(h_user32, b"GetDpiForSystem\0".as_ptr());
-                if !p.is_null() {
-                    type GetDpiFn = unsafe extern "system" fn() -> u32;
-                    let func: GetDpiFn = core::mem::transmute(p);
-                    let dpi = func();
-                    if (48..=576).contains(&dpi) {
-                        return (dpi * 100 + 48) / 96;
-                    }
+            if let Some(p) = get_loaded_proc("user32.dll", c"GetDpiForSystem") {
+                type GetDpiFn = unsafe extern "system" fn() -> u32;
+                let func: GetDpiFn = core::mem::transmute(p);
+                let dpi = func();
+                if (48..=576).contains(&dpi) {
+                    return (dpi * 100 + 48) / 96;
                 }
             }
         }
@@ -665,9 +655,6 @@ mod imp {
         let cpu_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let gpu_name = detect_primary_gpu_name();
-        let dpi_scale_pct = detect_system_dpi_scale_pct();
-        let webview2_detected = is_webview2_runtime_installed();
 
         SystemHardwareInfo {
             os_label: ver.display_name,
@@ -676,9 +663,9 @@ mod imp {
             total_ram_mb,
             avail_ram_mb,
             cpu_threads,
-            gpu_name,
-            dpi_scale_pct,
-            webview2_detected,
+            gpu_name: detect_primary_gpu_name(),
+            dpi_scale_pct: detect_system_dpi_scale_pct(),
+            webview2_detected: is_webview2_runtime_installed(),
         }
     }
 }

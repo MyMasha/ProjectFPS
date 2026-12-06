@@ -20,31 +20,17 @@ pub fn parse_ofn_single_buffer(buf: &[u16]) -> Option<PathBuf> {
 /// - Sélection multiple : `"C:\\dossier\0mod1.jar\0mod2.jar\0\0"`
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_ofn_multiselect_buffer(buf: &[u16]) -> Vec<PathBuf> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut start = 0usize;
-
-    while start < buf.len() {
-        let mut end = start;
-        while end < buf.len() && buf[end] != 0 {
-            end += 1;
-        }
-        if end == start {
-            break;
-        }
-        let s = String::from_utf16_lossy(&buf[start..end]);
-        parts.push(s);
-        start = end + 1;
-    }
-
-    if parts.is_empty() {
+    let mut slices = buf.split(|&c| c == 0).take_while(|s| !s.is_empty());
+    let Some(first) = slices.next() else {
         return Vec::new();
+    };
+    let first_path = PathBuf::from(String::from_utf16_lossy(first));
+    let mut rest = slices.peekable();
+    if rest.peek().is_none() {
+        return vec![first_path];
     }
-    if parts.len() == 1 {
-        return vec![PathBuf::from(&parts[0])];
-    }
-
-    let dir = PathBuf::from(&parts[0]);
-    parts[1..].iter().map(|name| dir.join(name)).collect()
+    rest.map(|name| first_path.join(String::from_utf16_lossy(name)))
+        .collect()
 }
 
 /// Copie une chaîne UTF-8 dans un tampon UTF-16 nul-terminé sans jamais couper une paire de surrogates
@@ -71,6 +57,7 @@ fn copy_utf16_bounded(dst: &mut [u16], text: &str, max_units: usize) {
 }
 
 #[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
 mod win32_dlg {
     use super::*;
     use core::ffi::c_void;
@@ -153,18 +140,29 @@ mod win32_dlg {
     }
 
     fn wide_z(s: &str) -> Vec<u16> {
-        let mut v: Vec<u16> = s.encode_utf16().collect();
+        let mut v = Vec::with_capacity(s.len() + 1);
+        v.extend(s.encode_utf16());
         v.push(0);
         v
     }
 
-    pub fn open_jar_files() -> Vec<PathBuf> {
+    fn run_file_dialog(
+        save: bool,
+        filter_raw: &str,
+        title: &str,
+        def_ext: Option<&str>,
+        initial_file: Option<&str>,
+        buf_len: usize,
+        flags: u32,
+    ) -> Option<Vec<u16>> {
         let _com = ComStaGuard::enter();
-        let filter: Vec<u16> = "Mods Minecraft 1.8.9 (*.jar)\0*.jar\0Tous les fichiers (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-        let title = wide_z("Importer des mods Minecraft 1.8.9 (.jar)");
-        let mut file_buf = vec![0u16; 32_768];
+        let filter: Vec<u16> = filter_raw.encode_utf16().collect();
+        let title_w = wide_z(title);
+        let def_ext_w = def_ext.map(wide_z);
+        let mut file_buf = vec![0u16; buf_len];
+        if let Some(name) = initial_file {
+            copy_utf16_bounded(&mut file_buf, name, 240);
+        }
 
         unsafe {
             let mut ofn: OPENFILENAMEW = core::mem::zeroed();
@@ -175,76 +173,63 @@ mod win32_dlg {
             ofn.n_filter_index = 1;
             ofn.lpstr_file = file_buf.as_mut_ptr();
             ofn.n_max_file = file_buf.len() as u32;
-            ofn.lpstr_title = title.as_ptr();
-            ofn.flags = OFN_EXPLORER
+            ofn.lpstr_title = title_w.as_ptr();
+            if let Some(ref ext) = def_ext_w {
+                ofn.lpstr_def_ext = ext.as_ptr();
+            }
+            ofn.flags = flags;
+
+            let ok = if save {
+                GetSaveFileNameW(&mut ofn)
+            } else {
+                GetOpenFileNameW(&mut ofn)
+            };
+            (ok != 0).then_some(file_buf)
+        }
+    }
+
+    pub fn open_jar_files() -> Vec<PathBuf> {
+        run_file_dialog(
+            false,
+            "Mods Minecraft 1.8.9 (*.jar)\0*.jar\0Tous les fichiers (*.*)\0*.*\0\0",
+            "Importer des mods Minecraft 1.8.9 (.jar)",
+            None,
+            None,
+            32_768,
+            OFN_EXPLORER
                 | OFN_FILEMUSTEXIST
                 | OFN_PATHMUSTEXIST
                 | OFN_ALLOWMULTISELECT
-                | OFN_NOCHANGEDIR;
-
-            if GetOpenFileNameW(&mut ofn) != 0 {
-                parse_ofn_multiselect_buffer(&file_buf)
-            } else {
-                Vec::new()
-            }
-        }
+                | OFN_NOCHANGEDIR,
+        )
+        .map(|buf| parse_ofn_multiselect_buffer(&buf))
+        .unwrap_or_default()
     }
 
     pub fn open_json_profile() -> Option<PathBuf> {
-        let _com = ComStaGuard::enter();
-        let filter: Vec<u16> = "Profil MashClient (*.json)\0*.json\0Tous les fichiers (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-        let title = wide_z("Importer un profil MashClient (.json)");
-        let mut file_buf = vec![0u16; 4096];
-
-        unsafe {
-            let mut ofn: OPENFILENAMEW = core::mem::zeroed();
-            ofn.l_struct_size = core::mem::size_of::<OPENFILENAMEW>() as u32;
-            ofn.hwnd_owner = core::ptr::null_mut();
-            ofn.lpstr_filter = filter.as_ptr();
-            ofn.n_filter_index = 1;
-            ofn.lpstr_file = file_buf.as_mut_ptr();
-            ofn.n_max_file = file_buf.len() as u32;
-            ofn.lpstr_title = title.as_ptr();
-            ofn.flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-            if GetOpenFileNameW(&mut ofn) != 0 {
-                parse_ofn_single_buffer(&file_buf)
-            } else {
-                None
-            }
-        }
+        run_file_dialog(
+            false,
+            "Profil MashClient (*.json)\0*.json\0Tous les fichiers (*.*)\0*.*\0\0",
+            "Importer un profil MashClient (.json)",
+            None,
+            None,
+            4096,
+            OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        )
+        .and_then(|buf| parse_ofn_single_buffer(&buf))
     }
 
     pub fn save_json_profile(default_name: &str) -> Option<PathBuf> {
-        let _com = ComStaGuard::enter();
-        let filter: Vec<u16> = "Profil MashClient (*.json)\0*.json\0\0"
-            .encode_utf16()
-            .collect();
-        let title = wide_z("Exporter le profil MashClient (.json)");
-        let def_ext = wide_z("json");
-        let mut file_buf = vec![0u16; 4096];
-        copy_utf16_bounded(&mut file_buf, default_name, 240);
-
-        unsafe {
-            let mut ofn: OPENFILENAMEW = core::mem::zeroed();
-            ofn.l_struct_size = core::mem::size_of::<OPENFILENAMEW>() as u32;
-            ofn.hwnd_owner = core::ptr::null_mut();
-            ofn.lpstr_filter = filter.as_ptr();
-            ofn.n_filter_index = 1;
-            ofn.lpstr_file = file_buf.as_mut_ptr();
-            ofn.n_max_file = file_buf.len() as u32;
-            ofn.lpstr_title = title.as_ptr();
-            ofn.lpstr_def_ext = def_ext.as_ptr();
-            ofn.flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-            if GetSaveFileNameW(&mut ofn) != 0 {
-                parse_ofn_single_buffer(&file_buf)
-            } else {
-                None
-            }
-        }
+        run_file_dialog(
+            true,
+            "Profil MashClient (*.json)\0*.json\0\0",
+            "Exporter le profil MashClient (.json)",
+            Some("json"),
+            Some(default_name),
+            4096,
+            OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        )
+        .and_then(|buf| parse_ofn_single_buffer(&buf))
     }
 }
 

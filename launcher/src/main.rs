@@ -68,20 +68,6 @@ use wry::WebViewBuilderExtWindows;
 const UI_HTML: &str = include_str!("ui.html");
 const WINDOW_ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
-#[cfg(windows)]
-fn allow_any_foreground_window() {
-    #[link(name = "user32")]
-    extern "system" {
-        fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
-    }
-    unsafe {
-        let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
-    }
-}
-
-#[cfg(not(windows))]
-fn allow_any_foreground_window() {}
-
 const MAX_IPC_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
 /// Résout un exécutable système Windows par chemin absolu depuis `%SystemRoot%` (empêche le détournement via PATH/CWD).
@@ -136,35 +122,33 @@ fn is_safe_crash_report_path(raw_path: &str, game_dir: &str) -> Option<PathBuf> 
         return None;
     }
     let canon_file = std::fs::canonicalize(p).ok()?;
-    let ext = canon_file
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())?;
-    if ext != "txt" && ext != "log" {
+    let ext = canon_file.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("txt") && !ext.eq_ignore_ascii_case("log") {
         return None;
     }
 
-    let allowed_roots = [PathBuf::from(game_dir), app_storage_dir()];
-    for root in allowed_roots {
-        let Ok(canon_root) = std::fs::canonicalize(&root) else {
+    for root in [Path::new(game_dir), &app_storage_dir()] {
+        let Ok(canon_root) = std::fs::canonicalize(root) else {
             continue;
         };
-        if !canon_file.starts_with(&canon_root) {
-            continue;
-        }
         let Ok(rel) = canon_file.strip_prefix(&canon_root) else {
             continue;
         };
-        let comps: Vec<String> = rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
-                _ => None,
-            })
-            .collect();
-        let allowed = match comps.as_slice() {
-            [dir, _file] if dir == "crash-reports" || dir == "logs" => true,
-            [file] if file.starts_with("hs_err_pid") && file.ends_with(".log") => true,
+        let mut normals = rel.components().filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        });
+        let allowed = match (normals.next(), normals.next(), normals.next()) {
+            (Some(dir), Some(_file), None) => {
+                let d = dir.to_string_lossy();
+                d.eq_ignore_ascii_case("crash-reports") || d.eq_ignore_ascii_case("logs")
+            }
+            (Some(file), None, None) => {
+                let f = file.to_string_lossy();
+                f.len() >= 14
+                    && f.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("hs_err_pid"))
+                    && f.get(f.len() - 4..).is_some_and(|s| s.eq_ignore_ascii_case(".log"))
+            }
             _ => false,
         };
         if allowed {
@@ -191,20 +175,35 @@ fn validate_java_executable_path(raw: &str) -> Result<String, String> {
         return Err("Seuls les exécutables Java (javaw.exe / java.exe) sont autorisés.".to_owned());
     }
     let probe = runtimes::probe_java8_executable(p);
-    let has_rt_jar = p
-        .parent()
-        .and_then(|b| b.parent())
-        .is_some_and(|root| {
-            root.join("lib").join("rt.jar").is_file()
-                || root.join("jre").join("lib").join("rt.jar").is_file()
-        });
+    let has_rt_jar = p.parent().and_then(|b| b.parent()).is_some_and(|root| {
+        root.join("lib").join("rt.jar").is_file()
+            || root.join("jre").join("lib").join("rt.jar").is_file()
+    });
     if !probe.is_java8 && !has_rt_jar {
         return Err("L'exécutable sélectionné n'est pas un runtime Java 8 valide.".to_owned());
     }
     Ok(clean.to_owned())
 }
 
+fn path_matches_prefix(path: &str, prefix: &str, sep: u8) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.as_bytes().first() == Some(&sep))
+}
+
 fn validate_game_dir_path(raw: &str) -> Result<String, String> {
+    const FORBIDDEN_WIN_PREFIXES: &[&str] = &[
+        r"c:\windows",
+        r"c:\program files",
+        r"c:\program files (x86)",
+        r"c:\programdata",
+        r"c:\users\public",
+    ];
+    const FORBIDDEN_UNIX_PREFIXES: &[&str] = &[
+        "/etc", "/usr", "/bin", "/sbin", "/system", "/proc", "/sys", "/dev",
+    ];
+
     let clean = raw.trim();
     if clean.is_empty() || is_unc_or_control_path(clean) {
         return Err("Chemin du dossier de jeu invalide.".to_owned());
@@ -215,89 +214,38 @@ fn validate_game_dir_path(raw: &str) -> Result<String, String> {
     }
     let norm = clean.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
     let is_drive_root = norm.len() == 2 && norm.ends_with(':');
-    let mut forbidden_win_prefixes: Vec<String> = vec![
-        r"c:\windows".to_owned(),
-        r"c:\program files".to_owned(),
-        r"c:\program files (x86)".to_owned(),
-        r"c:\programdata".to_owned(),
-        r"c:\users\public".to_owned(),
-    ];
-    if let Ok(sys_root) = std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")) {
-        let sys_norm = sys_root
-            .trim()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
-        if !sys_norm.is_empty() {
-            forbidden_win_prefixes.push(sys_norm);
-        }
-    }
+    let sys_norm = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .ok()
+        .map(|s| s.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
     let unix_norm = clean.trim_end_matches('/');
-    let forbidden_unix_prefixes = [
-        "/etc", "/usr", "/bin", "/sbin", "/system", "/proc", "/sys", "/dev",
-    ];
     let unix_lower = unix_norm.to_ascii_lowercase();
     let is_forbidden_unix = unix_norm.is_empty()
-        || forbidden_unix_prefixes
+        || FORBIDDEN_UNIX_PREFIXES
             .iter()
-            .any(|pre| unix_lower == *pre || unix_lower.starts_with(&format!("{pre}/")));
+            .any(|pre| path_matches_prefix(&unix_lower, pre, b'/'));
+    let is_forbidden_win = FORBIDDEN_WIN_PREFIXES
+        .iter()
+        .any(|pre| path_matches_prefix(&norm, pre, b'\\'))
+        || sys_norm
+            .as_deref()
+            .is_some_and(|pre| path_matches_prefix(&norm, pre, b'\\'));
 
-    if is_drive_root
-        || norm.is_empty()
-        || norm == "\\"
-        || forbidden_win_prefixes
-            .iter()
-            .any(|pre| norm == *pre || norm.starts_with(&format!(r"{pre}\")))
-        || is_forbidden_unix
-    {
+    if is_drive_root || norm.is_empty() || norm == "\\" || is_forbidden_win || is_forbidden_unix {
         return Err("Dossier système refusé comme répertoire de jeu Minecraft.".to_owned());
     }
     Ok(clean.to_owned())
 }
 
-/// Masque instantanément le HWND sous Windows SANS quitter le plein écran au préalable
-/// (évite à 100% le flash/rétrécissement vers 1240×780) et retire le bouton de la barre des tâches
-/// pour ne laisser que l'icône MashClient dans la zone de notification en bas à droite (System Tray).
 #[cfg(windows)]
-fn win32_hide_window_to_tray(window: &Window) {
+mod win32_win {
     use core::ffi::c_void;
     use tao::platform::windows::WindowExtWindows;
+    use tao::window::Window;
 
     const SW_HIDE: i32 = 0;
-    const GWL_EXSTYLE: i32 = -20;
-    const WS_EX_APPWINDOW: isize = 0x0004_0000;
-    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn ShowWindow(hWnd: *mut c_void, nCmdShow: i32) -> i32;
-        fn GetWindowLongPtrW(hWnd: *mut c_void, nIndex: i32) -> isize;
-        fn SetWindowLongPtrW(hWnd: *mut c_void, nIndex: i32, dwNewLong: isize) -> isize;
-    }
-
-    let hwnd = window.hwnd() as *mut c_void;
-    if !hwnd.is_null() {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW);
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-    }
-    let _ = window.set_skip_taskbar(true);
-    window.set_visible(false);
-}
-
-#[cfg(not(windows))]
-fn win32_hide_window_to_tray(window: &Window) {
-    window.set_visible(false);
-}
-
-#[cfg(windows)]
-fn win32_restore_window_from_tray(window: &Window) {
-    use core::ffi::c_void;
-    use tao::platform::windows::WindowExtWindows;
-
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
     const GWL_EXSTYLE: i32 = -20;
@@ -306,6 +254,7 @@ fn win32_restore_window_from_tray(window: &Window) {
 
     #[link(name = "user32")]
     extern "system" {
+        fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
         fn ShowWindow(hWnd: *mut c_void, nCmdShow: i32) -> i32;
         fn IsWindowVisible(hWnd: *mut c_void) -> i32;
         fn IsIconic(hWnd: *mut c_void) -> i32;
@@ -315,44 +264,78 @@ fn win32_restore_window_from_tray(window: &Window) {
         fn SetForegroundWindow(hWnd: *mut c_void) -> i32;
     }
 
-    let _ = window.set_skip_taskbar(false);
-    window.set_fullscreen(None);
-    let hwnd = window.hwnd() as *mut c_void;
-    if !hwnd.is_null() {
+    pub fn allow_any_foreground_window() {
         unsafe {
-            let was_hidden = IsWindowVisible(hwnd) == 0;
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW);
-            if was_hidden || IsIconic(hwnd) != 0 {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
+            let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
         }
     }
-    window.set_visible(true);
-    window.set_minimized(false);
-    window.set_focus();
+
+    /// Masque instantanément le HWND sous Windows SANS quitter le plein écran au préalable
+    /// (évite à 100% le flash/rétrécissement vers 1240×780) et retire le bouton de la barre des tâches
+    /// pour ne laisser que l'icône MashClient dans la zone de notification en bas à droite (System Tray).
+    pub fn hide_window_to_tray(window: &Window) {
+        let hwnd = window.hwnd() as *mut c_void;
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let _ =
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        let _ = window.set_skip_taskbar(true);
+        window.set_visible(false);
+    }
+
+    pub fn restore_window_from_tray(window: &Window) {
+        let _ = window.set_skip_taskbar(false);
+        window.set_fullscreen(None);
+        let hwnd = window.hwnd() as *mut c_void;
+        if !hwnd.is_null() {
+            unsafe {
+                let was_hidden = IsWindowVisible(hwnd) == 0;
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let _ =
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW);
+                if was_hidden || IsIconic(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        window.set_visible(true);
+        window.set_minimized(false);
+        window.set_focus();
+    }
+
+    pub fn window_hwnd_bits(window: &Window) -> usize {
+        window.hwnd() as usize
+    }
 }
 
 #[cfg(not(windows))]
-fn win32_restore_window_from_tray(window: &Window) {
-    window.set_fullscreen(None);
-    window.set_visible(true);
-    window.set_minimized(false);
-    window.set_focus();
-}
+mod win32_win {
+    use tao::window::Window;
 
-#[cfg(windows)]
-fn win32_window_hwnd_bits(window: &Window) -> usize {
-    use tao::platform::windows::WindowExtWindows;
-    window.hwnd() as usize
-}
+    pub fn allow_any_foreground_window() {}
 
-#[cfg(not(windows))]
-fn win32_window_hwnd_bits(_window: &Window) -> usize {
-    0
+    pub fn hide_window_to_tray(window: &Window) {
+        window.set_visible(false);
+    }
+
+    pub fn restore_window_from_tray(window: &Window) {
+        window.set_fullscreen(None);
+        window.set_visible(true);
+        window.set_minimized(false);
+        window.set_focus();
+    }
+
+    pub fn window_hwnd_bits(_window: &Window) -> usize {
+        0
+    }
 }
 
 #[derive(Debug)]
@@ -531,9 +514,9 @@ enum IpcCommand {
 }
 
 #[derive(Serialize)]
-struct UiDeviceCodeView {
-    user_code: String,
-    verification_uri: String,
+struct UiDeviceCodeView<'a> {
+    user_code: &'a str,
+    verification_uri: &'a str,
 }
 
 #[derive(Serialize)]
@@ -555,8 +538,19 @@ struct UiStateSnapshot<'a> {
     os_compat_label: &'a str,
     game_running: bool,
     launch_progress: &'a LaunchProgressInfo,
-    device_code: Option<UiDeviceCodeView>,
+    device_code: Option<UiDeviceCodeView<'a>>,
     update: &'a UiUpdateView,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WebviewPushPayload<'a> {
+    State { data: &'a UiStateSnapshot<'a> },
+    LaunchProgress { progress: &'a LaunchProgressInfo },
+    Crash { report: &'a CrashReportInfo },
+    Toast { message: &'a str, is_error: bool },
+    Log { line: &'a str },
+    Plunge { action: &'a str },
 }
 
 fn load_synced_configs(game_dir: &str) -> (PureClientSettings, serde_json::Value) {
@@ -572,10 +566,7 @@ fn load_synced_configs(game_dir: &str) -> (PureClientSettings, serde_json::Value
     } else {
         let mods_mtime = std::fs::metadata(&mods_path).and_then(|m| m.modified()).ok();
         let props_mtime = std::fs::metadata(&props_path).and_then(|m| m.modified()).ok();
-        let props_strictly_newer = match (props_mtime, mods_mtime) {
-            (Some(pt), Some(mt)) => pt > mt,
-            _ => false,
-        };
+        let props_strictly_newer = matches!((props_mtime, mods_mtime), (Some(pt), Some(mt)) if pt > mt);
         if props_strictly_newer {
             sync_pure_settings_to_modules_json(&settings, &mut modules_json);
         } else if let Some(mods_map) = modules_json.get("modules").and_then(serde_json::Value::as_object) {
@@ -589,10 +580,37 @@ fn load_synced_configs(game_dir: &str) -> (PureClientSettings, serde_json::Value
 
 struct AtomicFlagGuard(Arc<AtomicBool>);
 
+impl AtomicFlagGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
 impl Drop for AtomicFlagGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+fn ensure_child_object<'a>(
+    map: &'a mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
+    if !map.get(key).is_some_and(serde_json::Value::is_object) {
+        map.insert(key.to_owned(), json!({}));
+    }
+    map.get_mut(key).and_then(serde_json::Value::as_object_mut)
+}
+
+fn ensure_modules_map(
+    modules_json: &mut serde_json::Value,
+) -> Option<&mut serde_json::Map<String, serde_json::Value>> {
+    if !modules_json.is_object() {
+        *modules_json = json!({ "client": "MashClient", "version": "1.0.0", "modules": {} });
+    }
+    ensure_child_object(modules_json.as_object_mut()?, "modules")
 }
 
 fn merge_module_entry(
@@ -601,28 +619,10 @@ fn merge_module_entry(
     incoming: &serde_json::Value,
     replace_settings: bool,
 ) -> serde_json::Value {
-    if !modules_json.is_object() {
-        *modules_json = json!({ "client": "MashClient", "version": "1.0.0", "modules": {} });
-    }
-    let Some(root_obj) = modules_json.as_object_mut() else {
+    let Some(mods_map) = ensure_modules_map(modules_json) else {
         return json!({});
     };
-    if !root_obj.get("modules").is_some_and(serde_json::Value::is_object) {
-        root_obj.insert("modules".to_owned(), json!({}));
-    }
-    let Some(mods_map) = root_obj
-        .get_mut("modules")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return json!({});
-    };
-    if !mods_map.get(mod_id).is_some_and(serde_json::Value::is_object) {
-        mods_map.insert(mod_id.to_owned(), json!({}));
-    }
-    let Some(target) = mods_map
-        .get_mut(mod_id)
-        .and_then(serde_json::Value::as_object_mut)
-    else {
+    let Some(target) = ensure_child_object(mods_map, mod_id) else {
         return json!({});
     };
 
@@ -645,6 +645,59 @@ fn merge_module_entry(
         }
     }
     serde_json::Value::Object(target.clone())
+}
+
+fn load_custom_profile_summaries() -> Vec<CustomProfileSummary> {
+    load_custom_profiles()
+        .into_iter()
+        .map(|p| CustomProfileSummary {
+            id: p.id,
+            name: p.name,
+        })
+        .collect()
+}
+
+fn probe_java_status(java_path: &str) -> (String, bool) {
+    let java_file = Path::new(java_path);
+    let probe = runtimes::probe_java8_executable(java_file);
+    let needs_upgrade =
+        !java_file.is_file() || !probe.is_64bit || !probe.is_java8 || probe.update_version < 250;
+    (probe.label, needs_upgrade)
+}
+
+fn build_webview_push_script(serialized: &str) -> String {
+    const PREFIX: &str = "if(window.__purePush)window.__purePush(";
+    const SUFFIX: &str = ");";
+    let mut script = String::with_capacity(PREFIX.len() + serialized.len() + SUFFIX.len() + 16);
+    script.push_str(PREFIX);
+    let bytes = serialized.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && bytes.get(i + 1) == Some(&b'/') {
+            script.push_str(&serialized[start..i]);
+            script.push_str(r"<\/");
+            i += 2;
+            start = i;
+        } else if bytes[i] == 0xE2
+            && bytes.get(i + 1) == Some(&0x80)
+            && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9))
+        {
+            script.push_str(&serialized[start..i]);
+            script.push_str(if bytes[i + 2] == 0xA8 {
+                r"\u2028"
+            } else {
+                r"\u2029"
+            });
+            i += 3;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    script.push_str(&serialized[start..]);
+    script.push_str(SUFFIX);
+    script
 }
 
 struct Controller {
@@ -706,26 +759,11 @@ impl Controller {
             prefs.launch_mode = LaunchMode::DirectMicrosoft;
             let _ = save_launcher_prefs(&prefs);
         }
-        let custom_profiles = load_custom_profiles()
-            .into_iter()
-            .map(|p| CustomProfileSummary {
-                id: p.id,
-                name: p.name,
-            })
-            .collect();
-        let installed_mods = mods_manager::list_installed_mods(&active_dir);
-        let builtin_servers = builtin_quick_servers();
+        let (java_status_label, java_needs_upgrade) = probe_java_status(&prefs.java_path);
 
-        let java_file = Path::new(&prefs.java_path);
-        let probe = runtimes::probe_java8_executable(java_file);
-        let java_needs_upgrade =
-            !java_file.is_file() || !probe.is_64bit || !probe.is_java8 || probe.update_version < 250;
-        let java_status_label = probe.label;
-        let os_compat_label = win_compat::detect_windows_version().display_name;
-        let pending_prev_hang = diagnostics::take_previous_session_ui_hang();
-
-        let update_view = UiUpdateView::initial(&active_dir);
         Self {
+            update_view: UiUpdateView::initial(&active_dir),
+            installed_mods: mods_manager::list_installed_mods(&active_dir),
             prefs,
             settings,
             modules_json,
@@ -733,13 +771,12 @@ impl Controller {
             accounts,
             offline_unlocked,
             active_custom_profile_id: None,
-            custom_profiles,
-            installed_mods,
-            builtin_servers,
+            custom_profiles: load_custom_profile_summaries(),
+            builtin_servers: builtin_quick_servers(),
             java_status_label,
             java_needs_upgrade,
             java_installing: false,
-            os_compat_label,
+            os_compat_label: win_compat::detect_windows_version().display_name,
             game_running: false,
             launch_in_flight: Arc::new(AtomicBool::new(false)),
             dialog_open: Arc::new(AtomicBool::new(false)),
@@ -756,17 +793,121 @@ impl Controller {
             active_challenge: None,
             auth_flow_id: 0,
             auth_cancel: Arc::new(AtomicBool::new(false)),
-            update_view,
             pending_update: None,
             startup_update_checked: false,
             deferred_logs: VecDeque::with_capacity(240),
             last_log_flush: Instant::now(),
-            pending_prev_hang,
+            pending_prev_hang: diagnostics::take_previous_session_ui_hang(),
         }
+    }
+
+    fn tr<'a>(&self, fr: &'a str, en: &'a str) -> &'a str {
+        if self.prefs.language == "fr" { fr } else { en }
+    }
+
+    fn is_session_busy(&self) -> bool {
+        self.game_running
+            || self.prelaunch_syncing
+            || self.launch_in_flight.load(Ordering::Acquire)
     }
 
     fn active_game_dir(&self) -> String {
         runtimes::resolve_active_game_dir(&self.prefs)
+    }
+
+    fn save_active_configs(&self) -> Result<(), String> {
+        let active_dir = self.active_game_dir();
+        save_all_client_configs(&active_dir, &self.settings, &self.modules_json)
+    }
+
+    fn require_offline_unlocked(&self, webview: &wry::WebView) -> bool {
+        if self.offline_unlocked {
+            return true;
+        }
+        Self::push_toast(
+            webview,
+            self.tr(
+                "Connectez d'abord un compte Microsoft Minecraft valide pour débloquer le mode hors-ligne.",
+                "Sign in with a valid Minecraft Microsoft account first to unlock Offline mode.",
+            ),
+            true,
+        );
+        false
+    }
+
+    fn collect_env_diagnostic_lines(&self) -> Vec<String> {
+        let hw = win_compat::collect_system_hardware_info();
+        vec![
+            format!("Système : {}", hw.os_label),
+            format!("Carte graphique : {}", hw.gpu_name),
+            format!(
+                "Mémoire RAM : {} Mo libres / {} Mo total",
+                hw.avail_ram_mb, hw.total_ram_mb
+            ),
+            format!("Runtime Java : {}", self.java_status_label),
+        ]
+    }
+
+    fn activate_custom_profile(
+        &mut self,
+        profile: CustomProfile,
+        refresh_list: bool,
+        toast_suffix: &str,
+        webview: &wry::WebView,
+    ) {
+        self.settings = profile.settings;
+        self.settings.active_profile = PureProfile::Custom;
+        self.settings.language = self.prefs.language.clone();
+        self.modules_json = profile.modules;
+        self.active_custom_profile_id = Some(profile.id);
+        if refresh_list {
+            self.refresh_custom_profiles_cache();
+        }
+        let _ = self.save_active_configs();
+        Self::push_toast(
+            webview,
+            &format!("Profil '{}' {toast_suffix}.", profile.name),
+            false,
+        );
+        self.push_full_state(webview);
+    }
+
+    fn apply_module_update(
+        &mut self,
+        webview: &wry::WebView,
+        mod_id: &str,
+        entry: &serde_json::Value,
+        setting_key: Option<&str>,
+        replace_settings: bool,
+        toast: Option<&str>,
+    ) {
+        if mod_id.trim().is_empty() || mod_id.len() > 128 {
+            return;
+        }
+        let merged = merge_module_entry(&mut self.modules_json, mod_id, entry, replace_settings);
+        apply_module_entry_to_pure_settings(mod_id, &merged, &mut self.settings);
+        if let (Some(sk), Some(en)) = (setting_key, merged.get("enabled")) {
+            let _ = self.settings.set_field(sk, en);
+        }
+        let _ = self.save_active_configs();
+        if let Some(msg) = toast {
+            Self::push_toast(webview, msg, false);
+        }
+        self.push_full_state(webview);
+    }
+
+    fn apply_hud_layout(
+        &mut self,
+        webview: &wry::WebView,
+        positions: &std::collections::BTreeMap<String, [f32; 2]>,
+        toast: Option<&str>,
+    ) {
+        apply_hud_positions_map(&mut self.modules_json, positions);
+        let _ = self.save_active_configs();
+        if let Some(msg) = toast {
+            Self::push_toast(webview, msg, false);
+        }
+        self.push_full_state(webview);
     }
 
     fn reload_active_instance_state(&mut self) {
@@ -802,21 +943,13 @@ impl Controller {
     }
 
     fn refresh_custom_profiles_cache(&mut self) {
-        self.custom_profiles = load_custom_profiles()
-            .into_iter()
-            .map(|p| CustomProfileSummary {
-                id: p.id,
-                name: p.name,
-            })
-            .collect();
+        self.custom_profiles = load_custom_profile_summaries();
     }
 
     fn refresh_java_probe(&mut self) {
-        let java_file = Path::new(&self.prefs.java_path);
-        let probe = runtimes::probe_java8_executable(java_file);
-        self.java_needs_upgrade =
-            !java_file.is_file() || !probe.is_64bit || !probe.is_java8 || probe.update_version < 250;
-        self.java_status_label = probe.label;
+        let (label, needs_upgrade) = probe_java_status(&self.prefs.java_path);
+        self.java_status_label = label;
+        self.java_needs_upgrade = needs_upgrade;
     }
 
     fn pull_newer_watched_configs_and_reload(&mut self) {
@@ -856,15 +989,9 @@ impl Controller {
         });
     }
 
-    fn push_webview_event(webview: &wry::WebView, msg: &serde_json::Value) {
-        if let Ok(serialized) = serde_json::to_string(msg) {
-            let safe = serialized
-                .replace('\u{2028}', r"\u2028")
-                .replace('\u{2029}', r"\u2029")
-                .replace("</", r"<\/");
-            let _ = webview.evaluate_script(&format!(
-                "if(window.__purePush)window.__purePush({safe});"
-            ));
+    fn push_webview_event(webview: &wry::WebView, payload: &WebviewPushPayload<'_>) {
+        if let Ok(serialized) = serde_json::to_string(payload) {
+            let _ = webview.evaluate_script(&build_webview_push_script(&serialized));
         }
     }
 
@@ -895,44 +1022,32 @@ impl Controller {
             game_running: self.game_running,
             launch_progress: &self.launch_progress,
             device_code: self.active_challenge.as_ref().map(|c| UiDeviceCodeView {
-                user_code: c.user_code.clone(),
-                verification_uri: c.verification_uri.clone(),
+                user_code: &c.user_code,
+                verification_uri: &c.verification_uri,
             }),
             update: &self.update_view,
         };
-        let msg = json!({
-            "kind": "state",
-            "data": snap
-        });
-        Self::push_webview_event(webview, &msg);
+        Self::push_webview_event(webview, &WebviewPushPayload::State { data: &snap });
     }
 
     fn push_launch_progress(&self, webview: &wry::WebView) {
         if self.hidden_in_tray {
             return;
         }
-        let msg = json!({
-            "kind": "launch_progress",
-            "progress": &self.launch_progress
-        });
-        Self::push_webview_event(webview, &msg);
+        Self::push_webview_event(
+            webview,
+            &WebviewPushPayload::LaunchProgress {
+                progress: &self.launch_progress,
+            },
+        );
     }
 
     fn push_crash(webview: &wry::WebView, report: &CrashReportInfo) {
-        let msg = json!({
-            "kind": "crash",
-            "report": report
-        });
-        Self::push_webview_event(webview, &msg);
+        Self::push_webview_event(webview, &WebviewPushPayload::Crash { report });
     }
 
     fn push_toast(webview: &wry::WebView, message: &str, is_error: bool) {
-        let msg = json!({
-            "kind": "toast",
-            "message": message,
-            "is_error": is_error
-        });
-        Self::push_webview_event(webview, &msg);
+        Self::push_webview_event(webview, &WebviewPushPayload::Toast { message, is_error });
     }
 
     /// Regroupe les lignes de log avant l'envoi vers WebView2 (max 1 appel JS / 90 ms)
@@ -954,9 +1069,15 @@ impl Controller {
         if self.hidden_in_tray || self.deferred_logs.is_empty() {
             return;
         }
-        let mut combined = String::new();
-        let mut count = 0usize;
-        while count < 60 {
+        let batch = self.deferred_logs.len().min(60);
+        let cap: usize = self
+            .deferred_logs
+            .iter()
+            .take(batch)
+            .map(|l| l.len() + 1)
+            .sum();
+        let mut combined = String::with_capacity(cap);
+        for _ in 0..batch {
             let Some(line) = self.deferred_logs.pop_front() else {
                 break;
             };
@@ -964,7 +1085,6 @@ impl Controller {
                 combined.push('\n');
             }
             combined.push_str(&line);
-            count += 1;
         }
         self.last_log_flush = Instant::now();
         if !combined.is_empty() {
@@ -973,51 +1093,48 @@ impl Controller {
     }
 
     fn push_log(webview: &wry::WebView, line: &str) {
-        let msg = json!({
-            "kind": "log",
-            "line": line
-        });
-        Self::push_webview_event(webview, &msg);
+        Self::push_webview_event(webview, &WebviewPushPayload::Log { line });
     }
 
     fn push_plunge_command(webview: &wry::WebView, action: &str) {
-        let msg = json!({
-            "kind": "plunge",
-            "action": action
-        });
-        Self::push_webview_event(webview, &msg);
+        Self::push_webview_event(webview, &WebviewPushPayload::Plunge { action });
     }
 
     fn set_webview_suspended(webview: &wry::WebView, suspended: bool) {
-        let flag = if suspended { "true" } else { "false" };
-        let _ = webview.evaluate_script(&format!(
-            "if(window.__mashSetSuspended)window.__mashSetSuspended({flag});"
-        ));
+        let script = if suspended {
+            "if(window.__mashSetSuspended)window.__mashSetSuspended(true);"
+        } else {
+            "if(window.__mashSetSuspended)window.__mashSetSuspended(false);"
+        };
+        let _ = webview.evaluate_script(script);
     }
 
-    fn enter_singularity_curtain(&mut self, window: &Window, webview: &wry::WebView) {
+    fn reset_curtain_state(&mut self, curtain_active: bool, hidden_in_tray: bool) {
         self.curtain_id = self.curtain_id.wrapping_add(1);
-        self.curtain_active = true;
-        self.hidden_in_tray = false;
+        self.curtain_active = curtain_active;
+        self.hidden_in_tray = hidden_in_tray;
         self.plunge_darkness_reached = false;
         self.mc_menu_ready = false;
         self.handoff_dispatched = false;
+    }
+
+    fn enter_singularity_curtain(&mut self, window: &Window, webview: &wry::WebView) {
+        self.reset_curtain_state(true, false);
         self.manual_diag_flag.store(false, Ordering::Relaxed);
         self.launch_progress = LaunchProgressInfo {
             active: true,
             percent: 2,
             stage_index: 1,
             total_steps: 7,
-            stage_title: if self.prefs.language == "fr" {
-                "Préparation du lancement".to_owned()
-            } else {
-                "Preparing launch".to_owned()
-            },
-            detail: if self.prefs.language == "fr" {
-                "Initialisation de MashClient 1.8.9...".to_owned()
-            } else {
-                "Initializing MashClient 1.8.9...".to_owned()
-            },
+            stage_title: self
+                .tr("Préparation du lancement", "Preparing launch")
+                .to_owned(),
+            detail: self
+                .tr(
+                    "Initialisation de MashClient 1.8.9...",
+                    "Initializing MashClient 1.8.9...",
+                )
+                .to_owned(),
             elapsed_secs: 0,
             is_stalled: false,
             stall_reason: None,
@@ -1030,7 +1147,7 @@ impl Controller {
         window.set_minimized(false);
         window.set_visible(true);
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-        win_compat::apply_window_win10_11_styling(win32_window_hwnd_bits(window), true);
+        win_compat::apply_window_win10_11_styling(win32_win::window_hwnd_bits(window), true);
         window.set_always_on_top(true);
         window.set_focus();
         self.push_launch_progress(webview);
@@ -1047,17 +1164,12 @@ impl Controller {
         tray: &SystemTray,
         in_game: bool,
     ) {
-        self.curtain_id = self.curtain_id.wrapping_add(1);
-        self.curtain_active = false;
-        self.hidden_in_tray = true;
-        self.plunge_darkness_reached = false;
-        self.mc_menu_ready = false;
-        self.handoff_dispatched = false;
+        self.reset_curtain_state(false, true);
         self.launch_progress = LaunchProgressInfo::inactive();
 
         Self::set_webview_suspended(webview, true);
         window.set_always_on_top(false);
-        win32_hide_window_to_tray(window);
+        win32_win::hide_window_to_tray(window);
         tray.set_game_running_mode(in_game);
     }
 
@@ -1069,10 +1181,9 @@ impl Controller {
         webview: &wry::WebView,
         tray: &SystemTray,
     ) {
-        if !self.curtain_active {
-            return;
+        if self.curtain_active {
+            self.suspend_to_system_tray(window, webview, tray, true);
         }
-        self.suspend_to_system_tray(window, webview, tray, true);
     }
 
     fn restore_normal_window(
@@ -1081,12 +1192,7 @@ impl Controller {
         webview: &wry::WebView,
         tray: &SystemTray,
     ) {
-        self.curtain_id = self.curtain_id.wrapping_add(1);
-        self.curtain_active = false;
-        self.hidden_in_tray = false;
-        self.plunge_darkness_reached = false;
-        self.mc_menu_ready = false;
-        self.handoff_dispatched = false;
+        self.reset_curtain_state(false, false);
         self.launch_progress = LaunchProgressInfo::inactive();
 
         Self::set_webview_suspended(webview, false);
@@ -1098,8 +1204,8 @@ impl Controller {
 
         window.set_always_on_top(false);
         window.set_cursor_visible(true);
-        win32_restore_window_from_tray(window);
-        win_compat::apply_window_win10_11_styling(win32_window_hwnd_bits(window), false);
+        win32_win::restore_window_from_tray(window);
+        win_compat::apply_window_win10_11_styling(win32_win::window_hwnd_bits(window), false);
     }
 
     fn try_schedule_seamless_handoff(
@@ -1115,7 +1221,7 @@ impl Controller {
             self.handoff_dispatched = true;
             // Relâche `always_on_top` et place de façon non-bloquante la fenêtre OpenGL LWJGL au premier plan
             window.set_always_on_top(false);
-            allow_any_foreground_window();
+            win32_win::allow_any_foreground_window();
             focus_visible_lwjgl_window();
 
             let expected_id = self.curtain_id;
@@ -1142,11 +1248,9 @@ fn begin_singularity_launch_now(
     ctrl: &mut Controller,
     window: &Window,
     webview: &wry::WebView,
-    _tray: &SystemTray,
     proxy: &EventLoopProxy<AppEvent>,
 ) {
-    let active_dir = ctrl.active_game_dir();
-    let _ = save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json);
+    let _ = ctrl.save_active_configs();
     let _ = save_launcher_prefs(&ctrl.prefs);
 
     let (screen_w, screen_h) = current_monitor_resolution(window);
@@ -1157,32 +1261,26 @@ fn begin_singularity_launch_now(
 
     let game_pid_arc = Arc::clone(&ctrl.active_game_pid);
     let manual_diag_arc = Arc::clone(&ctrl.manual_diag_flag);
+    let is_fr = ctrl.prefs.language == "fr";
 
     match ctrl.prefs.launch_mode {
         LaunchMode::DirectMicrosoft => {
-            let is_fr = ctrl.prefs.language == "fr";
             let Some(acc) = ctrl.account.clone() else {
                 ctrl.launch_progress = LaunchProgressInfo::inactive();
                 ctrl.push_launch_progress(webview);
                 Controller::push_toast(
                     webview,
-                    if is_fr {
-                        "Connectez d'abord votre compte Microsoft en haut à droite."
-                    } else {
-                        "Sign in to your Microsoft account in the top-right corner first."
-                    },
+                    ctrl.tr(
+                        "Connectez d'abord votre compte Microsoft en haut à droite.",
+                        "Sign in to your Microsoft account in the top-right corner first.",
+                    ),
                     true,
                 );
                 return;
             };
-            if ctrl
-                .launch_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
+            let Some(in_flight_guard) = AtomicFlagGuard::try_acquire(&ctrl.launch_in_flight) else {
                 return;
-            }
-            let in_flight_guard = AtomicFlagGuard(Arc::clone(&ctrl.launch_in_flight));
+            };
             ctrl.enter_singularity_curtain(window, webview);
             let prefs_clone = ctrl.prefs.clone();
             let p = proxy.clone();
@@ -1194,10 +1292,11 @@ fn begin_singularity_launch_now(
                     stage_index: 1,
                     total_steps: 7,
                     stage_title: if is_fr {
-                        "Validation de la session Microsoft".to_owned()
+                        "Validation de la session Microsoft"
                     } else {
-                        "Validating Microsoft session".to_owned()
-                    },
+                        "Validating Microsoft session"
+                    }
+                    .to_owned(),
                     detail: format!("Vérification du jeton Xbox Live pour {}...", acc.username),
                     elapsed_secs: 0,
                     is_stalled: false,
@@ -1205,40 +1304,35 @@ fn begin_singularity_launch_now(
                     recent_steps: vec!["[AUTH] Rafraîchissement session Microsoft...".to_owned()],
                 }));
                 // Double tentative de rafraîchissement OAuth2 Xbox/Minecraft pour éviter toute session expirée sur Hypixel
-                let active_acc = match refresh_microsoft_session(&acc) {
+                let refreshed = refresh_microsoft_session(&acc).or_else(|_| {
+                    std::thread::sleep(Duration::from_millis(400));
+                    refresh_microsoft_session(&acc)
+                });
+                let active_acc = match refreshed {
                     Ok(fresh) => {
                         let _ = save_microsoft_account(&fresh);
                         fresh
                     }
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(400));
-                        match refresh_microsoft_session(&acc) {
-                            Ok(fresh2) => {
-                                let _ = save_microsoft_account(&fresh2);
-                                fresh2
-                            }
-                            Err(err_msg) => {
-                                if crate::auth::is_cached_mc_token_usable(&acc) {
-                                    let _ = p.send_event(AppEvent::LogLine(format!(
-                                        "[MashClient] Avertissement session Microsoft (jeton en cache encore valide) : {err_msg}"
-                                    )));
-                                    acc
-                                } else {
-                                    let abort_msg = if is_fr {
-                                        format!(
-                                            "La session Microsoft de '{}' a expiré et n'a pas pu être renouvelée ({err_msg}). Cliquez sur votre compte en haut à droite du Launcher MashClient puis sur « Reconnecter » avant de rejoindre un serveur premium.",
-                                            acc.username
-                                        )
-                                    } else {
-                                        format!(
-                                            "Microsoft session for '{}' has expired and could not be refreshed ({err_msg}). Click your account in the top-right corner of MashClient Launcher to sign in again before joining premium servers.",
-                                            acc.username
-                                        )
-                                    };
-                                    let _ = p.send_event(AppEvent::LaunchAborted(abort_msg));
-                                    return;
-                                }
-                            }
+                    Err(err_msg) => {
+                        if crate::auth::is_cached_mc_token_usable(&acc) {
+                            let _ = p.send_event(AppEvent::LogLine(format!(
+                                "[MashClient] Avertissement session Microsoft (jeton en cache encore valide) : {err_msg}"
+                            )));
+                            acc
+                        } else {
+                            let abort_msg = if is_fr {
+                                format!(
+                                    "La session Microsoft de '{}' a expiré et n'a pas pu être renouvelée ({err_msg}). Cliquez sur votre compte en haut à droite du Launcher MashClient puis sur « Reconnecter » avant de rejoindre un serveur premium.",
+                                    acc.username
+                                )
+                            } else {
+                                format!(
+                                    "Microsoft session for '{}' has expired and could not be refreshed ({err_msg}). Click your account in the top-right corner of MashClient Launcher to sign in again before joining premium servers.",
+                                    acc.username
+                                )
+                            };
+                            let _ = p.send_event(AppEvent::LaunchAborted(abort_msg));
+                            return;
                         }
                     }
                 };
@@ -1259,29 +1353,14 @@ fn begin_singularity_launch_now(
             });
         }
         LaunchMode::DirectOffline => {
-            let is_fr = ctrl.prefs.language == "fr";
-            if !ctrl.offline_unlocked {
+            if !ctrl.require_offline_unlocked(webview) {
                 ctrl.launch_progress = LaunchProgressInfo::inactive();
                 ctrl.push_launch_progress(webview);
-                Controller::push_toast(
-                    webview,
-                    if is_fr {
-                        "Connectez d'abord un compte Microsoft Minecraft valide pour débloquer le mode hors-ligne."
-                    } else {
-                        "Sign in with a valid Minecraft Microsoft account first to unlock Offline mode."
-                    },
-                    true,
-                );
                 return;
             }
-            if ctrl
-                .launch_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
+            let Some(in_flight_guard) = AtomicFlagGuard::try_acquire(&ctrl.launch_in_flight) else {
                 return;
-            }
-            let in_flight_guard = AtomicFlagGuard(Arc::clone(&ctrl.launch_in_flight));
+            };
             ctrl.enter_singularity_curtain(window, webview);
             let prefs_clone = ctrl.prefs.clone();
             let uname = prefs_clone.offline_username.clone();
@@ -1312,40 +1391,31 @@ fn try_trigger_game_launch(
     ctrl: &mut Controller,
     window: &Window,
     webview: &wry::WebView,
-    tray: &SystemTray,
     proxy: &EventLoopProxy<AppEvent>,
 ) {
-    if ctrl.game_running
-        || ctrl.curtain_active
-        || ctrl.prelaunch_syncing
-        || ctrl.launch_in_flight.load(Ordering::Acquire)
-    {
-        let msg = if ctrl.prefs.language == "fr" {
-            "Lancement déjà en cours."
-        } else {
-            "Launch already in progress."
-        };
-        Controller::push_toast(webview, msg, false);
+    if ctrl.is_session_busy() || ctrl.curtain_active {
+        Controller::push_toast(
+            webview,
+            ctrl.tr("Lancement déjà en cours.", "Launch already in progress."),
+            false,
+        );
         return;
     }
 
     if ctrl.prefs.launch_mode == LaunchMode::DirectMicrosoft && ctrl.account.is_none() {
-        let msg = if ctrl.prefs.language == "fr" {
-            "Connectez d'abord votre compte Microsoft en haut à droite."
-        } else {
-            "Please sign in with your Microsoft account at the top right first."
-        };
-        Controller::push_toast(webview, msg, true);
+        Controller::push_toast(
+            webview,
+            ctrl.tr(
+                "Connectez d'abord votre compte Microsoft en haut à droite.",
+                "Please sign in with your Microsoft account at the top right first.",
+            ),
+            true,
+        );
         return;
     }
 
-    if ctrl.prefs.launch_mode == LaunchMode::DirectOffline && !ctrl.offline_unlocked {
-        let msg = if ctrl.prefs.language == "fr" {
-            "Connectez d'abord un compte Microsoft Minecraft valide pour débloquer le mode hors-ligne."
-        } else {
-            "Sign in with a valid Minecraft Microsoft account first to unlock Offline mode."
-        };
-        Controller::push_toast(webview, msg, true);
+    if ctrl.prefs.launch_mode == LaunchMode::DirectOffline && !ctrl.require_offline_unlocked(webview)
+    {
         return;
     }
 
@@ -1362,8 +1432,7 @@ fn try_trigger_game_launch(
     };
 
     let launcher_ver = parse_semver(LAUNCHER_VERSION).unwrap_or((1, 0, 0));
-    let mod_up_to_date =
-        installed_mod_version(&active_dir).is_some_and(|cur| cur >= launcher_ver);
+    let mod_up_to_date = installed_mod_version(&active_dir).is_some_and(|cur| cur >= launcher_ver);
 
     if !mod_up_to_date {
         ctrl.prelaunch_syncing = true;
@@ -1372,11 +1441,12 @@ fn try_trigger_game_launch(
             percent: 5,
             stage_index: 1,
             total_steps: 7,
-            stage_title: if ctrl.prefs.language == "fr" {
-                "Préparation du moteur MashClient".to_owned()
-            } else {
-                "Preparing MashClient engine".to_owned()
-            },
+            stage_title: ctrl
+                .tr(
+                    "Préparation du moteur MashClient",
+                    "Preparing MashClient engine",
+                )
+                .to_owned(),
             detail: "Synchronisation de purefps-*.jar...".to_owned(),
             elapsed_secs: 0,
             is_stalled: false,
@@ -1393,7 +1463,7 @@ fn try_trigger_game_launch(
             let _ = p.send_event(AppEvent::PreLaunchModSynced);
         });
     } else {
-        begin_singularity_launch_now(ctrl, window, webview, tray, proxy);
+        begin_singularity_launch_now(ctrl, window, webview, proxy);
     }
 }
 
@@ -1401,19 +1471,7 @@ fn apply_hud_positions_map(
     modules_json: &mut serde_json::Value,
     positions: &std::collections::BTreeMap<String, [f32; 2]>,
 ) {
-    if !modules_json.is_object() {
-        *modules_json = json!({ "client": "MashClient", "version": "1.0.0", "modules": {} });
-    }
-    let Some(root_obj) = modules_json.as_object_mut() else {
-        return;
-    };
-    if !root_obj.get("modules").is_some_and(serde_json::Value::is_object) {
-        root_obj.insert("modules".to_owned(), json!({}));
-    }
-    let Some(mods_map) = root_obj
-        .get_mut("modules")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
+    let Some(mods_map) = ensure_modules_map(modules_json) else {
         return;
     };
 
@@ -1421,17 +1479,9 @@ fn apply_hud_positions_map(
         if !x.is_finite() || !y.is_finite() {
             continue;
         }
-        if !mods_map.get(mod_id).is_some_and(serde_json::Value::is_object) {
-            mods_map.insert(mod_id.clone(), json!({}));
-        }
-        if let Some(m) = mods_map
-            .get_mut(mod_id)
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            let cx = x.clamp(-10_000.0, 10_000.0);
-            let cy = y.clamp(-10_000.0, 10_000.0);
-            let rx = (cx * 10.0).round() / 10.0;
-            let ry = (cy * 10.0).round() / 10.0;
+        if let Some(m) = ensure_child_object(mods_map, mod_id) {
+            let rx = (x.clamp(-10_000.0, 10_000.0) * 10.0).round() / 10.0;
+            let ry = (y.clamp(-10_000.0, 10_000.0) * 10.0).round() / 10.0;
             m.insert("x".to_owned(), json!(rx));
             m.insert("y".to_owned(), json!(ry));
         }
@@ -1487,16 +1537,15 @@ fn handle_ipc(
         }
         IpcCommand::SetInstanceFlavor { flavor } => {
             if ctrl.prefs.instance_flavor != flavor {
-                if ctrl.game_running
-                    || ctrl.prelaunch_syncing
-                    || ctrl.launch_in_flight.load(Ordering::Acquire)
-                {
-                    let msg = if ctrl.prefs.language == "fr" {
-                        "Impossible de changer d'instance pendant un lancement ou une session active."
-                    } else {
-                        "Cannot switch instance while a launch or game session is active."
-                    };
-                    Controller::push_toast(webview, msg, true);
+                if ctrl.is_session_busy() {
+                    Controller::push_toast(
+                        webview,
+                        ctrl.tr(
+                            "Impossible de changer d'instance pendant un lancement ou une session active.",
+                            "Cannot switch instance while a launch or game session is active.",
+                        ),
+                        true,
+                    );
                     ctrl.push_full_state(webview);
                     return false;
                 }
@@ -1516,10 +1565,7 @@ fn handle_ipc(
             ctrl.settings.apply_profile(target);
             ctrl.active_custom_profile_id = None;
             sync_pure_settings_to_modules_json(&ctrl.settings, &mut ctrl.modules_json);
-            let active_dir = ctrl.active_game_dir();
-            if let Err(e) =
-                save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json)
-            {
+            if let Err(e) = ctrl.save_active_configs() {
                 Controller::push_toast(webview, &e, true);
             } else {
                 Controller::push_toast(
@@ -1534,10 +1580,9 @@ fn handle_ipc(
             match save_custom_profile_entry(&name, &ctrl.settings, &ctrl.modules_json) {
                 Ok(saved) => {
                     ctrl.settings.active_profile = PureProfile::Custom;
-                    ctrl.active_custom_profile_id = Some(saved.id.clone());
+                    ctrl.active_custom_profile_id = Some(saved.id);
                     ctrl.refresh_custom_profiles_cache();
-                    let active_dir = ctrl.active_game_dir();
-                    let _ = save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json);
+                    let _ = ctrl.save_active_configs();
                     Controller::push_toast(
                         webview,
                         &format!("Profil '{}' enregistré.", saved.name),
@@ -1550,19 +1595,7 @@ fn handle_ipc(
         }
         IpcCommand::ApplyCustomProfile { id } => {
             if let Some(found) = load_custom_profiles().into_iter().find(|p| p.id == id) {
-                ctrl.settings = found.settings;
-                ctrl.settings.active_profile = PureProfile::Custom;
-                ctrl.settings.language = ctrl.prefs.language.clone();
-                ctrl.modules_json = found.modules;
-                ctrl.active_custom_profile_id = Some(found.id);
-                let active_dir = ctrl.active_game_dir();
-                let _ = save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json);
-                Controller::push_toast(
-                    webview,
-                    &format!("Profil '{}' appliqué.", found.name),
-                    false,
-                );
-                ctrl.push_full_state(webview);
+                ctrl.activate_custom_profile(found, false, "appliqué", webview);
             }
         }
         IpcCommand::DeleteCustomProfile { id } => {
@@ -1578,14 +1611,9 @@ fn handle_ipc(
             }
         }
         IpcCommand::ExportProfileJson { id } => {
-            if ctrl
-                .dialog_open
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
+            let Some(dlg_guard) = AtomicFlagGuard::try_acquire(&ctrl.dialog_open) else {
                 return false;
-            }
-            let dlg_guard = AtomicFlagGuard(Arc::clone(&ctrl.dialog_open));
+            };
             let (prof_name, prof_settings, prof_modules) = if let Some(target_id) = id {
                 if let Some(p) = load_custom_profiles().into_iter().find(|x| x.id == target_id) {
                     (p.name, p.settings, p.modules)
@@ -1637,38 +1665,30 @@ fn handle_ipc(
             std::thread::spawn(move || {
                 let _guard = dlg_guard;
                 if let Some(dest) = dialog::pick_save_json_dialog(&suggested_file) {
-                    match export_profile_bundle_to_path(&dest, &prof_name, &prof_settings, &prof_modules) {
-                        Ok(()) => {
-                            let _ = p.send_event(AppEvent::Toast {
-                                message: format!("Profil exporté : {}", dest.display()),
-                                is_error: false,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = p.send_event(AppEvent::Toast {
-                                message: e,
-                                is_error: true,
-                            });
-                        }
-                    }
+                    let (message, is_error) = match export_profile_bundle_to_path(
+                        &dest,
+                        &prof_name,
+                        &prof_settings,
+                        &prof_modules,
+                    ) {
+                        Ok(()) => (format!("Profil exporté : {}", dest.display()), false),
+                        Err(e) => (e, true),
+                    };
+                    let _ = p.send_event(AppEvent::Toast { message, is_error });
                 }
             });
         }
         IpcCommand::ImportProfileJson => {
-            if ctrl
-                .dialog_open
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
+            let Some(dlg_guard) = AtomicFlagGuard::try_acquire(&ctrl.dialog_open) else {
                 return false;
-            }
-            let dlg_guard = AtomicFlagGuard(Arc::clone(&ctrl.dialog_open));
+            };
             let p = proxy.clone();
             std::thread::spawn(move || {
                 let _guard = dlg_guard;
                 if let Some(src) = dialog::pick_open_json_dialog() {
-                    let res = import_profile_bundle_from_path(&src);
-                    let _ = p.send_event(AppEvent::ProfileImported(res));
+                    let _ = p.send_event(AppEvent::ProfileImported(
+                        import_profile_bundle_from_path(&src),
+                    ));
                 }
             });
         }
@@ -1682,8 +1702,7 @@ fn handle_ipc(
                     ctrl.active_custom_profile_id = None;
                 }
                 sync_pure_settings_to_modules_json(&ctrl.settings, &mut ctrl.modules_json);
-                let active_dir = ctrl.active_game_dir();
-                let _ = save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json);
+                let _ = ctrl.save_active_configs();
                 ctrl.push_full_state(webview);
             }
         }
@@ -1692,62 +1711,36 @@ fn handle_ipc(
             entry,
             setting_key,
         } => {
-            if mod_id.trim().is_empty() || mod_id.len() > 128 {
-                return false;
-            }
-            let merged = merge_module_entry(&mut ctrl.modules_json, &mod_id, &entry, false);
-            apply_module_entry_to_pure_settings(&mod_id, &merged, &mut ctrl.settings);
-            if let (Some(sk), Some(en)) = (setting_key.as_deref(), merged.get("enabled")) {
-                let _ = ctrl.settings.set_field(sk, en);
-            }
-            let active_dir = ctrl.active_game_dir();
-            let _ = save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json);
-            ctrl.push_full_state(webview);
+            ctrl.apply_module_update(webview, &mod_id, &entry, setting_key.as_deref(), false, None);
         }
         IpcCommand::ResetModuleEntry {
             mod_id,
             default_entry,
             setting_key,
         } => {
-            if mod_id.trim().is_empty() || mod_id.len() > 128 {
-                return false;
-            }
-            let merged = merge_module_entry(&mut ctrl.modules_json, &mod_id, &default_entry, true);
-            apply_module_entry_to_pure_settings(&mod_id, &merged, &mut ctrl.settings);
-            if let (Some(sk), Some(en)) = (setting_key.as_deref(), merged.get("enabled")) {
-                let _ = ctrl.settings.set_field(sk, en);
-            }
-            let active_dir = ctrl.active_game_dir();
-            let _ = save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json);
-            Controller::push_toast(webview, "Réglages du module réinitialisés.", false);
-            ctrl.push_full_state(webview);
+            ctrl.apply_module_update(
+                webview,
+                &mod_id,
+                &default_entry,
+                setting_key.as_deref(),
+                true,
+                Some("Réglages du module réinitialisés."),
+            );
         }
         IpcCommand::SaveHudLayout { positions } => {
-            apply_hud_positions_map(&mut ctrl.modules_json, &positions);
-            let active_dir = ctrl.active_game_dir();
-            let _ = save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json);
-            ctrl.push_full_state(webview);
+            ctrl.apply_hud_layout(webview, &positions, None);
         }
         IpcCommand::ResetHudLayout { defaults } => {
-            apply_hud_positions_map(&mut ctrl.modules_json, &defaults);
-            let active_dir = ctrl.active_game_dir();
-            let _ = save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json);
-            Controller::push_toast(webview, "Positions du HUD réinitialisées.", false);
-            ctrl.push_full_state(webview);
+            ctrl.apply_hud_layout(webview, &defaults, Some("Positions du HUD réinitialisées."));
         }
         IpcCommand::RefreshModsList => {
             ctrl.installed_mods = mods_manager::list_installed_mods(&ctrl.active_game_dir());
             ctrl.push_full_state(webview);
         }
         IpcCommand::ImportModsDialog => {
-            if ctrl
-                .dialog_open
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
+            let Some(dlg_guard) = AtomicFlagGuard::try_acquire(&ctrl.dialog_open) else {
                 return false;
-            }
-            let dlg_guard = AtomicFlagGuard(Arc::clone(&ctrl.dialog_open));
+            };
             let active_dir = ctrl.active_game_dir();
             let p = proxy.clone();
             std::thread::spawn(move || {
@@ -1766,11 +1759,7 @@ fn handle_ipc(
                     ctrl.installed_mods = mods_manager::list_installed_mods(&active_dir);
                     Controller::push_toast(
                         webview,
-                        if now_enabled {
-                            "Mod activé."
-                        } else {
-                            "Mod désactivé."
-                        },
+                        if now_enabled { "Mod activé." } else { "Mod désactivé." },
                         false,
                     );
                     ctrl.push_full_state(webview);
@@ -1800,28 +1789,30 @@ fn handle_ipc(
                         .spawn();
                 }
             } else {
-                Controller::push_toast(webview, "Chemin de rapport de crash refusé par sécurité.", true);
+                Controller::push_toast(
+                    webview,
+                    "Chemin de rapport de crash refusé par sécurité.",
+                    true,
+                );
             }
         }
         IpcCommand::ForceKillGame => {
             let pid = ctrl.active_game_pid.swap(0, Ordering::AcqRel);
-            if pid != 0 && win_compat::terminate_pid_forcefully(pid) {
-                ctrl.game_running = false;
-                ctrl.restore_normal_window(window, webview, tray);
+            let killed = pid != 0 && win_compat::terminate_pid_forcefully(pid);
+            ctrl.game_running = false;
+            ctrl.restore_normal_window(window, webview, tray);
+            if killed {
                 Controller::push_toast(
                     webview,
                     &format!("Processus Minecraft (PID {pid}) arrêté de force."),
                     false,
                 );
             } else {
-                ctrl.game_running = false;
-                ctrl.restore_normal_window(window, webview, tray);
                 Controller::push_toast(webview, "Aucun processus Minecraft actif à arrêter.", false);
             }
         }
         IpcCommand::RequestHangDiagnostic => {
-            let pid = ctrl.active_game_pid.load(Ordering::Relaxed);
-            if pid != 0 {
+            if ctrl.active_game_pid.load(Ordering::Relaxed) != 0 {
                 ctrl.manual_diag_flag.store(true, Ordering::Release);
                 Controller::push_toast(
                     webview,
@@ -1829,18 +1820,9 @@ fn handle_ipc(
                     false,
                 );
             } else {
-                let hw = win_compat::collect_system_hardware_info();
                 let stage = ctrl.launch_progress.stage_title.clone();
                 let detail = ctrl.launch_progress.detail.clone();
-                let env_lines = vec![
-                    format!("Système : {}", hw.os_label),
-                    format!("Carte graphique : {}", hw.gpu_name),
-                    format!(
-                        "Mémoire RAM : {} Mo libres / {} Mo total",
-                        hw.avail_ram_mb, hw.total_ram_mb
-                    ),
-                    format!("Runtime Java : {}", ctrl.java_status_label),
-                ];
+                let env_lines = ctrl.collect_env_diagnostic_lines();
                 let steps = ctrl
                     .launch_progress
                     .recent_steps
@@ -1886,13 +1868,7 @@ fn handle_ipc(
             let _ = save_launcher_prefs(&ctrl.prefs);
         }
         IpcCommand::SetOfflineName { name } => {
-            if !ctrl.offline_unlocked {
-                let msg = if ctrl.prefs.language == "fr" {
-                    "Connectez d'abord un compte Microsoft Minecraft valide pour débloquer le mode hors-ligne."
-                } else {
-                    "Sign in with a valid Minecraft Microsoft account first to unlock Offline mode."
-                };
-                Controller::push_toast(webview, msg, true);
+            if !ctrl.require_offline_unlocked(webview) {
                 return false;
             }
             let clean: String = name
@@ -1902,12 +1878,14 @@ fn handle_ipc(
                 .take(16)
                 .collect();
             if clean.is_empty() {
-                let msg = if ctrl.prefs.language == "fr" {
-                    "Pseudo hors-ligne invalide (lettres, chiffres et '_' uniquement)."
-                } else {
-                    "Invalid offline username (letters, digits, and '_' only)."
-                };
-                Controller::push_toast(webview, msg, true);
+                Controller::push_toast(
+                    webview,
+                    ctrl.tr(
+                        "Pseudo hors-ligne invalide (lettres, chiffres et '_' uniquement).",
+                        "Invalid offline username (letters, digits, and '_' only).",
+                    ),
+                    true,
+                );
                 return false;
             }
             ctrl.prefs.offline_username = clean;
@@ -1941,25 +1919,24 @@ fn handle_ipc(
             });
         }
         IpcCommand::SetGameDir { path } => {
-            if ctrl.game_running
-                || ctrl.prelaunch_syncing
-                || ctrl.launch_in_flight.load(Ordering::Acquire)
-            {
-                let msg = if ctrl.prefs.language == "fr" {
-                    "Impossible de modifier le dossier de jeu pendant un lancement ou une session active."
-                } else {
-                    "Cannot change game directory while a launch or game session is active."
-                };
-                Controller::push_toast(webview, msg, true);
+            if ctrl.is_session_busy() {
+                Controller::push_toast(
+                    webview,
+                    ctrl.tr(
+                        "Impossible de modifier le dossier de jeu pendant un lancement ou une session active.",
+                        "Cannot change game directory while a launch or game session is active.",
+                    ),
+                    true,
+                );
                 ctrl.push_full_state(webview);
                 return false;
             }
             match validate_game_dir_path(&path) {
                 Ok(valid_dir) => {
-                    ctrl.prefs.game_dir = valid_dir.clone();
                     let p = Path::new(&valid_dir);
-                    ctrl.prefs.libraries_dir = p.join("libraries").to_string_lossy().to_string();
-                    ctrl.prefs.assets_dir = p.join("assets").to_string_lossy().to_string();
+                    ctrl.prefs.libraries_dir = p.join("libraries").to_string_lossy().into_owned();
+                    ctrl.prefs.assets_dir = p.join("assets").to_string_lossy().into_owned();
+                    ctrl.prefs.game_dir = valid_dir;
                     ctrl.reload_active_instance_state();
                     let _ = save_launcher_prefs(&ctrl.prefs);
                     ctrl.push_full_state(webview);
@@ -1968,13 +1945,7 @@ fn handle_ipc(
             }
         }
         IpcCommand::SetLaunchMode { mode } => {
-            if mode == LaunchMode::DirectOffline && !ctrl.offline_unlocked {
-                let msg = if ctrl.prefs.language == "fr" {
-                    "Connectez d'abord un compte Microsoft Minecraft valide pour débloquer le mode hors-ligne."
-                } else {
-                    "Sign in with a valid Minecraft Microsoft account first to unlock Offline mode."
-                };
-                Controller::push_toast(webview, msg, true);
+            if mode == LaunchMode::DirectOffline && !ctrl.require_offline_unlocked(webview) {
                 ctrl.push_full_state(webview);
                 return false;
             }
@@ -1983,11 +1954,12 @@ fn handle_ipc(
             ctrl.push_full_state(webview);
         }
         IpcCommand::ToggleQuickHypixel => {
-            if ctrl.prefs.selected_server.as_ref().is_some_and(|s| s.id == "hypixel") {
-                ctrl.prefs.selected_server = None;
-            } else {
-                ctrl.prefs.selected_server = builtin_quick_servers().into_iter().next();
-            }
+            ctrl.prefs.selected_server =
+                if ctrl.prefs.selected_server.as_ref().is_some_and(|s| s.id == "hypixel") {
+                    None
+                } else {
+                    builtin_quick_servers().into_iter().next()
+                };
             ctrl.prefs.quick_join_hypixel = false;
             let _ = save_launcher_prefs(&ctrl.prefs);
             ctrl.push_full_state(webview);
@@ -2020,7 +1992,7 @@ fn handle_ipc(
             ctrl.prefs.quick_join_hypixel = false;
             let _ = save_launcher_prefs(&ctrl.prefs);
             ctrl.push_full_state(webview);
-            try_trigger_game_launch(ctrl, window, webview, tray, proxy);
+            try_trigger_game_launch(ctrl, window, webview, proxy);
         }
         IpcCommand::AddCustomServer { name, address } => {
             let Some(clean_addr) = sanitize_server_address(&address) else {
@@ -2032,9 +2004,9 @@ fn handle_ipc(
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric())
                 .take(12)
-                .collect::<String>()
-                .to_ascii_lowercase();
-            let slug = if slug.is_empty() { "custom".to_owned() } else { slug };
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let slug = if slug.is_empty() { "custom" } else { slug.as_str() };
             let ts_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
@@ -2047,15 +2019,16 @@ fn handle_ipc(
                 }
                 seq = seq.saturating_add(1);
             };
+            let toast_msg = format!("Serveur '{clean_name}' ajouté.");
             let entry = QuickServerEntry {
                 id,
-                name: clean_name.clone(),
+                name: clean_name,
                 address: clean_addr,
             };
             ctrl.prefs.custom_servers.push(entry.clone());
             ctrl.prefs.selected_server = Some(entry);
             let _ = save_launcher_prefs(&ctrl.prefs);
-            Controller::push_toast(webview, &format!("Serveur '{}' ajouté.", clean_name), false);
+            Controller::push_toast(webview, &toast_msg, false);
             ctrl.push_full_state(webview);
         }
         IpcCommand::RemoveCustomServer { id } => {
@@ -2118,7 +2091,6 @@ fn handle_ipc(
         }
         IpcCommand::SwitchMsAccount { uuid } => match switch_microsoft_account(&uuid) {
             Ok(switched) => {
-                let uname = switched.username.clone();
                 ctrl.refresh_accounts_cache();
                 if ctrl.prefs.launch_mode == LaunchMode::DirectOffline {
                     ctrl.prefs.launch_mode = LaunchMode::DirectMicrosoft;
@@ -2126,7 +2098,7 @@ fn handle_ipc(
                 }
                 Controller::push_toast(
                     webview,
-                    &format!("Compte Microsoft actif : {uname}"),
+                    &format!("Compte Microsoft actif : {}", switched.username),
                     false,
                 );
                 ctrl.push_full_state(webview);
@@ -2203,18 +2175,16 @@ fn handle_ipc(
                 ctrl.push_full_state(webview);
                 ctrl.spawn_update_check(true, webview, proxy);
             }
-            Err(e) => {
-                Controller::push_toast(webview, &e, true);
-            }
+            Err(e) => Controller::push_toast(webview, &e, true),
         },
         IpcCommand::SetLanguage { language } => {
             let norm = config::normalize_language(&language);
+            let is_fr = norm == "fr";
             ctrl.prefs.language = norm.clone();
-            ctrl.settings.language = norm.clone();
+            ctrl.settings.language = norm;
             let _ = save_launcher_prefs(&ctrl.prefs);
-            let active_dir = ctrl.active_game_dir();
-            let _ = save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json);
-            let msg = if norm == "fr" {
+            let _ = ctrl.save_active_configs();
+            let msg = if is_fr {
                 "Langue changée : Français"
             } else {
                 "Language switched to English"
@@ -2230,10 +2200,14 @@ fn handle_ipc(
             ctrl.restore_normal_window(window, webview, tray);
         }
         IpcCommand::LaunchGame => {
-            try_trigger_game_launch(ctrl, window, webview, tray, proxy);
+            try_trigger_game_launch(ctrl, window, webview, proxy);
         }
     }
     false
+}
+
+fn is_trusted_webview_uri(uri: &str) -> bool {
+    uri == "about:blank" || uri.starts_with("about:blank#") || uri.starts_with("data:text/html")
 }
 
 fn build_mash_webview(
@@ -2247,23 +2221,17 @@ fn build_mash_webview(
         .with_devtools(false)
         .with_background_color((0, 0, 0, 255))
         .with_html(UI_HTML)
-        .with_navigation_handler(|uri| {
-            uri == "about:blank"
-                || uri.starts_with("about:blank#")
-                || uri.starts_with("data:text/html")
-        })
+        .with_navigation_handler(|uri| is_trusted_webview_uri(&uri))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_download_started_handler(|_, _| false)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
-            let origin = req.uri().to_string();
-            let trusted_origin = origin.is_empty()
-                || origin == "about:blank"
-                || origin.starts_with("about:blank#")
-                || origin.starts_with("data:text/html");
-            if !trusted_origin || req.body().len() > MAX_IPC_PAYLOAD_BYTES {
+            let (parts, body) = req.into_parts();
+            let origin = parts.uri.to_string();
+            let trusted_origin = origin.is_empty() || is_trusted_webview_uri(&origin);
+            if !trusted_origin || body.len() > MAX_IPC_PAYLOAD_BYTES {
                 return;
             }
-            let _ = ipc_proxy.send_event(AppEvent::IpcRaw(req.body().clone()));
+            let _ = ipc_proxy.send_event(AppEvent::IpcRaw(body));
         });
     #[cfg(windows)]
     let builder = builder
@@ -2327,7 +2295,7 @@ fn main() -> wry::Result<()> {
         }
     };
 
-    win_compat::apply_window_win10_11_styling(win32_window_hwnd_bits(&window), false);
+    win_compat::apply_window_win10_11_styling(win32_win::window_hwnd_bits(&window), false);
 
     ui_watchdog.set_op("Initialisation Microsoft Edge WebView2 (Windows 10/11)");
     let webview_data_dir = app_storage_dir().join("webview2-cache");
@@ -2344,7 +2312,8 @@ fn main() -> wry::Result<()> {
                 std::process::id()
             ));
             let _ = std::fs::create_dir_all(&fallback_dir);
-            let fallback_ctx = fallback_context_holder.insert(wry::WebContext::new(Some(fallback_dir)));
+            let fallback_ctx =
+                fallback_context_holder.insert(wry::WebContext::new(Some(fallback_dir)));
             match build_mash_webview(&window, fallback_ctx, &proxy) {
                 Ok(wv) => wv,
                 Err(second_err) => {
@@ -2366,7 +2335,10 @@ fn main() -> wry::Result<()> {
                              Détail technique : {first_err} / {second_err}"
                         )
                     };
-                    win_compat::show_native_error_box("MashClient — Compatibilité Windows 10/11", &msg);
+                    win_compat::show_native_error_box(
+                        "MashClient — Compatibilité Windows 10/11",
+                        &msg,
+                    );
                     return Err(second_err);
                 }
             }
@@ -2388,10 +2360,9 @@ fn main() -> wry::Result<()> {
         std::thread::spawn(move || {
             while !stop_tick.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(250));
-                if stop_tick.load(Ordering::Acquire) {
-                    break;
-                }
-                if p_tick.send_event(AppEvent::UiTick).is_err() {
+                if stop_tick.load(Ordering::Acquire)
+                    || p_tick.send_event(AppEvent::UiTick).is_err()
+                {
                     break;
                 }
             }
@@ -2402,6 +2373,13 @@ fn main() -> wry::Result<()> {
         // Maintient `tray`, `single_instance` et `ui_watchdog` en vie pendant toute l'exécution de l'application
         ui_watchdog.heartbeat();
         *control_flow = ControlFlow::Wait;
+
+        let request_exit = |ctrl: &Controller, cf: &mut ControlFlow| {
+            tick_stop.store(true, Ordering::Release);
+            ui_watchdog.stop();
+            ctrl.auth_cancel.store(true, Ordering::Release);
+            *cf = ControlFlow::Exit;
+        };
 
         match event {
             Event::LoopDestroyed => {
@@ -2414,12 +2392,7 @@ fn main() -> wry::Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => {
-                tick_stop.store(true, Ordering::Release);
-                ui_watchdog.stop();
-                ctrl.auth_cancel.store(true, Ordering::Release);
-                *control_flow = ControlFlow::Exit;
-            }
+            } => request_exit(&ctrl, control_flow),
             Event::WindowEvent {
                 event: WindowEvent::Focused(false),
                 ..
@@ -2444,9 +2417,7 @@ fn main() -> wry::Result<()> {
                             &mut single_instance,
                             &proxy,
                         ) {
-                            tick_stop.store(true, Ordering::Release);
-                            ui_watchdog.stop();
-                            *control_flow = ControlFlow::Exit;
+                            request_exit(&ctrl, control_flow);
                         }
                         ui_watchdog.set_op("Boucle principale UI active");
                     }
@@ -2458,11 +2429,8 @@ fn main() -> wry::Result<()> {
                         installed_mod_version(&active_dir).map(format_semver);
                     ctrl.installed_mods = mods_manager::list_installed_mods(&active_dir);
                     ctrl.push_full_state(&webview);
-                    if !ctrl.game_running
-                        && !ctrl.curtain_active
-                        && !ctrl.launch_in_flight.load(Ordering::Acquire)
-                    {
-                        begin_singularity_launch_now(&mut ctrl, &window, &webview, &tray, &proxy);
+                    if !ctrl.is_session_busy() && !ctrl.curtain_active {
+                        begin_singularity_launch_now(&mut ctrl, &window, &webview, &proxy);
                     }
                 }
                 AppEvent::TemurinInstalled(res) => {
@@ -2478,9 +2446,7 @@ fn main() -> wry::Result<()> {
                                 false,
                             );
                         }
-                        Err(e) => {
-                            Controller::push_toast(&webview, &e, true);
-                        }
+                        Err(e) => Controller::push_toast(&webview, &e, true),
                     }
                     ctrl.push_full_state(&webview);
                 }
@@ -2497,31 +2463,13 @@ fn main() -> wry::Result<()> {
                         }
                         ctrl.push_full_state(&webview);
                     }
-                    Err(e) => {
-                        Controller::push_toast(&webview, &e, true);
-                    }
+                    Err(e) => Controller::push_toast(&webview, &e, true),
                 },
                 AppEvent::ProfileImported(res) => match res {
                     Ok(imported) => {
-                        ctrl.settings = imported.settings;
-                        ctrl.settings.active_profile = PureProfile::Custom;
-                        ctrl.settings.language = ctrl.prefs.language.clone();
-                        ctrl.modules_json = imported.modules;
-                        ctrl.active_custom_profile_id = Some(imported.id);
-                        ctrl.refresh_custom_profiles_cache();
-                        let active_dir = ctrl.active_game_dir();
-                        let _ =
-                            save_all_client_configs(&active_dir, &ctrl.settings, &ctrl.modules_json);
-                        Controller::push_toast(
-                            &webview,
-                            &format!("Profil '{}' importé et activé.", imported.name),
-                            false,
-                        );
-                        ctrl.push_full_state(&webview);
+                        ctrl.activate_custom_profile(imported, true, "importé et activé", &webview);
                     }
-                    Err(e) => {
-                        Controller::push_toast(&webview, &e, true);
-                    }
+                    Err(e) => Controller::push_toast(&webview, &e, true),
                 },
                 AppEvent::DeviceCodeStarted { flow_id, result } => {
                     if flow_id != ctrl.auth_flow_id || ctrl.auth_cancel.load(Ordering::Acquire) {
@@ -2544,9 +2492,7 @@ fn main() -> wry::Result<()> {
                                 });
                             });
                         }
-                        Err(e) => {
-                            Controller::push_toast(&webview, &e, true);
-                        }
+                        Err(e) => Controller::push_toast(&webview, &e, true),
                     }
                 }
                 AppEvent::AuthCompleted { flow_id, result } => {
@@ -2556,7 +2502,6 @@ fn main() -> wry::Result<()> {
                     match result {
                         Ok(acc) => {
                             let _ = save_microsoft_account(&acc);
-                            let uname = acc.username.clone();
                             ctrl.refresh_accounts_cache();
                             ctrl.active_challenge = None;
                             ctrl.prefs.launch_mode = LaunchMode::DirectMicrosoft;
@@ -2564,7 +2509,7 @@ fn main() -> wry::Result<()> {
                             ctrl.push_full_state(&webview);
                             Controller::push_toast(
                                 &webview,
-                                &format!("Connecté à Microsoft : {uname}"),
+                                &format!("Connecté à Microsoft : {}", acc.username),
                                 false,
                             );
                         }
@@ -2587,7 +2532,6 @@ fn main() -> wry::Result<()> {
                         }) => {
                             ctrl.pending_update = None;
                             ctrl.update_view.status = "up_to_date".to_owned();
-                            ctrl.update_view.latest_version = Some(latest_version.clone());
                             ctrl.update_view.installed_jar_version = installed_jar;
                             ctrl.update_view.has_exe_update = false;
                             ctrl.update_view.has_jar_update = false;
@@ -2607,6 +2551,7 @@ fn main() -> wry::Result<()> {
                                     false,
                                 );
                             }
+                            ctrl.update_view.latest_version = Some(latest_version);
                         }
                         Ok(UpdateCheckOutcome::NoReleaseYet { repo }) => {
                             ctrl.pending_update = None;
@@ -2635,31 +2580,26 @@ fn main() -> wry::Result<()> {
                             }
                         }
                         Ok(UpdateCheckOutcome::Available(plan)) => {
-                            let ver = plan.version.clone();
+                            let ver = &plan.version;
                             ctrl.update_view.status = "available".to_owned();
                             ctrl.update_view.latest_version = Some(ver.clone());
                             ctrl.update_view.release_notes =
-                                Some(plan.body.clone()).filter(|s| !s.trim().is_empty());
+                                (!plan.body.trim().is_empty()).then(|| plan.body.clone());
                             ctrl.update_view.has_exe_update = plan.exe_asset.is_some();
                             ctrl.update_view.has_jar_update = plan.jar_asset.is_some();
                             ctrl.update_view.download_percent = 0;
                             ctrl.update_view.message = format!(
                                 "Nouvelle version v{ver} disponible sur GitHub Releases."
                             );
+                            let log_msg =
+                                format!("[Auto-Updater] Mise à jour disponible : v{ver}.");
+                            let toast_msg = format!("Mise à jour MashClient v{ver} disponible.");
                             ctrl.pending_update = Some(plan);
-                            ctrl.append_or_buffer_log(
-                                &webview,
-                                format!("[Auto-Updater] Mise à jour disponible : v{ver}."),
-                            );
-                            Controller::push_toast(
-                                &webview,
-                                &format!("Mise à jour MashClient v{ver} disponible."),
-                                false,
-                            );
+                            ctrl.append_or_buffer_log(&webview, log_msg);
+                            Controller::push_toast(&webview, &toast_msg, false);
                         }
                         Err(err_msg) => {
                             ctrl.update_view.status = "error".to_owned();
-                            ctrl.update_view.message = err_msg.clone();
                             ctrl.append_or_buffer_log(
                                 &webview,
                                 format!("[Auto-Updater] Erreur : {err_msg}"),
@@ -2667,6 +2607,7 @@ fn main() -> wry::Result<()> {
                             if manual {
                                 Controller::push_toast(&webview, &err_msg, true);
                             }
+                            ctrl.update_view.message = err_msg;
                         }
                     }
                     ctrl.push_full_state(&webview);
@@ -2728,12 +2669,12 @@ fn main() -> wry::Result<()> {
                         }
                         Err(err_msg) => {
                             ctrl.update_view.status = "error".to_owned();
-                            ctrl.update_view.message = err_msg.clone();
                             ctrl.append_or_buffer_log(
                                 &webview,
                                 format!("[Auto-Updater] Échec installation : {err_msg}"),
                             );
                             Controller::push_toast(&webview, &err_msg, true);
+                            ctrl.update_view.message = err_msg;
                         }
                     }
                     ctrl.push_full_state(&webview);
@@ -2830,39 +2771,28 @@ fn main() -> wry::Result<()> {
                     ctrl.refresh_accounts_cache();
                     ctrl.restore_normal_window(&window, &webview, &tray);
                     ctrl.push_full_state(&webview);
-                    let is_fr = ctrl.prefs.language == "fr";
-                    let hw = win_compat::collect_system_hardware_info();
-                    let env_lines = vec![
-                        format!("Système : {}", hw.os_label),
-                        format!("Carte graphique : {}", hw.gpu_name),
-                        format!(
-                            "Mémoire RAM : {} Mo libres / {} Mo total",
-                            hw.avail_ram_mb, hw.total_ram_mb
-                        ),
-                        format!("Runtime Java : {}", ctrl.java_status_label),
-                    ];
+                    let env_lines = ctrl.collect_env_diagnostic_lines();
                     Controller::push_log(
                         &webview,
-                        &format!(
-                            "[{}] {err_msg}",
-                            if is_fr { "ERREUR" } else { "ERROR" }
-                        ),
+                        &format!("[{}] {err_msg}", ctrl.tr("ERREUR", "ERROR")),
                     );
+                    let crash_loc: String = err_msg.chars().take(160).collect();
                     Controller::push_crash(
                         &webview,
                         &CrashReportInfo {
-                            title: if is_fr {
-                                "Échec du lancement de Minecraft".to_owned()
-                            } else {
-                                "Minecraft Launch Aborted".to_owned()
-                            },
+                            title: ctrl
+                                .tr(
+                                    "Échec du lancement de Minecraft",
+                                    "Minecraft Launch Aborted",
+                                )
+                                .to_owned(),
                             summary: err_msg.clone(),
                             details: err_msg.clone(),
                             exit_code: None,
                             report_path: None,
                             suspected_mod_file: None,
                             is_not_responding: false,
-                            crash_location: Some(err_msg.chars().take(160).collect()),
+                            crash_location: Some(crash_loc),
                             environment_lines: env_lines,
                             diagnostic_steps: vec![runner::DiagnosticItem {
                                 time: "+ABORT".to_owned(),
@@ -2878,12 +2808,7 @@ fn main() -> wry::Result<()> {
                 AppEvent::TrayRestore => {
                     ctrl.restore_normal_window(&window, &webview, &tray);
                 }
-                AppEvent::TrayQuit => {
-                    tick_stop.store(true, Ordering::Release);
-                    ui_watchdog.stop();
-                    ctrl.auth_cancel.store(true, Ordering::Release);
-                    *control_flow = ControlFlow::Exit;
-                }
+                AppEvent::TrayQuit => request_exit(&ctrl, control_flow),
                 AppEvent::LogLine(line) => {
                     ctrl.append_or_buffer_log(&webview, line);
                 }
@@ -2968,11 +2893,21 @@ mod tests {
 
     #[test]
     fn test_atomic_flag_guard_resets_on_drop() {
-        let flag = Arc::new(AtomicBool::new(true));
+        let flag = Arc::new(AtomicBool::new(false));
         {
-            let _guard = AtomicFlagGuard(Arc::clone(&flag));
+            let _guard = AtomicFlagGuard::try_acquire(&flag).expect("should acquire");
             assert!(flag.load(Ordering::Acquire));
+            assert!(AtomicFlagGuard::try_acquire(&flag).is_none());
         }
         assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_build_webview_push_script_escapes_script_tag_and_line_separators() {
+        let script = build_webview_push_script("{\"a\":\"</script>\u{2028}x\u{2029}\"}");
+        assert_eq!(
+            script,
+            r#"if(window.__purePush)window.__purePush({"a":"<\/script>\u2028x\u2029"});"#
+        );
     }
 }
