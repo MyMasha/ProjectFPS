@@ -82,20 +82,17 @@ public final class GpuFramePacer {
             if (oldestFrameFence != null) {
                 if (backend == 1) {
                     GL32.glClientWaitSync(oldestFrameFence, GL32.GL_SYNC_FLUSH_COMMANDS_BIT, 60_000L);
-                    GL32.glDeleteSync(oldestFrameFence);
                 } else {
                     ARBSync.glClientWaitSync(oldestFrameFence, ARBSync.GL_SYNC_FLUSH_COMMANDS_BIT, 60_000L);
-                    ARBSync.glDeleteSync(oldestFrameFence);
                 }
+                deleteSync(oldestFrameFence);
                 oldestFrameFence = null;
             }
 
             oldestFrameFence = previousFrameFence;
-            if (backend == 1) {
-                previousFrameFence = GL32.glFenceSync(GL32.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            } else {
-                previousFrameFence = ARBSync.glFenceSync(ARBSync.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            }
+            previousFrameFence = (backend == 1)
+                    ? GL32.glFenceSync(GL32.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+                    : ARBSync.glFenceSync(ARBSync.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         } catch (Exception | LinkageError t) {
             oldestFrameFence = null;
             previousFrameFence = null;
@@ -103,22 +100,21 @@ public final class GpuFramePacer {
         }
     }
 
+    private static void deleteSync(GLSync fence) {
+        if (fence == null) {
+            return;
+        }
+        if (syncBackend == 1) {
+            GL32.glDeleteSync(fence);
+        } else if (syncBackend == 2) {
+            ARBSync.glDeleteSync(fence);
+        }
+    }
+
     public static void release() {
         try {
-            if (oldestFrameFence != null) {
-                if (syncBackend == 1) {
-                    GL32.glDeleteSync(oldestFrameFence);
-                } else if (syncBackend == 2) {
-                    ARBSync.glDeleteSync(oldestFrameFence);
-                }
-            }
-            if (previousFrameFence != null) {
-                if (syncBackend == 1) {
-                    GL32.glDeleteSync(previousFrameFence);
-                } else if (syncBackend == 2) {
-                    ARBSync.glDeleteSync(previousFrameFence);
-                }
-            }
+            deleteSync(oldestFrameFence);
+            deleteSync(previousFrameFence);
         } catch (Exception | LinkageError ignored) {
         } finally {
             oldestFrameFence = null;

@@ -16,6 +16,8 @@ import org.lwjgl.opengl.GL11;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Rendu ultra-rapide du Scoreboard Hypixel (MashClient 4.5.15) :
@@ -27,11 +29,10 @@ import java.util.Collection;
  */
 public final class FastScoreboardRenderer {
 
+    private static final int MAX_LINES = 15;
     private static final String[] RED_POINTS_LUT = buildRedPointsLut();
-    private static final Score[] FILTERED_BUFFER = new Score[15];
-
-    private static final java.util.concurrent.atomic.AtomicInteger SCOREBOARD_REVISION =
-            new java.util.concurrent.atomic.AtomicInteger(1);
+    private static final Score[] FILTERED_BUFFER = new Score[MAX_LINES];
+    private static final AtomicInteger SCOREBOARD_REVISION = new AtomicInteger(1);
 
     // Cache des lignes pré-calculées (valide tant que le scoreboard ne change pas)
     private static int cachedRevision = -1;
@@ -45,9 +46,9 @@ public final class FastScoreboardRenderer {
     private static String cachedTitle = "";
     private static int cachedTitleWidth = 0;
     private static int cachedMaxWidth = 0;
-    private static final String[] CACHED_NAMES = new String[15];
-    private static final String[] CACHED_POINTS = new String[15];
-    private static final int[] CACHED_POINTS_WIDTH = new int[15];
+    private static final String[] CACHED_NAMES = new String[MAX_LINES];
+    private static final String[] CACHED_POINTS = new String[MAX_LINES];
+    private static final int[] CACHED_POINTS_WIDTH = new int[MAX_LINES];
 
     private FastScoreboardRenderer() {
     }
@@ -94,7 +95,7 @@ public final class FastScoreboardRenderer {
         if (cachedObjective != null || cachedFont != null) {
             return true;
         }
-        for (int i = 0; i < FILTERED_BUFFER.length; i++) {
+        for (int i = 0; i < MAX_LINES; i++) {
             if (FILTERED_BUFFER[i] != null || CACHED_NAMES[i] != null || CACHED_POINTS[i] != null) {
                 return true;
             }
@@ -117,7 +118,7 @@ public final class FastScoreboardRenderer {
                 && (font == cachedFont)
                 && (hideNumbers == cachedHideNumbers)
                 && (nickOn == cachedNickHider)
-                && (nickName == cachedNickReplacement || (nickName != null && nickName.equals(cachedNickReplacement)));
+                && Objects.equals(nickName, cachedNickReplacement);
 
         if (!cacheHit) {
             rebuildCache(objective, font, hideNumbers, nickOn, nickName, rev);
@@ -197,18 +198,18 @@ public final class FastScoreboardRenderer {
             if (playerName == null || playerName.startsWith("#")) {
                 continue;
             }
-            ring[totalValid % 15] = score;
+            ring[totalValid % MAX_LINES] = score;
             totalValid++;
         }
 
-        int count = Math.min(totalValid, 15);
+        int count = Math.min(totalValid, MAX_LINES);
         cachedCount = count;
         if (count == 0) {
             Arrays.fill(ring, null);
             return;
         }
 
-        int startRingIdx = totalValid > 15 ? (totalValid % 15) : 0;
+        int startRingIdx = totalValid > MAX_LINES ? (totalValid % MAX_LINES) : 0;
         String title = objective.getDisplayName();
         if (title == null) {
             title = "";
@@ -218,29 +219,30 @@ public final class FastScoreboardRenderer {
         int colonSpaceWidth = hideNumbers ? 0 : font.getStringWidth(": ");
 
         for (int i = 0; i < count; i++) {
-            Score score = ring[(startRingIdx + i) % 15];
+            Score score = ring[(startRingIdx + i) % MAX_LINES];
             String rawName = score.getPlayerName();
             ScorePlayerTeam team = scoreboard.getPlayersTeam(rawName);
             String formattedName = ScorePlayerTeam.formatPlayerName(team, rawName);
             CACHED_NAMES[i] = formattedName;
 
+            int nameWidth = font.getStringWidth(formattedName);
             int lineWidth;
             if (hideNumbers) {
                 CACHED_POINTS[i] = "";
                 CACHED_POINTS_WIDTH[i] = 0;
-                lineWidth = font.getStringWidth(formattedName) + 2;
+                lineWidth = nameWidth + 2;
             } else {
                 String pts = formatRedPoints(score.getScorePoints());
                 int ptsW = font.getStringWidth(pts);
                 CACHED_POINTS[i] = pts;
                 CACHED_POINTS_WIDTH[i] = ptsW;
-                lineWidth = font.getStringWidth(formattedName) + colonSpaceWidth + ptsW;
+                lineWidth = nameWidth + colonSpaceWidth + ptsW;
             }
             if (lineWidth > maxWidth) {
                 maxWidth = lineWidth;
             }
         }
-        for (int i = count; i < 15; i++) {
+        for (int i = count; i < MAX_LINES; i++) {
             CACHED_NAMES[i] = null;
             CACHED_POINTS[i] = null;
             CACHED_POINTS_WIDTH[i] = 0;

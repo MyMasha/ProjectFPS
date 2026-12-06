@@ -2,7 +2,6 @@ package dev.purefps.core;
 
 import dev.purefps.config.PureFPSConfig;
 import net.minecraft.block.Block;
-import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.entity.Entity;
@@ -40,8 +39,74 @@ public final class OcclusionCuller {
     }
 
     private static final int MAX_DDA_STEPS = 128;
-    private static final BlockPos.MutableBlockPos RAY_POS = new BlockPos.MutableBlockPos();
+    private static final WorldVoxelScanner WORLD_SCANNER = new WorldVoxelScanner();
     private static ICamera activeCamera;
+
+    private static final class WorldVoxelScanner implements VoxelOpaquePredicate {
+        private final BlockPos.MutableBlockPos rayPos = new BlockPos.MutableBlockPos();
+        private World world;
+        private boolean isClient;
+        private int cachedChunkX = Integer.MIN_VALUE;
+        private int cachedChunkZ = Integer.MIN_VALUE;
+        private int cachedSubY = Integer.MIN_VALUE;
+        private ExtendedBlockStorage[] cachedStorages;
+        private char[] cachedData;
+
+        void begin(World w) {
+            this.world = w;
+            this.isClient = w.isRemote;
+            this.cachedChunkX = Integer.MIN_VALUE;
+            this.cachedChunkZ = Integer.MIN_VALUE;
+            this.cachedSubY = Integer.MIN_VALUE;
+            this.cachedStorages = null;
+            this.cachedData = null;
+        }
+
+        void end() {
+            this.world = null;
+            this.cachedStorages = null;
+            this.cachedData = null;
+        }
+
+        @Override
+        public boolean isOpaqueFullCube(int bx, int by, int bz) {
+            if (this.isClient) {
+                int cx = bx >> 4;
+                int cz = bz >> 4;
+                if (cx != this.cachedChunkX || cz != this.cachedChunkZ) {
+                    this.cachedChunkX = cx;
+                    this.cachedChunkZ = cz;
+                    this.cachedSubY = Integer.MIN_VALUE;
+                    this.cachedData = null;
+                    Chunk chunk = this.world.getChunkFromChunkCoords(cx, cz);
+                    this.cachedStorages = (chunk != null && !chunk.isEmpty()) ? chunk.getBlockStorageArray() : null;
+                }
+                if (this.cachedStorages == null) {
+                    return false;
+                }
+                int sy = by >> 4;
+                if (sy >= this.cachedStorages.length) {
+                    return false;
+                }
+                if (sy != this.cachedSubY) {
+                    this.cachedSubY = sy;
+                    ExtendedBlockStorage storage = this.cachedStorages[sy];
+                    this.cachedData = (storage != null && !storage.isEmpty()) ? storage.getData() : null;
+                }
+                if (this.cachedData == null) {
+                    return false;
+                }
+                char raw = this.cachedData[((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15)];
+                return raw != 0 && OpaqueBlockLut.isOpaqueFullCube(raw);
+            }
+            this.rayPos.set(bx, by, bz);
+            if (!this.world.isBlockLoaded(this.rayPos, false)) {
+                return false;
+            }
+            Block block = this.world.getBlockState(this.rayPos).getBlock();
+            return block.isOpaqueCube() && block.isFullCube();
+        }
+    }
 
     private OcclusionCuller() {
     }
@@ -62,16 +127,10 @@ public final class OcclusionCuller {
     }
 
     public static boolean isCriticalEntity(Entity entity, Entity viewer) {
-        if (entity == null || entity == viewer) {
-            return true;
-        }
-        if (entity.riddenByEntity == viewer || entity.ridingEntity == viewer) {
-            return true;
-        }
-        if (entity instanceof IBossDisplayData) {
-            return true;
-        }
-        return entity.ignoreFrustumCheck;
+        return entity == null || entity == viewer
+                || entity.riddenByEntity == viewer || entity.ridingEntity == viewer
+                || entity instanceof IBossDisplayData
+                || entity.ignoreFrustumCheck;
     }
 
     public static boolean hasNoEquipment(EntityArmorStand stand) {
@@ -102,6 +161,14 @@ public final class OcclusionCuller {
         return hasNoEquipment(stand);
     }
 
+    private static boolean isFartherThan(Entity entity, double camX, double camY, double camZ, int maxDist) {
+        double dx = entity.posX - camX;
+        double dy = entity.posY - camY;
+        double dz = entity.posZ - camZ;
+        double max = (double) maxDist;
+        return (dx * dx + dy * dy + dz * dz) > max * max;
+    }
+
     /**
      * Filtre les hologrammes Hypixel (ArmorStands invisibles sans équipement avec nametag) au-delà de maxNametagDistance.
      */
@@ -110,17 +177,9 @@ public final class OcclusionCuller {
             return false;
         }
         EntityArmorStand stand = (EntityArmorStand) entity;
-        if (!stand.getAlwaysRenderNameTag() || !hasNoEquipment(stand)) {
-            return false;
-        }
         int maxDist = PureFPSConfig.maxNametagDistance;
-        if (maxDist <= 0) {
-            return false;
-        }
-        double dx = entity.posX - camX;
-        double dy = entity.posY - camY;
-        double dz = entity.posZ - camZ;
-        return (dx * dx + dy * dy + dz * dz) > (double) maxDist * (double) maxDist;
+        return maxDist > 0 && stand.getAlwaysRenderNameTag() && hasNoEquipment(stand)
+                && isFartherThan(entity, camX, camY, camZ, maxDist);
     }
 
     /**
@@ -129,39 +188,22 @@ public final class OcclusionCuller {
      */
     public static boolean isDistantSpecialEntity(Entity entity, double camX, double camY, double camZ) {
         if (entity instanceof EntityXPOrb && PureFPSConfig.fastDroppedItems) {
-            double dx = entity.posX - camX;
-            double dy = entity.posY - camY;
-            double dz = entity.posZ - camZ;
-            int cap = Math.min(PureFPSConfig.maxEntityRenderDistance, 36);
-            return (dx * dx + dy * dy + dz * dz) > (double) cap * (double) cap;
+            return isFartherThan(entity, camX, camY, camZ, Math.min(PureFPSConfig.maxEntityRenderDistance, 36));
         }
         if (entity instanceof EntityItemFrame && PureFPSConfig.fastItemFrames) {
-            EntityItemFrame frame = (EntityItemFrame) entity;
-            ItemStack displayed = frame.getDisplayedItem();
+            ItemStack displayed = ((EntityItemFrame) entity).getDisplayedItem();
             int maxDist = PureFPSConfig.maxItemFrameDistance;
-            int cap;
-            if (displayed == null) {
-                cap = Math.min(maxDist, 28);
-            } else if (displayed.getItem() == Items.filled_map || displayed.getItem() instanceof ItemMap) {
-                cap = Math.max(maxDist, 64);
-            } else {
-                cap = maxDist;
-            }
-            double dx = entity.posX - camX;
-            double dy = entity.posY - camY;
-            double dz = entity.posZ - camZ;
-            return (dx * dx + dy * dy + dz * dz) > (double) cap * (double) cap;
+            int cap = (displayed == null) ? Math.min(maxDist, 28)
+                    : ((displayed.getItem() == Items.filled_map || displayed.getItem() instanceof ItemMap)
+                    ? Math.max(maxDist, 64) : maxDist);
+            return isFartherThan(entity, camX, camY, camZ, cap);
         }
         return false;
     }
 
     public static boolean isBeyondEntityDistance(Entity entity, double camX, double camY, double camZ, int maxDist) {
         int effectiveDist = (entity instanceof EntityPlayer) ? Math.max(maxDist, 48) : maxDist;
-        double dx = entity.posX - camX;
-        double dy = entity.posY - camY;
-        double dz = entity.posZ - camZ;
-        double maxSq = (double) effectiveDist * (double) effectiveDist;
-        return (dx * dx + dy * dy + dz * dz) > maxSq;
+        return isFartherThan(entity, camX, camY, camZ, effectiveDist);
     }
 
     public static boolean isEntityOccluded(World world, Entity viewer, Entity target) {
@@ -182,8 +224,7 @@ public final class OcclusionCuller {
         double dxCenter = target.posX - camX;
         double dyCenter = (target.posY + target.height * 0.5D) - camY;
         double dzCenter = target.posZ - camZ;
-        double distSq = dxCenter * dxCenter + dyCenter * dyCenter + dzCenter * dzCenter;
-        if (distSq < 36.0D) {
+        if (dxCenter * dxCenter + dyCenter * dyCenter + dzCenter * dzCenter < 36.0D) {
             return false;
         }
 
@@ -198,26 +239,23 @@ public final class OcclusionCuller {
         double midY = (bb.minY + bb.maxY) * 0.5D;
         double botY = bb.minY + 0.1D;
 
-        if (!isRayBlockedByOpaque(world, camX, camY, camZ, midX, topY, midZ)) {
-            return false;
-        }
-        if (!isRayBlockedByOpaque(world, camX, camY, camZ, midX, midY, midZ)) {
-            return false;
-        }
-        if (!isRayBlockedByOpaque(world, camX, camY, camZ, midX, botY, midZ)) {
-            return false;
-        }
-
-        if (target.width > 0.9F || (bb.maxX - bb.minX) > 0.9D) {
-            if (!isRayBlockedByOpaque(world, camX, camY, camZ, bb.minX, midY, bb.minZ)) {
+        WORLD_SCANNER.begin(world);
+        try {
+            if (!traceDda3D(camX, camY, camZ, midX, topY, midZ, WORLD_SCANNER)
+                    || !traceDda3D(camX, camY, camZ, midX, midY, midZ, WORLD_SCANNER)
+                    || !traceDda3D(camX, camY, camZ, midX, botY, midZ, WORLD_SCANNER)) {
                 return false;
             }
-            if (!isRayBlockedByOpaque(world, camX, camY, camZ, bb.maxX, midY, bb.maxZ)) {
-                return false;
+            if (target.width > 0.9F || (bb.maxX - bb.minX) > 0.9D) {
+                if (!traceDda3D(camX, camY, camZ, bb.minX, midY, bb.minZ, WORLD_SCANNER)
+                        || !traceDda3D(camX, camY, camZ, bb.maxX, midY, bb.maxZ, WORLD_SCANNER)) {
+                    return false;
+                }
             }
+            return true;
+        } finally {
+            WORLD_SCANNER.end();
         }
-
-        return true;
     }
 
     /**
@@ -297,134 +335,6 @@ public final class OcclusionCuller {
                 return true;
             }
         }
-        return false;
-    }
-
-    /**
-     * DDA 3D Amanatides-Woo lisant directement storage.getData()[idx] + OpaqueBlockLut en cache L1 :
-     * zéro allocation, zéro LongHashMap par voxel, zéro déréférencement IBlockState, et 100 % exact sur murs d'1 bloc.
-     */
-    private static boolean isRayBlockedByOpaque(
-            World world,
-            double startX, double startY, double startZ,
-            double endX, double endY, double endZ
-    ) {
-        double dx = endX - startX;
-        double dy = endY - startY;
-        double dz = endZ - startZ;
-        if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
-            return false;
-        }
-
-        int bx = MathHelper.floor_double(startX);
-        int by = MathHelper.floor_double(startY);
-        int bz = MathHelper.floor_double(startZ);
-
-        int endBX = MathHelper.floor_double(endX);
-        int endBY = MathHelper.floor_double(endY);
-        int endBZ = MathHelper.floor_double(endZ);
-
-        if (bx == endBX && by == endBY && bz == endBZ) {
-            return false;
-        }
-
-        int stepX = dx > 0.0D ? 1 : (dx < 0.0D ? -1 : 0);
-        int stepY = dy > 0.0D ? 1 : (dy < 0.0D ? -1 : 0);
-        int stepZ = dz > 0.0D ? 1 : (dz < 0.0D ? -1 : 0);
-
-        double tDeltaX = (stepX != 0) ? Math.abs(1.0D / dx) : Double.POSITIVE_INFINITY;
-        double tDeltaY = (stepY != 0) ? Math.abs(1.0D / dy) : Double.POSITIVE_INFINITY;
-        double tDeltaZ = (stepZ != 0) ? Math.abs(1.0D / dz) : Double.POSITIVE_INFINITY;
-
-        double tMaxX = (stepX > 0) ? ((bx + 1.0D - startX) * tDeltaX)
-                : (stepX < 0 ? ((startX - bx) * tDeltaX) : Double.POSITIVE_INFINITY);
-        double tMaxY = (stepY > 0) ? ((by + 1.0D - startY) * tDeltaY)
-                : (stepY < 0 ? ((startY - by) * tDeltaY) : Double.POSITIVE_INFINITY);
-        double tMaxZ = (stepZ > 0) ? ((bz + 1.0D - startZ) * tDeltaZ)
-                : (stepZ < 0 ? ((startZ - bz) * tDeltaZ) : Double.POSITIVE_INFINITY);
-
-        boolean isClient = world.isRemote;
-        int cachedChunkX = Integer.MIN_VALUE;
-        int cachedChunkZ = Integer.MIN_VALUE;
-        int cachedSubY = Integer.MIN_VALUE;
-        ExtendedBlockStorage[] cachedStorages = null;
-        char[] cachedData = null;
-        BlockPos.MutableBlockPos pos = RAY_POS;
-
-        for (int i = 0; i < MAX_DDA_STEPS; i++) {
-            double tEntered;
-            if (tMaxX < tMaxY) {
-                if (tMaxX < tMaxZ) {
-                    tEntered = tMaxX;
-                    bx += stepX;
-                    tMaxX += tDeltaX;
-                } else {
-                    tEntered = tMaxZ;
-                    bz += stepZ;
-                    tMaxZ += tDeltaZ;
-                }
-            } else {
-                if (tMaxY < tMaxZ) {
-                    tEntered = tMaxY;
-                    by += stepY;
-                    tMaxY += tDeltaY;
-                } else {
-                    tEntered = tMaxZ;
-                    bz += stepZ;
-                    tMaxZ += tDeltaZ;
-                }
-            }
-
-            if (tEntered >= 1.0D || (bx == endBX && by == endBY && bz == endBZ)) {
-                return false;
-            }
-            if ((by & ~255) != 0) {
-                continue;
-            }
-
-            if (isClient) {
-                int cx = bx >> 4;
-                int cz = bz >> 4;
-                if (cx != cachedChunkX || cz != cachedChunkZ) {
-                    cachedChunkX = cx;
-                    cachedChunkZ = cz;
-                    cachedSubY = Integer.MIN_VALUE;
-                    cachedData = null;
-                    Chunk chunk = world.getChunkFromChunkCoords(cx, cz);
-                    cachedStorages = (chunk != null && !chunk.isEmpty()) ? chunk.getBlockStorageArray() : null;
-                }
-                if (cachedStorages == null) {
-                    continue;
-                }
-                int sy = by >> 4;
-                if (sy >= cachedStorages.length) {
-                    continue;
-                }
-                if (sy != cachedSubY) {
-                    cachedSubY = sy;
-                    ExtendedBlockStorage storage = cachedStorages[sy];
-                    cachedData = (storage != null && !storage.isEmpty()) ? storage.getData() : null;
-                }
-                if (cachedData == null) {
-                    continue;
-                }
-                char raw = cachedData[((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15)];
-                if (raw != 0 && OpaqueBlockLut.isOpaqueFullCube(raw)) {
-                    return true;
-                }
-            } else {
-                pos.set(bx, by, bz);
-                if (!world.isBlockLoaded(pos, false)) {
-                    continue;
-                }
-                IBlockState state = world.getBlockState(pos);
-                Block block = state.getBlock();
-                if (block.isOpaqueCube() && block.isFullCube()) {
-                    return true;
-                }
-            }
-        }
-
         return false;
     }
 

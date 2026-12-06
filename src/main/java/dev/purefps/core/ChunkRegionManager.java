@@ -16,6 +16,7 @@ import org.lwjgl.opengl.GL14;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.opengl.GL31;
+import org.lwjgl.opengl.GL32;
 import org.lwjgl.opengl.GL40;
 import org.lwjgl.opengl.GL43;
 import org.lwjgl.opengl.GLContext;
@@ -26,6 +27,7 @@ import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -63,17 +65,17 @@ public final class ChunkRegionManager {
     private static final List<RegionLayerArena> ACTIVE_BATCH_ARENAS = new ArrayList<RegionLayerArena>(8);
 
     // Pool lock-free partitionné en 3 buckets (64 Ko / 256 Ko / 512 Ko) pour éliminer les rejets de taille
-    private static final int BUCKET_SMALL_MAX = 64 * 1024;
-    private static final int BUCKET_MED_MAX = 256 * 1024;
-    private static final int BUCKET_LARGE_MAX = 512 * 1024;
+    private static final int[] BUCKET_MAX = {64 * 1024, 256 * 1024, 512 * 1024};
     private static final int MAX_PER_BUCKET = 8;
-
-    private static final ConcurrentLinkedQueue<ByteBuffer> POOL_SMALL = new ConcurrentLinkedQueue<ByteBuffer>();
-    private static final AtomicInteger POOL_SMALL_COUNT = new AtomicInteger(0);
-    private static final ConcurrentLinkedQueue<ByteBuffer> POOL_MED = new ConcurrentLinkedQueue<ByteBuffer>();
-    private static final AtomicInteger POOL_MED_COUNT = new AtomicInteger(0);
-    private static final ConcurrentLinkedQueue<ByteBuffer> POOL_LARGE = new ConcurrentLinkedQueue<ByteBuffer>();
-    private static final AtomicInteger POOL_LARGE_COUNT = new AtomicInteger(0);
+    @SuppressWarnings("unchecked")
+    private static final ConcurrentLinkedQueue<ByteBuffer>[] POOLS = new ConcurrentLinkedQueue[]{
+            new ConcurrentLinkedQueue<ByteBuffer>(),
+            new ConcurrentLinkedQueue<ByteBuffer>(),
+            new ConcurrentLinkedQueue<ByteBuffer>()
+    };
+    private static final AtomicInteger[] POOL_COUNTS = {
+            new AtomicInteger(0), new AtomicInteger(0), new AtomicInteger(0)
+    };
 
     // File thread-safe pour libérer sur le thread GL les couches devenues vides depuis un worker (Fuite VRAM #1)
     private static final ConcurrentLinkedQueue<RenderChunk> PENDING_EMPTY_LAYER_CHUNKS =
@@ -95,6 +97,7 @@ public final class ChunkRegionManager {
     private static int pendingPrebakedPosZ = 0;
     private static int[] pendingPrebakedFaceStarts = null;
     private static int[] pendingPrebakedFaceCounts = null;
+    private static final int[][] CONSUMED_FACE_RANGES = new int[2][];
 
     public static final int FACE_DOWN = 0;
     public static final int FACE_UP = 1;
@@ -105,12 +108,20 @@ public final class ChunkRegionManager {
     public static final int FACE_UNASSIGNED = 6;
     public static final int FACE_BUCKET_COUNT = 7;
 
-    private static final ThreadLocal<byte[]> WORKER_QUAD_BUCKETS = new ThreadLocal<byte[]>() {
-        @Override
-        protected byte[] initialValue() {
-            return new byte[4096];
+    private static final class WorkerScratch {
+        byte[] buckets = new byte[4096];
+        final int[] quadCounts = new int[FACE_BUCKET_COUNT];
+        final int[] writeByteOff = new int[FACE_BUCKET_COUNT];
+
+        byte[] ensureBuckets(int quadCount) {
+            if (buckets.length < quadCount) {
+                buckets = new byte[Math.max(quadCount, buckets.length << 1)];
+            }
+            return buckets;
         }
-    };
+    }
+
+    private static final ThreadLocal<WorkerScratch> WORKER_SCRATCH = ThreadLocal.withInitial(WorkerScratch::new);
 
     private static ByteBuffer stagingBuffer = ByteBuffer.allocateDirect(262144).order(ByteOrder.nativeOrder());
     private static ByteBuffer indirectCmdScratch = ByteBuffer.allocateDirect(4096 * INDIRECT_CMD_BYTES).order(ByteOrder.nativeOrder());
@@ -244,24 +255,30 @@ public final class ChunkRegionManager {
     }
 
     public static void enableBlockClientStates() {
-        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-        OpenGlHelper.setClientActiveTexture(OpenGlHelper.lightmapTexUnit);
-        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-        GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
+        setBlockClientStates(true);
     }
 
     public static void disableBlockClientStates() {
-        GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
-        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-        GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-        OpenGlHelper.setClientActiveTexture(OpenGlHelper.lightmapTexUnit);
-        GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-        GL11.glDisableClientState(GL11.GL_COLOR_ARRAY);
+        setBlockClientStates(false);
         GlStateManager.resetColor();
+    }
+
+    private static void setBlockClientStates(boolean enable) {
+        setClientState(GL11.GL_VERTEX_ARRAY, enable);
+        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+        setClientState(GL11.GL_TEXTURE_COORD_ARRAY, enable);
+        OpenGlHelper.setClientActiveTexture(OpenGlHelper.lightmapTexUnit);
+        setClientState(GL11.GL_TEXTURE_COORD_ARRAY, enable);
+        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+        setClientState(GL11.GL_COLOR_ARRAY, enable);
+    }
+
+    private static void setClientState(int cap, boolean enable) {
+        if (enable) {
+            GL11.glEnableClientState(cap);
+        } else {
+            GL11.glDisableClientState(cap);
+        }
     }
 
     /**
@@ -361,20 +378,11 @@ public final class ChunkRegionManager {
     }
 
     public static ByteBuffer acquireWorkerTriBuffer(int requiredBytes) {
-        if (requiredBytes <= BUCKET_SMALL_MAX) {
-            ByteBuffer b = pollBucket(POOL_SMALL, POOL_SMALL_COUNT, requiredBytes);
-            if (b != null) return b;
-            return ByteBuffer.allocateDirect(BUCKET_SMALL_MAX).order(ByteOrder.nativeOrder());
-        }
-        if (requiredBytes <= BUCKET_MED_MAX) {
-            ByteBuffer b = pollBucket(POOL_MED, POOL_MED_COUNT, requiredBytes);
-            if (b != null) return b;
-            return ByteBuffer.allocateDirect(BUCKET_MED_MAX).order(ByteOrder.nativeOrder());
-        }
-        if (requiredBytes <= BUCKET_LARGE_MAX) {
-            ByteBuffer b = pollBucket(POOL_LARGE, POOL_LARGE_COUNT, requiredBytes);
-            if (b != null) return b;
-            return ByteBuffer.allocateDirect(BUCKET_LARGE_MAX).order(ByteOrder.nativeOrder());
+        for (int i = 0; i < BUCKET_MAX.length; i++) {
+            if (requiredBytes <= BUCKET_MAX[i]) {
+                ByteBuffer b = pollBucket(POOLS[i], POOL_COUNTS[i], requiredBytes);
+                return b != null ? b : ByteBuffer.allocateDirect(BUCKET_MAX[i]).order(ByteOrder.nativeOrder());
+            }
         }
         return ByteBuffer.allocateDirect(requiredBytes).order(ByteOrder.nativeOrder());
     }
@@ -396,16 +404,15 @@ public final class ChunkRegionManager {
             return;
         }
         int cap = buf.capacity();
-        if (cap > BUCKET_LARGE_MAX) {
+        if (cap > BUCKET_MAX[BUCKET_MAX.length - 1]) {
             return;
         }
         buf.clear();
-        if (cap <= BUCKET_SMALL_MAX) {
-            offerBucket(POOL_SMALL, POOL_SMALL_COUNT, buf);
-        } else if (cap <= BUCKET_MED_MAX) {
-            offerBucket(POOL_MED, POOL_MED_COUNT, buf);
-        } else {
-            offerBucket(POOL_LARGE, POOL_LARGE_COUNT, buf);
+        for (int i = 0; i < BUCKET_MAX.length; i++) {
+            if (cap <= BUCKET_MAX[i]) {
+                offerBucket(POOLS[i], POOL_COUNTS[i], buf);
+                return;
+            }
         }
     }
 
@@ -478,6 +485,78 @@ public final class ChunkRegionManager {
         return FACE_UNASSIGNED;
     }
 
+    private static byte[] classifyAndPlanBuckets(
+            ByteBuffer srcBytes,
+            int quadCount,
+            int vertsPerQuad,
+            WorkerScratch scratch,
+            int[] outFaceStarts,
+            int[] outFaceCounts
+    ) {
+        byte[] buckets = scratch.ensureBuckets(quadCount);
+        int[] quadCounts = scratch.quadCounts;
+        Arrays.fill(quadCounts, 0);
+        for (int q = 0; q < quadCount; q++) {
+            int b = classifyQuadFace(srcBytes, q * 112);
+            buckets[q] = (byte) b;
+            quadCounts[b]++;
+        }
+        int[] writeByteOff = scratch.writeByteOff;
+        int runningVert = 0;
+        for (int b = 0; b < FACE_BUCKET_COUNT; b++) {
+            int verts = quadCounts[b] * vertsPerQuad;
+            outFaceStarts[b] = runningVert;
+            outFaceCounts[b] = verts;
+            writeByteOff[b] = runningVert * RegionLayerArena.VERTEX_STRIDE_BYTES;
+            runningVert += verts;
+        }
+        return buckets;
+    }
+
+    private static void writeVertex(ByteBuffer dst, int off, float x, float y, float z, long a, long b) {
+        dst.putFloat(off, x);
+        dst.putFloat(off + 4, y);
+        dst.putFloat(off + 8, z);
+        dst.putLong(off + 12, a);
+        dst.putLong(off + 20, b);
+    }
+
+    private static void writeQuadAsTriangles(
+            ByteBuffer src, int srcOff, ByteBuffer dst, int dstOff,
+            float biasX, float biasY, float biasZ
+    ) {
+        float x0 = src.getFloat(srcOff) * ANTI_SEAM_SCALE + biasX;
+        float y0 = src.getFloat(srcOff + 4) * ANTI_SEAM_SCALE + biasY;
+        float z0 = src.getFloat(srcOff + 8) * ANTI_SEAM_SCALE + biasZ;
+        long a0 = src.getLong(srcOff + 12);
+        long b0 = src.getLong(srcOff + 20);
+
+        float x1 = src.getFloat(srcOff + 28) * ANTI_SEAM_SCALE + biasX;
+        float y1 = src.getFloat(srcOff + 32) * ANTI_SEAM_SCALE + biasY;
+        float z1 = src.getFloat(srcOff + 36) * ANTI_SEAM_SCALE + biasZ;
+        long a1 = src.getLong(srcOff + 40);
+        long b1 = src.getLong(srcOff + 48);
+
+        float x2 = src.getFloat(srcOff + 56) * ANTI_SEAM_SCALE + biasX;
+        float y2 = src.getFloat(srcOff + 60) * ANTI_SEAM_SCALE + biasY;
+        float z2 = src.getFloat(srcOff + 64) * ANTI_SEAM_SCALE + biasZ;
+        long a2 = src.getLong(srcOff + 68);
+        long b2 = src.getLong(srcOff + 76);
+
+        float x3 = src.getFloat(srcOff + 84) * ANTI_SEAM_SCALE + biasX;
+        float y3 = src.getFloat(srcOff + 88) * ANTI_SEAM_SCALE + biasY;
+        float z3 = src.getFloat(srcOff + 92) * ANTI_SEAM_SCALE + biasZ;
+        long a3 = src.getLong(srcOff + 96);
+        long b3 = src.getLong(srcOff + 104);
+
+        writeVertex(dst, dstOff, x0, y0, z0, a0, b0);
+        writeVertex(dst, dstOff + 28, x1, y1, z1, a1, b1);
+        writeVertex(dst, dstOff + 56, x2, y2, z2, a2, b2);
+        writeVertex(dst, dstOff + 84, x2, y2, z2, a2, b2);
+        writeVertex(dst, dstOff + 112, x3, y3, z3, a3, b3);
+        writeVertex(dst, dstOff + 140, x0, y0, z0, a0, b0);
+    }
+
     /**
      * Partitionne les quads en 7 plages contiguës (6 directions + UNASSIGNED) et applique la transformation
      * régionale anti-couture en 4 sommets/quad (Tier-1 glMultiDrawElementsIndirect).
@@ -494,12 +573,7 @@ public final class ChunkRegionManager {
     ) {
         int quadCount = quadVertexCount >> 2;
         int requiredBytes = quadCount * (RegionLayerArena.VERTEX_STRIDE_BYTES * 4);
-
-        byte[] buckets = WORKER_QUAD_BUCKETS.get();
-        if (buckets.length < quadCount) {
-            buckets = new byte[Math.max(quadCount, buckets.length << 1)];
-            WORKER_QUAD_BUCKETS.set(buckets);
-        }
+        WorkerScratch scratch = WORKER_SCRATCH.get();
 
         int prevPos = srcBytes.position();
         int prevLimit = srcBytes.limit();
@@ -509,27 +583,13 @@ public final class ChunkRegionManager {
             }
             srcBytes.position(0);
 
-            int[] quadCounts = new int[FACE_BUCKET_COUNT];
-            for (int q = 0; q < quadCount; q++) {
-                int b = classifyQuadFace(srcBytes, q * 112);
-                buckets[q] = (byte) b;
-                quadCounts[b]++;
-            }
-
-            int[] writeByteOff = new int[FACE_BUCKET_COUNT];
-            int runningVert = 0;
-            for (int b = 0; b < FACE_BUCKET_COUNT; b++) {
-                int verts = quadCounts[b] << 2;
-                outFaceStarts[b] = runningVert;
-                outFaceCounts[b] = verts;
-                writeByteOff[b] = runningVert * RegionLayerArena.VERTEX_STRIDE_BYTES;
-                runningVert += verts;
-            }
+            byte[] buckets = classifyAndPlanBuckets(srcBytes, quadCount, 4, scratch, outFaceStarts, outFaceCounts);
+            int[] writeByteOff = scratch.writeByteOff;
 
             dstBytes.clear();
-            float biasX = 8.0F + localOffsetX - 8.0F * ANTI_SEAM_SCALE;
-            float biasY = 8.0F + localOffsetY - 8.0F * ANTI_SEAM_SCALE;
-            float biasZ = 8.0F + localOffsetZ - 8.0F * ANTI_SEAM_SCALE;
+            float biasX = ANTI_SEAM_BIAS + localOffsetX;
+            float biasY = ANTI_SEAM_BIAS + localOffsetY;
+            float biasZ = ANTI_SEAM_BIAS + localOffsetZ;
 
             int srcOff = 0;
             for (int q = 0; q < quadCount; q++) {
@@ -575,12 +635,7 @@ public final class ChunkRegionManager {
         int triVertexCount = quadCount * 6;
         int requiredSrcBytes = quadCount * (RegionLayerArena.VERTEX_STRIDE_BYTES * 4);
         int requiredDstBytes = triVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
-
-        byte[] buckets = WORKER_QUAD_BUCKETS.get();
-        if (buckets.length < quadCount) {
-            buckets = new byte[Math.max(quadCount, buckets.length << 1)];
-            WORKER_QUAD_BUCKETS.set(buckets);
-        }
+        WorkerScratch scratch = WORKER_SCRATCH.get();
 
         int prevPos = srcBytes.position();
         int prevLimit = srcBytes.limit();
@@ -590,64 +645,19 @@ public final class ChunkRegionManager {
             }
             srcBytes.position(0);
 
-            int[] quadCounts = new int[FACE_BUCKET_COUNT];
-            for (int q = 0; q < quadCount; q++) {
-                int b = classifyQuadFace(srcBytes, q * 112);
-                buckets[q] = (byte) b;
-                quadCounts[b]++;
-            }
-
-            int[] writeByteOff = new int[FACE_BUCKET_COUNT];
-            int runningVert = 0;
-            for (int b = 0; b < FACE_BUCKET_COUNT; b++) {
-                int verts = quadCounts[b] * 6;
-                outFaceStarts[b] = runningVert;
-                outFaceCounts[b] = verts;
-                writeByteOff[b] = runningVert * RegionLayerArena.VERTEX_STRIDE_BYTES;
-                runningVert += verts;
-            }
+            byte[] buckets = classifyAndPlanBuckets(srcBytes, quadCount, 6, scratch, outFaceStarts, outFaceCounts);
+            int[] writeByteOff = scratch.writeByteOff;
 
             dstBytes.clear();
-            float biasX = 8.0F + localOffsetX - 8.0F * ANTI_SEAM_SCALE;
-            float biasY = 8.0F + localOffsetY - 8.0F * ANTI_SEAM_SCALE;
-            float biasZ = 8.0F + localOffsetZ - 8.0F * ANTI_SEAM_SCALE;
+            float biasX = ANTI_SEAM_BIAS + localOffsetX;
+            float biasY = ANTI_SEAM_BIAS + localOffsetY;
+            float biasZ = ANTI_SEAM_BIAS + localOffsetZ;
 
             int srcOff = 0;
             for (int q = 0; q < quadCount; q++) {
                 int b = buckets[q] & 7;
                 int dstOff = writeByteOff[b];
-
-                float x0 = srcBytes.getFloat(srcOff) * ANTI_SEAM_SCALE + biasX;
-                float y0 = srcBytes.getFloat(srcOff + 4) * ANTI_SEAM_SCALE + biasY;
-                float z0 = srcBytes.getFloat(srcOff + 8) * ANTI_SEAM_SCALE + biasZ;
-                long a0 = srcBytes.getLong(srcOff + 12);
-                long b0 = srcBytes.getLong(srcOff + 20);
-
-                float x1 = srcBytes.getFloat(srcOff + 28) * ANTI_SEAM_SCALE + biasX;
-                float y1 = srcBytes.getFloat(srcOff + 32) * ANTI_SEAM_SCALE + biasY;
-                float z1 = srcBytes.getFloat(srcOff + 36) * ANTI_SEAM_SCALE + biasZ;
-                long a1 = srcBytes.getLong(srcOff + 40);
-                long b1 = srcBytes.getLong(srcOff + 48);
-
-                float x2 = srcBytes.getFloat(srcOff + 56) * ANTI_SEAM_SCALE + biasX;
-                float y2 = srcBytes.getFloat(srcOff + 60) * ANTI_SEAM_SCALE + biasY;
-                float z2 = srcBytes.getFloat(srcOff + 64) * ANTI_SEAM_SCALE + biasZ;
-                long a2 = srcBytes.getLong(srcOff + 68);
-                long b2 = srcBytes.getLong(srcOff + 76);
-
-                float x3 = srcBytes.getFloat(srcOff + 84) * ANTI_SEAM_SCALE + biasX;
-                float y3 = srcBytes.getFloat(srcOff + 88) * ANTI_SEAM_SCALE + biasY;
-                float z3 = srcBytes.getFloat(srcOff + 92) * ANTI_SEAM_SCALE + biasZ;
-                long a3 = srcBytes.getLong(srcOff + 96);
-                long b3 = srcBytes.getLong(srcOff + 104);
-
-                dstBytes.putFloat(dstOff, x0);       dstBytes.putFloat(dstOff + 4, y0);   dstBytes.putFloat(dstOff + 8, z0);   dstBytes.putLong(dstOff + 12, a0);  dstBytes.putLong(dstOff + 20, b0);
-                dstBytes.putFloat(dstOff + 28, x1);  dstBytes.putFloat(dstOff + 32, y1);  dstBytes.putFloat(dstOff + 36, z1);  dstBytes.putLong(dstOff + 40, a1);  dstBytes.putLong(dstOff + 48, b1);
-                dstBytes.putFloat(dstOff + 56, x2);  dstBytes.putFloat(dstOff + 60, y2);  dstBytes.putFloat(dstOff + 64, z2);  dstBytes.putLong(dstOff + 68, a2);  dstBytes.putLong(dstOff + 76, b2);
-                dstBytes.putFloat(dstOff + 84, x2);  dstBytes.putFloat(dstOff + 88, y2);  dstBytes.putFloat(dstOff + 92, z2);  dstBytes.putLong(dstOff + 96, a2);  dstBytes.putLong(dstOff + 104, b2);
-                dstBytes.putFloat(dstOff + 112, x3); dstBytes.putFloat(dstOff + 116, y3); dstBytes.putFloat(dstOff + 120, z3); dstBytes.putLong(dstOff + 124, a3); dstBytes.putLong(dstOff + 132, b3);
-                dstBytes.putFloat(dstOff + 140, x0); dstBytes.putFloat(dstOff + 144, y0); dstBytes.putFloat(dstOff + 148, z0); dstBytes.putLong(dstOff + 152, a0); dstBytes.putLong(dstOff + 160, b0);
-
+                writeQuadAsTriangles(srcBytes, srcOff, dstBytes, dstOff, biasX, biasY, biasZ);
                 writeByteOff[b] = dstOff + 168;
                 srcOff += 112;
             }
@@ -675,20 +685,16 @@ public final class ChunkRegionManager {
         if (srcBytes == null) {
             return null;
         }
-        int byteLimit = srcBytes.limit();
-        int quadVertexCount = (byteLimit / RegionLayerArena.VERTEX_STRIDE_BYTES) & ~3;
+        int quadVertexCount = (srcBytes.limit() / RegionLayerArena.VERTEX_STRIDE_BYTES) & ~3;
         if (quadVertexCount <= 0) {
             return null;
         }
         int outVerts = indexedQuads ? quadVertexCount : ((quadVertexCount >> 2) * 6);
-        int requiredBytes = outVerts * RegionLayerArena.VERTEX_STRIDE_BYTES;
-        int originX = posX & ~255;
-        int originZ = posZ & ~255;
-        float localX = (float) (posX - originX);
+        float localX = (float) (posX & 255);
         float localY = (float) posY;
-        float localZ = (float) (posZ - originZ);
+        float localZ = (float) (posZ & 255);
 
-        ByteBuffer dst = acquireWorkerTriBuffer(requiredBytes);
+        ByteBuffer dst = acquireWorkerTriBuffer(outVerts * RegionLayerArena.VERTEX_STRIDE_BYTES);
         int[] faceStarts = new int[FACE_BUCKET_COUNT];
         int[] faceCounts = new int[FACE_BUCKET_COUNT];
         if (indexedQuads) {
@@ -706,20 +712,12 @@ public final class ChunkRegionManager {
         if (srcBytes == null) {
             return null;
         }
-        int byteLimit = srcBytes.limit();
-        int quadVertexCount = (byteLimit / RegionLayerArena.VERTEX_STRIDE_BYTES) & ~3;
+        int quadVertexCount = (srcBytes.limit() / RegionLayerArena.VERTEX_STRIDE_BYTES) & ~3;
         if (quadVertexCount <= 0) {
             return null;
         }
-        int requiredBytes = quadVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
-        int originX = posX & ~255;
-        int originZ = posZ & ~255;
-        float localX = (float) (posX - originX);
-        float localY = (float) posY;
-        float localZ = (float) (posZ - originZ);
-
-        ByteBuffer dst = acquireWorkerTriBuffer(requiredBytes);
-        transformBlockVertices(srcBytes, quadVertexCount, localX, localY, localZ, dst);
+        ByteBuffer dst = acquireWorkerTriBuffer(quadVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES);
+        transformBlockVertices(srcBytes, quadVertexCount, (float) (posX & 255), (float) posY, (float) (posZ & 255), dst);
         return dst;
     }
 
@@ -730,21 +728,13 @@ public final class ChunkRegionManager {
         if (srcBytes == null) {
             return null;
         }
-        int byteLimit = srcBytes.limit();
-        int quadVertexCount = byteLimit / RegionLayerArena.VERTEX_STRIDE_BYTES;
+        int quadVertexCount = srcBytes.limit() / RegionLayerArena.VERTEX_STRIDE_BYTES;
         int triVertexCount = (quadVertexCount >> 2) * 6;
         if (triVertexCount <= 0) {
             return null;
         }
-        int requiredBytes = triVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
-        int originX = posX & ~255;
-        int originZ = posZ & ~255;
-        float localX = (float) (posX - originX);
-        float localY = (float) posY;
-        float localZ = (float) (posZ - originZ);
-
-        ByteBuffer dst = acquireWorkerTriBuffer(requiredBytes);
-        transformBlockQuadsToTriangles(srcBytes, quadVertexCount, localX, localY, localZ, dst);
+        ByteBuffer dst = acquireWorkerTriBuffer(triVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES);
+        transformBlockQuadsToTriangles(srcBytes, quadVertexCount, (float) (posX & 255), (float) posY, (float) (posZ & 255), dst);
         return dst;
     }
 
@@ -800,6 +790,8 @@ public final class ChunkRegionManager {
             outFaceRanges[1] = fc;
             return buf;
         }
+        outFaceRanges[0] = null;
+        outFaceRanges[1] = null;
         return null;
     }
 
@@ -824,15 +816,10 @@ public final class ChunkRegionManager {
                 if (prevLimit < requiredBytes) {
                     backingByteBuf.limit(requiredBytes);
                 }
-                int byteOff = 0;
-                for (int v = 0; v < vertexCount; v++) {
-                    float vx = backingByteBuf.getFloat(byteOff);
-                    float vy = backingByteBuf.getFloat(byteOff + 4);
-                    float vz = backingByteBuf.getFloat(byteOff + 8);
-                    backingByteBuf.putFloat(byteOff, vx * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
-                    backingByteBuf.putFloat(byteOff + 4, vy * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
-                    backingByteBuf.putFloat(byteOff + 8, vz * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
-                    byteOff += RegionLayerArena.VERTEX_STRIDE_BYTES;
+                for (int v = 0, byteOff = 0; v < vertexCount; v++, byteOff += RegionLayerArena.VERTEX_STRIDE_BYTES) {
+                    backingByteBuf.putFloat(byteOff, backingByteBuf.getFloat(byteOff) * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
+                    backingByteBuf.putFloat(byteOff + 4, backingByteBuf.getFloat(byteOff + 4) * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
+                    backingByteBuf.putFloat(byteOff + 8, backingByteBuf.getFloat(byteOff + 8) * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
                 }
                 WORKER_BAKED_BUFFERS.add(backingByteBuf);
             } finally {
@@ -851,15 +838,10 @@ public final class ChunkRegionManager {
                 if (prevLimit < requiredFloats) {
                     floatBuf.limit(requiredFloats);
                 }
-                int floatOff = 0;
-                for (int v = 0; v < vertexCount; v++) {
-                    float vx = floatBuf.get(floatOff);
-                    float vy = floatBuf.get(floatOff + 1);
-                    float vz = floatBuf.get(floatOff + 2);
-                    floatBuf.put(floatOff, vx * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
-                    floatBuf.put(floatOff + 1, vy * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
-                    floatBuf.put(floatOff + 2, vz * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
-                    floatOff += 7;
+                for (int v = 0, floatOff = 0; v < vertexCount; v++, floatOff += 7) {
+                    floatBuf.put(floatOff, floatBuf.get(floatOff) * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
+                    floatBuf.put(floatOff + 1, floatBuf.get(floatOff + 1) * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
+                    floatBuf.put(floatOff + 2, floatBuf.get(floatOff + 2) * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
                 }
             } finally {
                 floatBuf.position(0);
@@ -881,16 +863,13 @@ public final class ChunkRegionManager {
     }
 
     public static ByteBuffer prepareChunkAntiSeamBuffer(ByteBuffer srcBytes, int vertexCount) {
-        int requiredBytes = vertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
-        ensureStagingCapacity(requiredBytes);
+        ensureStagingCapacity(vertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES);
         transformBlockVertices(srcBytes, vertexCount, 0.0F, 0.0F, 0.0F, stagingBuffer);
         return stagingBuffer;
     }
 
     public static ByteBuffer prepareChunkTrianglesBuffer(ByteBuffer srcBytes, int quadVertexCount) {
-        int triVertexCount = (quadVertexCount >> 2) * 6;
-        int requiredBytes = triVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
-        ensureStagingCapacity(requiredBytes);
+        ensureStagingCapacity(((quadVertexCount >> 2) * 6) * RegionLayerArena.VERTEX_STRIDE_BYTES);
         transformBlockQuadsToTriangles(srcBytes, quadVertexCount, 0.0F, 0.0F, 0.0F, stagingBuffer);
         return stagingBuffer;
     }
@@ -910,17 +889,14 @@ public final class ChunkRegionManager {
             srcBytes.limit(requiredBytes);
         }
         srcBytes.position(0);
-
         dstBytes.clear();
 
-        int byteOff = 0;
-        for (int v = 0; v < vertexCount; v++) {
+        for (int v = 0, byteOff = 0; v < vertexCount; v++, byteOff += RegionLayerArena.VERTEX_STRIDE_BYTES) {
             dstBytes.putFloat(byteOff, srcBytes.getFloat(byteOff) + localOffsetX);
             dstBytes.putFloat(byteOff + 4, srcBytes.getFloat(byteOff + 4) + localOffsetY);
             dstBytes.putFloat(byteOff + 8, srcBytes.getFloat(byteOff + 8) + localOffsetZ);
             dstBytes.putLong(byteOff + 12, srcBytes.getLong(byteOff + 12));
             dstBytes.putLong(byteOff + 20, srcBytes.getLong(byteOff + 20));
-            byteOff += RegionLayerArena.VERTEX_STRIDE_BYTES;
         }
 
         srcBytes.limit(prevLimit);
@@ -944,25 +920,18 @@ public final class ChunkRegionManager {
             srcBytes.limit(requiredBytes);
         }
         srcBytes.position(0);
-
         dstBytes.clear();
 
-        float biasX = 8.0F + localOffsetX - 8.0F * ANTI_SEAM_SCALE;
-        float biasY = 8.0F + localOffsetY - 8.0F * ANTI_SEAM_SCALE;
-        float biasZ = 8.0F + localOffsetZ - 8.0F * ANTI_SEAM_SCALE;
+        float biasX = ANTI_SEAM_BIAS + localOffsetX;
+        float biasY = ANTI_SEAM_BIAS + localOffsetY;
+        float biasZ = ANTI_SEAM_BIAS + localOffsetZ;
 
-        int byteOff = 0;
-        for (int v = 0; v < vertexCount; v++) {
-            float vx = srcBytes.getFloat(byteOff);
-            float vy = srcBytes.getFloat(byteOff + 4);
-            float vz = srcBytes.getFloat(byteOff + 8);
-
-            dstBytes.putFloat(byteOff, vx * ANTI_SEAM_SCALE + biasX);
-            dstBytes.putFloat(byteOff + 4, vy * ANTI_SEAM_SCALE + biasY);
-            dstBytes.putFloat(byteOff + 8, vz * ANTI_SEAM_SCALE + biasZ);
+        for (int v = 0, byteOff = 0; v < vertexCount; v++, byteOff += RegionLayerArena.VERTEX_STRIDE_BYTES) {
+            dstBytes.putFloat(byteOff, srcBytes.getFloat(byteOff) * ANTI_SEAM_SCALE + biasX);
+            dstBytes.putFloat(byteOff + 4, srcBytes.getFloat(byteOff + 4) * ANTI_SEAM_SCALE + biasY);
+            dstBytes.putFloat(byteOff + 8, srcBytes.getFloat(byteOff + 8) * ANTI_SEAM_SCALE + biasZ);
             dstBytes.putLong(byteOff + 12, srcBytes.getLong(byteOff + 12));
             dstBytes.putLong(byteOff + 20, srcBytes.getLong(byteOff + 20));
-            byteOff += RegionLayerArena.VERTEX_STRIDE_BYTES;
         }
 
         srcBytes.limit(prevLimit);
@@ -992,75 +961,12 @@ public final class ChunkRegionManager {
         srcBytes.position(0);
         dstBytes.clear();
 
-        float biasX = 8.0F + localOffsetX - 8.0F * ANTI_SEAM_SCALE;
-        float biasY = 8.0F + localOffsetY - 8.0F * ANTI_SEAM_SCALE;
-        float biasZ = 8.0F + localOffsetZ - 8.0F * ANTI_SEAM_SCALE;
+        float biasX = ANTI_SEAM_BIAS + localOffsetX;
+        float biasY = ANTI_SEAM_BIAS + localOffsetY;
+        float biasZ = ANTI_SEAM_BIAS + localOffsetZ;
 
-        int srcOff = 0;
-        int dstOff = 0;
-        for (int q = 0; q < quadCount; q++) {
-            float x0 = srcBytes.getFloat(srcOff) * ANTI_SEAM_SCALE + biasX;
-            float y0 = srcBytes.getFloat(srcOff + 4) * ANTI_SEAM_SCALE + biasY;
-            float z0 = srcBytes.getFloat(srcOff + 8) * ANTI_SEAM_SCALE + biasZ;
-            long a0 = srcBytes.getLong(srcOff + 12);
-            long b0 = srcBytes.getLong(srcOff + 20);
-
-            float x1 = srcBytes.getFloat(srcOff + 28) * ANTI_SEAM_SCALE + biasX;
-            float y1 = srcBytes.getFloat(srcOff + 32) * ANTI_SEAM_SCALE + biasY;
-            float z1 = srcBytes.getFloat(srcOff + 36) * ANTI_SEAM_SCALE + biasZ;
-            long a1 = srcBytes.getLong(srcOff + 40);
-            long b1 = srcBytes.getLong(srcOff + 48);
-
-            float x2 = srcBytes.getFloat(srcOff + 56) * ANTI_SEAM_SCALE + biasX;
-            float y2 = srcBytes.getFloat(srcOff + 60) * ANTI_SEAM_SCALE + biasY;
-            float z2 = srcBytes.getFloat(srcOff + 64) * ANTI_SEAM_SCALE + biasZ;
-            long a2 = srcBytes.getLong(srcOff + 68);
-            long b2 = srcBytes.getLong(srcOff + 76);
-
-            float x3 = srcBytes.getFloat(srcOff + 84) * ANTI_SEAM_SCALE + biasX;
-            float y3 = srcBytes.getFloat(srcOff + 88) * ANTI_SEAM_SCALE + biasY;
-            float z3 = srcBytes.getFloat(srcOff + 92) * ANTI_SEAM_SCALE + biasZ;
-            long a3 = srcBytes.getLong(srcOff + 96);
-            long b3 = srcBytes.getLong(srcOff + 104);
-
-            dstBytes.putFloat(dstOff, x0);
-            dstBytes.putFloat(dstOff + 4, y0);
-            dstBytes.putFloat(dstOff + 8, z0);
-            dstBytes.putLong(dstOff + 12, a0);
-            dstBytes.putLong(dstOff + 20, b0);
-
-            dstBytes.putFloat(dstOff + 28, x1);
-            dstBytes.putFloat(dstOff + 32, y1);
-            dstBytes.putFloat(dstOff + 36, z1);
-            dstBytes.putLong(dstOff + 40, a1);
-            dstBytes.putLong(dstOff + 48, b1);
-
-            dstBytes.putFloat(dstOff + 56, x2);
-            dstBytes.putFloat(dstOff + 60, y2);
-            dstBytes.putFloat(dstOff + 64, z2);
-            dstBytes.putLong(dstOff + 68, a2);
-            dstBytes.putLong(dstOff + 76, b2);
-
-            dstBytes.putFloat(dstOff + 84, x2);
-            dstBytes.putFloat(dstOff + 88, y2);
-            dstBytes.putFloat(dstOff + 92, z2);
-            dstBytes.putLong(dstOff + 96, a2);
-            dstBytes.putLong(dstOff + 104, b2);
-
-            dstBytes.putFloat(dstOff + 112, x3);
-            dstBytes.putFloat(dstOff + 116, y3);
-            dstBytes.putFloat(dstOff + 120, z3);
-            dstBytes.putLong(dstOff + 124, a3);
-            dstBytes.putLong(dstOff + 132, b3);
-
-            dstBytes.putFloat(dstOff + 140, x0);
-            dstBytes.putFloat(dstOff + 144, y0);
-            dstBytes.putFloat(dstOff + 148, z0);
-            dstBytes.putLong(dstOff + 152, a0);
-            dstBytes.putLong(dstOff + 160, b0);
-
-            srcOff += 112;
-            dstOff += 168;
+        for (int q = 0, srcOff = 0, dstOff = 0; q < quadCount; q++, srcOff += 112, dstOff += 168) {
+            writeQuadAsTriangles(srcBytes, srcOff, dstBytes, dstOff, biasX, biasY, biasZ);
         }
 
         srcBytes.limit(prevLimit);
@@ -1178,10 +1084,11 @@ public final class ChunkRegionManager {
         float localY = (float) posY;
         float localZ = (float) (posZ - arena.originZ);
 
-        int[][] consumedRanges = new int[2][];
-        ByteBuffer uploadBuf = consumePendingPrebakedUpload(posX, posY, posZ, storedVertexCount, indexedMode, consumedRanges);
-        int[] faceStarts = consumedRanges[0];
-        int[] faceCounts = consumedRanges[1];
+        ByteBuffer uploadBuf = consumePendingPrebakedUpload(posX, posY, posZ, storedVertexCount, indexedMode, CONSUMED_FACE_RANGES);
+        int[] faceStarts = CONSUMED_FACE_RANGES[0];
+        int[] faceCounts = CONSUMED_FACE_RANGES[1];
+        CONSUMED_FACE_RANGES[0] = null;
+        CONSUMED_FACE_RANGES[1] = null;
         if (uploadBuf == null) {
             int requiredBytes = storedVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
             ensureStagingCapacity(requiredBytes);
@@ -1434,7 +1341,7 @@ public final class ChunkRegionManager {
                                 int rem = arena.batchCount[k] & ~3;
                                 while (rem > 0) {
                                     int slice = Math.min(rem, QuadIndexBuffer.MAX_USHORT_VERTICES);
-                                    org.lwjgl.opengl.GL32.glDrawElementsBaseVertex(
+                                    GL32.glDrawElementsBaseVertex(
                                             GL11.GL_TRIANGLES, (slice >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L, base
                                     );
                                     base += slice;
@@ -1651,21 +1558,21 @@ public final class ChunkRegionManager {
             }
             ARENAS.clear();
         }
-        if (uploadStagingVboId > 0) {
-            try {
-                OpenGlHelper.glDeleteBuffers(uploadStagingVboId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            uploadStagingVboId = -1;
-        }
+        uploadStagingVboId = deleteBufferSafe(uploadStagingVboId);
         if (indirectRingVboId > 0) {
-            try {
-                OpenGlHelper.glDeleteBuffers(indirectRingVboId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            indirectRingVboId = -1;
+            indirectRingVboId = deleteBufferSafe(indirectRingVboId);
             indirectMappedScratch = null;
             indirectRingWriteCmd = 0;
         }
+    }
+
+    private static int deleteBufferSafe(int bufferId) {
+        if (bufferId > 0) {
+            try {
+                OpenGlHelper.glDeleteBuffers(bufferId);
+            } catch (Exception | LinkageError ignored) {
+            }
+        }
+        return -1;
     }
 }

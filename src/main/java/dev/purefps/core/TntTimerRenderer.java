@@ -39,6 +39,11 @@ public final class TntTimerRenderer {
     private TntTimerRenderer() {
     }
 
+    private static boolean isBedWars52(int fuseTicks, int ticksExisted, int fuseMode, boolean detectedBedWars) {
+        return (fuseMode == 2)
+                || (fuseMode == 0 && detectedBedWars && (fuseTicks + ticksExisted) >= 68);
+    }
+
     public static float computeRemainingSeconds(
             int fuseTicks,
             int ticksExisted,
@@ -46,21 +51,14 @@ public final class TntTimerRenderer {
             int fuseMode,
             boolean detectedBedWars
     ) {
-        boolean useBedWars52 = (fuseMode == 2)
-                || (fuseMode == 0 && detectedBedWars && (fuseTicks + ticksExisted) >= 68);
-        float effectiveTicks = useBedWars52
+        float effectiveTicks = isBedWars52(fuseTicks, ticksExisted, fuseMode, detectedBedWars)
                 ? ((float) (fuseTicks - 28) - partialTicks)
                 : ((float) fuseTicks - partialTicks);
-        if (effectiveTicks < 0.0F) {
-            effectiveTicks = 0.0F;
-        }
-        return effectiveTicks / 20.0F;
+        return effectiveTicks <= 0.0F ? 0.0F : effectiveTicks / 20.0F;
     }
 
     public static float resolveMaxFuseSeconds(int fuseTicks, int ticksExisted, int fuseMode, boolean detectedBedWars) {
-        boolean useBedWars52 = (fuseMode == 2)
-                || (fuseMode == 0 && detectedBedWars && (fuseTicks + ticksExisted) >= 68);
-        return useBedWars52 ? 2.60F : 4.00F;
+        return isBedWars52(fuseTicks, ticksExisted, fuseMode, detectedBedWars) ? 2.60F : 4.00F;
     }
 
     public static int computeFuseColor(float remainingSec, float maxSec, boolean dynamicColor) {

@@ -1,5 +1,6 @@
 package dev.purefps.core;
 
+import dev.purefps.client.audio.MashAudioEngine;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.renderer.GlStateManager;
@@ -215,26 +216,104 @@ public final class BlackHoleEmergenceRenderer {
             + "    gl_FragColor = vec4(mapped, 1.0);\n"
             + "}\n";
 
+    private static final class ShaderBundle {
+        int prog;
+        int noiseTex;
+        int uRes = -1;
+        int uTime = -1;
+        int uEmergence = -1;
+        int uMouse = -1;
+        int uOffsetX = -1;
+        int uNoise = -1;
+
+        boolean init() {
+            int p = 0;
+            try {
+                ContextCapabilities caps = GLContext.getCapabilities();
+                if (caps == null || !caps.OpenGL20) {
+                    return false;
+                }
+                p = compileProgram();
+                if (p == 0) {
+                    return false;
+                }
+                int tex = createNoiseGlTexture();
+                if (tex == 0) {
+                    GL20.glDeleteProgram(p);
+                    return false;
+                }
+                this.prog = p;
+                this.noiseTex = tex;
+                this.uRes = GL20.glGetUniformLocation(p, "uRes");
+                this.uTime = GL20.glGetUniformLocation(p, "uTime");
+                this.uEmergence = GL20.glGetUniformLocation(p, "uEmergence");
+                this.uMouse = GL20.glGetUniformLocation(p, "uMouse");
+                this.uOffsetX = GL20.glGetUniformLocation(p, "uOffsetX");
+                this.uNoise = GL20.glGetUniformLocation(p, "uNoiseTex");
+                return true;
+            } catch (Exception | LinkageError t) {
+                if (p != 0 && this.prog == 0) {
+                    try {
+                        GL20.glDeleteProgram(p);
+                    } catch (Exception | LinkageError ignored) {
+                    }
+                }
+                return false;
+            }
+        }
+
+        void draw(int w, int h, float timeSec, float emergence, float mx, float my, float offsetX) {
+            GL11.glMatrixMode(GL11.GL_PROJECTION);
+            GL11.glPushMatrix();
+            GL11.glLoadIdentity();
+            GL11.glMatrixMode(GL11.GL_MODELVIEW);
+            GL11.glPushMatrix();
+            GL11.glLoadIdentity();
+
+            GL13.glActiveTexture(GL13.GL_TEXTURE0);
+            GL11.glEnable(GL11.GL_TEXTURE_2D);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, this.noiseTex);
+
+            GL20.glUseProgram(this.prog);
+            GL20.glUniform2f(this.uRes, (float) w, (float) h);
+            GL20.glUniform1f(this.uTime, timeSec);
+            GL20.glUniform1f(this.uEmergence, emergence);
+            GL20.glUniform2f(this.uMouse, mx, my);
+            GL20.glUniform1f(this.uOffsetX, offsetX);
+            GL20.glUniform1i(this.uNoise, 0);
+
+            GL11.glBegin(GL11.GL_TRIANGLES);
+            GL11.glVertex2f(-1.0F, -1.0F);
+            GL11.glVertex2f(3.0F, -1.0F);
+            GL11.glVertex2f(-1.0F, 3.0F);
+            GL11.glEnd();
+
+            GL20.glUseProgram(0);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+
+            GL11.glPopMatrix();
+            GL11.glMatrixMode(GL11.GL_PROJECTION);
+            GL11.glPopMatrix();
+            GL11.glMatrixMode(GL11.GL_MODELVIEW);
+        }
+
+        void deleteNoiseTex() {
+            if (this.noiseTex != 0) {
+                try {
+                    GL11.glDeleteTextures(this.noiseTex);
+                } catch (Exception | LinkageError ignored) {
+                }
+                this.noiseTex = 0;
+            }
+        }
+    }
+
     // Ressources thread SplashProgress$3 (isolées puis détruites proprement dans clearGL)
-    private static int splashProg = 0;
-    private static int splashNoiseTex = 0;
-    private static int splashULocRes = -1;
-    private static int splashULocTime = -1;
-    private static int splashULocEmergence = -1;
-    private static int splashULocMouse = -1;
-    private static int splashULocOffsetX = -1;
-    private static int splashULocNoise = -1;
+    private static final ShaderBundle SPLASH_SHADER = new ShaderBundle();
 
     // Ressources thread principal (Menu MashClient)
     private static int mainShaderState = 0; // 0 = non init, 1 = prêt, -1 = indisponible
-    private static int mainProg = 0;
-    private static int mainNoiseTex = 0;
-    private static int mainULocRes = -1;
-    private static int mainULocTime = -1;
-    private static int mainULocEmergence = -1;
-    private static int mainULocMouse = -1;
-    private static int mainULocOffsetX = -1;
-    private static int mainULocNoise = -1;
+    private static final ShaderBundle MAIN_SHADER = new ShaderBundle();
     private static Framebuffer menuFbo = null;
 
     // Continuité temporelle entre le rideau #000000 du Launcher et GuiPureMainMenu
@@ -263,7 +342,7 @@ public final class BlackHoleEmergenceRenderer {
         handoffWaitStartMs = -1L;
         bootEmergenceCompleted = false;
         lastMenuFboRenderNs = 0L;
-        dev.purefps.client.audio.MashAudioEngine.resetBootState();
+        MashAudioEngine.resetBootState();
     }
 
     public static boolean hasPresentedInitialBlackFrames() {
@@ -279,13 +358,14 @@ public final class BlackHoleEmergenceRenderer {
         if (menuElapsedMs < 0L) {
             return clampedStartup;
         }
+        float eased;
         if (clampedStartup <= 0.01F) {
             float t = clamp01((float) menuElapsedMs / BOOT_EMERGENCE_MS);
-            float eased = t * t * (3.0F - 2.0F * t);
-            return clampedStartup + (1.0F - clampedStartup) * eased;
+            eased = t * t * (3.0F - 2.0F * t);
+        } else {
+            float inv = 1.0F - clamp01((float) menuElapsedMs / MENU_REMAINING_MS);
+            eased = 1.0F - inv * inv * inv;
         }
-        float t = clamp01((float) menuElapsedMs / MENU_REMAINING_MS);
-        float eased = 1.0F - (float) Math.pow(1.0D - t, 3.0D);
         return clampedStartup + (1.0F - clampedStartup) * eased;
     }
 
@@ -305,11 +385,11 @@ public final class BlackHoleEmergenceRenderer {
     public static void renderSplashThreadFrame(float forgeBarRatio) {
         if (bootOriginNs == 0L) {
             bootOriginNs = System.nanoTime();
-            dev.purefps.client.audio.MashAudioEngine.ensurePrewarmed();
+            MashAudioEngine.ensurePrewarmed();
         }
         float timeSec = (float) ((System.nanoTime() - bootOriginNs) * 1.0E-9D);
         if (timeSec >= 0.04F) {
-            dev.purefps.client.audio.MashAudioEngine.playBlackHoleEmergenceOnce();
+            MashAudioEngine.playBlackHoleEmergenceOnce();
         }
 
         float timeCurve = 1.0F - (float) Math.exp(-timeSec * 0.42D);
@@ -330,23 +410,7 @@ public final class BlackHoleEmergenceRenderer {
         GL11.glDisable(GL11.GL_BLEND);
 
         if (ensureSplashShader()) {
-            drawWithShader(
-                    splashProg,
-                    splashNoiseTex,
-                    splashULocRes,
-                    splashULocTime,
-                    splashULocEmergence,
-                    splashULocMouse,
-                    splashULocOffsetX,
-                    splashULocNoise,
-                    fbW,
-                    fbH,
-                    timeSec,
-                    latestEmergence,
-                    0.0F,
-                    0.0F,
-                    0.0F
-            );
+            SPLASH_SHADER.draw(fbW, fbH, timeSec, latestEmergence, 0.0F, 0.0F, 0.0F);
         } else {
             GL11.glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
             GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
@@ -359,14 +423,11 @@ public final class BlackHoleEmergenceRenderer {
     public static void onSplashThreadFinishing() {
         try {
             GL20.glUseProgram(0);
-            if (splashProg != 0) {
-                GL20.glDeleteProgram(splashProg);
-                splashProg = 0;
+            if (SPLASH_SHADER.prog != 0) {
+                GL20.glDeleteProgram(SPLASH_SHADER.prog);
+                SPLASH_SHADER.prog = 0;
             }
-            if (splashNoiseTex != 0) {
-                GL11.glDeleteTextures(splashNoiseTex);
-                splashNoiseTex = 0;
-            }
+            SPLASH_SHADER.deleteNoiseTex();
             GL11.glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
         } catch (Exception | LinkageError ignored) {
         }
@@ -411,23 +472,7 @@ public final class BlackHoleEmergenceRenderer {
 
         try {
             if (ensureMainShader()) {
-                drawWithShader(
-                        mainProg,
-                        mainNoiseTex,
-                        mainULocRes,
-                        mainULocTime,
-                        mainULocEmergence,
-                        mainULocMouse,
-                        mainULocOffsetX,
-                        mainULocNoise,
-                        fbW,
-                        fbH,
-                        timeSec,
-                        latestEmergence,
-                        0.0F,
-                        0.0F,
-                        0.0F
-                );
+                MAIN_SHADER.draw(fbW, fbH, timeSec, latestEmergence, 0.0F, 0.0F, 0.0F);
             } else {
                 GL11.glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
                 GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
@@ -470,7 +515,7 @@ public final class BlackHoleEmergenceRenderer {
             if (menuAttachMs < 0L) {
                 menuAttachMs = nowMs;
                 menuStartEmergence = latestEmergence;
-                dev.purefps.client.audio.MashAudioEngine.playBlackHoleEmergenceOnce();
+                MashAudioEngine.playBlackHoleEmergenceOnce();
             }
             long elapsedMenuMs = Math.max(0L, nowMs - menuAttachMs);
             emergence = computeEmergenceProgress(menuStartEmergence, elapsedMenuMs);
@@ -504,23 +549,7 @@ public final class BlackHoleEmergenceRenderer {
                     lastMenuFboRenderNs = nowNs;
                     menuFbo.bindFramebuffer(true);
                     try {
-                        drawWithShader(
-                                mainProg,
-                                mainNoiseTex,
-                                mainULocRes,
-                                mainULocTime,
-                                mainULocEmergence,
-                                mainULocMouse,
-                                mainULocOffsetX,
-                                mainULocNoise,
-                                fboW,
-                                fboH,
-                                timeSec,
-                                emergence,
-                                smoothMouseX,
-                                -smoothMouseY,
-                                0.14F
-                        );
+                        MAIN_SHADER.draw(fboW, fboH, timeSec, emergence, smoothMouseX, -smoothMouseY, 0.14F);
                     } finally {
                         GlStateManager.bindTexture(0);
                         GlStateCache.invalidateViewportAndMatrixMode();
@@ -544,14 +573,10 @@ public final class BlackHoleEmergenceRenderer {
                 GL11.glLoadIdentity();
 
                 GL11.glBegin(GL11.GL_QUADS);
-                GL11.glTexCoord2f(0.0F, 0.0F);
-                GL11.glVertex2f(0.0F, 1.0F);
-                GL11.glTexCoord2f(1.0F, 0.0F);
-                GL11.glVertex2f(1.0F, 1.0F);
-                GL11.glTexCoord2f(1.0F, 1.0F);
-                GL11.glVertex2f(1.0F, 0.0F);
-                GL11.glTexCoord2f(0.0F, 1.0F);
-                GL11.glVertex2f(0.0F, 0.0F);
+                GL11.glTexCoord2f(0.0F, 0.0F); GL11.glVertex2f(0.0F, 1.0F);
+                GL11.glTexCoord2f(1.0F, 0.0F); GL11.glVertex2f(1.0F, 1.0F);
+                GL11.glTexCoord2f(1.0F, 1.0F); GL11.glVertex2f(1.0F, 0.0F);
+                GL11.glTexCoord2f(0.0F, 1.0F); GL11.glVertex2f(0.0F, 0.0F);
                 GL11.glEnd();
 
                 GL11.glPopMatrix();
@@ -582,13 +607,7 @@ public final class BlackHoleEmergenceRenderer {
 
     public static void releaseMenuResources() {
         releaseMenuFramebuffer();
-        if (mainNoiseTex != 0) {
-            try {
-                GL11.glDeleteTextures(mainNoiseTex);
-            } catch (Exception | LinkageError ignored) {
-            }
-            mainNoiseTex = 0;
-        }
+        MAIN_SHADER.deleteNoiseTex();
         synchronized (BlackHoleEmergenceRenderer.class) {
             cachedNoisePixels = null;
         }
@@ -607,170 +626,51 @@ public final class BlackHoleEmergenceRenderer {
         }
     }
 
-    private static void drawWithShader(
-            int prog,
-            int noiseTex,
-            int uRes,
-            int uTime,
-            int uEmergence,
-            int uMouse,
-            int uOffsetX,
-            int uNoise,
-            int w,
-            int h,
-            float timeSec,
-            float emergence,
-            float mx,
-            float my,
-            float offsetX
-    ) {
-        GL11.glMatrixMode(GL11.GL_PROJECTION);
-        GL11.glPushMatrix();
-        GL11.glLoadIdentity();
-        GL11.glMatrixMode(GL11.GL_MODELVIEW);
-        GL11.glPushMatrix();
-        GL11.glLoadIdentity();
-
-        GL13.glActiveTexture(GL13.GL_TEXTURE0);
-        GL11.glEnable(GL11.GL_TEXTURE_2D);
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, noiseTex);
-
-        GL20.glUseProgram(prog);
-        GL20.glUniform2f(uRes, (float) w, (float) h);
-        GL20.glUniform1f(uTime, timeSec);
-        GL20.glUniform1f(uEmergence, emergence);
-        GL20.glUniform2f(uMouse, mx, my);
-        GL20.glUniform1f(uOffsetX, offsetX);
-        GL20.glUniform1i(uNoise, 0);
-
-        GL11.glBegin(GL11.GL_TRIANGLES);
-        GL11.glVertex2f(-1.0F, -1.0F);
-        GL11.glVertex2f(3.0F, -1.0F);
-        GL11.glVertex2f(-1.0F, 3.0F);
-        GL11.glEnd();
-
-        GL20.glUseProgram(0);
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
-
-        GL11.glPopMatrix();
-        GL11.glMatrixMode(GL11.GL_PROJECTION);
-        GL11.glPopMatrix();
-        GL11.glMatrixMode(GL11.GL_MODELVIEW);
-    }
-
     private static boolean ensureSplashShader() {
-        if (splashProg != 0 && splashNoiseTex != 0) {
-            return true;
-        }
-        int prog = 0;
-        try {
-            ContextCapabilities caps = GLContext.getCapabilities();
-            if (caps == null || !caps.OpenGL20) {
-                return false;
-            }
-            prog = compileProgram();
-            if (prog == 0) {
-                return false;
-            }
-            int tex = createNoiseGlTexture();
-            if (tex == 0) {
-                GL20.glDeleteProgram(prog);
-                return false;
-            }
-            splashProg = prog;
-            splashNoiseTex = tex;
-            splashULocRes = GL20.glGetUniformLocation(prog, "uRes");
-            splashULocTime = GL20.glGetUniformLocation(prog, "uTime");
-            splashULocEmergence = GL20.glGetUniformLocation(prog, "uEmergence");
-            splashULocMouse = GL20.glGetUniformLocation(prog, "uMouse");
-            splashULocOffsetX = GL20.glGetUniformLocation(prog, "uOffsetX");
-            splashULocNoise = GL20.glGetUniformLocation(prog, "uNoiseTex");
-            return true;
-        } catch (Exception | LinkageError t) {
-            if (prog != 0 && splashProg == 0) {
-                try {
-                    GL20.glDeleteProgram(prog);
-                } catch (Exception | LinkageError ignored) {
-                }
-            }
-            return false;
-        }
+        return (SPLASH_SHADER.prog != 0 && SPLASH_SHADER.noiseTex != 0) || SPLASH_SHADER.init();
     }
 
     private static boolean ensureMainShader() {
         if (mainShaderState == 1) {
-            if (mainNoiseTex == 0) {
+            if (MAIN_SHADER.noiseTex == 0) {
                 try {
-                    mainNoiseTex = createNoiseGlTexture();
+                    MAIN_SHADER.noiseTex = createNoiseGlTexture();
                 } catch (Exception | LinkageError t) {
                     return false;
                 }
             }
-            return mainNoiseTex != 0;
+            return MAIN_SHADER.noiseTex != 0;
         }
         if (mainShaderState != 0) {
             return false;
         }
-        int prog = 0;
-        try {
-            ContextCapabilities caps = GLContext.getCapabilities();
-            if (caps == null || !caps.OpenGL20) {
-                mainShaderState = -1;
-                return false;
-            }
-            prog = compileProgram();
-            if (prog == 0) {
-                mainShaderState = -1;
-                return false;
-            }
-            int tex = createNoiseGlTexture();
-            if (tex == 0) {
-                GL20.glDeleteProgram(prog);
-                mainShaderState = -1;
-                return false;
-            }
-            mainProg = prog;
-            mainNoiseTex = tex;
-            mainULocRes = GL20.glGetUniformLocation(prog, "uRes");
-            mainULocTime = GL20.glGetUniformLocation(prog, "uTime");
-            mainULocEmergence = GL20.glGetUniformLocation(prog, "uEmergence");
-            mainULocMouse = GL20.glGetUniformLocation(prog, "uMouse");
-            mainULocOffsetX = GL20.glGetUniformLocation(prog, "uOffsetX");
-            mainULocNoise = GL20.glGetUniformLocation(prog, "uNoiseTex");
-            mainShaderState = 1;
-            return true;
-        } catch (Exception | LinkageError t) {
-            if (prog != 0 && mainProg == 0) {
-                try {
-                    GL20.glDeleteProgram(prog);
-                } catch (Exception | LinkageError ignored) {
-                }
-            }
-            mainShaderState = -1;
-            return false;
+        boolean ok = MAIN_SHADER.init();
+        mainShaderState = ok ? 1 : -1;
+        return ok;
+    }
+
+    private static int compileShader(int type, String src, String tag) {
+        int id = GL20.glCreateShader(type);
+        GL20.glShaderSource(id, src);
+        GL20.glCompileShader(id);
+        if (GL20.glGetShaderi(id, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
+            System.err.println("[MashClient] BlackHole " + tag + " error: " + GL20.glGetShaderInfoLog(id, 2048));
+            GL20.glDeleteShader(id);
+            return 0;
         }
+        return id;
     }
 
     private static int compileProgram() {
-        int vs = GL20.glCreateShader(GL20.GL_VERTEX_SHADER);
-        GL20.glShaderSource(vs, VERTEX_SHADER_SRC);
-        GL20.glCompileShader(vs);
-        if (GL20.glGetShaderi(vs, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
-            System.err.println("[MashClient] BlackHole VS error: " + GL20.glGetShaderInfoLog(vs, 2048));
+        int vs = compileShader(GL20.GL_VERTEX_SHADER, VERTEX_SHADER_SRC, "VS");
+        if (vs == 0) {
+            return 0;
+        }
+        int fs = compileShader(GL20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC, "FS");
+        if (fs == 0) {
             GL20.glDeleteShader(vs);
             return 0;
         }
-
-        int fs = GL20.glCreateShader(GL20.GL_FRAGMENT_SHADER);
-        GL20.glShaderSource(fs, FRAGMENT_SHADER_SRC);
-        GL20.glCompileShader(fs);
-        if (GL20.glGetShaderi(fs, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
-            System.err.println("[MashClient] BlackHole FS error: " + GL20.glGetShaderInfoLog(fs, 2048));
-            GL20.glDeleteShader(vs);
-            GL20.glDeleteShader(fs);
-            return 0;
-        }
-
         int prog = GL20.glCreateProgram();
         GL20.glAttachShader(prog, vs);
         GL20.glAttachShader(prog, fs);
@@ -796,15 +696,18 @@ public final class BlackHoleEmergenceRenderer {
             return cachedNoisePixels;
         }
         ByteBuffer buf = BufferUtils.createByteBuffer(NOISE_SIZE * NOISE_SIZE * 4);
+        final float invSize = 1.0F / (float) NOISE_SIZE;
         for (int y = 0; y < NOISE_SIZE; y++) {
+            float ny = y * invSize;
             for (int x = 0; x < NOISE_SIZE; x++) {
-                float coarse = tileableFbm(x, y, 8, 5, 101);
-                float fine = tileableFbm(x, y, 20, 5, 409);
-                float ridge = 1.0F - Math.abs(tileableFbm(x, y, 12, 4, 733) * 2.0F - 1.0F);
-                buf.put((byte) clampByte(coarse * 255.0F));
-                buf.put((byte) clampByte(fine * 255.0F));
-                buf.put((byte) clampByte(ridge * 255.0F));
-                buf.put((byte) 255);
+                float nx = x * invSize;
+                float coarse = tileableFbm(nx, ny, 8, 5, 101);
+                float fine = tileableFbm(nx, ny, 20, 5, 409);
+                float ridge = 1.0F - Math.abs(tileableFbm(nx, ny, 12, 4, 733) * 2.0F - 1.0F);
+                buf.put((byte) clampByte(coarse * 255.0F))
+                   .put((byte) clampByte(fine * 255.0F))
+                   .put((byte) clampByte(ridge * 255.0F))
+                   .put((byte) 255);
             }
         }
         buf.flip();
@@ -812,33 +715,36 @@ public final class BlackHoleEmergenceRenderer {
         return buf;
     }
 
-    private static float tileableFbm(int px, int py, int basePeriod, int octaves, int seed) {
+    private static float tileableFbm(float nx, float ny, int basePeriod, int octaves, int seed) {
+        final float inv65535 = 1.0F / 65535.0F;
         float sum = 0.0F;
         float amp = 0.52F;
         float norm = 0.0F;
         int period = basePeriod;
         for (int o = 0; o < octaves; o++) {
-            float gx = ((float) px / (float) NOISE_SIZE) * (float) period;
-            float gy = ((float) py / (float) NOISE_SIZE) * (float) period;
-            int ix = (int) Math.floor(gx);
-            int iy = (int) Math.floor(gy);
-            float fx = gx - (float) ix;
-            float fy = gy - (float) iy;
+            float gx = nx * period;
+            float gy = ny * period;
+            int x0 = (int) gx;
+            int y0 = (int) gy;
+            float fx = gx - x0;
+            float fy = gy - y0;
             float ux = fx * fx * (3.0F - 2.0F * fx);
             float uy = fy * fy * (3.0F - 2.0F * fy);
 
-            int x0 = ((ix % period) + period) % period;
-            int y0 = ((iy % period) + period) % period;
-            int x1 = (x0 + 1) % period;
-            int y1 = (y0 + 1) % period;
+            int x1 = x0 + 1;
+            if (x1 == period) x1 = 0;
+            int y1 = y0 + 1;
+            if (y1 == period) y1 = 0;
 
-            float a = (hash2i(x0, y0, seed + o * 31) & 0xFFFF) / 65535.0F;
-            float b = (hash2i(x1, y0, seed + o * 31) & 0xFFFF) / 65535.0F;
-            float c = (hash2i(x0, y1, seed + o * 31) & 0xFFFF) / 65535.0F;
-            float d = (hash2i(x1, y1, seed + o * 31) & 0xFFFF) / 65535.0F;
+            int octSeed = seed + o * 31;
+            float a = (hash2i(x0, y0, octSeed) & 0xFFFF) * inv65535;
+            float b = (hash2i(x1, y0, octSeed) & 0xFFFF) * inv65535;
+            float c = (hash2i(x0, y1, octSeed) & 0xFFFF) * inv65535;
+            float d = (hash2i(x1, y1, octSeed) & 0xFFFF) * inv65535;
 
-            float v = (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy;
-            sum += v * amp;
+            float top = a + (b - a) * ux;
+            float bot = c + (d - c) * ux;
+            sum += (top + (bot - top) * uy) * amp;
             norm += amp;
             amp *= 0.5F;
             period <<= 1;
@@ -864,18 +770,8 @@ public final class BlackHoleEmergenceRenderer {
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL11.GL_REPEAT);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL11.GL_REPEAT);
-        ByteBuffer pixels = getOrBuildSeamlessNoisePixels();
-        GL11.glTexImage2D(
-                GL11.GL_TEXTURE_2D,
-                0,
-                GL11.GL_RGBA,
-                NOISE_SIZE,
-                NOISE_SIZE,
-                0,
-                GL11.GL_RGBA,
-                GL11.GL_UNSIGNED_BYTE,
-                pixels
-        );
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA, NOISE_SIZE, NOISE_SIZE, 0,
+                GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, getOrBuildSeamlessNoisePixels());
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
         return tex;
     }

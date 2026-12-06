@@ -20,12 +20,7 @@ public final class RegionCachePool {
         final IBlockState[] blockStates = new IBlockState[REGION_SIZE];
     }
 
-    private static final ThreadLocal<ThreadBuffers> BUFFERS = new ThreadLocal<ThreadBuffers>() {
-        @Override
-        protected ThreadBuffers initialValue() {
-            return new ThreadBuffers();
-        }
-    };
+    private static final ThreadLocal<ThreadBuffers> BUFFERS = ThreadLocal.withInitial(ThreadBuffers::new);
 
     private RegionCachePool() {
     }

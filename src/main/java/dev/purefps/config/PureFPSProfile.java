@@ -26,6 +26,7 @@ public enum PureFPSProfile {
     private final String id;
     private final String displayName;
     private final String colorCode;
+    private final String coloredName;
     private final String descriptionEn;
     private final String descriptionFr;
 
@@ -33,6 +34,7 @@ public enum PureFPSProfile {
         this.id = id;
         this.displayName = displayName;
         this.colorCode = colorCode;
+        this.coloredName = colorCode + displayName;
         this.descriptionEn = descriptionEn;
         this.descriptionFr = descriptionFr;
     }
@@ -50,7 +52,7 @@ public enum PureFPSProfile {
     }
 
     public String getColoredName() {
-        return this.colorCode + this.displayName;
+        return this.coloredName;
     }
 
     public String getDescription() {
@@ -61,19 +63,21 @@ public enum PureFPSProfile {
         if (raw == null) {
             return BALANCED;
         }
-        String norm = raw.trim().toLowerCase(Locale.ENGLISH);
-        if ("fps".equals(norm) || "maxfps".equals(norm) || "performance".equals(norm) || "perf".equals(norm)) {
-            return FPS;
+        switch (raw.trim().toLowerCase(Locale.ENGLISH)) {
+            case "fps":
+            case "maxfps":
+            case "performance":
+            case "perf":
+                return FPS;
+            case "quality":
+            case "qualite":
+            case "ultra":
+            case "fancy":
+                return QUALITY;
+            case "custom":
+                return CUSTOM;
+            default:
+                return BALANCED;
         }
-        if ("balanced".equals(norm) || "equilibre".equals(norm) || "normal".equals(norm)) {
-            return BALANCED;
-        }
-        if ("quality".equals(norm) || "qualite".equals(norm) || "ultra".equals(norm) || "fancy".equals(norm)) {
-            return QUALITY;
-        }
-        if ("custom".equals(norm)) {
-            return CUSTOM;
-        }
-        return BALANCED;
     }
 }

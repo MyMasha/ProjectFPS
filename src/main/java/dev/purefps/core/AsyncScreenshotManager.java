@@ -1,5 +1,6 @@
 package dev.purefps.core;
 
+import dev.purefps.config.PureFPSConfig;
 import net.minecraft.client.Minecraft;
 import net.minecraft.event.ClickEvent;
 import net.minecraft.event.HoverEvent;
@@ -36,23 +37,23 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class AsyncScreenshotManager {
 
+    private static final String CHAT_PREFIX = "\u00a76[MashClient] ";
     private static final SimpleDateFormat TIMESTAMP_FORMAT = new SimpleDateFormat("yyyy-MM-dd_HH.mm.ss", Locale.ROOT);
     private static final int MAX_CACHED_RECORDS = 8;
     private static final long MAX_CLIPBOARD_PNG_BYTES = 32L * 1024L * 1024L;
 
-    private static final ExecutorService SCREENSHOT_IO = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "MashClient-ScreenshotIO");
-        t.setDaemon(true);
-        return t;
-    });
-
-    private static final ExecutorService CLIPBOARD_IO = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "MashClient-ClipboardIO");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final ExecutorService SCREENSHOT_IO = newDaemonExecutor("MashClient-ScreenshotIO");
+    private static final ExecutorService CLIPBOARD_IO = newDaemonExecutor("MashClient-ClipboardIO");
 
     private static final AtomicBoolean CLIPBOARD_BUSY = new AtomicBoolean(false);
+
+    private static ExecutorService newDaemonExecutor(final String threadName) {
+        return Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, threadName);
+            t.setDaemon(true);
+            return t;
+        });
+    }
 
     private static final class Record {
         final File file;
@@ -189,49 +190,50 @@ public final class AsyncScreenshotManager {
         return image;
     }
 
+    private static ChatComponentText buildChatAction(
+            String label,
+            EnumChatFormatting color,
+            boolean underlined,
+            ClickEvent.Action action,
+            String clickValue,
+            String hoverText
+    ) {
+        ChatComponentText comp = new ChatComponentText(label);
+        ChatStyle style = new ChatStyle()
+                .setColor(color)
+                .setChatClickEvent(new ClickEvent(action, clickValue))
+                .setChatHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new ChatComponentText(hoverText)));
+        if (underlined) {
+            style.setUnderlined(Boolean.TRUE);
+        }
+        comp.setChatStyle(style);
+        return comp;
+    }
+
     public static IChatComponent buildInteractiveChatMessage(File targetFile) {
-        boolean en = dev.purefps.config.PureFPSConfig.isEnglish();
-        ChatComponentText root = new ChatComponentText(en ? "\u00a76[MashClient] \u00a7fScreenshot: " : "\u00a76[MashClient] \u00a7fCapture : ");
-
-        ChatComponentText fileLink = new ChatComponentText(targetFile.getName());
-        fileLink.setChatStyle(new ChatStyle()
-                .setColor(EnumChatFormatting.GRAY)
-                .setUnderlined(Boolean.TRUE)
-                .setChatClickEvent(new ClickEvent(ClickEvent.Action.OPEN_FILE, targetFile.getAbsolutePath()))
-                .setChatHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new ChatComponentText(en ? "\u00a77Open PNG file" : "\u00a77Ouvrir le fichier PNG"))));
-        root.appendSibling(fileLink);
-
+        boolean en = PureFPSConfig.isEnglish();
+        String fileName = targetFile.getName();
+        String absPath = targetFile.getAbsolutePath();
+        ChatComponentText root = new ChatComponentText(CHAT_PREFIX + (en ? "\u00a7fScreenshot: " : "\u00a7fCapture : "));
+        root.appendSibling(buildChatAction(fileName, EnumChatFormatting.GRAY, true,
+                ClickEvent.Action.OPEN_FILE, absPath, en ? "\u00a77Open PNG file" : "\u00a77Ouvrir le fichier PNG"));
         root.appendText("  ");
-
-        ChatComponentText openBtn = new ChatComponentText(en ? "[Open]" : "[Ouvrir]");
-        openBtn.setChatStyle(new ChatStyle()
-                .setColor(EnumChatFormatting.GREEN)
-                .setChatClickEvent(new ClickEvent(ClickEvent.Action.OPEN_FILE, targetFile.getAbsolutePath()))
-                .setChatHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new ChatComponentText(en ? "\u00a7aOpen screenshot" : "\u00a7aOuvrir la capture d'écran"))));
-        root.appendSibling(openBtn);
-
+        root.appendSibling(buildChatAction(en ? "[Open]" : "[Ouvrir]", EnumChatFormatting.GREEN, false,
+                ClickEvent.Action.OPEN_FILE, absPath, en ? "\u00a7aOpen screenshot" : "\u00a7aOuvrir la capture d'écran"));
         root.appendText(" ");
-
-        ChatComponentText copyBtn = new ChatComponentText(en ? "[Copy]" : "[Copier]");
-        copyBtn.setChatStyle(new ChatStyle()
-                .setColor(EnumChatFormatting.GOLD)
-                .setChatClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/mashclient copyshot " + targetFile.getName()))
-                .setChatHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new ChatComponentText(en ? "\u00a7eCopy to clipboard (Ctrl+V in Discord)" : "\u00a7eCopier dans le presse-papiers (Ctrl+V sur Discord)"))));
-        root.appendSibling(copyBtn);
-
+        root.appendSibling(buildChatAction(en ? "[Copy]" : "[Copier]", EnumChatFormatting.GOLD, false,
+                ClickEvent.Action.RUN_COMMAND, "/mashclient copyshot " + fileName,
+                en ? "\u00a7eCopy to clipboard (Ctrl+V in Discord)" : "\u00a7eCopier dans le presse-papiers (Ctrl+V sur Discord)"));
         return root;
     }
 
     public static void copyScreenshotToClipboardAsync(final String fileName) {
         final String cleanName = sanitizeScreenshotFileName(fileName);
-        if (cleanName == null) {
-            return;
-        }
-        if (!CLIPBOARD_BUSY.compareAndSet(false, true)) {
+        if (cleanName == null || !CLIPBOARD_BUSY.compareAndSet(false, true)) {
             return;
         }
         CLIPBOARD_IO.execute(() -> {
-            boolean en = dev.purefps.config.PureFPSConfig.isEnglish();
+            boolean en = PureFPSConfig.isEnglish();
             try {
                 Record rec;
                 synchronized (AsyncScreenshotManager.class) {
@@ -259,19 +261,17 @@ public final class AsyncScreenshotManager {
                     }
                 }
                 if (img == null) {
-                    postClientChat(en
-                            ? "\u00a76[MashClient] \u00a7cScreenshot not found: " + cleanName
-                            : "\u00a76[MashClient] \u00a7cCapture introuvable : " + cleanName);
+                    postClientChat(CHAT_PREFIX + (en ? "\u00a7cScreenshot not found: " : "\u00a7cCapture introuvable : ") + cleanName);
                     return;
                 }
                 Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new ImageTransferable(img), null);
-                postClientChat(en
-                        ? "\u00a76[MashClient] \u00a7aScreenshot copied to clipboard! (Ctrl+V)"
-                        : "\u00a76[MashClient] \u00a7aCapture copiée dans le presse-papiers ! (Ctrl+V)");
+                postClientChat(CHAT_PREFIX + (en
+                        ? "\u00a7aScreenshot copied to clipboard! (Ctrl+V)"
+                        : "\u00a7aCapture copiée dans le presse-papiers ! (Ctrl+V)"));
             } catch (Exception | LinkageError t) {
-                postClientChat(en
-                        ? "\u00a76[MashClient] \u00a7cFailed to copy screenshot: " + t.getClass().getSimpleName()
-                        : "\u00a76[MashClient] \u00a7cImpossible de copier la capture : " + t.getClass().getSimpleName());
+                postClientChat(CHAT_PREFIX + (en
+                        ? "\u00a7cFailed to copy screenshot: "
+                        : "\u00a7cImpossible de copier la capture : ") + t.getClass().getSimpleName());
             } finally {
                 CLIPBOARD_BUSY.set(false);
             }

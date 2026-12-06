@@ -21,6 +21,7 @@ import org.lwjgl.opengl.GLContext;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -109,14 +110,18 @@ public final class EntityModelBatcher {
         return batchDepth > 0;
     }
 
+    private static void resetStack() {
+        stackTop = 0;
+        stackOverflowDepth = 0;
+        setIdentity(0);
+    }
+
     public static void beginBatch() {
         if (!isSupported()) {
             return;
         }
         if (batchDepth == 0) {
-            stackTop = 0;
-            stackOverflowDepth = 0;
-            setIdentity(0);
+            resetStack();
             queuedVerts = 0;
             writeByteOffset = 0;
             CPU_BUF.clear();
@@ -133,9 +138,7 @@ public final class EntityModelBatcher {
         if (batchDepth == 0) {
             capturing = false;
             flush();
-            stackTop = 0;
-            stackOverflowDepth = 0;
-            setIdentity(0);
+            resetStack();
         }
     }
 
@@ -145,9 +148,7 @@ public final class EntityModelBatcher {
         queuedVerts = 0;
         writeByteOffset = 0;
         CPU_BUF.clear();
-        stackTop = 0;
-        stackOverflowDepth = 0;
-        setIdentity(0);
+        resetStack();
     }
 
     // ---- Pile matricielle CPU (compatible OpenGL column-major) ----
@@ -219,17 +220,11 @@ public final class EntityModelBatcher {
         float s = (float) Math.sin(rad);
         float t = 1.0F - c;
 
-        float r00 = t * x * x + c;
-        float r01 = t * x * y - s * z;
-        float r02 = t * x * z + s * y;
-        float r10 = t * x * y + s * z;
-        float r11 = t * y * y + c;
-        float r12 = t * y * z - s * x;
-        float r20 = t * x * z - s * y;
-        float r21 = t * y * z + s * x;
-        float r22 = t * z * z + c;
-
-        multiplyUpper3x3(r00, r10, r20, r01, r11, r21, r02, r12, r22);
+        multiplyUpper3x3(
+                t * x * x + c, t * x * y + s * z, t * x * z - s * y,
+                t * x * y - s * z, t * y * y + c, t * y * z + s * x,
+                t * x * z + s * y, t * y * z - s * x, t * z * z + c
+        );
     }
 
     public static void rotateRadiansX(float rad) {
@@ -295,9 +290,7 @@ public final class EntityModelBatcher {
     }
 
     private static void setIdentity(int baseOffset) {
-        for (int i = 0; i < 16; i++) {
-            STACK[baseOffset + i] = 0.0F;
-        }
+        Arrays.fill(STACK, baseOffset, baseOffset + 16, 0.0F);
         STACK[baseOffset] = 1.0F;
         STACK[baseOffset + 5] = 1.0F;
         STACK[baseOffset + 10] = 1.0F;
@@ -323,14 +316,39 @@ public final class EntityModelBatcher {
      * Émet tous les quads d'une cubeList dans le batch courant (transformés par la matrice CPU au sommet de pile).
      */
     public static void emitCubesTransformed(List<ModelBox> cubes, float scale) {
+        emitCubesInternal(cubes, scale, true);
+    }
+
+    /**
+     * Rend immédiatement une cubeList (hors batch) via le VBO GL_TRIANGLES + VAO (0 Display List GL_QUADS).
+     */
+    public static boolean drawCubesImmediate(List<ModelBox> cubes, float scale) {
+        if (!isSupported() || !areAllStandardModelBoxes(cubes)) {
+            return false;
+        }
+        queuedVerts = 0;
+        writeByteOffset = 0;
+        CPU_BUF.clear();
+        emitCubesInternal(cubes, scale, false);
+        flush();
+        return true;
+    }
+
+    private static void emitCubesInternal(List<ModelBox> cubes, float scale, boolean applyMatrix) {
         if (cubes == null || cubes.isEmpty()) {
             return;
         }
-        int o = stackTop * 16;
-        float m00 = STACK[o],     m10 = STACK[o + 1],  m20 = STACK[o + 2];
-        float m01 = STACK[o + 4], m11 = STACK[o + 5],  m21 = STACK[o + 6];
-        float m02 = STACK[o + 8], m12 = STACK[o + 9],  m22 = STACK[o + 10];
-        float m03 = STACK[o + 12], m13 = STACK[o + 13], m23 = STACK[o + 14];
+        float m00 = 1.0F, m10 = 0.0F, m20 = 0.0F;
+        float m01 = 0.0F, m11 = 1.0F, m21 = 0.0F;
+        float m02 = 0.0F, m12 = 0.0F, m22 = 1.0F;
+        float m03 = 0.0F, m13 = 0.0F, m23 = 0.0F;
+        if (applyMatrix) {
+            int o = stackTop * 16;
+            m00 = STACK[o];      m10 = STACK[o + 1];  m20 = STACK[o + 2];
+            m01 = STACK[o + 4];  m11 = STACK[o + 5];  m21 = STACK[o + 6];
+            m02 = STACK[o + 8];  m12 = STACK[o + 9];  m22 = STACK[o + 10];
+            m03 = STACK[o + 12]; m13 = STACK[o + 13]; m23 = STACK[o + 14];
+        }
 
         for (int c = 0, cCount = cubes.size(); c < cCount; c++) {
             ModelBox box = cubes.get(c);
@@ -373,19 +391,22 @@ public final class EntityModelBatcher {
                 float e2x = (float) (v0.xCoord - v1.xCoord);
                 float e2y = (float) (v0.yCoord - v1.yCoord);
                 float e2z = (float) (v0.zCoord - v1.zCoord);
-                float lnx = e1y * e2z - e1z * e2y;
-                float lny = e1z * e2x - e1x * e2z;
-                float lnz = e1x * e2y - e1y * e2x;
+                float nx = e1y * e2z - e1z * e2y;
+                float ny = e1z * e2x - e1x * e2z;
+                float nz = e1x * e2y - e1y * e2x;
                 if (((MixinTexturedQuadAccessor) quad).purefps$isInvertNormal()) {
-                    lnx = -lnx;
-                    lny = -lny;
-                    lnz = -lnz;
+                    nx = -nx;
+                    ny = -ny;
+                    nz = -nz;
                 }
-
-                // Transformation de la normale par la sous-matrice 3x3 et normalisation
-                float nx = m00 * lnx + m01 * lny + m02 * lnz;
-                float ny = m10 * lnx + m11 * lny + m12 * lnz;
-                float nz = m20 * lnx + m21 * lny + m22 * lnz;
+                if (applyMatrix) {
+                    float tnx = m00 * nx + m01 * ny + m02 * nz;
+                    float tny = m10 * nx + m11 * ny + m12 * nz;
+                    float tnz = m20 * nx + m21 * ny + m22 * nz;
+                    nx = tnx;
+                    ny = tny;
+                    nz = tnz;
+                }
                 float nLenSq = nx * nx + ny * ny + nz * nz;
                 if (nLenSq > 1e-12F) {
                     float invN = 1.0F / (float) Math.sqrt(nLenSq);
@@ -399,112 +420,25 @@ public final class EntityModelBatcher {
                 float lx2 = (float) v2.xCoord * scale, ly2 = (float) v2.yCoord * scale, lz2 = (float) v2.zCoord * scale;
                 float lx3 = (float) v3.xCoord * scale, ly3 = (float) v3.yCoord * scale, lz3 = (float) v3.zCoord * scale;
 
-                float x0 = m00 * lx0 + m01 * ly0 + m02 * lz0 + m03;
-                float y0 = m10 * lx0 + m11 * ly0 + m12 * lz0 + m13;
-                float z0 = m20 * lx0 + m21 * ly0 + m22 * lz0 + m23;
-
-                float x1 = m00 * lx1 + m01 * ly1 + m02 * lz1 + m03;
-                float y1 = m10 * lx1 + m11 * ly1 + m12 * lz1 + m13;
-                float z1 = m20 * lx1 + m21 * ly1 + m22 * lz1 + m23;
-
-                float x2 = m00 * lx2 + m01 * ly2 + m02 * lz2 + m03;
-                float y2 = m10 * lx2 + m11 * ly2 + m12 * lz2 + m13;
-                float z2 = m20 * lx2 + m21 * ly2 + m22 * lz2 + m23;
-
-                float x3 = m00 * lx3 + m01 * ly3 + m02 * lz3 + m03;
-                float y3 = m10 * lx3 + m11 * ly3 + m12 * lz3 + m13;
-                float z3 = m20 * lx3 + m21 * ly3 + m22 * lz3 + m23;
-
-                putTriQuad(
-                        x0, y0, z0, pv0.texturePositionX, pv0.texturePositionY,
-                        x1, y1, z1, pv1.texturePositionX, pv1.texturePositionY,
-                        x2, y2, z2, pv2.texturePositionX, pv2.texturePositionY,
-                        x3, y3, z3, pv3.texturePositionX, pv3.texturePositionY,
-                        nx, ny, nz
-                );
+                if (applyMatrix) {
+                    putTriQuad(
+                            m00 * lx0 + m01 * ly0 + m02 * lz0 + m03, m10 * lx0 + m11 * ly0 + m12 * lz0 + m13, m20 * lx0 + m21 * ly0 + m22 * lz0 + m23, pv0.texturePositionX, pv0.texturePositionY,
+                            m00 * lx1 + m01 * ly1 + m02 * lz1 + m03, m10 * lx1 + m11 * ly1 + m12 * lz1 + m13, m20 * lx1 + m21 * ly1 + m22 * lz1 + m23, pv1.texturePositionX, pv1.texturePositionY,
+                            m00 * lx2 + m01 * ly2 + m02 * lz2 + m03, m10 * lx2 + m11 * ly2 + m12 * lz2 + m13, m20 * lx2 + m21 * ly2 + m22 * lz2 + m23, pv2.texturePositionX, pv2.texturePositionY,
+                            m00 * lx3 + m01 * ly3 + m02 * lz3 + m03, m10 * lx3 + m11 * ly3 + m12 * lz3 + m13, m20 * lx3 + m21 * ly3 + m22 * lz3 + m23, pv3.texturePositionX, pv3.texturePositionY,
+                            nx, ny, nz
+                    );
+                } else {
+                    putTriQuad(
+                            lx0, ly0, lz0, pv0.texturePositionX, pv0.texturePositionY,
+                            lx1, ly1, lz1, pv1.texturePositionX, pv1.texturePositionY,
+                            lx2, ly2, lz2, pv2.texturePositionX, pv2.texturePositionY,
+                            lx3, ly3, lz3, pv3.texturePositionX, pv3.texturePositionY,
+                            nx, ny, nz
+                    );
+                }
             }
         }
-    }
-
-    /**
-     * Rend immédiatement une cubeList (hors batch) via le VBO GL_TRIANGLES + VAO (0 Display List GL_QUADS).
-     */
-    public static boolean drawCubesImmediate(List<ModelBox> cubes, float scale) {
-        if (!isSupported() || !areAllStandardModelBoxes(cubes)) {
-            return false;
-        }
-        queuedVerts = 0;
-        writeByteOffset = 0;
-        CPU_BUF.clear();
-
-        for (int c = 0, cCount = cubes.size(); c < cCount; c++) {
-            ModelBox box = cubes.get(c);
-            if (box == null) {
-                continue;
-            }
-            TexturedQuad[] quads = ((MixinModelBoxAccessor) box).purefps$getQuadList();
-            if (quads == null) {
-                continue;
-            }
-            for (int q = 0; q < quads.length; q++) {
-                TexturedQuad quad = quads[q];
-                if (quad == null || quad.vertexPositions == null || quad.vertexPositions.length < 4) {
-                    continue;
-                }
-                if (queuedVerts + 6 > MAX_BATCH_VERTS) {
-                    flush();
-                }
-
-                PositionTextureVertex pv0 = quad.vertexPositions[0];
-                PositionTextureVertex pv1 = quad.vertexPositions[1];
-                PositionTextureVertex pv2 = quad.vertexPositions[2];
-                PositionTextureVertex pv3 = quad.vertexPositions[3];
-                if (pv0 == null || pv1 == null || pv2 == null || pv3 == null) {
-                    continue;
-                }
-
-                Vec3 v0 = pv0.vector3D;
-                Vec3 v1 = pv1.vector3D;
-                Vec3 v2 = pv2.vector3D;
-                Vec3 v3 = pv3.vector3D;
-                if (v0 == null || v1 == null || v2 == null || v3 == null) {
-                    continue;
-                }
-
-                float e1x = (float) (v2.xCoord - v1.xCoord);
-                float e1y = (float) (v2.yCoord - v1.yCoord);
-                float e1z = (float) (v2.zCoord - v1.zCoord);
-                float e2x = (float) (v0.xCoord - v1.xCoord);
-                float e2y = (float) (v0.yCoord - v1.yCoord);
-                float e2z = (float) (v0.zCoord - v1.zCoord);
-                float nx = e1y * e2z - e1z * e2y;
-                float ny = e1z * e2x - e1x * e2z;
-                float nz = e1x * e2y - e1y * e2x;
-                if (((MixinTexturedQuadAccessor) quad).purefps$isInvertNormal()) {
-                    nx = -nx;
-                    ny = -ny;
-                    nz = -nz;
-                }
-                float nLenSq = nx * nx + ny * ny + nz * nz;
-                if (nLenSq > 1e-12F) {
-                    float invN = 1.0F / (float) Math.sqrt(nLenSq);
-                    nx *= invN;
-                    ny *= invN;
-                    nz *= invN;
-                }
-
-                putTriQuad(
-                        (float) v0.xCoord * scale, (float) v0.yCoord * scale, (float) v0.zCoord * scale, pv0.texturePositionX, pv0.texturePositionY,
-                        (float) v1.xCoord * scale, (float) v1.yCoord * scale, (float) v1.zCoord * scale, pv1.texturePositionX, pv1.texturePositionY,
-                        (float) v2.xCoord * scale, (float) v2.yCoord * scale, (float) v2.zCoord * scale, pv2.texturePositionX, pv2.texturePositionY,
-                        (float) v3.xCoord * scale, (float) v3.yCoord * scale, (float) v3.zCoord * scale, pv3.texturePositionX, pv3.texturePositionY,
-                        nx, ny, nz
-                );
-            }
-        }
-
-        flush();
-        return true;
     }
 
     private static void putTriQuad(

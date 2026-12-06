@@ -16,12 +16,7 @@ public final class StandardModelContext {
     public static final int AO_RING_MASK = AO_RING_SIZE - 1;
 
     private static final ThreadLocal<StandardModelContext> LOCAL =
-            new ThreadLocal<StandardModelContext>() {
-                @Override
-                protected StandardModelContext initialValue() {
-                    return new StandardModelContext();
-                }
-            };
+            ThreadLocal.withInitial(StandardModelContext::new);
 
     public final BitSet boundsFlags = new BitSet(3);
     public final BitSet aoBoundsFlags = new BitSet(3);
@@ -42,19 +37,11 @@ public final class StandardModelContext {
     }
 
     public static BitSet getBoundsFlags() {
-        StandardModelContext ctx = LOCAL.get();
-        ctx.boundsFlags.clear();
-        return ctx.boundsFlags;
+        return get().boundsFlags;
     }
 
     public static BlockPos offsetStandardPos(BlockPos base, EnumFacing facing) {
-        BlockPos.MutableBlockPos mp = LOCAL.get().offsetPos;
-        mp.set(
-                base.getX() + facing.getFrontOffsetX(),
-                base.getY() + facing.getFrontOffsetY(),
-                base.getZ() + facing.getFrontOffsetZ()
-        );
-        return mp;
+        return setOffset(LOCAL.get().offsetPos, base, facing);
     }
 
     public static BitSet getAoBoundsFlags() {
@@ -64,13 +51,15 @@ public final class StandardModelContext {
     }
 
     public static BlockPos offsetAoPos(BlockPos base, EnumFacing facing) {
-        BlockPos.MutableBlockPos mp = LOCAL.get().aoOffsetPos;
-        mp.set(
+        return setOffset(LOCAL.get().aoOffsetPos, base, facing);
+    }
+
+    private static BlockPos setOffset(BlockPos.MutableBlockPos mp, BlockPos base, EnumFacing facing) {
+        return mp.set(
                 base.getX() + facing.getFrontOffsetX(),
                 base.getY() + facing.getFrontOffsetY(),
                 base.getZ() + facing.getFrontOffsetZ()
         );
-        return mp;
     }
 
     public static BlockPos.MutableBlockPos[] getAoFaceRing() {

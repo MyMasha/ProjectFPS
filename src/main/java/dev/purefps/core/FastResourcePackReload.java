@@ -7,9 +7,10 @@ import net.minecraft.client.resources.ResourcePackRepository;
 import net.minecraft.util.ResourceLocation;
 
 import java.io.File;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.List;
-import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -157,7 +158,7 @@ public final class FastResourcePackReload {
         if (children == null) {
             return;
         }
-        java.util.Arrays.sort(children, (a, b) -> a.getName().compareTo(b.getName()));
+        Arrays.sort(children, Comparator.comparing(File::getName));
         for (File child : children) {
             String rel = relPrefix + "/" + child.getName();
             if (child.isDirectory()) {
@@ -175,8 +176,13 @@ public final class FastResourcePackReload {
         if (entryPath == null || !entryPath.startsWith("assets/")) {
             return false;
         }
-        String lower = entryPath.toLowerCase(Locale.ROOT);
-        return lower.endsWith(".ogg") || lower.endsWith("/sounds.json");
+        return endsWithIgnoreCase(entryPath, ".ogg") || endsWithIgnoreCase(entryPath, "/sounds.json");
+    }
+
+    private static boolean endsWithIgnoreCase(String s, String suffix) {
+        int sLen = s.length();
+        int sufLen = suffix.length();
+        return sLen >= sufLen && s.regionMatches(true, sLen - sufLen, suffix, 0, sufLen);
     }
 
     private static long mixLong(long hash, long value) {

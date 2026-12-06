@@ -30,14 +30,10 @@ public final class SmartAnimations {
         boolean building;
         long mask0;
         long mask1;
+        final long[] scratch = new long[2];
     }
 
-    private static final ThreadLocal<BuildState> BUILD_STATE = new ThreadLocal<BuildState>() {
-        @Override
-        protected BuildState initialValue() {
-            return new BuildState();
-        }
-    };
+    private static final ThreadLocal<BuildState> BUILD_STATE = ThreadLocal.withInitial(BuildState::new);
 
     private static volatile byte[] uvAnimGrid = new byte[UV_GRID_DIM * UV_GRID_DIM];
     private static volatile long waterMask0 = 0L;
@@ -72,10 +68,7 @@ public final class SmartAnimations {
         }
 
         byte[] grid = new byte[UV_GRID_DIM * UV_GRID_DIM];
-        long wMask0 = 0L;
-        long wMask1 = 0L;
-        long lMask0 = 0L;
-        long lMask1 = 0L;
+        long wMask0 = 0L, wMask1 = 0L, lMask0 = 0L, lMask1 = 0L;
         boolean special = false;
         int nextIdx = 0;
 
@@ -98,18 +91,11 @@ public final class SmartAnimations {
 
             String name = sp.getIconName();
             if (name != null) {
+                long bit = 1L << (bitIdx & 63);
                 if (name.contains("water_")) {
-                    if (bitIdx < 64) {
-                        wMask0 |= (1L << bitIdx);
-                    } else {
-                        wMask1 |= (1L << (bitIdx - 64));
-                    }
+                    if (bitIdx < 64) wMask0 |= bit; else wMask1 |= bit;
                 } else if (name.contains("lava_")) {
-                    if (bitIdx < 64) {
-                        lMask0 |= (1L << bitIdx);
-                    } else {
-                        lMask1 |= (1L << (bitIdx - 64));
-                    }
+                    if (bitIdx < 64) lMask0 |= bit; else lMask1 |= bit;
                 }
             }
 
@@ -167,35 +153,23 @@ public final class SmartAnimations {
     }
 
     public static void markSpriteVisible(TextureAtlasSprite sprite) {
-        if (sprite == null || !(sprite instanceof AnimatedSpriteAccess)) {
-            return;
-        }
-        int idx = ((AnimatedSpriteAccess) sprite).purefps$getAnimIndex();
-        if (idx >= 0 && idx < MAX_BITS) {
-            recordBitIndex(idx);
+        if (sprite instanceof AnimatedSpriteAccess) {
+            int idx = ((AnimatedSpriteAccess) sprite).purefps$getAnimIndex();
+            if (idx >= 0 && idx < MAX_BITS) {
+                if (idx < 64) {
+                    accumulatedMask0 |= (1L << idx);
+                } else {
+                    accumulatedMask1 |= (1L << (idx - 64));
+                }
+                hasFreshFrameData = true;
+            }
         }
     }
 
-    public static void markLiquidBlock(Block block) {
-        if (block == null) {
-            return;
-        }
-        Material mat = block.getMaterial();
-        long m0;
-        long m1;
-        if (mat == Material.water) {
-            m0 = waterMask0;
-            m1 = waterMask1;
-        } else if (mat == Material.lava) {
-            m0 = lavaMask0;
-            m1 = lavaMask1;
-        } else {
-            return;
-        }
+    private static void mergeMasksIntoCurrent(BuildState st, long m0, long m1) {
         if ((m0 | m1) == 0L) {
             return;
         }
-        BuildState st = BUILD_STATE.get();
         if (st.building) {
             st.mask0 |= m0;
             st.mask1 |= m1;
@@ -206,46 +180,27 @@ public final class SmartAnimations {
         }
     }
 
+    public static void markLiquidBlock(Block block) {
+        if (block == null) {
+            return;
+        }
+        Material mat = block.getMaterial();
+        if (mat == Material.water) {
+            mergeMasksIntoCurrent(BUILD_STATE.get(), waterMask0, waterMask1);
+        } else if (mat == Material.lava) {
+            mergeMasksIntoCurrent(BUILD_STATE.get(), lavaMask0, lavaMask1);
+        }
+    }
+
     public static void markQuadsVisible(List<BakedQuad> quads) {
         if (quads == null || quads.isEmpty()) {
             return;
         }
-        byte[] grid = uvAnimGrid;
-        long m0 = 0L;
-        long m1 = 0L;
-        for (int i = 0, n = quads.size(); i < n; i++) {
-            BakedQuad q = quads.get(i);
-            if (q == null) {
-                continue;
-            }
-            int[] vd = q.getVertexData();
-            if (vd != null && vd.length >= 26) {
-                float u = 0.5F * (Float.intBitsToFloat(vd[4]) + Float.intBitsToFloat(vd[18]));
-                float v = 0.5F * (Float.intBitsToFloat(vd[5]) + Float.intBitsToFloat(vd[19]));
-                int gx = clampGrid((int) Math.floor(u * UV_GRID_DIM));
-                int gy = clampGrid((int) Math.floor(v * UV_GRID_DIM));
-                int encoded = grid[(gy << 7) | gx] & 0xFF;
-                if (encoded != 0) {
-                    int bitIdx = encoded - 1;
-                    if (bitIdx < 64) {
-                        m0 |= (1L << bitIdx);
-                    } else {
-                        m1 |= (1L << (bitIdx - 64));
-                    }
-                }
-            }
-        }
-        if ((m0 | m1) != 0L) {
-            BuildState st = BUILD_STATE.get();
-            if (st.building) {
-                st.mask0 |= m0;
-                st.mask1 |= m1;
-            } else {
-                accumulatedMask0 |= m0;
-                accumulatedMask1 |= m1;
-                hasFreshFrameData = true;
-            }
-        }
+        BuildState st = BUILD_STATE.get();
+        st.scratch[0] = 0L;
+        st.scratch[1] = 0L;
+        collectQuadsMask(quads, st.scratch);
+        mergeMasksIntoCurrent(st, st.scratch[0], st.scratch[1]);
     }
 
     /**
@@ -308,31 +263,14 @@ public final class SmartAnimations {
         hasFreshFrameData = true;
     }
 
-    private static void recordBitIndex(int bitIdx) {
-        if (bitIdx < 64) {
-            accumulatedMask0 |= (1L << bitIdx);
-        } else {
-            accumulatedMask1 |= (1L << (bitIdx - 64));
-        }
-        hasFreshFrameData = true;
-    }
-
     public static void beginTick() {
-        animationTick++;
-        if (hasFreshFrameData) {
-            activeMask0 = accumulatedMask0;
-            activeMask1 = accumulatedMask1;
-            accumulatedMask0 = 0L;
-            accumulatedMask1 = 0L;
-            hasFreshFrameData = false;
-        }
         Minecraft mc = Minecraft.getMinecraft();
         boolean displayInactive = false;
         try {
             displayInactive = Display.isCreated() && !Display.isActive();
         } catch (Exception | LinkageError ignored) {
         }
-        skipAllThisTick = (mc == null || mc.theWorld == null || mc.isGamePaused() || displayInactive);
+        beginTickForTest(mc == null || mc.theWorld == null || mc.isGamePaused() || displayInactive);
     }
 
     /**
@@ -350,13 +288,14 @@ public final class SmartAnimations {
         skipAllThisTick = pausedOrInactive;
     }
 
-    static boolean isBitActiveForTest(int bitIdx) {
-        if (skipAllThisTick || bitIdx < 0 || bitIdx >= MAX_BITS) {
-            return false;
-        }
+    private static boolean isBitActive(int bitIdx) {
         return (bitIdx < 64)
                 ? ((activeMask0 & (1L << bitIdx)) != 0L)
                 : ((activeMask1 & (1L << (bitIdx - 64))) != 0L);
+    }
+
+    static boolean isBitActiveForTest(int bitIdx) {
+        return !skipAllThisTick && bitIdx >= 0 && bitIdx < MAX_BITS && isBitActive(bitIdx);
     }
 
     static void resetForTest() {
@@ -384,19 +323,10 @@ public final class SmartAnimations {
         }
         if (sprite instanceof AnimatedSpriteAccess) {
             int bitIdx = ((AnimatedSpriteAccess) sprite).purefps$getAnimIndex();
-            if (bitIdx < 0) {
-                return true;
-            }
-            boolean visible = (bitIdx < 64)
-                    ? ((activeMask0 & (1L << bitIdx)) != 0L)
-                    : ((activeMask1 & (1L << (bitIdx - 64))) != 0L);
-            if (!visible) {
+            if (bitIdx >= 0 && !isBitActive(bitIdx)) {
                 return false;
             }
         }
-        if ((animationTick & 1) != 0 && (sprite.getIconWidth() >= 64 || sprite.getIconHeight() >= 64)) {
-            return false;
-        }
-        return true;
+        return (animationTick & 1) == 0 || (sprite.getIconWidth() < 64 && sprite.getIconHeight() < 64);
     }
 }

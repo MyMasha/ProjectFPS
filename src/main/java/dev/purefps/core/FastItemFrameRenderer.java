@@ -41,15 +41,104 @@ public final class FastItemFrameRenderer {
     private static boolean vboSupported = false;
     private static boolean vaoSupported = false;
 
-    private static IBakedModel lastNormalModel;
-    private static int normalVboId = -1;
-    private static int normalVaoId = -1;
-    private static int normalVertCount = 0;
+    private static final class FrameSlot {
+        IBakedModel model;
+        int vboId = -1;
+        int vaoId = -1;
+        int vertCount = 0;
 
-    private static IBakedModel lastMapModel;
-    private static int mapVboId = -1;
-    private static int mapVaoId = -1;
-    private static int mapVertCount = 0;
+        void render(IBakedModel m) {
+            if (m != this.model) {
+                release();
+                buildInto(m);
+            }
+            if (this.vboId > 0 && this.vertCount > 0) {
+                drawStaticVbo(this.vboId, this.vaoId, this.vertCount);
+            }
+            GlStateManager.resetColor();
+        }
+
+        private void buildInto(IBakedModel m) {
+            this.model = m;
+            WorldRenderer wr = Tessellator.getInstance().getWorldRenderer();
+            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.ITEM);
+            EnumFacing[] facings = EnumCaches.FACINGS;
+            for (int i = 0; i < facings.length; i++) {
+                appendBrightnessQuads(wr, m.getFaceQuads(facings[i]), 1.0F, 1.0F, 1.0F, 1.0F);
+            }
+            appendBrightnessQuads(wr, m.getGeneralQuads(), 1.0F, 1.0F, 1.0F, 1.0F);
+            wr.finishDrawing();
+
+            int quadVerts = wr.getVertexCount() & ~3;
+            if (quadVerts <= 0) {
+                wr.reset();
+                return;
+            }
+            int quadCount = quadVerts >> 2;
+            int triVerts = quadCount * 6;
+            ByteBuffer triBuf = ByteBuffer.allocateDirect(triVerts * VERTEX_STRIDE).order(ByteOrder.nativeOrder());
+            FastItemModelCache.expandQuads28ToTriangles(wr.getByteBuffer(), quadCount, triBuf);
+            wr.reset();
+
+            int vbo = OpenGlHelper.glGenBuffers();
+            if (vbo <= 0) {
+                return;
+            }
+            int vao = -1;
+            try {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
+                GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, triBuf, GL15.GL_STATIC_DRAW);
+                if (vaoSupported) {
+                    vao = GL30.glGenVertexArrays();
+                    if (vao > 0) {
+                        GL30.glBindVertexArray(vao);
+                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
+                        enableItemPointers();
+                        GL30.glBindVertexArray(0);
+                    }
+                }
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                this.vboId = vbo;
+                this.vaoId = vao;
+                this.vertCount = triVerts;
+            } catch (Exception | LinkageError ignored) {
+                if (vao > 0) {
+                    try {
+                        GL30.glBindVertexArray(0);
+                        GL30.glDeleteVertexArrays(vao);
+                    } catch (Exception | LinkageError ignored2) {
+                    }
+                }
+                try {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                    OpenGlHelper.glDeleteBuffers(vbo);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
+        }
+
+        void release() {
+            if (this.vaoId > 0) {
+                try {
+                    GL30.glDeleteVertexArrays(this.vaoId);
+                } catch (Exception | LinkageError ignored) {
+                }
+                this.vaoId = -1;
+            }
+            if (this.vboId > 0) {
+                try {
+                    OpenGlHelper.glDeleteBuffers(this.vboId);
+                } catch (Exception | LinkageError ignored) {
+                }
+                this.vboId = -1;
+            }
+            this.vertCount = 0;
+            this.model = null;
+        }
+    }
+
+    private static final FrameSlot NORMAL_SLOT = new FrameSlot();
+    private static final FrameSlot MAP_SLOT = new FrameSlot();
 
     private static int reloadGeneration = 1;
 
@@ -141,101 +230,19 @@ public final class FastItemFrameRenderer {
             GlStateManager.resetColor();
             return;
         }
-
-        if (isMapFrame) {
-            if (model != lastMapModel) {
-                releaseMapVbo();
-                int[] built = buildStaticTriVbo(model);
-                lastMapModel = model;
-                mapVboId = built[0];
-                mapVaoId = built[1];
-                mapVertCount = built[2];
-            }
-            if (mapVboId > 0 && mapVertCount > 0) {
-                drawStaticVbo(mapVboId, mapVaoId, mapVertCount);
-            }
-            GlStateManager.resetColor();
-        } else {
-            if (model != lastNormalModel) {
-                releaseNormalVbo();
-                int[] built = buildStaticTriVbo(model);
-                lastNormalModel = model;
-                normalVboId = built[0];
-                normalVaoId = built[1];
-                normalVertCount = built[2];
-            }
-            if (normalVboId > 0 && normalVertCount > 0) {
-                drawStaticVbo(normalVboId, normalVaoId, normalVertCount);
-            }
-            GlStateManager.resetColor();
-        }
+        (isMapFrame ? MAP_SLOT : NORMAL_SLOT).render(model);
     }
 
-    private static int[] buildStaticTriVbo(IBakedModel model) {
-        Tessellator tess = Tessellator.getInstance();
-        WorldRenderer wr = tess.getWorldRenderer();
-        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.ITEM);
-        EnumFacing[] facings = EnumCaches.FACINGS;
-        for (int i = 0; i < facings.length; i++) {
-            appendBrightnessQuads(wr, model.getFaceQuads(facings[i]), 1.0F, 1.0F, 1.0F, 1.0F);
-        }
-        appendBrightnessQuads(wr, model.getGeneralQuads(), 1.0F, 1.0F, 1.0F, 1.0F);
-        wr.finishDrawing();
-
-        int quadVerts = wr.getVertexCount() & ~3;
-        if (quadVerts <= 0) {
-            wr.reset();
-            return new int[] { -1, -1, 0 };
-        }
-        int quadCount = quadVerts >> 2;
-        int triVerts = quadCount * 6;
-        ByteBuffer triBuf = ByteBuffer.allocateDirect(triVerts * VERTEX_STRIDE).order(ByteOrder.nativeOrder());
-        FastItemModelCache.expandQuads28ToTriangles(wr.getByteBuffer(), quadCount, triBuf);
-        wr.reset();
-
-        int vbo = OpenGlHelper.glGenBuffers();
-        if (vbo <= 0) {
-            return new int[] { -1, -1, 0 };
-        }
-        int vao = -1;
-        try {
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
-            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, triBuf, GL15.GL_STATIC_DRAW);
-
-            if (vaoSupported) {
-                vao = GL30.glGenVertexArrays();
-                if (vao > 0) {
-                    GL30.glBindVertexArray(vao);
-                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
-                    OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-                    GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-                    GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-                    GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                    GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
-                    GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
-                    GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE, 12L);
-                    GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 16L);
-                    GL11.glNormalPointer(GL11.GL_BYTE, VERTEX_STRIDE, 24L);
-                    GL30.glBindVertexArray(0);
-                }
-            }
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-            return new int[] { vbo, vao, triVerts };
-        } catch (Exception | LinkageError ignored) {
-            if (vao > 0) {
-                try {
-                    GL30.glBindVertexArray(0);
-                    GL30.glDeleteVertexArrays(vao);
-                } catch (Exception | LinkageError ignored2) {
-                }
-            }
-            try {
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-                OpenGlHelper.glDeleteBuffers(vbo);
-            } catch (Exception | LinkageError ignored2) {
-            }
-            return new int[] { -1, -1, 0 };
-        }
+    private static void enableItemPointers() {
+        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+        GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
+        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+        GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
+        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
+        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE, 12L);
+        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 16L);
+        GL11.glNormalPointer(GL11.GL_BYTE, VERTEX_STRIDE, 24L);
     }
 
     private static void drawStaticVbo(int vbo, int vao, int vertCount) {
@@ -246,15 +253,7 @@ public final class FastItemFrameRenderer {
             return;
         }
         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
-        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-        GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-        GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
-        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
-        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE, 12L);
-        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 16L);
-        GL11.glNormalPointer(GL11.GL_BYTE, VERTEX_STRIDE, 24L);
+        enableItemPointers();
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, vertCount);
         GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
         GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
@@ -268,11 +267,7 @@ public final class FastItemFrameRenderer {
      * par UN SEUL begin() + draw() regroupant toutes les faces !
      */
     public static void renderModelBrightnessColorSingleDraw(
-            IBakedModel bakedModel,
-            float brightness,
-            float red,
-            float green,
-            float blue
+            IBakedModel bakedModel, float brightness, float red, float green, float blue
     ) {
         Tessellator tess = Tessellator.getInstance();
         WorldRenderer wr = tess.getWorldRenderer();
@@ -292,12 +287,8 @@ public final class FastItemFrameRenderer {
     }
 
     private static void appendBrightnessQuads(
-            WorldRenderer wr,
-            List<BakedQuad> quads,
-            float brightness,
-            float tintedR,
-            float tintedG,
-            float tintedB
+            WorldRenderer wr, List<BakedQuad> quads,
+            float brightness, float tintedR, float tintedG, float tintedB
     ) {
         if (quads == null || quads.isEmpty()) {
             return;
@@ -318,48 +309,10 @@ public final class FastItemFrameRenderer {
         }
     }
 
-    private static void releaseNormalVbo() {
-        if (normalVaoId > 0) {
-            try {
-                GL30.glDeleteVertexArrays(normalVaoId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            normalVaoId = -1;
-        }
-        if (normalVboId > 0) {
-            try {
-                OpenGlHelper.glDeleteBuffers(normalVboId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            normalVboId = -1;
-        }
-        normalVertCount = 0;
-    }
-
-    private static void releaseMapVbo() {
-        if (mapVaoId > 0) {
-            try {
-                GL30.glDeleteVertexArrays(mapVaoId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            mapVaoId = -1;
-        }
-        if (mapVboId > 0) {
-            try {
-                OpenGlHelper.glDeleteBuffers(mapVboId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            mapVboId = -1;
-        }
-        mapVertCount = 0;
-    }
-
     public static void clear() {
         reloadGeneration++;
-        releaseNormalVbo();
-        releaseMapVbo();
-        lastNormalModel = null;
-        lastMapModel = null;
+        NORMAL_SLOT.release();
+        MAP_SLOT.release();
         clearMapCache();
     }
 }

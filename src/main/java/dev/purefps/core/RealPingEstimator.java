@@ -204,6 +204,8 @@ public final class RealPingEstimator {
         return fresh;
     }
 
+    private static final byte[] STATUS_REQUEST_FRAME = {0x01, 0x00};
+
     /**
      * Mesure purement Java 8 du RTT réel via Minecraft 1.8.9 Server List Ping (Handshake -> Status -> Ping/Pong)
      * avec repli automatique sur le RTT de handshake TCP SYN/ACK si le serveur refuse le statut SLP.
@@ -212,9 +214,8 @@ public final class RealPingEstimator {
         if (host == null || host.isEmpty() || port <= 0 || port > 65535) {
             return -1;
         }
-        Socket socket = new Socket();
         int tcpConnectMs = -1;
-        try {
+        try (Socket socket = new Socket()) {
             socket.setTcpNoDelay(true);
             socket.setSoTimeout(timeoutMs);
             InetSocketAddress endpoint = resolveEndpointCached(host, port);
@@ -242,19 +243,16 @@ public final class RealPingEstimator {
             hsPayload.write((port >>> 8) & 0xFF);
             hsPayload.write(port & 0xFF);
             writeVarInt(hsPayload, 1);
-            sendFramedPacket(out, hsPayload.toByteArray());
+            writeVarInt(out, hsPayload.size());
+            hsPayload.writeTo(out);
 
-            // 2. Status Request packet (ID 0x00, empty)
-            sendFramedPacket(out, new byte[]{0x00});
+            // 2. Status Request packet (length=1, ID 0x00)
+            out.write(STATUS_REQUEST_FRAME);
             out.flush();
 
             // 3. Read Status Response packet (ID 0x00 + JSON string) and drain without allocating up to 512 KB
             int respLen = readVarInt(in);
-            if (respLen <= 0 || respLen > 512 * 1024) {
-                return tcpConnectMs;
-            }
-            int firstByte = in.read();
-            if (firstByte != 0x00) {
+            if (respLen <= 0 || respLen > 512 * 1024 || in.read() != 0x00) {
                 return tcpConnectMs;
             }
             int remaining = respLen - 1;
@@ -269,24 +267,16 @@ public final class RealPingEstimator {
                 }
             }
 
-            // 4. Ping packet (ID 0x01 + 8-byte payload) -> Pong packet (ID 0x01 + 8-byte payload)
+            // 4. Ping packet (length=9, ID 0x01 + 8-byte payload) -> Pong packet
             long payload = System.nanoTime();
-            ByteArrayOutputStream pingBuf = new ByteArrayOutputStream(10);
-            writeVarInt(pingBuf, 0x01);
-            for (int shift = 56; shift >= 0; shift -= 8) {
-                pingBuf.write((int) ((payload >>> shift) & 0xFFL));
-            }
-
             long tPingStart = System.nanoTime();
-            sendFramedPacket(out, pingBuf.toByteArray());
+            out.writeByte(9);
+            out.writeByte(0x01);
+            out.writeLong(payload);
             out.flush();
 
             int pongLen = readVarInt(in);
-            if (pongLen < 9 || pongLen > 64) {
-                return tcpConnectMs;
-            }
-            int pongId = readVarInt(in);
-            if (pongId != 0x01) {
+            if (pongLen < 9 || pongLen > 64 || readVarInt(in) != 0x01) {
                 return tcpConnectMs;
             }
             in.readLong(); // Echoed payload
@@ -298,19 +288,16 @@ public final class RealPingEstimator {
             return tcpConnectMs > 0 ? tcpConnectMs : (int) Math.min(MAX_VALID_PING_MS, slpRttMs);
         } catch (IOException ignored) {
             return tcpConnectMs;
-        } finally {
-            try {
-                socket.close();
-            } catch (IOException ignored) {
-            }
         }
     }
 
-    private static void sendFramedPacket(DataOutputStream out, byte[] payload) throws IOException {
-        ByteArrayOutputStream header = new ByteArrayOutputStream(5);
-        writeVarInt(header, payload.length);
-        out.write(header.toByteArray());
-        out.write(payload);
+    private static void writeVarInt(DataOutputStream out, int value) throws IOException {
+        int v = value;
+        while ((v & ~0x7F) != 0) {
+            out.writeByte((v & 0x7F) | 0x80);
+            v >>>= 7;
+        }
+        out.writeByte(v);
     }
 
     public static void writeVarInt(ByteArrayOutputStream out, int value) {

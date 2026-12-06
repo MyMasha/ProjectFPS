@@ -3,6 +3,7 @@ package dev.purefps.core;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.gui.GuiHudEditor;
 import dev.purefps.gui.GuiMashClientMenu;
+import dev.purefps.module.MashHudRenderer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiChat;
 import net.minecraft.client.gui.GuiScreen;
@@ -25,10 +26,7 @@ public final class MenuUnloadManager {
             return false;
         }
         GuiScreen screen = mc.currentScreen;
-        if (screen == null) {
-            return false;
-        }
-        if (screen instanceof GuiChat || screen instanceof GuiHudEditor) {
+        if (screen == null || screen instanceof GuiChat || screen instanceof GuiHudEditor) {
             return false;
         }
         if (screen instanceof GuiMashClientMenu) {
@@ -46,7 +44,7 @@ public final class MenuUnloadManager {
         FastSkullCache.clear();
         FastItemFrameRenderer.clearMapCache();
         FastScoreboardRenderer.clearCache();
-        dev.purefps.module.MashHudRenderer.clearWorldRefs();
+        MashHudRenderer.clearWorldRefs();
         ChunkRegionManager.clearAll();
         SmartChunkUpdateScheduler.clear();
         IslandCoreCuller.clearCurrentThread();

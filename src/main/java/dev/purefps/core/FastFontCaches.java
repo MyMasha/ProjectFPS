@@ -1,5 +1,9 @@
 package dev.purefps.core;
 
+import dev.purefps.config.PureFPSConfig;
+import dev.purefps.module.MashFlags;
+import net.minecraft.client.Minecraft;
+
 import java.util.Arrays;
 
 /**
@@ -103,14 +107,14 @@ public final class FastFontCaches {
      * avec un chemin rapide sans allocation lorsque le pseudo n'est pas présent dans la chaîne.
      */
     public static String applyNickHider(String text) {
-        if (text == null || !dev.purefps.config.PureFPSConfig.enabled || !dev.purefps.module.MashFlags.nickHiderEnabled) {
+        if (text == null || !PureFPSConfig.enabled || !MashFlags.nickHiderEnabled) {
             return text;
         }
         int len = text.length();
         if (len < 2) {
             return text;
         }
-        net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
+        Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.getSession() == null) {
             return text;
         }
@@ -122,11 +126,12 @@ public final class FastFontCaches {
         if (uLen < 2 || len < uLen) {
             return text;
         }
-        String replacement = dev.purefps.module.MashFlags.nickReplacement;
+        String replacement = MashFlags.nickReplacement;
         if (replacement == null || replacement.isEmpty()) {
             replacement = "MashPlayer";
         }
         boolean onMainThread = mc.isCallingFromMinecraftThread();
+        int cacheSlot = -1;
         if (onMainThread) {
             if (!username.equals(lastNickUsername) || !replacement.equals(lastNickReplacement)) {
                 lastNickUsername = username;
@@ -138,10 +143,11 @@ public final class FastFontCaches {
                 Arrays.fill(NICK_CACHE_VALS, null);
             }
             if (len <= 160) {
-                int slot = (text.hashCode() ^ (text.hashCode() >>> 6)) & NICK_CACHE_MASK;
-                String cachedKey = NICK_CACHE_KEYS[slot];
+                int h = text.hashCode();
+                cacheSlot = (h ^ (h >>> 6)) & NICK_CACHE_MASK;
+                String cachedKey = NICK_CACHE_KEYS[cacheSlot];
                 if (cachedKey != null && (cachedKey == text || (cachedKey.length() == len && cachedKey.equals(text)))) {
-                    return NICK_CACHE_VALS[slot];
+                    return NICK_CACHE_VALS[cacheSlot];
                 }
             }
         }
@@ -166,10 +172,9 @@ public final class FastFontCaches {
             result = sb.toString();
         }
 
-        if (onMainThread && len <= 160) {
-            int slot = (text.hashCode() ^ (text.hashCode() >>> 6)) & NICK_CACHE_MASK;
-            NICK_CACHE_KEYS[slot] = text;
-            NICK_CACHE_VALS[slot] = result;
+        if (cacheSlot >= 0) {
+            NICK_CACHE_KEYS[cacheSlot] = text;
+            NICK_CACHE_VALS[cacheSlot] = result;
         }
         return result;
     }
