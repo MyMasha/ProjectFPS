@@ -104,12 +104,7 @@ public final class FastBiomeColors {
         }
     }
 
-    private static final ThreadLocal<ThreadState> STATE = new ThreadLocal<ThreadState>() {
-        @Override
-        protected ThreadState initialValue() {
-            return new ThreadState();
-        }
-    };
+    private static final ThreadLocal<ThreadState> STATE = ThreadLocal.withInitial(ThreadState::new);
 
     private FastBiomeColors() {
     }

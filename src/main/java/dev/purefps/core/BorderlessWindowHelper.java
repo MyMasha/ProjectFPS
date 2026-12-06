@@ -4,11 +4,13 @@ import com.sun.jna.Library;
 import com.sun.jna.Memory;
 import com.sun.jna.Native;
 import com.sun.jna.Pointer;
+import dev.purefps.config.PureFPSConfig;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.input.Mouse;
 import org.lwjgl.opengl.Display;
 import org.lwjgl.opengl.DisplayMode;
 
+import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -120,7 +122,10 @@ public final class BorderlessWindowHelper {
     private static Method getBlankCursorMethod;
     private static Method updateCursorMethod;
 
-    private static Boolean clientHardwareCursorBlank = null;
+    private static final Pointer HWND_TOPMOST = new Pointer(-1L);
+    private static final Pointer HWND_NOTOPMOST = new Pointer(-2L);
+
+    private static byte clientHardwareCursorBlank = -1; // -1=unset, 0=false, 1=true
 
     private static boolean currentlyBorderless = false;
     private static int savedWindowedW = 1280;
@@ -160,7 +165,7 @@ public final class BorderlessWindowHelper {
             if (sysRoot == null || sysRoot.trim().isEmpty()) {
                 sysRoot = "C:\\Windows";
             }
-            java.io.File sysDwm = new java.io.File(new java.io.File(sysRoot.trim(), "System32"), "dwmapi.dll");
+            File sysDwm = new File(new File(sysRoot.trim(), "System32"), "dwmapi.dll");
             if (sysDwm.isFile()) {
                 cachedDwmapi = (Win32Dwm) Native.loadLibrary(sysDwm.getAbsolutePath(), Win32Dwm.class);
             }
@@ -188,41 +193,42 @@ public final class BorderlessWindowHelper {
         }
     }
 
+    private static Field findAccessibleField(Class<?> cls, String name) {
+        try {
+            Field f = cls.getDeclaredField(name);
+            f.setAccessible(true);
+            return f;
+        } catch (Exception | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    private static Method findAccessibleMethod(Class<?> cls, String name) {
+        try {
+            Method m = cls.getDeclaredMethod(name);
+            m.setAccessible(true);
+            return m;
+        } catch (Exception | LinkageError ignored) {
+            return null;
+        }
+    }
+
     private static Object resolveWindowsDisplayImpl() {
         try {
             if (displayImplField == null) {
-                Field f = Display.class.getDeclaredField("display_impl");
-                f.setAccessible(true);
-                displayImplField = f;
+                displayImplField = findAccessibleField(Display.class, "display_impl");
+                if (displayImplField == null) {
+                    return null;
+                }
             }
             Object impl = displayImplField.get(null);
             if (impl != null && !lwjglReflectionResolved) {
                 lwjglReflectionResolved = true;
                 Class<?> cls = impl.getClass();
-                try {
-                    Method gh = cls.getDeclaredMethod("getHwnd");
-                    gh.setAccessible(true);
-                    getHwndMethod = gh;
-                } catch (Exception | LinkageError ignored) {
-                }
-                try {
-                    Field cc = cls.getDeclaredField("current_cursor");
-                    cc.setAccessible(true);
-                    currentCursorField = cc;
-                } catch (Exception | LinkageError ignored) {
-                }
-                try {
-                    Field mf = cls.getDeclaredField("mouse");
-                    mf.setAccessible(true);
-                    windowsMouseField = mf;
-                } catch (Exception | LinkageError ignored) {
-                }
-                try {
-                    Method uc = cls.getDeclaredMethod("updateCursor");
-                    uc.setAccessible(true);
-                    updateCursorMethod = uc;
-                } catch (Exception | LinkageError ignored) {
-                }
+                getHwndMethod = findAccessibleMethod(cls, "getHwnd");
+                currentCursorField = findAccessibleField(cls, "current_cursor");
+                windowsMouseField = findAccessibleField(cls, "mouse");
+                updateCursorMethod = findAccessibleMethod(cls, "updateCursor");
             }
             return impl;
         } catch (Exception | LinkageError ignored) {
@@ -265,13 +271,11 @@ public final class BorderlessWindowHelper {
         }
         cursorInfoBuffer.clear();
         cursorInfoBuffer.setInt(0, cbSize);
-        if (u32.GetCursorInfo(cursorInfoBuffer)) {
-            int flags = cursorInfoBuffer.getInt(4);
-            if ((flags & Win32Borderless.CURSOR_SHOWING) == 0) {
-                for (int i = 0; i < 8; i++) {
-                    if (u32.ShowCursor(true) >= 0) {
-                        break;
-                    }
+        if (u32.GetCursorInfo(cursorInfoBuffer)
+                && (cursorInfoBuffer.getInt(4) & Win32Borderless.CURSOR_SHOWING) == 0) {
+            for (int i = 0; i < 8; i++) {
+                if (u32.ShowCursor(true) >= 0) {
+                    break;
                 }
             }
         }
@@ -288,7 +292,8 @@ public final class BorderlessWindowHelper {
         if (!IS_WINDOWS || !Display.isCreated()) {
             return;
         }
-        if (clientHardwareCursorBlank != null && clientHardwareCursorBlank == blankInClient) {
+        byte target = blankInClient ? (byte) 1 : (byte) 0;
+        if (clientHardwareCursorBlank == target) {
             return;
         }
         try {
@@ -296,23 +301,22 @@ public final class BorderlessWindowHelper {
             if (impl == null || currentCursorField == null) {
                 return;
             }
+            boolean ungrabbed = !Mouse.isCreated() || !Mouse.isGrabbed();
             if (blankInClient) {
                 Object mouseObj = windowsMouseField != null ? windowsMouseField.get(impl) : null;
                 if (mouseObj == null) {
                     return;
                 }
                 if (getBlankCursorMethod == null) {
-                    Method gb = mouseObj.getClass().getDeclaredMethod("getBlankCursor");
-                    gb.setAccessible(true);
-                    getBlankCursorMethod = gb;
+                    getBlankCursorMethod = findAccessibleMethod(mouseObj.getClass(), "getBlankCursor");
                 }
-                Object blankCursor = getBlankCursorMethod.invoke(mouseObj);
+                Object blankCursor = getBlankCursorMethod != null ? getBlankCursorMethod.invoke(mouseObj) : null;
                 if (blankCursor == null) {
                     return;
                 }
                 currentCursorField.set(impl, blankCursor);
-                clientHardwareCursorBlank = Boolean.TRUE;
-                if (updateCursorMethod != null && (!Mouse.isCreated() || !Mouse.isGrabbed())) {
+                clientHardwareCursorBlank = 1;
+                if (updateCursorMethod != null && ungrabbed) {
                     updateCursorMethod.invoke(impl);
                 }
             } else {
@@ -320,8 +324,8 @@ public final class BorderlessWindowHelper {
                 if (arrowBuf != null) {
                     currentCursorField.set(impl, arrowBuf);
                 }
-                clientHardwareCursorBlank = Boolean.FALSE;
-                if (!Mouse.isCreated() || !Mouse.isGrabbed()) {
+                clientHardwareCursorBlank = 0;
+                if (ungrabbed) {
                     if (updateCursorMethod != null) {
                         updateCursorMethod.invoke(impl);
                     }
@@ -356,7 +360,8 @@ public final class BorderlessWindowHelper {
             try {
                 Win32Borderless u32 = user32();
                 long hwndVal = extractLwjglHwnd();
-                if (u32 != null && hwndVal != 0L) {
+                Pointer hwnd = getCachedHwndPointer(hwndVal);
+                if (u32 != null && hwnd != null) {
                     if (pointBuffer == null) {
                         pointBuffer = new Memory(8);
                     }
@@ -370,7 +375,6 @@ public final class BorderlessWindowHelper {
                             }
                         }
 
-                        Pointer hwnd = new Pointer(hwndVal);
                         if (u32.ScreenToClient(hwnd, pointBuffer)) {
                             int cx = pointBuffer.getInt(0);
                             int cy = pointBuffer.getInt(4);
@@ -415,11 +419,10 @@ public final class BorderlessWindowHelper {
             return;
         }
         try {
-            long hwndVal = extractLwjglHwnd();
-            if (hwndVal == 0L) {
+            Pointer hwnd = getCachedHwndPointer(extractLwjglHwnd());
+            if (hwnd == null) {
                 return;
             }
-            Pointer hwnd = new Pointer(hwndVal);
             if (cachedBlackBrush == null) {
                 Win32Gdi gdi = gdi32();
                 if (gdi != null) {
@@ -474,13 +477,12 @@ public final class BorderlessWindowHelper {
                 return;
             }
             ensureOsCursorCounterPositive(u32);
-            if (Boolean.TRUE.equals(clientHardwareCursorBlank)) {
+            if (clientHardwareCursorBlank == 1) {
                 return;
             }
             ensureArrowCursorDirectBuffer();
             setClientHardwareCursorBlank(false);
-            long hwndVal = extractLwjglHwnd();
-            Pointer hwnd = getCachedHwndPointer(hwndVal);
+            Pointer hwnd = getCachedHwndPointer(extractLwjglHwnd());
             if (hwnd != null && cachedArrowCursor != null) {
                 setClassPointer(hwnd, Win32Borderless.GCLP_HCURSOR, cachedArrowCursor);
                 u32.SetCursor(cachedArrowCursor);
@@ -497,13 +499,9 @@ public final class BorderlessWindowHelper {
             return;
         }
         try {
-            long hwndVal = extractLwjglHwnd();
-            Pointer hwnd = getCachedHwndPointer(hwndVal);
-            if (hwnd == null) {
-                return;
-            }
+            Pointer hwnd = getCachedHwndPointer(extractLwjglHwnd());
             Win32Borderless u32 = user32();
-            if (u32 == null) {
+            if (hwnd == null || u32 == null) {
                 return;
             }
             u32.ShowWindow(hwnd, 5);
@@ -520,13 +518,8 @@ public final class BorderlessWindowHelper {
      * - Opt-in (dwmSafePlusOne == true) : délègue à resolveDwmSafeBorderlessBounds (+1 px pour anciens pilotes Win10).
      */
     public static int[] resolveBorderlessBounds(
-            int deskW,
-            int deskH,
-            boolean dwmSafePlusOne,
-            int virtX,
-            int virtY,
-            int virtW,
-            int virtH
+            int deskW, int deskH, boolean dwmSafePlusOne,
+            int virtX, int virtY, int virtW, int virtH
     ) {
         if (!dwmSafePlusOne) {
             return new int[]{0, 0, Math.max(854, deskW), Math.max(480, deskH)};
@@ -539,27 +532,20 @@ public final class BorderlessWindowHelper {
      * avec les anciens pilotes Windows 10 présentant un gel de capture Discord ou Win+Shift+S.
      */
     public static int[] resolveDwmSafeBorderlessBounds(
-            int deskW,
-            int deskH,
-            int virtX,
-            int virtY,
-            int virtW,
-            int virtH
+            int deskW, int deskH, int virtX, int virtY, int virtW, int virtH
     ) {
         int w = Math.max(854, deskW);
         int h = Math.max(480, deskH);
         if (virtW <= 0 || virtH <= 0) {
             return new int[]{0, 0, w, h + 1};
         }
-        long virtRight = (long) virtX + (long) virtW;
-        long virtBottom = (long) virtY + (long) virtH;
-        if (virtBottom <= (long) h) {
+        if ((long) virtY + (long) virtH <= (long) h) {
             return new int[]{0, 0, w, h + 1};
         }
         if (virtY >= 0) {
             return new int[]{0, -1, w, h + 1};
         }
-        if (virtRight <= (long) w) {
+        if ((long) virtX + (long) virtW <= (long) w) {
             return new int[]{0, 0, w + 1, h};
         }
         if (virtX >= 0) {
@@ -575,11 +561,11 @@ public final class BorderlessWindowHelper {
             try {
                 Win32Borderless u32 = user32();
                 if (u32 != null) {
-                    int vx = u32.GetSystemMetrics(Win32Borderless.SM_XVIRTUALSCREEN);
-                    int vy = u32.GetSystemMetrics(Win32Borderless.SM_YVIRTUALSCREEN);
-                    int vw = u32.GetSystemMetrics(Win32Borderless.SM_CXVIRTUALSCREEN);
-                    int vh = u32.GetSystemMetrics(Win32Borderless.SM_CYVIRTUALSCREEN);
-                    return resolveDwmSafeBorderlessBounds(w, h, vx, vy, vw, vh);
+                    return resolveDwmSafeBorderlessBounds(w, h,
+                            u32.GetSystemMetrics(Win32Borderless.SM_XVIRTUALSCREEN),
+                            u32.GetSystemMetrics(Win32Borderless.SM_YVIRTUALSCREEN),
+                            u32.GetSystemMetrics(Win32Borderless.SM_CXVIRTUALSCREEN),
+                            u32.GetSystemMetrics(Win32Borderless.SM_CYVIRTUALSCREEN));
                 }
             } catch (Exception | LinkageError ignored) {
             }
@@ -588,18 +574,23 @@ public final class BorderlessWindowHelper {
     }
 
     public static int[] computeActiveBorderlessBounds(int deskW, int deskH) {
-        if (!dev.purefps.config.PureFPSConfig.borderlessDwmSafe) {
+        if (!PureFPSConfig.borderlessDwmSafe) {
             return new int[]{0, 0, Math.max(854, deskW), Math.max(480, deskH)};
         }
         return computeDwmSafeBorderlessBounds(deskW, deskH);
     }
 
+    private static int[] queryDesktopSize(int fallbackW, int fallbackH) {
+        DisplayMode desktop = Display.getDesktopDisplayMode();
+        int w = (desktop != null && desktop.getWidth() > 0) ? desktop.getWidth() : fallbackW;
+        int h = (desktop != null && desktop.getHeight() > 0) ? desktop.getHeight() : fallbackH;
+        return new int[]{w, h};
+    }
+
     public static void applyPreCreateBorderlessLocation() {
         try {
-            DisplayMode desktop = Display.getDesktopDisplayMode();
-            int deskW = (desktop != null && desktop.getWidth() > 0) ? desktop.getWidth() : 1920;
-            int deskH = (desktop != null && desktop.getHeight() > 0) ? desktop.getHeight() : 1080;
-            int[] bounds = computeActiveBorderlessBounds(deskW, deskH);
+            int[] desk = queryDesktopSize(1920, 1080);
+            int[] bounds = computeActiveBorderlessBounds(desk[0], desk[1]);
             Display.setLocation(bounds[0], bounds[1]);
             Display.setResizable(false);
         } catch (Exception | LinkageError ignored) {
@@ -609,29 +600,23 @@ public final class BorderlessWindowHelper {
     public static boolean applyInitialBorderless(Minecraft mc) {
         try {
             System.setProperty("org.lwjgl.opengl.Window.undecorated", "true");
-            DisplayMode desktop = Display.getDesktopDisplayMode();
-            int deskW = (desktop != null && desktop.getWidth() > 0) ? desktop.getWidth() : 1920;
-            int deskH = (desktop != null && desktop.getHeight() > 0) ? desktop.getHeight() : 1080;
-            int[] bounds = computeActiveBorderlessBounds(deskW, deskH);
-            int bx = bounds[0];
-            int by = bounds[1];
-            int bw = bounds[2];
-            int bh = bounds[3];
+            int[] desk = queryDesktopSize(1920, 1080);
+            int[] bounds = computeActiveBorderlessBounds(desk[0], desk[1]);
 
             if (mc != null) {
-                if (mc.displayWidth > 0 && mc.displayWidth < deskW) {
+                if (mc.displayWidth > 0 && mc.displayWidth < desk[0]) {
                     savedWindowedW = mc.displayWidth;
                 }
-                if (mc.displayHeight > 0 && mc.displayHeight < deskH) {
+                if (mc.displayHeight > 0 && mc.displayHeight < desk[1]) {
                     savedWindowedH = mc.displayHeight;
                 }
-                mc.displayWidth = bw;
-                mc.displayHeight = bh;
+                mc.displayWidth = bounds[2];
+                mc.displayHeight = bounds[3];
             }
 
             Display.setFullscreen(false);
-            Display.setDisplayMode(new DisplayMode(bw, bh));
-            Display.setLocation(bx, by);
+            Display.setDisplayMode(new DisplayMode(bounds[2], bounds[3]));
+            Display.setLocation(bounds[0], bounds[1]);
             Display.setResizable(false);
             currentlyBorderless = true;
             return true;
@@ -642,10 +627,8 @@ public final class BorderlessWindowHelper {
 
     public static void ensurePostCreateBorderlessPlacement(Minecraft mc, boolean bringToFront) {
         try {
-            DisplayMode desktop = Display.getDesktopDisplayMode();
-            int deskW = (desktop != null && desktop.getWidth() > 0) ? desktop.getWidth() : (mc != null ? mc.displayWidth : 1920);
-            int deskH = (desktop != null && desktop.getHeight() > 0) ? desktop.getHeight() : (mc != null ? mc.displayHeight : 1080);
-            int[] bounds = computeActiveBorderlessBounds(deskW, deskH);
+            int[] desk = queryDesktopSize(mc != null ? mc.displayWidth : 1920, mc != null ? mc.displayHeight : 1080);
+            int[] bounds = computeActiveBorderlessBounds(desk[0], desk[1]);
             if (mc != null) {
                 mc.displayWidth = bounds[2];
                 mc.displayHeight = bounds[3];
@@ -661,51 +644,48 @@ public final class BorderlessWindowHelper {
      */
     public static boolean toggleBorderlessFullscreen(Minecraft mc) {
         try {
-            DisplayMode desktop = Display.getDesktopDisplayMode();
-            int deskW = (desktop != null && desktop.getWidth() > 0) ? desktop.getWidth() : 1920;
-            int deskH = (desktop != null && desktop.getHeight() > 0) ? desktop.getHeight() : 1080;
+            int[] desk = queryDesktopSize(1920, 1080);
+            int deskW = desk[0];
+            int deskH = desk[1];
+            boolean enterBorderless = !currentlyBorderless;
+            int targetX;
+            int targetY;
+            int targetW;
+            int targetH;
 
-            if (!currentlyBorderless) {
+            if (enterBorderless) {
                 if (Display.getWidth() < deskW && Display.getHeight() < deskH) {
                     savedWindowedW = Math.max(854, Display.getWidth());
                     savedWindowedH = Math.max(480, Display.getHeight());
                 }
                 int[] bounds = computeActiveBorderlessBounds(deskW, deskH);
-                int bx = bounds[0];
-                int by = bounds[1];
-                int bw = bounds[2];
-                int bh = bounds[3];
-
-                System.setProperty("org.lwjgl.opengl.Window.undecorated", "true");
-                Display.setFullscreen(false);
-                Display.setResizable(false);
-                Display.setDisplayMode(new DisplayMode(bw, bh));
-                Display.setLocation(bx, by);
-                applyWin32WindowStyle(true, bx, by, bw, bh, false, false);
-                currentlyBorderless = true;
-                if (mc != null) {
-                    mc.displayWidth = bw;
-                    mc.displayHeight = bh;
-                    mc.resize(bw, bh);
-                }
+                targetX = bounds[0];
+                targetY = bounds[1];
+                targetW = bounds[2];
+                targetH = bounds[3];
             } else {
-                int winW = Math.min(savedWindowedW, Math.max(854, deskW - 120));
-                int winH = Math.min(savedWindowedH, Math.max(480, deskH - 120));
-                int posX = Math.max(0, (deskW - winW) / 2);
-                int posY = Math.max(0, (deskH - winH) / 2);
+                targetW = Math.min(savedWindowedW, Math.max(854, deskW - 120));
+                targetH = Math.min(savedWindowedH, Math.max(480, deskH - 120));
+                targetX = Math.max(0, (deskW - targetW) / 2);
+                targetY = Math.max(0, (deskH - targetH) / 2);
+            }
 
-                System.setProperty("org.lwjgl.opengl.Window.undecorated", "false");
-                Display.setFullscreen(false);
-                Display.setDisplayMode(new DisplayMode(winW, winH));
+            System.setProperty("org.lwjgl.opengl.Window.undecorated", Boolean.toString(enterBorderless));
+            Display.setFullscreen(false);
+            if (enterBorderless) {
+                Display.setResizable(false);
+                Display.setDisplayMode(new DisplayMode(targetW, targetH));
+            } else {
+                Display.setDisplayMode(new DisplayMode(targetW, targetH));
                 Display.setResizable(true);
-                Display.setLocation(posX, posY);
-                applyWin32WindowStyle(false, posX, posY, winW, winH, false, false);
-                currentlyBorderless = false;
-                if (mc != null) {
-                    mc.displayWidth = winW;
-                    mc.displayHeight = winH;
-                    mc.resize(winW, winH);
-                }
+            }
+            Display.setLocation(targetX, targetY);
+            applyWin32WindowStyle(enterBorderless, targetX, targetY, targetW, targetH, false, false);
+            currentlyBorderless = enterBorderless;
+            if (mc != null) {
+                mc.displayWidth = targetW;
+                mc.displayHeight = targetH;
+                mc.resize(targetW, targetH);
             }
             Display.setVSyncEnabled(mc != null && mc.gameSettings != null && mc.gameSettings.enableVsync);
             ensureMenuCursorVisible();
@@ -719,20 +699,14 @@ public final class BorderlessWindowHelper {
     }
 
     private static void applyWin32WindowStyle(
-            boolean borderless,
-            int x,
-            int y,
-            int width,
-            int height,
-            boolean bringToFront,
-            boolean silentBehindCurtain
+            boolean borderless, int x, int y, int width, int height,
+            boolean bringToFront, boolean silentBehindCurtain
     ) {
         if (!IS_WINDOWS) {
             return;
         }
         try {
-            long hwndVal = extractLwjglHwnd();
-            Pointer hwnd = getCachedHwndPointer(hwndVal);
+            Pointer hwnd = getCachedHwndPointer(extractLwjglHwnd());
             if (hwnd == null) {
                 return;
             }
@@ -742,9 +716,8 @@ public final class BorderlessWindowHelper {
                 return;
             }
             int clipFlags = Win32Borderless.WS_CLIPSIBLINGS | Win32Borderless.WS_CLIPCHILDREN;
-            int style = borderless
-                    ? (Win32Borderless.WS_POPUP | Win32Borderless.WS_VISIBLE | clipFlags)
-                    : (Win32Borderless.WS_OVERLAPPEDWINDOW | Win32Borderless.WS_VISIBLE | clipFlags);
+            int style = (borderless ? Win32Borderless.WS_POPUP : Win32Borderless.WS_OVERLAPPEDWINDOW)
+                    | Win32Borderless.WS_VISIBLE | clipFlags;
             u32.SetWindowLongW(hwnd, Win32Borderless.GWL_STYLE, style);
 
             if (silentBehindCurtain) {
@@ -756,17 +729,15 @@ public final class BorderlessWindowHelper {
                 return;
             }
 
-            Pointer hwndTopmost = new Pointer(-1L);
-            Pointer hwndNoTopmost = new Pointer(-2L);
             int flags = Win32Borderless.SWP_FRAMECHANGED
                     | Win32Borderless.SWP_SHOWWINDOW
                     | Win32Borderless.SWP_NOOWNERZORDER;
 
             u32.ShowWindow(hwnd, 5);
             if (bringToFront) {
-                u32.SetWindowPos(hwnd, hwndTopmost, x, y, width, height, flags);
+                u32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, flags);
             }
-            u32.SetWindowPos(hwnd, hwndNoTopmost, x, y, width, height, flags);
+            u32.SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, width, height, flags);
             if (bringToFront) {
                 u32.BringWindowToTop(hwnd);
                 u32.SetForegroundWindow(hwnd);

@@ -17,10 +17,13 @@ import net.minecraft.entity.projectile.EntityFireball;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.MathHelper;
 import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLongArray;
 
 /**
@@ -86,8 +89,7 @@ public final class SmartChunkUpdateScheduler {
     private static volatile int cleanSweepSlots = 0;
     private static volatile boolean initialBakePending = true;
     private static volatile long lastChunkLoadMs = 0L;
-    private static final java.util.concurrent.atomic.AtomicInteger TERRAIN_MUTATION_REVISION =
-            new java.util.concurrent.atomic.AtomicInteger(1);
+    private static final AtomicInteger TERRAIN_MUTATION_REVISION = new AtomicInteger(1);
     private static long lastEntitySnapshotMs = 0L;
 
     static {
@@ -101,26 +103,22 @@ public final class SmartChunkUpdateScheduler {
         return TERRAIN_MUTATION_REVISION.get();
     }
 
+    private static void clearAtomicTable(AtomicLongArray keys, AtomicLongArray vals) {
+        for (int i = 0, len = keys.length(); i < len; i++) {
+            keys.set(i, EMPTY_KEY);
+            if (vals != null) {
+                vals.set(i, 0L);
+            }
+        }
+    }
+
     public static void clear() {
-        for (int i = 0; i < TABLE_SIZE; i++) {
-            URGENT_KEYS.set(i, EMPTY_KEY);
-            URGENT_EXPIRY.set(i, 0L);
-        }
-        for (int i = 0; i < COL_TABLE_SIZE; i++) {
-            INITIAL_COL_KEYS.set(i, EMPTY_KEY);
-            INITIAL_COL_EXPIRY.set(i, 0L);
-        }
-        for (int i = 0; i < BED_SIZE; i++) {
-            BED_KEYS.set(i, EMPTY_KEY);
-        }
-        for (int i = 0; i < LIGHT_SIZE; i++) {
-            STATIC_LIGHT_KEYS.set(i, EMPTY_KEY);
-            STATIC_LIGHT_LAST_MS.set(i, 0L);
-        }
-        for (int i = 0; i < IN_FLIGHT_SIZE; i++) {
-            IN_FLIGHT_BAKE_KEYS[i] = EMPTY_KEY;
-            IN_FLIGHT_BAKE_EXPIRY[i] = 0L;
-        }
+        clearAtomicTable(URGENT_KEYS, URGENT_EXPIRY);
+        clearAtomicTable(INITIAL_COL_KEYS, INITIAL_COL_EXPIRY);
+        clearAtomicTable(BED_KEYS, null);
+        clearAtomicTable(STATIC_LIGHT_KEYS, STATIC_LIGHT_LAST_MS);
+        Arrays.fill(IN_FLIGHT_BAKE_KEYS, EMPTY_KEY);
+        Arrays.fill(IN_FLIGHT_BAKE_EXPIRY, 0L);
         activePlayerCount = 0;
         initialBakeCursor = 0;
         cleanSweepSlots = 0;
@@ -165,27 +163,15 @@ public final class SmartChunkUpdateScheduler {
         initialBakePending = true;
         TERRAIN_MUTATION_REVISION.incrementAndGet();
 
-        putColumnGraceLockFree(packColumnKey(chunkX, chunkZ), expiry);
-        putColumnGraceLockFree(packColumnKey(chunkX - 1, chunkZ), expiry);
-        putColumnGraceLockFree(packColumnKey(chunkX + 1, chunkZ), expiry);
-        putColumnGraceLockFree(packColumnKey(chunkX, chunkZ - 1), expiry);
-        putColumnGraceLockFree(packColumnKey(chunkX, chunkZ + 1), expiry);
+        putTtlLockFree(INITIAL_COL_KEYS, INITIAL_COL_EXPIRY, COL_TABLE_MASK, packColumnKey(chunkX, chunkZ), expiry);
+        putTtlLockFree(INITIAL_COL_KEYS, INITIAL_COL_EXPIRY, COL_TABLE_MASK, packColumnKey(chunkX - 1, chunkZ), expiry);
+        putTtlLockFree(INITIAL_COL_KEYS, INITIAL_COL_EXPIRY, COL_TABLE_MASK, packColumnKey(chunkX + 1, chunkZ), expiry);
+        putTtlLockFree(INITIAL_COL_KEYS, INITIAL_COL_EXPIRY, COL_TABLE_MASK, packColumnKey(chunkX, chunkZ - 1), expiry);
+        putTtlLockFree(INITIAL_COL_KEYS, INITIAL_COL_EXPIRY, COL_TABLE_MASK, packColumnKey(chunkX, chunkZ + 1), expiry);
     }
 
     public static boolean isInitialColumnGraceActive(int cx, int cz, long nowMs) {
-        long key = packColumnKey(cx, cz);
-        int slot = mixHash(key) & COL_TABLE_MASK;
-        for (int probe = 0; probe < 8; probe++) {
-            int idx = (slot + probe) & COL_TABLE_MASK;
-            long k = INITIAL_COL_KEYS.get(idx);
-            if (k == EMPTY_KEY) {
-                return false;
-            }
-            if (k == key) {
-                return INITIAL_COL_EXPIRY.get(idx) >= nowMs;
-            }
-        }
-        return false;
+        return isTtlActive(INITIAL_COL_KEYS, INITIAL_COL_EXPIRY, COL_TABLE_MASK, packColumnKey(cx, cz), nowMs);
     }
 
     public static void markDynamicBlockChange(int blockX, int blockY, int blockZ, boolean isBed) {
@@ -304,19 +290,7 @@ public final class SmartChunkUpdateScheduler {
     }
 
     public static boolean isUrgentSubchunk(int cx, int cy, int cz, long nowMs) {
-        long key = packSubchunkKey(cx, cy, cz);
-        int slot = mixHash(key) & TABLE_MASK;
-        for (int probe = 0; probe < 8; probe++) {
-            int idx = (slot + probe) & TABLE_MASK;
-            long k = URGENT_KEYS.get(idx);
-            if (k == EMPTY_KEY) {
-                return false;
-            }
-            if (k == key) {
-                return URGENT_EXPIRY.get(idx) >= nowMs;
-            }
-        }
-        return false;
+        return isTtlActive(URGENT_KEYS, URGENT_EXPIRY, TABLE_MASK, packSubchunkKey(cx, cy, cz), nowMs);
     }
 
     /**
@@ -327,13 +301,9 @@ public final class SmartChunkUpdateScheduler {
      * Sinon, le chunk reste strictement gelé.
      */
     public static boolean shouldRebuildCompiledSubchunk(int cx, int cy, int cz, long nowMs) {
-        if (isWithinOneChunkOfAnyPlayer(cx, cz)) {
-            return true;
-        }
-        if (isUrgentSubchunk(cx, cy, cz, nowMs)) {
-            return true;
-        }
-        return isInitialColumnGraceActive(cx, cz, nowMs);
+        return isWithinOneChunkOfAnyPlayer(cx, cz)
+                || isUrgentSubchunk(cx, cy, cz, nowMs)
+                || isInitialColumnGraceActive(cx, cz, nowMs);
     }
 
     /**
@@ -347,11 +317,7 @@ public final class SmartChunkUpdateScheduler {
         if (isUrgentSubchunk(cx, cy, cz, nowMs) || isInitialColumnGraceActive(cx, cz, nowMs)) {
             return true;
         }
-        if (!isWithinOneChunkOfAnyPlayer(cx, cz)) {
-            PureFPSConfig.throttledStaticUpdatesTotal++;
-            return false;
-        }
-        if (PureFPSConfig.activeProfile == PureFPSProfile.FPS) {
+        if (!isWithinOneChunkOfAnyPlayer(cx, cz) || PureFPSConfig.activeProfile == PureFPSProfile.FPS) {
             PureFPSConfig.throttledStaticUpdatesTotal++;
             return false;
         }
@@ -363,8 +329,7 @@ public final class SmartChunkUpdateScheduler {
             int idx = (slot + probe) & LIGHT_MASK;
             long k = STATIC_LIGHT_KEYS.get(idx);
             if (k == key) {
-                long prev = STATIC_LIGHT_LAST_MS.get(idx);
-                if (nowMs - prev < STATIC_LIGHT_COOLDOWN_MS) {
+                if (nowMs - STATIC_LIGHT_LAST_MS.get(idx) < STATIC_LIGHT_COOLDOWN_MS) {
                     PureFPSConfig.throttledStaticUpdatesTotal++;
                     return false;
                 }
@@ -429,8 +394,7 @@ public final class SmartChunkUpdateScheduler {
                 }
 
                 boolean uncompiled = (rc.getCompiledChunk() == CompiledChunk.DUMMY);
-                boolean allow = uncompiled || shouldRebuildCompiledSubchunk(cx, cy, cz, nowMs);
-                if (!allow) {
+                if (!uncompiled && !shouldRebuildCompiledSubchunk(cx, cy, cz, nowMs)) {
                     rc.setNeedsUpdate(false);
                     it.remove();
                     PureFPSConfig.throttledStaticUpdatesTotal++;
@@ -525,18 +489,13 @@ public final class SmartChunkUpdateScheduler {
                 cachedLoaded = (cachedChunk != null && !cachedChunk.isEmpty());
             }
 
-            if (!cachedLoaded) {
-                // Au-delà des chunks envoyés par le serveur (vide hors carte BedWars/SkyWars)
+            if (!cachedLoaded || cy < 0 || cy >= 16) {
                 cleanSweepSlots++;
                 continue;
             }
 
             // Saute instantanément les sous-chunks 100 % air sans envoyer de tâche worker inutile
-            if (cy < 0 || cy >= 16) {
-                cleanSweepSlots++;
-                continue;
-            }
-            net.minecraft.world.chunk.storage.ExtendedBlockStorage[] storages = cachedChunk.getBlockStorageArray();
+            ExtendedBlockStorage[] storages = cachedChunk.getBlockStorageArray();
             if (storages == null || cy >= storages.length || storages[cy] == null || storages[cy].isEmpty()) {
                 cleanSweepSlots++;
                 continue;
@@ -561,12 +520,10 @@ public final class SmartChunkUpdateScheduler {
             rc.setNeedsUpdate(false);
             dispatched++;
 
-            if (dispatched >= INITIAL_DISPATCH_MAX_PER_FRAME) {
-                break;
-            }
-            if (dispatched >= INITIAL_DISPATCH_MIN_PER_FRAME
+            if (dispatched >= INITIAL_DISPATCH_MAX_PER_FRAME
+                    || (dispatched >= INITIAL_DISPATCH_MIN_PER_FRAME
                     && effectiveDeadline != 0L
-                    && (effectiveDeadline - System.nanoTime()) < 0L) {
+                    && (effectiveDeadline - System.nanoTime()) < 0L)) {
                 break;
             }
         }
@@ -617,13 +574,10 @@ public final class SmartChunkUpdateScheduler {
 
         List<Entity> entities = world.loadedEntityList;
         if (entities != null) {
+            long expiry = nowMs + PROJECTILE_TTL_MS;
             for (int i = 0, n = entities.size(); i < n; i++) {
                 Entity e = entities.get(i);
-                if (e == null || e.isDead) {
-                    continue;
-                }
-                if (e instanceof EntityWither && e.isInvisible()) {
-                    // Ignore les Withers invisibles utilisés comme BossBar sur Hypixel
+                if (e == null || e.isDead || (e instanceof EntityWither && e.isInvisible())) {
                     continue;
                 }
                 if (e instanceof EntityFireball
@@ -631,7 +585,11 @@ public final class SmartChunkUpdateScheduler {
                         || e instanceof EntityFallingBlock
                         || e instanceof EntityDragon
                         || e instanceof EntityWither) {
-                    markDestructiveEntityActivity(e.posX, e.posY, e.posZ);
+                    markUrgentWithNeighbors(
+                            MathHelper.floor_double(e.posX) >> 4,
+                            MathHelper.floor_double(e.posY) >> 4,
+                            MathHelper.floor_double(e.posZ) >> 4,
+                            expiry);
                 }
             }
         }
@@ -668,70 +626,55 @@ public final class SmartChunkUpdateScheduler {
         IN_FLIGHT_BAKE_EXPIRY[idx] = expiryMs;
     }
 
-    private static void putUrgentLockFree(long key, long expiryMs) {
-        int slot = mixHash(key) & TABLE_MASK;
-        int oldestIdx = slot;
-        long oldestExp = Long.MAX_VALUE;
+    private static boolean isTtlActive(AtomicLongArray keys, AtomicLongArray expiry, int mask, long key, long nowMs) {
+        int slot = mixHash(key) & mask;
         for (int probe = 0; probe < 8; probe++) {
-            int idx = (slot + probe) & TABLE_MASK;
-            long k = URGENT_KEYS.get(idx);
-            if (k == key) {
-                long prev = URGENT_EXPIRY.get(idx);
-                if (expiryMs > prev) {
-                    URGENT_EXPIRY.set(idx, expiryMs);
-                }
-                return;
-            }
+            int idx = (slot + probe) & mask;
+            long k = keys.get(idx);
             if (k == EMPTY_KEY) {
-                URGENT_EXPIRY.set(idx, expiryMs);
-                if (URGENT_KEYS.compareAndSet(idx, EMPTY_KEY, key) || URGENT_KEYS.get(idx) == key) {
-                    if (expiryMs > URGENT_EXPIRY.get(idx)) {
-                        URGENT_EXPIRY.set(idx, expiryMs);
-                    }
-                    return;
-                }
+                return false;
             }
-            long exp = URGENT_EXPIRY.get(idx);
-            if (exp < oldestExp) {
-                oldestExp = exp;
-                oldestIdx = idx;
+            if (k == key) {
+                return expiry.get(idx) >= nowMs;
             }
         }
-        URGENT_EXPIRY.set(oldestIdx, expiryMs);
-        URGENT_KEYS.set(oldestIdx, key);
+        return false;
     }
 
-    private static void putColumnGraceLockFree(long key, long expiryMs) {
-        int slot = mixHash(key) & COL_TABLE_MASK;
+    private static void putUrgentLockFree(long key, long expiryMs) {
+        putTtlLockFree(URGENT_KEYS, URGENT_EXPIRY, TABLE_MASK, key, expiryMs);
+    }
+
+    private static void putTtlLockFree(AtomicLongArray keys, AtomicLongArray expiry, int mask, long key, long expiryMs) {
+        int slot = mixHash(key) & mask;
         int oldestIdx = slot;
         long oldestExp = Long.MAX_VALUE;
         for (int probe = 0; probe < 8; probe++) {
-            int idx = (slot + probe) & COL_TABLE_MASK;
-            long k = INITIAL_COL_KEYS.get(idx);
+            int idx = (slot + probe) & mask;
+            long k = keys.get(idx);
             if (k == key) {
-                long prev = INITIAL_COL_EXPIRY.get(idx);
-                if (expiryMs > prev) {
-                    INITIAL_COL_EXPIRY.set(idx, expiryMs);
+                if (expiryMs > expiry.get(idx)) {
+                    expiry.set(idx, expiryMs);
                 }
                 return;
             }
             if (k == EMPTY_KEY) {
-                INITIAL_COL_EXPIRY.set(idx, expiryMs);
-                if (INITIAL_COL_KEYS.compareAndSet(idx, EMPTY_KEY, key) || INITIAL_COL_KEYS.get(idx) == key) {
-                    if (expiryMs > INITIAL_COL_EXPIRY.get(idx)) {
-                        INITIAL_COL_EXPIRY.set(idx, expiryMs);
+                expiry.set(idx, expiryMs);
+                if (keys.compareAndSet(idx, EMPTY_KEY, key) || keys.get(idx) == key) {
+                    if (expiryMs > expiry.get(idx)) {
+                        expiry.set(idx, expiryMs);
                     }
                     return;
                 }
             }
-            long exp = INITIAL_COL_EXPIRY.get(idx);
+            long exp = expiry.get(idx);
             if (exp < oldestExp) {
                 oldestExp = exp;
                 oldestIdx = idx;
             }
         }
-        INITIAL_COL_EXPIRY.set(oldestIdx, expiryMs);
-        INITIAL_COL_KEYS.set(oldestIdx, key);
+        expiry.set(oldestIdx, expiryMs);
+        keys.set(oldestIdx, key);
     }
 
     private static void putBedLockFree(long key) {
@@ -742,10 +685,8 @@ public final class SmartChunkUpdateScheduler {
             if (k == key) {
                 return;
             }
-            if (k == EMPTY_KEY) {
-                if (BED_KEYS.compareAndSet(idx, EMPTY_KEY, key) || BED_KEYS.get(idx) == key) {
-                    return;
-                }
+            if (k == EMPTY_KEY && (BED_KEYS.compareAndSet(idx, EMPTY_KEY, key) || BED_KEYS.get(idx) == key)) {
+                return;
             }
         }
         BED_KEYS.set(slot, key);

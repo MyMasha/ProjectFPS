@@ -122,11 +122,10 @@ public final class ModernTlsTrustHelper {
     }
 
     public static List<X509Certificate> loadBundledRootCertificates() throws Exception {
-        InputStream in = ModernTlsTrustHelper.class.getResourceAsStream(BUNDLED_ROOTS_RESOURCE);
-        if (in == null) {
-            throw new IOException("Missing resource: " + BUNDLED_ROOTS_RESOURCE);
-        }
-        try {
+        try (InputStream in = ModernTlsTrustHelper.class.getResourceAsStream(BUNDLED_ROOTS_RESOURCE)) {
+            if (in == null) {
+                throw new IOException("Missing resource: " + BUNDLED_ROOTS_RESOURCE);
+            }
             CertificateFactory cf = CertificateFactory.getInstance("X.509");
             Collection<? extends Certificate> certs = cf.generateCertificates(in);
             List<X509Certificate> result = new ArrayList<X509Certificate>(certs.size());
@@ -136,11 +135,6 @@ public final class ModernTlsTrustHelper {
                 }
             }
             return result;
-        } finally {
-            try {
-                in.close();
-            } catch (IOException ignored) {
-            }
         }
     }
 
@@ -166,9 +160,9 @@ public final class ModernTlsTrustHelper {
         tmf.init(ks);
         TrustManager[] managers = tmf.getTrustManagers();
         if (managers != null) {
-            for (int i = 0; i < managers.length; i++) {
-                if (managers[i] instanceof X509TrustManager) {
-                    return (X509TrustManager) managers[i];
+            for (TrustManager manager : managers) {
+                if (manager instanceof X509TrustManager) {
+                    return (X509TrustManager) manager;
                 }
             }
         }
@@ -184,14 +178,22 @@ public final class ModernTlsTrustHelper {
     }
 
     static final class CompositeX509TrustManager extends X509ExtendedTrustManager {
+        @FunctionalInterface
+        private interface DelegateCheck {
+            void verify(X509TrustManager tm) throws CertificateException;
+        }
+
+        private static final String UNTRUSTED_CLIENT = "Untrusted client certificate chain";
+        private static final String UNTRUSTED_SERVER = "Untrusted server certificate chain";
+
         private final X509TrustManager[] delegates;
         private final X509Certificate[] acceptedIssuers;
 
         CompositeX509TrustManager(List<X509TrustManager> managers) {
             this.delegates = managers.toArray(new X509TrustManager[0]);
             Set<X509Certificate> merged = new LinkedHashSet<X509Certificate>();
-            for (int i = 0; i < this.delegates.length; i++) {
-                X509Certificate[] issuers = this.delegates[i].getAcceptedIssuers();
+            for (X509TrustManager delegate : this.delegates) {
+                X509Certificate[] issuers = delegate.getAcceptedIssuers();
                 if (issuers != null) {
                     merged.addAll(Arrays.asList(issuers));
                 }
@@ -199,174 +201,81 @@ public final class ModernTlsTrustHelper {
             this.acceptedIssuers = merged.toArray(new X509Certificate[0]);
         }
 
-        private static void requireNonEmptyChain(X509Certificate[] chain) throws CertificateException {
+        private void verifyWithDelegates(X509Certificate[] chain, String fallbackError, DelegateCheck check)
+                throws CertificateException {
             if (chain == null || chain.length == 0) {
                 throw new CertificateException("Empty X.509 certificate chain");
             }
+            CertificateException firstError = null;
+            for (X509TrustManager tm : this.delegates) {
+                try {
+                    check.verify(tm);
+                    return;
+                } catch (CertificateException ex) {
+                    if (firstError == null) {
+                        firstError = ex;
+                    }
+                } catch (RuntimeException rex) {
+                    if (firstError == null) {
+                        firstError = new CertificateException(rex.getMessage(), rex);
+                    }
+                }
+            }
+            throw firstError != null ? firstError : new CertificateException(fallbackError);
         }
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-            requireNonEmptyChain(chain);
-            CertificateException firstError = null;
-            for (int i = 0; i < this.delegates.length; i++) {
-                try {
-                    this.delegates[i].checkClientTrusted(chain, authType);
-                    return;
-                } catch (CertificateException ex) {
-                    if (firstError == null) {
-                        firstError = ex;
-                    }
-                } catch (RuntimeException rex) {
-                    if (firstError == null) {
-                        firstError = new CertificateException(rex.getMessage(), rex);
-                    }
-                }
-            }
-            if (firstError != null) {
-                throw firstError;
-            }
-            throw new CertificateException("Untrusted client certificate chain");
+            verifyWithDelegates(chain, UNTRUSTED_CLIENT, tm -> tm.checkClientTrusted(chain, authType));
         }
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) throws CertificateException {
-            requireNonEmptyChain(chain);
-            CertificateException firstError = null;
-            for (int i = 0; i < this.delegates.length; i++) {
-                try {
-                    X509TrustManager tm = this.delegates[i];
-                    if (tm instanceof X509ExtendedTrustManager) {
-                        ((X509ExtendedTrustManager) tm).checkClientTrusted(chain, authType, socket);
-                    } else {
-                        tm.checkClientTrusted(chain, authType);
-                    }
-                    return;
-                } catch (CertificateException ex) {
-                    if (firstError == null) {
-                        firstError = ex;
-                    }
-                } catch (RuntimeException rex) {
-                    if (firstError == null) {
-                        firstError = new CertificateException(rex.getMessage(), rex);
-                    }
+            verifyWithDelegates(chain, UNTRUSTED_CLIENT, tm -> {
+                if (tm instanceof X509ExtendedTrustManager) {
+                    ((X509ExtendedTrustManager) tm).checkClientTrusted(chain, authType, socket);
+                } else {
+                    tm.checkClientTrusted(chain, authType);
                 }
-            }
-            if (firstError != null) {
-                throw firstError;
-            }
-            throw new CertificateException("Untrusted client certificate chain");
+            });
         }
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
-            requireNonEmptyChain(chain);
-            CertificateException firstError = null;
-            for (int i = 0; i < this.delegates.length; i++) {
-                try {
-                    X509TrustManager tm = this.delegates[i];
-                    if (tm instanceof X509ExtendedTrustManager) {
-                        ((X509ExtendedTrustManager) tm).checkClientTrusted(chain, authType, engine);
-                    } else {
-                        tm.checkClientTrusted(chain, authType);
-                    }
-                    return;
-                } catch (CertificateException ex) {
-                    if (firstError == null) {
-                        firstError = ex;
-                    }
-                } catch (RuntimeException rex) {
-                    if (firstError == null) {
-                        firstError = new CertificateException(rex.getMessage(), rex);
-                    }
+            verifyWithDelegates(chain, UNTRUSTED_CLIENT, tm -> {
+                if (tm instanceof X509ExtendedTrustManager) {
+                    ((X509ExtendedTrustManager) tm).checkClientTrusted(chain, authType, engine);
+                } else {
+                    tm.checkClientTrusted(chain, authType);
                 }
-            }
-            if (firstError != null) {
-                throw firstError;
-            }
-            throw new CertificateException("Untrusted client certificate chain");
+            });
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-            requireNonEmptyChain(chain);
-            CertificateException firstError = null;
-            for (int i = 0; i < this.delegates.length; i++) {
-                try {
-                    this.delegates[i].checkServerTrusted(chain, authType);
-                    return;
-                } catch (CertificateException ex) {
-                    if (firstError == null) {
-                        firstError = ex;
-                    }
-                } catch (RuntimeException rex) {
-                    if (firstError == null) {
-                        firstError = new CertificateException(rex.getMessage(), rex);
-                    }
-                }
-            }
-            if (firstError != null) {
-                throw firstError;
-            }
-            throw new CertificateException("Untrusted server certificate chain");
+            verifyWithDelegates(chain, UNTRUSTED_SERVER, tm -> tm.checkServerTrusted(chain, authType));
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) throws CertificateException {
-            requireNonEmptyChain(chain);
-            CertificateException firstError = null;
-            for (int i = 0; i < this.delegates.length; i++) {
-                try {
-                    X509TrustManager tm = this.delegates[i];
-                    if (tm instanceof X509ExtendedTrustManager) {
-                        ((X509ExtendedTrustManager) tm).checkServerTrusted(chain, authType, socket);
-                    } else {
-                        tm.checkServerTrusted(chain, authType);
-                    }
-                    return;
-                } catch (CertificateException ex) {
-                    if (firstError == null) {
-                        firstError = ex;
-                    }
-                } catch (RuntimeException rex) {
-                    if (firstError == null) {
-                        firstError = new CertificateException(rex.getMessage(), rex);
-                    }
+            verifyWithDelegates(chain, UNTRUSTED_SERVER, tm -> {
+                if (tm instanceof X509ExtendedTrustManager) {
+                    ((X509ExtendedTrustManager) tm).checkServerTrusted(chain, authType, socket);
+                } else {
+                    tm.checkServerTrusted(chain, authType);
                 }
-            }
-            if (firstError != null) {
-                throw firstError;
-            }
-            throw new CertificateException("Untrusted server certificate chain");
+            });
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
-            requireNonEmptyChain(chain);
-            CertificateException firstError = null;
-            for (int i = 0; i < this.delegates.length; i++) {
-                try {
-                    X509TrustManager tm = this.delegates[i];
-                    if (tm instanceof X509ExtendedTrustManager) {
-                        ((X509ExtendedTrustManager) tm).checkServerTrusted(chain, authType, engine);
-                    } else {
-                        tm.checkServerTrusted(chain, authType);
-                    }
-                    return;
-                } catch (CertificateException ex) {
-                    if (firstError == null) {
-                        firstError = ex;
-                    }
-                } catch (RuntimeException rex) {
-                    if (firstError == null) {
-                        firstError = new CertificateException(rex.getMessage(), rex);
-                    }
+            verifyWithDelegates(chain, UNTRUSTED_SERVER, tm -> {
+                if (tm instanceof X509ExtendedTrustManager) {
+                    ((X509ExtendedTrustManager) tm).checkServerTrusted(chain, authType, engine);
+                } else {
+                    tm.checkServerTrusted(chain, authType);
                 }
-            }
-            if (firstError != null) {
-                throw firstError;
-            }
-            throw new CertificateException("Untrusted server certificate chain");
+            });
         }
 
         @Override
@@ -376,6 +285,11 @@ public final class ModernTlsTrustHelper {
     }
 
     private static final class ModernProtocolSSLSocketFactory extends SSLSocketFactory {
+        private static final String[] PROTO_13 = {"TLSv1.3"};
+        private static final String[] PROTO_12 = {"TLSv1.2"};
+        private static final String[] PROTO_13_12 = {"TLSv1.3", "TLSv1.2"};
+        private static final String[] PROTO_12_13 = {"TLSv1.2", "TLSv1.3"};
+
         private final SSLSocketFactory delegate;
 
         ModernProtocolSSLSocketFactory(SSLSocketFactory delegate) {
@@ -387,15 +301,22 @@ public final class ModernTlsTrustHelper {
                 SSLSocket ssl = (SSLSocket) socket;
                 String[] supported = ssl.getSupportedProtocols();
                 if (supported != null) {
-                    List<String> preferred = new ArrayList<String>(2);
+                    int idx13 = -1;
+                    int idx12 = -1;
                     for (int i = 0; i < supported.length; i++) {
                         String p = supported[i];
-                        if ("TLSv1.3".equals(p) || "TLSv1.2".equals(p)) {
-                            preferred.add(p);
+                        if ("TLSv1.3".equals(p)) {
+                            idx13 = i;
+                        } else if ("TLSv1.2".equals(p)) {
+                            idx12 = i;
                         }
                     }
-                    if (!preferred.isEmpty()) {
-                        ssl.setEnabledProtocols(preferred.toArray(new String[0]));
+                    if (idx13 >= 0 && idx12 >= 0) {
+                        ssl.setEnabledProtocols(idx13 < idx12 ? PROTO_13_12 : PROTO_12_13);
+                    } else if (idx13 >= 0) {
+                        ssl.setEnabledProtocols(PROTO_13);
+                    } else if (idx12 >= 0) {
+                        ssl.setEnabledProtocols(PROTO_12);
                     }
                 }
             }

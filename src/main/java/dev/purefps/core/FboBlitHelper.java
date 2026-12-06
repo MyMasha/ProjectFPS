@@ -73,21 +73,14 @@ public final class FboBlitHelper {
                 return false;
             }
 
-            int vs = GL20.glCreateShader(GL20.GL_VERTEX_SHADER);
-            GL20.glShaderSource(vs, OPAQUE_VS_SRC);
-            GL20.glCompileShader(vs);
-            if (GL20.glGetShaderi(vs, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
-                GL20.glDeleteShader(vs);
+            int vs = compileShader(GL20.GL_VERTEX_SHADER, OPAQUE_VS_SRC);
+            if (vs == 0) {
                 opaqueShaderState = -1;
                 return false;
             }
-
-            int fs = GL20.glCreateShader(GL20.GL_FRAGMENT_SHADER);
-            GL20.glShaderSource(fs, OPAQUE_FS_SRC);
-            GL20.glCompileShader(fs);
-            if (GL20.glGetShaderi(fs, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
+            int fs = compileShader(GL20.GL_FRAGMENT_SHADER, OPAQUE_FS_SRC);
+            if (fs == 0) {
                 GL20.glDeleteShader(vs);
-                GL20.glDeleteShader(fs);
                 opaqueShaderState = -1;
                 return false;
             }
@@ -146,6 +139,17 @@ public final class FboBlitHelper {
             opaqueShaderState = -1;
             return false;
         }
+    }
+
+    private static int compileShader(int type, String src) {
+        int shader = GL20.glCreateShader(type);
+        GL20.glShaderSource(shader, src);
+        GL20.glCompileShader(shader);
+        if (GL20.glGetShaderi(shader, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
+            GL20.glDeleteShader(shader);
+            return 0;
+        }
+        return shader;
     }
 
     /**

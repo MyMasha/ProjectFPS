@@ -4,6 +4,7 @@ import org.lwjgl.opengl.GL11;
 
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
+import java.util.Arrays;
 
 /**
  * Miroir Java pur des matrices caméra (PROJECTION, MODELVIEW) et du VIEWPORT capturé uniquement
@@ -214,9 +215,7 @@ public final class FastCameraMatrices {
         }
         float cotangent = (float) Math.cos(radians) / sine;
         float[] p = SCRATCH;
-        for (int i = 0; i < 16; i++) {
-            p[i] = 0.0F;
-        }
+        Arrays.fill(p, 0.0F);
         p[0] = cotangent / aspect;
         p[5] = cotangent;
         p[10] = -(zFar + zNear) / deltaZ;
@@ -227,13 +226,10 @@ public final class FastCameraMatrices {
 
     public static void onMultMatrix(FloatBuffer buf) {
         float[] m = activeMatrix();
-        if (m == null || buf == null) {
+        if (m == null || buf == null || buf.remaining() < 16) {
             return;
         }
         int pos = buf.position();
-        if (buf.remaining() < 16) {
-            return;
-        }
         float[] r = SCRATCH;
         for (int i = 0; i < 16; i++) {
             r[i] = buf.get(pos + i);
@@ -253,9 +249,7 @@ public final class FastCameraMatrices {
             return;
         }
         float[] o = SCRATCH;
-        for (int i = 0; i < 16; i++) {
-            o[i] = 0.0F;
-        }
+        Arrays.fill(o, 0.0F);
         o[0] = (float) (2.0D / rl);
         o[5] = (float) (2.0D / tb);
         o[10] = (float) (-2.0D / fn);
@@ -267,22 +261,20 @@ public final class FastCameraMatrices {
     }
 
     public static void copyModelviewTo(FloatBuffer dst) {
-        if (dst == null || dst.remaining() < 16) {
-            return;
-        }
-        int pos = dst.position();
-        for (int i = 0; i < 16; i++) {
-            dst.put(pos + i, MODELVIEW[i]);
-        }
+        copyMatrixTo(MODELVIEW, dst);
     }
 
     public static void copyProjectionTo(FloatBuffer dst) {
+        copyMatrixTo(PROJECTION, dst);
+    }
+
+    private static void copyMatrixTo(float[] src, FloatBuffer dst) {
         if (dst == null || dst.remaining() < 16) {
             return;
         }
         int pos = dst.position();
         for (int i = 0; i < 16; i++) {
-            dst.put(pos + i, PROJECTION[i]);
+            dst.put(pos + i, src[i]);
         }
     }
 
@@ -306,9 +298,7 @@ public final class FastCameraMatrices {
     }
 
     private static void setIdentity(float[] m) {
-        for (int i = 0; i < 16; i++) {
-            m[i] = 0.0F;
-        }
+        Arrays.fill(m, 0.0F);
         m[0] = 1.0F;
         m[5] = 1.0F;
         m[10] = 1.0F;

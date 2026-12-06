@@ -202,25 +202,27 @@ public final class ClientHangWatchdog {
         if (target == null || content == null) {
             return;
         }
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
         File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
         try {
-            try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                fos.write(content.getBytes(StandardCharsets.UTF_8));
-                fos.flush();
-            }
+            writeBytes(tmp, bytes);
             if (target.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 target.delete();
             }
             if (!tmp.renameTo(target)) {
-                try (FileOutputStream fos = new FileOutputStream(target)) {
-                    fos.write(content.getBytes(StandardCharsets.UTF_8));
-                    fos.flush();
-                }
+                writeBytes(target, bytes);
                 //noinspection ResultOfMethodCallIgnored
                 tmp.delete();
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    private static void writeBytes(File file, byte[] bytes) throws Exception {
+        try (FileOutputStream fos = new FileOutputStream(file)) {
+            fos.write(bytes);
+            fos.flush();
         }
     }
 

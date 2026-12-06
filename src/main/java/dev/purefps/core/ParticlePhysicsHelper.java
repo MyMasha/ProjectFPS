@@ -28,14 +28,22 @@ public final class ParticlePhysicsHelper {
         final AxisAlignedBB sweptBox = new AxisAlignedBB(0.0D, 0.0D, 0.0D, 0.0D, 0.0D, 0.0D);
     }
 
-    private static final ThreadLocal<Scratch> SCRATCH = new ThreadLocal<Scratch>() {
-        @Override
-        protected Scratch initialValue() {
-            return new Scratch();
-        }
-    };
+    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
     private ParticlePhysicsHelper() {
+    }
+
+    private static AxisAlignedBB updateWorkBox(
+            AxisAlignedBB work,
+            boolean canMutate,
+            double minX, double minY, double minZ,
+            double maxX, double maxY, double maxZ
+    ) {
+        if (canMutate) {
+            ((FastMutableAABB) work).purefps$setBounds(minX, minY, minZ, maxX, maxY, maxZ);
+            return work;
+        }
+        return new AxisAlignedBB(minX, minY, minZ, maxX, maxY, maxZ);
     }
 
     private static void setOrMutateParticleBB(
@@ -58,10 +66,8 @@ public final class ParticlePhysicsHelper {
     }
 
     public static void moveParticleFast(EntityFX fx, double dx, double dy, double dz) {
-        if (dx == 0.0D && dy == 0.0D && dz == 0.0D) {
-            return;
-        }
-        if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
+        if ((dx == 0.0D && dy == 0.0D && dz == 0.0D)
+                || !Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
             return;
         }
 
@@ -136,14 +142,12 @@ public final class ParticlePhysicsHelper {
                         cachedStorages = (cachedChunk != null && !cachedChunk.isEmpty())
                                 ? cachedChunk.getBlockStorageArray()
                                 : null;
+                    } else if (world.isBlockLoaded(mpos.set(x, 64, z))) {
+                        cachedChunk = world.getChunkFromChunkCoords(cx, cz);
+                        cachedStorages = cachedChunk != null ? cachedChunk.getBlockStorageArray() : null;
                     } else {
-                        if (world.isBlockLoaded(mpos.set(x, 64, z))) {
-                            cachedChunk = world.getChunkFromChunkCoords(cx, cz);
-                            cachedStorages = cachedChunk != null ? cachedChunk.getBlockStorageArray() : null;
-                        } else {
-                            cachedChunk = null;
-                            cachedStorages = null;
-                        }
+                        cachedChunk = null;
+                        cachedStorages = null;
                     }
                 }
                 if (cachedStorages == null) {
@@ -182,11 +186,8 @@ public final class ParticlePhysicsHelper {
                         continue;
                     }
                     if (!sweptReady) {
-                        if (sweptBox instanceof FastMutableAABB) {
-                            ((FastMutableAABB) sweptBox).purefps$setBounds(sweepMinX, sweepMinY, sweepMinZ, sweepMaxX, sweepMaxY, sweepMaxZ);
-                        } else {
-                            sweptBox = new AxisAlignedBB(sweepMinX, sweepMinY, sweepMinZ, sweepMaxX, sweepMaxY, sweepMaxZ);
-                        }
+                        sweptBox = updateWorkBox(sweptBox, sweptBox instanceof FastMutableAABB,
+                                sweepMinX, sweepMinY, sweepMinZ, sweepMaxX, sweepMaxY, sweepMaxZ);
                         sweptReady = true;
                     }
                     mpos.set(x, y, z);
@@ -206,13 +207,10 @@ public final class ParticlePhysicsHelper {
         }
 
         // Utilise sc.sweptBox comme boîte de travail temporaire pour éviter 3 new AxisAlignedBB intermédiaires
-        AxisAlignedBB work = sweptBox;
-        boolean canMutateWork = (work instanceof FastMutableAABB);
-        if (canMutateWork) {
-            ((FastMutableAABB) work).purefps$setBounds(curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ);
-        } else {
-            work = bb;
-        }
+        boolean canMutateWork = (sweptBox instanceof FastMutableAABB);
+        AxisAlignedBB work = canMutateWork
+                ? updateWorkBox(sweptBox, true, curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ)
+                : bb;
 
         int size = boxes.size();
         for (int i = 0; i < size; i++) {
@@ -220,22 +218,14 @@ public final class ParticlePhysicsHelper {
         }
         curMinY += dy;
         curMaxY += dy;
-        if (canMutateWork) {
-            ((FastMutableAABB) work).purefps$setBounds(curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ);
-        } else {
-            work = new AxisAlignedBB(curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ);
-        }
+        work = updateWorkBox(work, canMutateWork, curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ);
 
         for (int i = 0; i < size; i++) {
             dx = boxes.get(i).calculateXOffset(work, dx);
         }
         curMinX += dx;
         curMaxX += dx;
-        if (canMutateWork) {
-            ((FastMutableAABB) work).purefps$setBounds(curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ);
-        } else {
-            work = new AxisAlignedBB(curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ);
-        }
+        work = updateWorkBox(work, canMutateWork, curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ);
 
         for (int i = 0; i < size; i++) {
             dz = boxes.get(i).calculateZOffset(work, dz);

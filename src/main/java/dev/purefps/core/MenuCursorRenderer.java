@@ -1,5 +1,6 @@
 package dev.purefps.core;
 
+import dev.purefps.config.PureFPSConfig;
 import dev.purefps.gui.GuiPureMainMenu;
 import dev.purefps.module.MashFlags;
 import dev.purefps.module.MashModules;
@@ -8,11 +9,11 @@ import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.input.Mouse;
-import org.lwjgl.opengl.Display;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL15;
 
+import java.awt.Color;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -142,38 +143,31 @@ public final class MenuCursorRenderer {
     }
 
     public static boolean isCustomPointerModuleActive() {
-        return dev.purefps.config.PureFPSConfig.enabled && MashFlags.menuCursorEnabled;
+        return PureFPSConfig.enabled && MashFlags.menuCursorEnabled;
     }
 
     private static int resolveFillArgb(int style) {
         if (MashFlags.menuCursorChroma) {
-            long now = System.currentTimeMillis();
-            int hueRgb = java.awt.Color.HSBtoRGB((now % 3200L) / 3200.0F, 0.78F, 1.0F) & 0x00FFFFFF;
+            int hueRgb = Color.HSBtoRGB((System.currentTimeMillis() % 3200L) / 3200.0F, 0.78F, 1.0F) & 0x00FFFFFF;
             return 0xFF000000 | hueRgb;
         }
-        if (style == 1) {
-            return (MashFlags.menuCursorColor & 0x00FFFFFF) == 0x00FFFFFF
-                    ? 0xFF0E121B
-                    : (0xFF000000 | (MashFlags.menuCursorColor & 0x00FFFFFF));
+        int rgb = MashFlags.menuCursorColor & 0x00FFFFFF;
+        if (style == 1 && rgb == 0x00FFFFFF) {
+            return 0xFF0E121B;
         }
-        return 0xFF000000 | (MashFlags.menuCursorColor & 0x00FFFFFF);
+        return 0xFF000000 | rgb;
     }
 
     private static int resolveOutlineArgb(int style) {
-        if (style == 1 && (MashFlags.menuCursorOutlineColor & 0x00FFFFFF) == 0x000A0D14) {
+        int rgb = MashFlags.menuCursorOutlineColor & 0x00FFFFFF;
+        if (style == 1 && rgb == 0x000A0D14) {
             return 0xFFF5B85C;
         }
-        return 0xFF000000 | (MashFlags.menuCursorOutlineColor & 0x00FFFFFF);
+        return 0xFF000000 | rgb;
     }
 
     private static void drawCursorQuadFast(
-            int dispW,
-            int dispH,
-            float x0,
-            float y0,
-            float x1,
-            float y1,
-            int fillArgb
+            int dispW, int dispH, float x0, float y0, float x1, float y1, int fillArgb
     ) {
         boolean pushedMatrices = false;
         boolean enabledClientArrays = false;
@@ -294,10 +288,7 @@ public final class MenuCursorRenderer {
     }
 
     private static void putV(ByteBuffer buf, float x, float y, float u, float v) {
-        buf.putFloat(x);
-        buf.putFloat(y);
-        buf.putFloat(u);
-        buf.putFloat(v);
+        buf.putFloat(x).putFloat(y).putFloat(u).putFloat(v);
     }
 
     private static void ensureCursorLayers(int style, int outlineArgb, boolean shadow) {
@@ -311,7 +302,7 @@ public final class MenuCursorRenderer {
 
         byte[] baseRgba = new byte[TEX_SIZE * TEX_SIZE * 4];
         byte[] fillRgba = new byte[TEX_SIZE * TEX_SIZE * 4];
-        rasterizeCursorLayersRgba(style, outlineArgb, shadow, baseRgba, fillRgba);
+        rasterizeCursorInternal(style, 0, outlineArgb, shadow, baseRgba, fillRgba);
 
         if (uploadBuffer == null || uploadBuffer.capacity() < baseRgba.length) {
             uploadBuffer = BufferUtils.createByteBuffer(baseRgba.length);
@@ -344,46 +335,46 @@ public final class MenuCursorRenderer {
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
-        GL11.glTexImage2D(
-                GL11.GL_TEXTURE_2D,
-                0,
-                GL11.GL_RGBA8,
-                TEX_SIZE,
-                TEX_SIZE,
-                0,
-                GL11.GL_RGBA,
-                GL11.GL_UNSIGNED_BYTE,
-                uploadBuffer
-        );
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, TEX_SIZE, TEX_SIZE, 0,
+                GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, uploadBuffer);
     }
 
-    private static void rasterizeCursorLayersRgba(int style, int outlineArgb, boolean shadow, byte[] baseOut, byte[] fillOut) {
-        float outR = ((outlineArgb >> 16) & 0xFF) / 255.0F;
-        float outG = ((outlineArgb >> 8) & 0xFF) / 255.0F;
-        float outB = (outlineArgb & 0xFF) / 255.0F;
+    /**
+     * Génère la texture RGBA8 64x64 prémultipliée (sur-échantillonnage analytique 4x4) pour les tests unitaires.
+     */
+    public static byte[] rasterizeSupersampledCursorRgba(int style, int fillArgb, int outlineArgb, boolean shadow) {
+        byte[] out = new byte[TEX_SIZE * TEX_SIZE * 4];
+        rasterizeCursorInternal(style, fillArgb, outlineArgb, shadow, out, null);
+        return out;
+    }
+
+    private static void rasterizeCursorInternal(
+            int style, int fillArgb, int outlineArgb, boolean shadow, byte[] baseOut, byte[] fillOut
+    ) {
+        final float inv255 = 1.0F / 255.0F;
+        final float toByte = 255.0F / 16.0F;
+        float fillR = ((fillArgb >> 16) & 0xFF) * inv255;
+        float fillG = ((fillArgb >> 8) & 0xFF) * inv255;
+        float fillB = (fillArgb & 0xFF) * inv255;
+        float outR = ((outlineArgb >> 16) & 0xFF) * inv255;
+        float outG = ((outlineArgb >> 8) & 0xFF) * inv255;
+        float outB = (outlineArgb & 0xFF) * inv255;
 
         float hotX = (style == 3) ? CROSS_HOTSPOT_X : ARROW_HOTSPOT_X;
         float hotY = (style == 3) ? CROSS_HOTSPOT_Y : ARROW_HOTSPOT_Y;
         float outlineWidth = (style == 3) ? 1.10F : 1.30F;
+        boolean splitLayers = (fillOut != null);
 
         for (int py = 0; py < TEX_SIZE; py++) {
             for (int px = 0; px < TEX_SIZE; px++) {
-                float accumPr = 0.0F;
-                float accumPg = 0.0F;
-                float accumPb = 0.0F;
-                float accumA = 0.0F;
-                float accumFillA = 0.0F;
+                float accumPr = 0.0F, accumPg = 0.0F, accumPb = 0.0F, accumA = 0.0F, accumFillA = 0.0F;
 
                 for (int sy = 0; sy < 4; sy++) {
                     float y = ((float) py + (sy + 0.5F) * 0.25F) - hotY;
                     for (int sx = 0; sx < 4; sx++) {
                         float x = ((float) px + (sx + 0.5F) * 0.25F) - hotX;
 
-                        float pr = 0.0F;
-                        float pg = 0.0F;
-                        float pb = 0.0F;
-                        float pa = 0.0F;
-
+                        float pr = 0.0F, pg = 0.0F, pb = 0.0F, pa = 0.0F;
                         if (shadow) {
                             float sdSh = evaluateCursorSdf(x - 1.15F, y - 1.65F, style) - outlineWidth;
                             if (sdSh < 2.8F) {
@@ -392,96 +383,24 @@ public final class MenuCursorRenderer {
                         }
 
                         float sd = evaluateCursorSdf(x, y, style);
-                        float borderCov = clamp01((outlineWidth + 0.32F - sd) / 0.64F);
+                        float borderCov = clamp01((outlineWidth + 0.32F - sd) * (1.0F / 0.64F));
                         if (borderCov > 0.0F) {
-                            pr = outR * borderCov + pr * (1.0F - borderCov);
-                            pg = outG * borderCov + pg * (1.0F - borderCov);
-                            pb = outB * borderCov + pb * (1.0F - borderCov);
-                            pa = borderCov + pa * (1.0F - borderCov);
+                            float invB = 1.0F - borderCov;
+                            pr = outR * borderCov + pr * invB;
+                            pg = outG * borderCov + pg * invB;
+                            pb = outB * borderCov + pb * invB;
+                            pa = borderCov + pa * invB;
                         }
 
-                        float fillCov = clamp01((0.28F - sd) / 0.56F);
-                        accumFillA += fillCov;
-
-                        accumPr += pr;
-                        accumPg += pg;
-                        accumPb += pb;
-                        accumA += pa;
-                    }
-                }
-
-                int base = (py * TEX_SIZE + px) * 4;
-                baseOut[base] = (byte) clampInt(Math.round((accumPr / 16.0F) * 255.0F), 0, 255);
-                baseOut[base + 1] = (byte) clampInt(Math.round((accumPg / 16.0F) * 255.0F), 0, 255);
-                baseOut[base + 2] = (byte) clampInt(Math.round((accumPb / 16.0F) * 255.0F), 0, 255);
-                baseOut[base + 3] = (byte) clampInt(Math.round((accumA / 16.0F) * 255.0F), 0, 255);
-
-                fillOut[base] = (byte) 255;
-                fillOut[base + 1] = (byte) 255;
-                fillOut[base + 2] = (byte) 255;
-                fillOut[base + 3] = (byte) clampInt(Math.round((accumFillA / 16.0F) * 255.0F), 0, 255);
-            }
-        }
-    }
-
-    /**
-     * Génère la texture RGBA8 64x64 prémultipliée (sur-échantillonnage analytique 4x4) pour les tests unitaires.
-     */
-    public static byte[] rasterizeSupersampledCursorRgba(int style, int fillArgb, int outlineArgb, boolean shadow) {
-        byte[] out = new byte[TEX_SIZE * TEX_SIZE * 4];
-
-        float fillR = ((fillArgb >> 16) & 0xFF) / 255.0F;
-        float fillG = ((fillArgb >> 8) & 0xFF) / 255.0F;
-        float fillB = (fillArgb & 0xFF) / 255.0F;
-
-        float outR = ((outlineArgb >> 16) & 0xFF) / 255.0F;
-        float outG = ((outlineArgb >> 8) & 0xFF) / 255.0F;
-        float outB = (outlineArgb & 0xFF) / 255.0F;
-
-        float hotX = (style == 3) ? CROSS_HOTSPOT_X : ARROW_HOTSPOT_X;
-        float hotY = (style == 3) ? CROSS_HOTSPOT_Y : ARROW_HOTSPOT_Y;
-        float outlineWidth = (style == 3) ? 1.10F : 1.30F;
-
-        for (int py = 0; py < TEX_SIZE; py++) {
-            for (int px = 0; px < TEX_SIZE; px++) {
-                float accumPr = 0.0F;
-                float accumPg = 0.0F;
-                float accumPb = 0.0F;
-                float accumA = 0.0F;
-
-                for (int sy = 0; sy < 4; sy++) {
-                    float y = ((float) py + (sy + 0.5F) * 0.25F) - hotY;
-                    for (int sx = 0; sx < 4; sx++) {
-                        float x = ((float) px + (sx + 0.5F) * 0.25F) - hotX;
-
-                        float pr = 0.0F;
-                        float pg = 0.0F;
-                        float pb = 0.0F;
-                        float pa = 0.0F;
-
-                        if (shadow) {
-                            float sdSh = evaluateCursorSdf(x - 1.15F, y - 1.65F, style) - outlineWidth;
-                            if (sdSh < 2.8F) {
-                                float shA = 0.34F * (float) Math.exp(-Math.max(0.0F, sdSh) * 1.15F);
-                                pa = shA;
-                            }
-                        }
-
-                        float sd = evaluateCursorSdf(x, y, style);
-                        float borderCov = clamp01((outlineWidth + 0.32F - sd) / 0.64F);
-                        if (borderCov > 0.0F) {
-                            pr = outR * borderCov + pr * (1.0F - borderCov);
-                            pg = outG * borderCov + pg * (1.0F - borderCov);
-                            pb = outB * borderCov + pb * (1.0F - borderCov);
-                            pa = borderCov + pa * (1.0F - borderCov);
-                        }
-
-                        float fillCov = clamp01((0.28F - sd) / 0.56F);
-                        if (fillCov > 0.0F) {
-                            pr = fillR * fillCov + pr * (1.0F - fillCov);
-                            pg = fillG * fillCov + pg * (1.0F - fillCov);
-                            pb = fillB * fillCov + pb * (1.0F - fillCov);
-                            pa = fillCov + pa * (1.0F - fillCov);
+                        float fillCov = clamp01((0.28F - sd) * (1.0F / 0.56F));
+                        if (splitLayers) {
+                            accumFillA += fillCov;
+                        } else if (fillCov > 0.0F) {
+                            float invF = 1.0F - fillCov;
+                            pr = fillR * fillCov + pr * invF;
+                            pg = fillG * fillCov + pg * invF;
+                            pb = fillB * fillCov + pb * invF;
+                            pa = fillCov + pa * invF;
                         }
 
                         accumPr += pr;
@@ -492,13 +411,19 @@ public final class MenuCursorRenderer {
                 }
 
                 int base = (py * TEX_SIZE + px) * 4;
-                out[base] = (byte) clampInt(Math.round((accumPr / 16.0F) * 255.0F), 0, 255);
-                out[base + 1] = (byte) clampInt(Math.round((accumPg / 16.0F) * 255.0F), 0, 255);
-                out[base + 2] = (byte) clampInt(Math.round((accumPb / 16.0F) * 255.0F), 0, 255);
-                out[base + 3] = (byte) clampInt(Math.round((accumA / 16.0F) * 255.0F), 0, 255);
+                baseOut[base] = (byte) clampInt(Math.round(accumPr * toByte), 0, 255);
+                baseOut[base + 1] = (byte) clampInt(Math.round(accumPg * toByte), 0, 255);
+                baseOut[base + 2] = (byte) clampInt(Math.round(accumPb * toByte), 0, 255);
+                baseOut[base + 3] = (byte) clampInt(Math.round(accumA * toByte), 0, 255);
+
+                if (splitLayers) {
+                    fillOut[base] = (byte) 255;
+                    fillOut[base + 1] = (byte) 255;
+                    fillOut[base + 2] = (byte) 255;
+                    fillOut[base + 3] = (byte) clampInt(Math.round(accumFillA * toByte), 0, 255);
+                }
             }
         }
-        return out;
     }
 
     private static final float[] POLY_SYSTEM_ARROW = {

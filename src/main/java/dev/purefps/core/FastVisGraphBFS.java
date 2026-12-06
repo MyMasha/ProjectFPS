@@ -21,17 +21,15 @@ public final class FastVisGraphBFS {
 
     private static final int[] BOUNDARY_INDICES = buildBoundaryIndices();
 
+    private static final EnumFacing[] FACINGS = EnumFacing.values();
+
     private static final class Scratch {
         final int[] queue = new int[4096];
         final long[] visited = new long[64];
+        final EnumSet<EnumFacing> faces = EnumSet.noneOf(EnumFacing.class);
     }
 
-    private static final ThreadLocal<Scratch> SCRATCH = new ThreadLocal<Scratch>() {
-        @Override
-        protected Scratch initialValue() {
-            return new Scratch();
-        }
-    };
+    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
     private FastVisGraphBFS() {
     }
@@ -68,14 +66,19 @@ public final class FastVisGraphBFS {
 
         SetVisibility setVisibility = new SetVisibility();
         int[] queue = sc.queue;
+        EnumSet<EnumFacing> faces = sc.faces;
         int[] boundary = BOUNDARY_INDICES;
-        for (int i = 0; i < boundary.length; i++) {
-            int startIdx = boundary[i];
-            int word = startIdx >>> 6;
-            long mask = 1L << (startIdx & 63);
-            if ((visited[word] & mask) == 0L) {
-                EnumSet<EnumFacing> faces = floodFillLongMask(visited, queue, startIdx);
-                if (faces.size() > 1) {
+        for (int startIdx : boundary) {
+            if ((visited[startIdx >>> 6] & (1L << (startIdx & 63))) == 0L) {
+                int faceMask = floodFillLongMask(visited, queue, startIdx);
+                // >= 2 bits actifs
+                if ((faceMask & (faceMask - 1)) != 0) {
+                    faces.clear();
+                    for (int f = 0; f < 6; f++) {
+                        if ((faceMask & (1 << f)) != 0) {
+                            faces.add(FACINGS[f]);
+                        }
+                    }
                     setVisibility.setManyVisible(faces);
                 }
             }
@@ -83,8 +86,18 @@ public final class FastVisGraphBFS {
         return setVisibility;
     }
 
-    private static EnumSet<EnumFacing> floodFillLongMask(long[] visited, int[] queue, int startIndex) {
-        EnumSet<EnumFacing> visibleFaces = EnumSet.noneOf(EnumFacing.class);
+    private static int enqueueLongMask(long[] visited, int[] queue, int tail, int n) {
+        int w = n >>> 6;
+        long m = 1L << (n & 63);
+        if ((visited[w] & m) == 0L) {
+            visited[w] |= m;
+            queue[tail++] = n;
+        }
+        return tail;
+    }
+
+    private static int floodFillLongMask(long[] visited, int[] queue, int startIndex) {
+        int faceMask = 0;
         int head = 0;
         int tail = 0;
 
@@ -97,80 +110,34 @@ public final class FastVisGraphBFS {
             int z = (idx >>> 4) & 15;
             int y = (idx >>> 8) & 15;
 
-            if (x == 0) {
-                visibleFaces.add(EnumFacing.WEST);
-            } else {
-                int n = idx - DX;
-                int w = n >>> 6;
-                long m = 1L << (n & 63);
-                if ((visited[w] & m) == 0L) {
-                    visited[w] |= m;
-                    queue[tail++] = n;
-                }
-            }
+            if (x == 0) faceMask |= (1 << EnumFacing.WEST.ordinal());
+            else tail = enqueueLongMask(visited, queue, tail, idx - DX);
 
-            if (x == 15) {
-                visibleFaces.add(EnumFacing.EAST);
-            } else {
-                int n = idx + DX;
-                int w = n >>> 6;
-                long m = 1L << (n & 63);
-                if ((visited[w] & m) == 0L) {
-                    visited[w] |= m;
-                    queue[tail++] = n;
-                }
-            }
+            if (x == 15) faceMask |= (1 << EnumFacing.EAST.ordinal());
+            else tail = enqueueLongMask(visited, queue, tail, idx + DX);
 
-            if (y == 0) {
-                visibleFaces.add(EnumFacing.DOWN);
-            } else {
-                int n = idx - DY;
-                int w = n >>> 6;
-                long m = 1L << (n & 63);
-                if ((visited[w] & m) == 0L) {
-                    visited[w] |= m;
-                    queue[tail++] = n;
-                }
-            }
+            if (y == 0) faceMask |= (1 << EnumFacing.DOWN.ordinal());
+            else tail = enqueueLongMask(visited, queue, tail, idx - DY);
 
-            if (y == 15) {
-                visibleFaces.add(EnumFacing.UP);
-            } else {
-                int n = idx + DY;
-                int w = n >>> 6;
-                long m = 1L << (n & 63);
-                if ((visited[w] & m) == 0L) {
-                    visited[w] |= m;
-                    queue[tail++] = n;
-                }
-            }
+            if (y == 15) faceMask |= (1 << EnumFacing.UP.ordinal());
+            else tail = enqueueLongMask(visited, queue, tail, idx + DY);
 
-            if (z == 0) {
-                visibleFaces.add(EnumFacing.NORTH);
-            } else {
-                int n = idx - DZ;
-                int w = n >>> 6;
-                long m = 1L << (n & 63);
-                if ((visited[w] & m) == 0L) {
-                    visited[w] |= m;
-                    queue[tail++] = n;
-                }
-            }
+            if (z == 0) faceMask |= (1 << EnumFacing.NORTH.ordinal());
+            else tail = enqueueLongMask(visited, queue, tail, idx - DZ);
 
-            if (z == 15) {
-                visibleFaces.add(EnumFacing.SOUTH);
-            } else {
-                int n = idx + DZ;
-                int w = n >>> 6;
-                long m = 1L << (n & 63);
-                if ((visited[w] & m) == 0L) {
-                    visited[w] |= m;
-                    queue[tail++] = n;
-                }
-            }
+            if (z == 15) faceMask |= (1 << EnumFacing.SOUTH.ordinal());
+            else tail = enqueueLongMask(visited, queue, tail, idx + DZ);
         }
 
-        return visibleFaces;
+        return faceMask;
+    }
+
+    private static int enqueueBitSet(BitSet opaqueSet, int[] queue, int tail, int n) {
+        if (!opaqueSet.get(n)) {
+            opaqueSet.set(n, true);
+            queue[tail++] = n;
+        }
+        return tail;
     }
 
     public static Set<EnumFacing> floodFill(BitSet opaqueSet, int startIndex) {
@@ -184,70 +151,27 @@ public final class FastVisGraphBFS {
 
         while (head < tail) {
             int idx = queue[head++];
-
             int x = idx & 15;
-            int z = (idx >> 4) & 15;
-            int y = (idx >> 8) & 15;
+            int z = (idx >>> 4) & 15;
+            int y = (idx >>> 8) & 15;
 
-            if (x == 0) {
-                visibleFaces.add(EnumFacing.WEST);
-            } else {
-                int west = idx - DX;
-                if (!opaqueSet.get(west)) {
-                    opaqueSet.set(west, true);
-                    queue[tail++] = west;
-                }
-            }
+            if (x == 0) visibleFaces.add(EnumFacing.WEST);
+            else tail = enqueueBitSet(opaqueSet, queue, tail, idx - DX);
 
-            if (x == 15) {
-                visibleFaces.add(EnumFacing.EAST);
-            } else {
-                int east = idx + DX;
-                if (!opaqueSet.get(east)) {
-                    opaqueSet.set(east, true);
-                    queue[tail++] = east;
-                }
-            }
+            if (x == 15) visibleFaces.add(EnumFacing.EAST);
+            else tail = enqueueBitSet(opaqueSet, queue, tail, idx + DX);
 
-            if (y == 0) {
-                visibleFaces.add(EnumFacing.DOWN);
-            } else {
-                int down = idx - DY;
-                if (!opaqueSet.get(down)) {
-                    opaqueSet.set(down, true);
-                    queue[tail++] = down;
-                }
-            }
+            if (y == 0) visibleFaces.add(EnumFacing.DOWN);
+            else tail = enqueueBitSet(opaqueSet, queue, tail, idx - DY);
 
-            if (y == 15) {
-                visibleFaces.add(EnumFacing.UP);
-            } else {
-                int up = idx + DY;
-                if (!opaqueSet.get(up)) {
-                    opaqueSet.set(up, true);
-                    queue[tail++] = up;
-                }
-            }
+            if (y == 15) visibleFaces.add(EnumFacing.UP);
+            else tail = enqueueBitSet(opaqueSet, queue, tail, idx + DY);
 
-            if (z == 0) {
-                visibleFaces.add(EnumFacing.NORTH);
-            } else {
-                int north = idx - DZ;
-                if (!opaqueSet.get(north)) {
-                    opaqueSet.set(north, true);
-                    queue[tail++] = north;
-                }
-            }
+            if (z == 0) visibleFaces.add(EnumFacing.NORTH);
+            else tail = enqueueBitSet(opaqueSet, queue, tail, idx - DZ);
 
-            if (z == 15) {
-                visibleFaces.add(EnumFacing.SOUTH);
-            } else {
-                int south = idx + DZ;
-                if (!opaqueSet.get(south)) {
-                    opaqueSet.set(south, true);
-                    queue[tail++] = south;
-                }
-            }
+            if (z == 15) visibleFaces.add(EnumFacing.SOUTH);
+            else tail = enqueueBitSet(opaqueSet, queue, tail, idx + DZ);
         }
 
         return visibleFaces;

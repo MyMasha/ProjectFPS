@@ -5,6 +5,7 @@ import com.sun.jna.Native;
 import com.sun.jna.Pointer;
 import com.sun.jna.WString;
 import com.sun.jna.ptr.IntByReference;
+import dev.purefps.config.PureFPSConfig;
 import org.lwjgl.Sys;
 import org.lwjgl.opengl.Display;
 import org.lwjgl.opengl.GL11;
@@ -15,6 +16,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -48,7 +50,6 @@ public final class VulkanBackendHelper {
 
     private static final int PAGE_READWRITE = 0x04;
     private static final byte[] TARGET_LOWER = "opengl32.dll\0".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] TARGET_UPPER = "OPENGL32.dll\0".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] REPLACEMENT_ZINK = "zinkgl32.dll\0".getBytes(StandardCharsets.US_ASCII);
 
     private static final AtomicBoolean PRELOAD_ATTEMPTED = new AtomicBoolean(false);
@@ -71,6 +72,10 @@ public final class VulkanBackendHelper {
 
     public interface CrtEnvLibrary extends Library {
         int _putenv(String envString);
+    }
+
+    private static boolean isNonNullPtr(Pointer p) {
+        return p != null && Pointer.nativeValue(p) != 0L;
     }
 
     private static boolean matchesOpenGlDllNameAt(byte[] data, int offset) {
@@ -115,8 +120,7 @@ public final class VulkanBackendHelper {
             return null;
         }
         byte[] buf = new byte[(int) len];
-        FileInputStream fis = new FileInputStream(file);
-        try {
+        try (FileInputStream fis = new FileInputStream(file)) {
             int off = 0;
             while (off < buf.length) {
                 int r = fis.read(buf, off, buf.length - off);
@@ -125,28 +129,14 @@ public final class VulkanBackendHelper {
                 }
                 off += r;
             }
-            if (off != buf.length) {
-                return null;
-            }
-            return buf;
-        } finally {
-            try {
-                fis.close();
-            } catch (IOException ignored) {
-            }
+            return off == buf.length ? buf : null;
         }
     }
 
     private static void writeFileBytes(File file, byte[] data) throws IOException {
-        FileOutputStream fos = new FileOutputStream(file, false);
-        try {
+        try (FileOutputStream fos = new FileOutputStream(file, false)) {
             fos.write(data);
             fos.flush();
-        } finally {
-            try {
-                fos.close();
-            } catch (IOException ignored) {
-            }
         }
     }
 
@@ -248,20 +238,13 @@ public final class VulkanBackendHelper {
             return funcName;
         }
         if ("gdi32.dll".equals(lowerDll)) {
-            if ("ChoosePixelFormat".equals(funcName)) {
-                return "wglChoosePixelFormat";
-            }
-            if ("DescribePixelFormat".equals(funcName)) {
-                return "wglDescribePixelFormat";
-            }
-            if ("SetPixelFormat".equals(funcName)) {
-                return "wglSetPixelFormat";
-            }
-            if ("SwapBuffers".equals(funcName)) {
-                return "wglSwapBuffers";
-            }
-            if ("GetPixelFormat".equals(funcName)) {
-                return "wglGetPixelFormat";
+            switch (funcName) {
+                case "ChoosePixelFormat": return "wglChoosePixelFormat";
+                case "DescribePixelFormat": return "wglDescribePixelFormat";
+                case "SetPixelFormat": return "wglSetPixelFormat";
+                case "SwapBuffers": return "wglSwapBuffers";
+                case "GetPixelFormat": return "wglGetPixelFormat";
+                default: return null;
             }
         }
         return null;
@@ -277,7 +260,7 @@ public final class VulkanBackendHelper {
         while (len < limit) {
             byte b = base.getByte((long) rva + len);
             if (b == 0) {
-                return len == 0 ? null : new String(buf, 0, len, java.nio.charset.StandardCharsets.US_ASCII);
+                return len == 0 ? null : new String(buf, 0, len, StandardCharsets.US_ASCII);
             }
             if (b < 0x20 || b == 0x7F) {
                 return null;
@@ -344,11 +327,10 @@ public final class VulkanBackendHelper {
                 if (origFirstThunk <= 0 || origFirstThunk >= sizeOfImage) {
                     continue;
                 }
-                int iltRva = origFirstThunk;
                 int ptrSize = is64 ? 8 : 4;
                 for (int idx = 0; idx < 512; idx++) {
                     long slotRva = (long) firstThunk + (long) idx * ptrSize;
-                    long lookupRva = (long) iltRva + (long) idx * ptrSize;
+                    long lookupRva = (long) origFirstThunk + (long) idx * ptrSize;
                     if (slotRva < 0L || slotRva + ptrSize > sizeOfImage
                             || lookupRva < 0L || lookupRva + ptrSize > sizeOfImage) {
                         break;
@@ -371,7 +353,7 @@ public final class VulkanBackendHelper {
                         continue;
                     }
                     Pointer targetProc = kernel32.GetProcAddress(zinkModule, zinkExport);
-                    if (targetProc == null || Pointer.nativeValue(targetProc) == 0L) {
+                    if (!isNonNullPtr(targetProc)) {
                         continue;
                     }
                     Pointer slotPtr = lwjglBase.share(slotRva);
@@ -453,14 +435,10 @@ public final class VulkanBackendHelper {
      * vers Zink avant toute création de fenêtre Display.create().
      */
     public static void preloadZinkIfConfigured() {
-        if (!PRELOAD_ATTEMPTED.compareAndSet(false, true)) {
+        if (!PRELOAD_ATTEMPTED.compareAndSet(false, true) || !isVulkanFlagSet()) {
             return;
         }
-        if (!isVulkanFlagSet()) {
-            return;
-        }
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        if (!os.contains("win")) {
+        if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
             return;
         }
         try {
@@ -470,83 +448,73 @@ public final class VulkanBackendHelper {
             if (dllFile != null && !isAllowedZinkDllFile(dllFile, libPath)) {
                 dllFile = null;
             }
-            if (dllFile == null || !dllFile.isFile()) {
-                if (!libPath.isEmpty()) {
-                    File candidateZink = new File(libPath, ZINK_ALIAS_DLL);
-                    File candidateOgl = new File(libPath, "opengl32.dll");
-                    if (candidateOgl.isFile()) {
-                        dllFile = candidateOgl;
-                    } else if (candidateZink.isFile()) {
-                        dllFile = candidateZink;
-                    }
+            if ((dllFile == null || !dllFile.isFile()) && !libPath.isEmpty()) {
+                File candidateOgl = new File(libPath, "opengl32.dll");
+                File candidateZink = new File(libPath, ZINK_ALIAS_DLL);
+                if (candidateOgl.isFile()) {
+                    dllFile = candidateOgl;
+                } else if (candidateZink.isFile()) {
+                    dllFile = candidateZink;
                 }
             }
-            if (dllFile != null && isAllowedZinkDllFile(dllFile, libPath) && dllFile.length() > 100_000L) {
-                Win32KernelDll kernel32 = (Win32KernelDll) Native.loadLibrary("kernel32", Win32KernelDll.class);
+            if (dllFile == null || !isAllowedZinkDllFile(dllFile, libPath) || dllFile.length() <= 100_000L) {
+                return;
+            }
+            Win32KernelDll kernel32 = (Win32KernelDll) Native.loadLibrary("kernel32", Win32KernelDll.class);
 
-                // Charge exclusivement le chargeur Vulkan système depuis System32 (fail-closed, aucun repli non qualifié)
-                String sysRoot = System.getenv("SystemRoot");
-                if (sysRoot == null || sysRoot.trim().isEmpty()) {
-                    sysRoot = "C:\\Windows";
-                }
-                File sysVulkanDll = new File(new File(sysRoot.trim(), "System32"), "vulkan-1.dll");
-                if (!sysVulkanDll.isFile()) {
-                    return;
-                }
-                Pointer sysVk = kernel32.LoadLibraryW(new WString(sysVulkanDll.getAbsolutePath()));
-                if (sysVk == null || Pointer.nativeValue(sysVk) == 0L) {
-                    return;
-                }
+            // Charge exclusivement le chargeur Vulkan système depuis System32 (fail-closed, aucun repli non qualifié)
+            String sysRoot = System.getenv("SystemRoot");
+            if (sysRoot == null || sysRoot.trim().isEmpty()) {
+                sysRoot = "C:\\Windows";
+            }
+            File sysVulkanDll = new File(new File(sysRoot.trim(), "System32"), "vulkan-1.dll");
+            if (!sysVulkanDll.isFile() || !isNonNullPtr(kernel32.LoadLibraryW(new WString(sysVulkanDll.getAbsolutePath())))) {
+                return;
+            }
 
-                applyNativeZinkEnvVars(kernel32);
-
-                File effectiveZinkFile = preparePatchedZinkDllFiles(dllFile);
-                if (effectiveZinkFile == null) {
-                    return;
-                }
-                File parentDir = effectiveZinkFile.getParentFile();
-                boolean dllDirChanged = false;
-                try {
-                    if (parentDir != null && parentDir.isDirectory()) {
-                        dllDirChanged = kernel32.SetDllDirectoryW(new WString(parentDir.getAbsolutePath()));
-                        // Ne jamais charger vulkan-1.dll depuis un dossier local (uniquement les DLL compagnes Mesa3D)
-                        String[] companions = new String[]{
-                                "libglapi.dll",
-                                "libgallium_wgl.dll",
-                                "zink_dri.dll"
-                        };
-                        for (int i = 0; i < companions.length; i++) {
-                            File compFile = new File(parentDir, companions[i]);
-                            if (compFile.isFile() && compFile.length() > 1024L) {
-                                try {
-                                    kernel32.LoadLibraryW(new WString(compFile.getAbsolutePath()));
-                                } catch (Exception | LinkageError ignored) {
-                                }
+            applyNativeZinkEnvVars(kernel32);
+            File effectiveZinkFile = preparePatchedZinkDllFiles(dllFile);
+            if (effectiveZinkFile == null) {
+                return;
+            }
+            File parentDir = effectiveZinkFile.getParentFile();
+            boolean dllDirChanged = false;
+            try {
+                if (parentDir != null && parentDir.isDirectory()) {
+                    dllDirChanged = kernel32.SetDllDirectoryW(new WString(parentDir.getAbsolutePath()));
+                    // Ne jamais charger vulkan-1.dll depuis un dossier local (uniquement les DLL compagnes Mesa3D)
+                    String[] companions = {"libglapi.dll", "libgallium_wgl.dll", "zink_dri.dll"};
+                    for (String comp : companions) {
+                        File compFile = new File(parentDir, comp);
+                        if (compFile.isFile() && compFile.length() > 1024L) {
+                            try {
+                                kernel32.LoadLibraryW(new WString(compFile.getAbsolutePath()));
+                            } catch (Exception | LinkageError ignored) {
                             }
                         }
                     }
+                }
 
-                    Pointer zinkHandle = kernel32.LoadLibraryW(new WString(effectiveZinkFile.getAbsolutePath()));
-                    if (zinkHandle != null && Pointer.nativeValue(zinkHandle) != 0L) {
-                        zinkDllPreloaded = true;
-                        try {
-                            Sys.initialize();
-                        } catch (Exception | LinkageError ignored) {
-                        }
-                        Pointer lwjglModule = kernel32.GetModuleHandleW(new WString("lwjgl64.dll"));
-                        if (lwjglModule == null || Pointer.nativeValue(lwjglModule) == 0L) {
-                            lwjglModule = kernel32.GetModuleHandleW(new WString("lwjgl.dll"));
-                        }
-                        if (lwjglModule != null && Pointer.nativeValue(lwjglModule) != 0L) {
-                            patchedIatSlotsCount = patchLoadedLwjglModuleInMemory(kernel32, lwjglModule, zinkHandle);
-                        }
+                Pointer zinkHandle = kernel32.LoadLibraryW(new WString(effectiveZinkFile.getAbsolutePath()));
+                if (isNonNullPtr(zinkHandle)) {
+                    zinkDllPreloaded = true;
+                    try {
+                        Sys.initialize();
+                    } catch (Exception | LinkageError ignored) {
                     }
-                } finally {
-                    if (dllDirChanged) {
-                        try {
-                            kernel32.SetDllDirectoryW(null);
-                        } catch (Exception | LinkageError ignored) {
-                        }
+                    Pointer lwjglModule = kernel32.GetModuleHandleW(new WString("lwjgl64.dll"));
+                    if (!isNonNullPtr(lwjglModule)) {
+                        lwjglModule = kernel32.GetModuleHandleW(new WString("lwjgl.dll"));
+                    }
+                    if (isNonNullPtr(lwjglModule)) {
+                        patchedIatSlotsCount = patchLoadedLwjglModuleInMemory(kernel32, lwjglModule, zinkHandle);
+                    }
+                }
+            } finally {
+                if (dllDirChanged) {
+                    try {
+                        kernel32.SetDllDirectoryW(null);
+                    } catch (Exception | LinkageError ignored) {
                     }
                 }
             }
@@ -578,7 +546,7 @@ public final class VulkanBackendHelper {
     public static boolean isVulkanFlagSet() {
         String prop = System.getProperty(BACKEND_PROP);
         PropCache cache = cachedBackendProp;
-        if (cache != null && java.util.Objects.equals(prop, cache.prop)) {
+        if (cache != null && Objects.equals(prop, cache.prop)) {
             return cache.vulkan;
         }
         boolean flag = prop != null && "vulkan".equalsIgnoreCase(prop.trim());
@@ -605,10 +573,7 @@ public final class VulkanBackendHelper {
             } catch (Exception | LinkageError ignored) {
             }
         }
-        if (cachedZinkState != 0) {
-            return cachedZinkState == 1;
-        }
-        return isVulkanFlagSet();
+        return cachedZinkState != 0 ? (cachedZinkState == 1) : isVulkanFlagSet();
     }
 
     public static boolean isNativeZinkConfirmed() {
@@ -636,22 +601,19 @@ public final class VulkanBackendHelper {
 
     public static String getWindowTitle(String version) {
         if (isVulkanActive()) {
-            String badge = dev.purefps.config.PureFPSConfig.isEnglish() ? "[Vulkan Beta]" : "[Vulkan Bêta]";
+            String badge = PureFPSConfig.isEnglish() ? "[Vulkan Beta]" : "[Vulkan Bêta]";
             return "MashClient " + version + " " + badge + " | Minecraft 1.8.9";
         }
         return "MashClient " + version + " | Minecraft 1.8.9";
     }
 
     public static String getF3BackendBadge() {
-        String beta = dev.purefps.config.PureFPSConfig.isEnglish() ? "Vulkan Beta" : "Vulkan Bêta";
+        String beta = PureFPSConfig.isEnglish() ? "Vulkan Beta" : "Vulkan Bêta";
         if (isNativeZinkConfirmed()) {
             return "\u00a7d" + beta + " (Zink)";
         }
         if (isVulkanFlagSet()) {
-            if (cachedZinkState == -1) {
-                return "\u00a7e" + beta + " -> OpenGL";
-            }
-            return "\u00a7d" + beta;
+            return (cachedZinkState == -1 ? "\u00a7e" + beta + " -> OpenGL" : "\u00a7d" + beta);
         }
         return "\u00a7aOpenGL";
     }

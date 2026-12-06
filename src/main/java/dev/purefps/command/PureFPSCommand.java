@@ -2,6 +2,8 @@ package dev.purefps.command;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.config.PureFPSProfile;
+import dev.purefps.core.AsyncScreenshotManager;
+import dev.purefps.core.VulkanBackendHelper;
 import dev.purefps.gui.GuiMashClientMenu;
 import dev.purefps.module.MashModules;
 import net.minecraft.client.Minecraft;
@@ -14,9 +16,15 @@ import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 public class PureFPSCommand extends CommandBase {
+
+    private static final String CHAT_PREFIX = "\u00a76[MashClient 1.0.0] ";
+    private static final List<String> ALIASES = Collections.unmodifiableList(
+            Arrays.asList("mash", "pureclient", "purefps"));
 
     @Override
     public String getCommandName() {
@@ -25,7 +33,7 @@ public class PureFPSCommand extends CommandBase {
 
     @Override
     public List<String> getCommandAliases() {
-        return Arrays.asList("mash", "pureclient", "purefps");
+        return ALIASES;
     }
 
     @Override
@@ -45,64 +53,58 @@ public class PureFPSCommand extends CommandBase {
             if ("profile".equalsIgnoreCase(sub) && args.length > 1) {
                 sub = args[1];
             }
-
-            if ("fps".equalsIgnoreCase(sub)) {
-                applyAndNotify(sender, PureFPSProfile.FPS);
-                return;
-            }
-            if ("balanced".equalsIgnoreCase(sub) || "equilibre".equalsIgnoreCase(sub)) {
-                applyAndNotify(sender, PureFPSProfile.BALANCED);
-                return;
-            }
-            if ("quality".equalsIgnoreCase(sub) || "qualite".equalsIgnoreCase(sub)) {
-                applyAndNotify(sender, PureFPSProfile.QUALITY);
-                return;
-            }
-            if ("hud".equalsIgnoreCase(sub)) {
-                openGuiNextTick(true);
-                return;
-            }
-            if ("copyshot".equalsIgnoreCase(sub) || "copyscreenshot".equalsIgnoreCase(sub)) {
-                if (args.length > 1) {
-                    StringBuilder joined = new StringBuilder();
-                    for (int i = 1; i < args.length; i++) {
-                        if (i > 1) joined.append(' ');
-                        joined.append(args[i]);
+            switch (sub.toLowerCase(Locale.ROOT)) {
+                case "fps":
+                    applyAndNotify(sender, PureFPSProfile.FPS);
+                    return;
+                case "balanced":
+                case "equilibre":
+                    applyAndNotify(sender, PureFPSProfile.BALANCED);
+                    return;
+                case "quality":
+                case "qualite":
+                    applyAndNotify(sender, PureFPSProfile.QUALITY);
+                    return;
+                case "hud":
+                    openGuiNextTick(true);
+                    return;
+                case "copyshot":
+                case "copyscreenshot":
+                    if (args.length > 1) {
+                        AsyncScreenshotManager.copyScreenshotToClipboardAsync(buildString(args, 1));
                     }
-                    dev.purefps.core.AsyncScreenshotManager.copyScreenshotToClipboardAsync(joined.toString());
-                }
-                return;
-            }
-            if ("toggle".equalsIgnoreCase(sub)) {
-                PureFPSConfig.enabled = !PureFPSConfig.enabled;
-                PureFPSConfig.refreshProfileAfterManualEdit();
-                PureFPSConfig.save();
-                if (Minecraft.getMinecraft().renderGlobal != null) {
-                    Minecraft.getMinecraft().renderGlobal.loadRenderers();
-                }
-                sender.addChatMessage(new ChatComponentText(
-                        "\u00a76[MashClient 1.0.0] \u00a7fClient & Optimizations: "
-                                + (PureFPSConfig.enabled
-                                ? (PureFPSConfig.isEnglish() ? "\u00a7aENABLED" : "\u00a7aACTIVÉS")
-                                : (PureFPSConfig.isEnglish() ? "\u00a7cDISABLED" : "\u00a7cDÉSACTIVÉS"))
-                ));
-                return;
-            }
-            if ("status".equalsIgnoreCase(sub)) {
-                sender.addChatMessage(new ChatComponentText(
-                        "\u00a76[MashClient 1.0.0] \u00a77" + (PureFPSConfig.isEnglish() ? "Profile: " : "Profil: ") + PureFPSConfig.activeProfile.getColoredName()
-                                + " \u00a77| Backend: " + dev.purefps.core.VulkanBackendHelper.getF3BackendBadge()
-                                + " \u00a77| Modules: \u00a7e" + MashModules.getActiveCount() + "/203"
-                                + " \u00a77| MultiDraw: \u00a7a" + PureFPSConfig.chunksBatchedLastFrame + "c->" + PureFPSConfig.multiDrawsLastFrame + "d"
-                                + " \u00a77| Culled E:\u00a7a" + PureFPSConfig.culledEntitiesLastFrame
-                                + " \u00a77TE:\u00a7a" + PureFPSConfig.culledTileEntitiesLastFrame
-                                + " \u00a77P:\u00a7a" + PureFPSConfig.culledParticlesLastFrame
-                ));
-                return;
+                    return;
+                case "toggle":
+                    PureFPSConfig.enabled = !PureFPSConfig.enabled;
+                    PureFPSConfig.refreshProfileAfterManualEdit();
+                    PureFPSConfig.save();
+                    if (Minecraft.getMinecraft().renderGlobal != null) {
+                        Minecraft.getMinecraft().renderGlobal.loadRenderers();
+                    }
+                    boolean en = PureFPSConfig.isEnglish();
+                    send(sender, "\u00a7fClient & Optimizations: "
+                            + (PureFPSConfig.enabled ? (en ? "\u00a7aENABLED" : "\u00a7aACTIVÉS")
+                            : (en ? "\u00a7cDISABLED" : "\u00a7cDÉSACTIVÉS")));
+                    return;
+                case "status":
+                    send(sender, "\u00a77" + (PureFPSConfig.isEnglish() ? "Profile: " : "Profil: ")
+                            + PureFPSConfig.activeProfile.getColoredName()
+                            + " \u00a77| Backend: " + VulkanBackendHelper.getF3BackendBadge()
+                            + " \u00a77| Modules: \u00a7e" + MashModules.getActiveCount() + "/203"
+                            + " \u00a77| MultiDraw: \u00a7a" + PureFPSConfig.chunksBatchedLastFrame + "c->" + PureFPSConfig.multiDrawsLastFrame + "d"
+                            + " \u00a77| Culled E:\u00a7a" + PureFPSConfig.culledEntitiesLastFrame
+                            + " \u00a77TE:\u00a7a" + PureFPSConfig.culledTileEntitiesLastFrame
+                            + " \u00a77P:\u00a7a" + PureFPSConfig.culledParticlesLastFrame);
+                    return;
+                default:
+                    break;
             }
         }
-
         openGuiNextTick(false);
+    }
+
+    private static void send(ICommandSender sender, String body) {
+        sender.addChatMessage(new ChatComponentText(CHAT_PREFIX + body));
     }
 
     private static void openGuiNextTick(final boolean focusHudTab) {
@@ -121,10 +123,8 @@ public class PureFPSCommand extends CommandBase {
         PureFPSConfig.applyProfile(profile, true);
         MashModules.syncFromPureConfig();
         PureFPSConfig.save();
-        sender.addChatMessage(new ChatComponentText(
-                "\u00a76[MashClient 1.0.0] \u00a77" + (PureFPSConfig.isEnglish() ? "Applied profile: " : "Profil appliqué : ")
-                        + profile.getColoredName() + " \u00a78(\u00a77" + profile.getDescription() + "\u00a78)"
-        ));
+        send(sender, "\u00a77" + (PureFPSConfig.isEnglish() ? "Applied profile: " : "Profil appliqué : ")
+                + profile.getColoredName() + " \u00a78(\u00a77" + profile.getDescription() + "\u00a78)");
     }
 
     @Override

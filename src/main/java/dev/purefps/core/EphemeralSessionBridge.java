@@ -8,6 +8,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 
 /**
@@ -58,8 +60,8 @@ public final class EphemeralSessionBridge {
             }
         }
         try {
-            java.nio.file.Path path = tokenFile.toPath();
-            if (java.nio.file.Files.isSymbolicLink(path)) {
+            Path path = tokenFile.toPath();
+            if (Files.isSymbolicLink(path)) {
                 return false;
             }
             File canonParent = tokenFile.getCanonicalFile().getParentFile();
@@ -105,10 +107,9 @@ public final class EphemeralSessionBridge {
     }
 
     private static byte[] readAllBytesBounded(File file, int maxBytes) throws IOException {
-        FileInputStream in = new FileInputStream(file);
-        try {
+        byte[] buf = new byte[1024];
+        try (FileInputStream in = new FileInputStream(file)) {
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            byte[] buf = new byte[1024];
             int total = 0;
             int n;
             while ((n = in.read(buf)) != -1) {
@@ -118,13 +119,9 @@ public final class EphemeralSessionBridge {
                 baos.write(buf, 0, n);
                 total += n;
             }
-            Arrays.fill(buf, (byte) 0);
             return baos.toByteArray();
         } finally {
-            try {
-                in.close();
-            } catch (IOException ignored) {
-            }
+            Arrays.fill(buf, (byte) 0);
         }
     }
 
@@ -133,7 +130,7 @@ public final class EphemeralSessionBridge {
             return;
         }
         try {
-            if (java.nio.file.Files.isSymbolicLink(file.toPath())) {
+            if (Files.isSymbolicLink(file.toPath())) {
                 //noinspection ResultOfMethodCallIgnored
                 file.delete();
                 return;
@@ -142,19 +139,11 @@ public final class EphemeralSessionBridge {
             return;
         }
         int overwriteLen = (int) Math.min(Math.max(knownLen, 64L), MAX_TOKEN_FILE_BYTES);
-        FileOutputStream out = null;
-        try {
-            out = new FileOutputStream(file, false);
+        try (FileOutputStream out = new FileOutputStream(file, false)) {
             out.write(new byte[overwriteLen]);
             out.flush();
         } catch (IOException ignored) {
         } finally {
-            if (out != null) {
-                try {
-                    out.close();
-                } catch (IOException ignored) {
-                }
-            }
             //noinspection ResultOfMethodCallIgnored
             file.delete();
         }

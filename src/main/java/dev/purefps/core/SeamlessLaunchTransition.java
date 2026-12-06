@@ -38,7 +38,6 @@ public final class SeamlessLaunchTransition {
     private static boolean curtainFinished = false;
     private static int menuFramesRendered = 0;
     private static long emergenceStartMs = -1L;
-    private static long lastCursorCheckMs = 0L;
 
     private SeamlessLaunchTransition() {
     }
@@ -51,7 +50,30 @@ public final class SeamlessLaunchTransition {
         curtainFinished = false;
         menuFramesRendered = 0;
         emergenceStartMs = -1L;
-        lastCursorCheckMs = 0L;
+    }
+
+    private static void deleteQuietly(File file) {
+        if (file.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            file.delete();
+        }
+    }
+
+    private static void writeConfigFile(File mcDataDir, String fileName, String content) {
+        if (mcDataDir == null) {
+            return;
+        }
+        try {
+            File cfgDir = new File(mcDataDir, "config");
+            if (!cfgDir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                cfgDir.mkdirs();
+            }
+            try (FileOutputStream fos = new FileOutputStream(new File(cfgDir, fileName))) {
+                fos.write(content.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception | LinkageError ignored) {
+        }
     }
 
     public static boolean evaluateHandoffActivation(boolean jvmPropSet, File mcDataDir, long nowMs) {
@@ -61,24 +83,15 @@ public final class SeamlessLaunchTransition {
             File cfgDir = new File(mcDataDir, "config");
             File handoff = new File(cfgDir, HANDOFF_FILE_NAME);
             if (handoff.isFile()) {
-                long age = nowMs - handoff.lastModified();
-                if (age <= HANDOFF_EXPIRY_MS) {
+                if (nowMs - handoff.lastModified() <= HANDOFF_EXPIRY_MS) {
                     handoffFresh = true;
                 } else {
                     //noinspection ResultOfMethodCallIgnored
                     handoff.delete();
                 }
             }
-            File staleDisp = new File(cfgDir, DISPLAY_READY_FILE_NAME);
-            if (staleDisp.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                staleDisp.delete();
-            }
-            File staleMenu = new File(cfgDir, READY_FILE_NAME);
-            if (staleMenu.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                staleMenu.delete();
-            }
+            deleteQuietly(new File(cfgDir, DISPLAY_READY_FILE_NAME));
+            deleteQuietly(new File(cfgDir, READY_FILE_NAME));
         }
         active = jvmPropSet || handoffFresh;
         return active;
@@ -107,29 +120,15 @@ public final class SeamlessLaunchTransition {
      * La fenêtre reste en #000000 pur pendant startGame(), puis émerge à 240 FPS dès GuiPureMainMenu.
      */
     public static void ensureForgeSplashConfiguredDark(File mcDataDir) {
-        if (mcDataDir == null) {
-            return;
-        }
-        try {
-            File cfgDir = new File(mcDataDir, "config");
-            if (!cfgDir.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                cfgDir.mkdirs();
-            }
-            File splashFile = new File(cfgDir, "splash.properties");
-            String content = "# MashClient 4.5.1 — Single-Context DWM-Composed Fast Boot\n"
-                    + "enabled=false\n"
-                    + "background=0x000000\n"
-                    + "font=0x000000\n"
-                    + "barBackground=0x000000\n"
-                    + "barBorder=0x000000\n"
-                    + "bar=0x000000\n"
-                    + "rotate=false\n";
-            try (FileOutputStream fos = new FileOutputStream(splashFile)) {
-                fos.write(content.getBytes(StandardCharsets.UTF_8));
-            }
-        } catch (Exception | LinkageError ignored) {
-        }
+        writeConfigFile(mcDataDir, "splash.properties",
+                "# MashClient 4.5.1 — Single-Context DWM-Composed Fast Boot\n"
+                        + "enabled=false\n"
+                        + "background=0x000000\n"
+                        + "font=0x000000\n"
+                        + "barBackground=0x000000\n"
+                        + "barBorder=0x000000\n"
+                        + "bar=0x000000\n"
+                        + "rotate=false\n");
     }
 
     public static boolean applyBorderlessDisplayMode(Minecraft mc) {
@@ -239,47 +238,20 @@ public final class SeamlessLaunchTransition {
             return;
         }
         displaySignaled = true;
-        try {
-            if (mcDataDir != null) {
-                File cfgDir = new File(mcDataDir, "config");
-                //noinspection ResultOfMethodCallIgnored
-                cfgDir.mkdirs();
-                File dispReady = new File(cfgDir, DISPLAY_READY_FILE_NAME);
-                try (FileOutputStream fos = new FileOutputStream(dispReady)) {
-                    fos.write("DISPLAY_READY\n".getBytes(StandardCharsets.UTF_8));
-                }
-            }
-        } catch (Exception | LinkageError ignored) {
-        }
+        writeConfigFile(mcDataDir, DISPLAY_READY_FILE_NAME, "DISPLAY_READY\n");
         System.out.println(DISPLAY_CREATED_SIGNAL);
         System.out.flush();
     }
 
     private static void signalLauncherReady(File mcDataDir) {
-        writeMenuReadyFiles(mcDataDir);
+        writeConfigFile(mcDataDir, READY_FILE_NAME, "READY\n");
+        if (mcDataDir != null) {
+            try {
+                deleteQuietly(new File(new File(mcDataDir, "config"), HANDOFF_FILE_NAME));
+            } catch (Exception | LinkageError ignored) {
+            }
+        }
         System.out.println(READY_STDOUT_SIGNAL);
         System.out.flush();
-    }
-
-    private static void writeMenuReadyFiles(File mcDataDir) {
-        try {
-            if (mcDataDir != null) {
-                File cfgDir = new File(mcDataDir, "config");
-                //noinspection ResultOfMethodCallIgnored
-                cfgDir.mkdirs();
-
-                File menuReady = new File(cfgDir, READY_FILE_NAME);
-                try (FileOutputStream fos = new FileOutputStream(menuReady)) {
-                    fos.write("READY\n".getBytes(StandardCharsets.UTF_8));
-                }
-
-                File handoff = new File(cfgDir, HANDOFF_FILE_NAME);
-                if (handoff.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    handoff.delete();
-                }
-            }
-        } catch (Exception | LinkageError ignored) {
-        }
     }
 }

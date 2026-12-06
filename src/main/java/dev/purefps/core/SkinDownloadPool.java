@@ -8,11 +8,17 @@ import org.apache.commons.io.FileUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLConnection;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -26,6 +32,7 @@ public final class SkinDownloadPool {
 
     private static final Logger LOGGER = LogManager.getLogger("PureFPS-SkinDL");
     private static final AtomicInteger THREAD_ID = new AtomicInteger(0);
+    private static final int MAX_SKIN_DOWNLOAD_BYTES = 16 * 1024 * 1024;
 
     /**
      * Thread sentinelle jamais démarré : stocké dans ThreadDownloadImageData.imageThread afin que
@@ -44,10 +51,7 @@ public final class SkinDownloadPool {
     }
 
     public static void submitDownload(
-            ThreadDownloadImageData target,
-            File cacheFile,
-            String imageUrl,
-            IImageBuffer imageBuffer
+            ThreadDownloadImageData target, File cacheFile, String imageUrl, IImageBuffer imageBuffer
     ) {
         if (target == null || imageUrl == null || imageUrl.isEmpty()) {
             return;
@@ -55,13 +59,8 @@ public final class SkinDownloadPool {
         POOL.execute(() -> downloadBlocking(target, cacheFile, imageUrl, imageBuffer));
     }
 
-    private static final int MAX_SKIN_DOWNLOAD_BYTES = 16 * 1024 * 1024;
-
     private static void downloadBlocking(
-            ThreadDownloadImageData target,
-            File cacheFile,
-            String imageUrl,
-            IImageBuffer imageBuffer
+            ThreadDownloadImageData target, File cacheFile, String imageUrl, IImageBuffer imageBuffer
     ) {
         HttpURLConnection conn = null;
         try {
@@ -71,7 +70,7 @@ public final class SkinDownloadPool {
                 return;
             }
             Minecraft mc = Minecraft.getMinecraft();
-            java.net.URLConnection rawConn = (mc != null && mc.getProxy() != null)
+            URLConnection rawConn = (mc != null && mc.getProxy() != null)
                     ? url.openConnection(mc.getProxy())
                     : url.openConnection();
             if (!(rawConn instanceof HttpURLConnection)) {
@@ -83,51 +82,16 @@ public final class SkinDownloadPool {
             conn.setConnectTimeout(10_000);
             conn.setReadTimeout(10_000);
             conn.connect();
-            if (conn.getResponseCode() / 100 != 2) {
-                return;
-            }
-            long contentLength = conn.getContentLengthLong();
-            if (contentLength > MAX_SKIN_DOWNLOAD_BYTES) {
+            if (conn.getResponseCode() / 100 != 2 || conn.getContentLengthLong() > MAX_SKIN_DOWNLOAD_BYTES) {
                 return;
             }
             byte[] payload = readBounded(conn.getInputStream(), MAX_SKIN_DOWNLOAD_BYTES);
             if (payload == null || payload.length == 0) {
                 return;
             }
-            BufferedImage img = TextureUtil.readBufferedImage(new java.io.ByteArrayInputStream(payload));
+            BufferedImage img = TextureUtil.readBufferedImage(new ByteArrayInputStream(payload));
             if (cacheFile != null) {
-                try {
-                    File parent = cacheFile.getParentFile();
-                    if (parent != null && !parent.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        parent.mkdirs();
-                    }
-                    File tmp = new File(parent, cacheFile.getName() + "." + Thread.currentThread().getId() + "." + System.nanoTime() + ".tmp");
-                    try {
-                        FileUtils.writeByteArrayToFile(tmp, payload);
-                        try {
-                            java.nio.file.Files.move(
-                                    tmp.toPath(),
-                                    cacheFile.toPath(),
-                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                                    java.nio.file.StandardCopyOption.ATOMIC_MOVE
-                            );
-                        } catch (java.io.IOException atomicUnsupported) {
-                            java.nio.file.Files.move(
-                                    tmp.toPath(),
-                                    cacheFile.toPath(),
-                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
-                            );
-                        }
-                    } finally {
-                        if (tmp.exists()) {
-                            //noinspection ResultOfMethodCallIgnored
-                            tmp.delete();
-                        }
-                    }
-                } catch (Exception ignored) {
-                    // Best-effort disk cache write; already decoded image from memory
-                }
+                writeCacheBestEffort(cacheFile, payload);
             }
             if (img != null) {
                 if (imageBuffer != null) {
@@ -144,16 +108,43 @@ public final class SkinDownloadPool {
         }
     }
 
-    private static byte[] readBounded(java.io.InputStream in, int maxBytes) throws java.io.IOException {
+    private static void writeCacheBestEffort(File cacheFile, byte[] payload) {
+        try {
+            File parent = cacheFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                parent.mkdirs();
+            }
+            File tmp = new File(parent, cacheFile.getName() + "." + Thread.currentThread().getId() + "." + System.nanoTime() + ".tmp");
+            try {
+                FileUtils.writeByteArrayToFile(tmp, payload);
+                try {
+                    Files.move(tmp.toPath(), cacheFile.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException atomicUnsupported) {
+                    Files.move(tmp.toPath(), cacheFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                if (tmp.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
+            }
+        } catch (Exception ignored) {
+            // Best-effort disk cache write; already decoded image from memory
+        }
+    }
+
+    private static byte[] readBounded(InputStream in, int maxBytes) throws IOException {
         if (in == null) {
             return null;
         }
-        try {
-            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (InputStream stream = in) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             int total = 0;
             int n;
-            while ((n = in.read(buf)) != -1) {
+            while ((n = stream.read(buf)) != -1) {
                 if (total + n > maxBytes) {
                     return null;
                 }
@@ -161,11 +152,6 @@ public final class SkinDownloadPool {
                 total += n;
             }
             return baos.toByteArray();
-        } finally {
-            try {
-                in.close();
-            } catch (java.io.IOException ignored) {
-            }
         }
     }
 }

@@ -75,12 +75,7 @@ public final class IslandCoreCuller {
         }
     }
 
-    private static final ThreadLocal<Context> LOCAL_CTX = new ThreadLocal<Context>() {
-        @Override
-        protected Context initialValue() {
-            return new Context();
-        }
-    };
+    private static final ThreadLocal<Context> LOCAL_CTX = ThreadLocal.withInitial(Context::new);
 
     private static final SetVisibility ALL_OPAQUE_VISIBILITY = new SetVisibility();
     private static final SetVisibility ALL_OPEN_VISIBILITY;

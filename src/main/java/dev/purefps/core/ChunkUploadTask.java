@@ -12,6 +12,8 @@ import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumWorldBlockLayer;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Tâche d'upload différée hors du package mixin (évite toute classe anonyme $1 dans les Mixins 0.7.11) :
@@ -22,13 +24,15 @@ import java.nio.ByteBuffer;
  */
 public final class ChunkUploadTask implements Runnable {
 
+    private static final Executor DIRECT_EXECUTOR = Runnable::run;
+
     private final ChunkRenderDispatcher dispatcher;
     private final EnumWorldBlockLayer layer;
     private final WorldRenderer worldRenderer;
     private final RenderChunk renderChunk;
     private final CompiledChunk compiledChunk;
 
-    private final java.util.concurrent.atomic.AtomicReference<ByteBuffer> prebakedBuf;
+    private final AtomicReference<ByteBuffer> prebakedBuf;
     private final int prebakedVertices;
     private final boolean prebakedIndexed;
     private final int prebakedPosX;
@@ -57,7 +61,7 @@ public final class ChunkUploadTask implements Runnable {
         this.worldRenderer = worldRenderer;
         this.renderChunk = renderChunk;
         this.compiledChunk = compiledChunk;
-        this.prebakedBuf = new java.util.concurrent.atomic.AtomicReference<ByteBuffer>(prebakedBuf);
+        this.prebakedBuf = new AtomicReference<ByteBuffer>(prebakedBuf);
         this.prebakedVertices = prebakedVertices;
         this.prebakedIndexed = prebakedIndexed;
         this.prebakedPosX = prebakedPosX;
@@ -97,26 +101,6 @@ public final class ChunkUploadTask implements Runnable {
             return;
         }
         this.dispatcher.uploadChunk(this.layer, this.worldRenderer, this.renderChunk, this.compiledChunk);
-    }
-
-    private static final java.util.concurrent.Executor DIRECT_EXECUTOR = new java.util.concurrent.Executor() {
-        @Override
-        public void execute(Runnable command) {
-            command.run();
-        }
-    };
-
-    private static final class ReleaseOnDone implements Runnable {
-        private final ChunkUploadTask task;
-
-        ReleaseOnDone(ChunkUploadTask task) {
-            this.task = task;
-        }
-
-        @Override
-        public void run() {
-            this.task.releasePrebakedIfStillHeld();
-        }
     }
 
     public static ListenableFutureTask<Object> create(
@@ -182,7 +166,7 @@ public final class ChunkUploadTask implements Runnable {
         );
         ListenableFutureTask<Object> future = ListenableFutureTask.create(uploadTask, null);
         if (prebaked != null) {
-            future.addListener(new ReleaseOnDone(uploadTask), DIRECT_EXECUTOR);
+            future.addListener(uploadTask::releasePrebakedIfStillHeld, DIRECT_EXECUTOR);
         }
         return future;
     }

@@ -138,30 +138,39 @@ public final class FastItemModelCache {
             return true;
         }
 
-        int[] slice = compileModelIntoArena(model, color);
-        if (slice == null) {
+        if (!compileModelIntoArena(model, color, entry)) {
             return false;
         }
-        if (color == -1) {
-            entry.baseFirst = slice[0];
-            entry.baseCount = slice[1];
-        } else {
-            entry.glintFirst = slice[0];
-            entry.glintCount = slice[1];
-        }
-        if (slice[1] > 0) {
-            drawArenaSlice(slice[0], slice[1]);
+        first = (color == -1) ? entry.baseFirst : entry.glintFirst;
+        count = (color == -1) ? entry.baseCount : entry.glintCount;
+        if (count > 0) {
+            drawArenaSlice(first, count);
         }
         GlStateManager.resetColor();
         return true;
     }
 
+    private static int inspectQuads(List<BakedQuad> quads) {
+        if (quads == null || quads.isEmpty()) {
+            return 0;
+        }
+        boolean hasTint = false;
+        for (int q = 0, sz = quads.size(); q < sz; q++) {
+            BakedQuad quad = quads.get(q);
+            if (quad == null) {
+                return -1;
+            }
+            if (quad.hasTintIndex()) {
+                hasTint = true;
+            }
+        }
+        SmartAnimations.collectQuadsMask(quads, TEMP_ANIM_MASKS);
+        return hasTint ? 1 : 0;
+    }
+
     private static CachedVboSlices inspectStaticModel(IBakedModel model) {
-        Class<?> cls = model.getClass();
-        String clsName = cls.getName();
-        boolean knownStaticClass = (model instanceof SimpleBakedModel)
-                || clsName.startsWith("net.minecraftforge.client.model.");
-        if (!knownStaticClass) {
+        if (!(model instanceof SimpleBakedModel)
+                && !model.getClass().getName().startsWith("net.minecraftforge.client.model.")) {
             return null;
         }
 
@@ -170,33 +179,13 @@ public final class FastItemModelCache {
         TEMP_ANIM_MASKS[1] = 0L;
         EnumFacing[] facings = EnumCaches.FACINGS;
         for (int i = 0; i < facings.length; i++) {
-            List<BakedQuad> fq = model.getFaceQuads(facings[i]);
-            if (fq != null && !fq.isEmpty()) {
-                for (int q = 0, sz = fq.size(); q < sz; q++) {
-                    BakedQuad quad = fq.get(q);
-                    if (quad == null) {
-                        return null;
-                    }
-                    if (quad.hasTintIndex()) {
-                        hasTint = true;
-                    }
-                }
-                SmartAnimations.collectQuadsMask(fq, TEMP_ANIM_MASKS);
-            }
+            int r = inspectQuads(model.getFaceQuads(facings[i]));
+            if (r < 0) return null;
+            if (r > 0) hasTint = true;
         }
-        List<BakedQuad> gq = model.getGeneralQuads();
-        if (gq != null && !gq.isEmpty()) {
-            for (int q = 0, sz = gq.size(); q < sz; q++) {
-                BakedQuad quad = gq.get(q);
-                if (quad == null) {
-                    return null;
-                }
-                if (quad.hasTintIndex()) {
-                    hasTint = true;
-                }
-            }
-            SmartAnimations.collectQuadsMask(gq, TEMP_ANIM_MASKS);
-        }
+        int gr = inspectQuads(model.getGeneralQuads());
+        if (gr < 0) return null;
+        if (gr > 0) hasTint = true;
 
         CachedVboSlices entry = new CachedVboSlices();
         entry.eligibility = (byte) (hasTint ? 2 : 1);
@@ -205,46 +194,51 @@ public final class FastItemModelCache {
         return entry;
     }
 
-    private static int[] compileModelIntoArena(IBakedModel model, int color) {
-        Tessellator tess = Tessellator.getInstance();
-        WorldRenderer wr = tess.getWorldRenderer();
+    private static void renderQuadList(WorldRenderer wr, List<BakedQuad> quads, int color) {
+        if (quads != null) {
+            for (int q = 0, sz = quads.size(); q < sz; q++) {
+                LightUtil.renderQuadColor(wr, quads.get(q), color);
+            }
+        }
+    }
+
+    private static boolean compileModelIntoArena(IBakedModel model, int color, CachedVboSlices entry) {
+        WorldRenderer wr = Tessellator.getInstance().getWorldRenderer();
         wr.begin(GL11.GL_QUADS, DefaultVertexFormats.ITEM);
         EnumFacing[] facings = EnumCaches.FACINGS;
         for (int i = 0; i < facings.length; i++) {
-            List<BakedQuad> fq = model.getFaceQuads(facings[i]);
-            if (fq != null) {
-                for (int q = 0, sz = fq.size(); q < sz; q++) {
-                    LightUtil.renderQuadColor(wr, fq.get(q), color);
-                }
-            }
+            renderQuadList(wr, model.getFaceQuads(facings[i]), color);
         }
-        List<BakedQuad> gq = model.getGeneralQuads();
-        if (gq != null) {
-            for (int q = 0, sz = gq.size(); q < sz; q++) {
-                LightUtil.renderQuadColor(wr, gq.get(q), color);
-            }
-        }
+        renderQuadList(wr, model.getGeneralQuads(), color);
         wr.finishDrawing();
 
         int quadVerts = wr.getVertexCount() & ~3;
+        int firstVert;
+        int triVerts;
         if (quadVerts <= 0) {
             wr.reset();
-            return new int[] { 0, 0 };
-        }
-
-        int triVerts = (quadVerts >> 2) * 6;
-        if (arenaUsedVerts + triVerts > MAX_ARENA_VERTS) {
+            firstVert = 0;
+            triVerts = 0;
+        } else {
+            triVerts = (quadVerts >> 2) * 6;
+            if (arenaUsedVerts + triVerts > MAX_ARENA_VERTS) {
+                wr.reset();
+                return false;
+            }
+            firstVert = appendQuadsAsTriangles(wr.getByteBuffer(), quadVerts);
             wr.reset();
-            return null;
+            if (firstVert < 0) {
+                return false;
+            }
         }
-
-        ByteBuffer src = wr.getByteBuffer();
-        int firstVert = appendQuadsAsTriangles(src, quadVerts);
-        wr.reset();
-        if (firstVert < 0) {
-            return null;
+        if (color == -1) {
+            entry.baseFirst = firstVert;
+            entry.baseCount = triVerts;
+        } else {
+            entry.glintFirst = firstVert;
+            entry.glintCount = triVerts;
         }
-        return new int[] { firstVert, triVerts };
+        return true;
     }
 
     private static int appendQuadsAsTriangles(ByteBuffer srcQuadBytes, int quadVerts) {
@@ -331,6 +325,18 @@ public final class FastItemModelCache {
         dst.putInt(dOff + 24, src.getInt(sOff + 24));
     }
 
+    private static void enableAndBindItemPointers() {
+        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+        GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
+        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+        GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
+        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
+        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE, 12L);
+        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 16L);
+        GL11.glNormalPointer(GL11.GL_BYTE, VERTEX_STRIDE, 24L);
+    }
+
     private static boolean ensureArenaCapacity(int neededVerts) {
         if (arenaVboId > 0 && neededVerts <= arenaCapacityVerts) {
             return true;
@@ -376,15 +382,7 @@ public final class FastItemModelCache {
             if (arenaVaoId > 0) {
                 GL30.glBindVertexArray(arenaVaoId);
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
-                OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-                GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-                GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-                GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
-                GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
-                GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE, 12L);
-                GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 16L);
-                GL11.glNormalPointer(GL11.GL_BYTE, VERTEX_STRIDE, 24L);
+                enableAndBindItemPointers();
                 GL30.glBindVertexArray(0);
             }
         }
@@ -400,15 +398,7 @@ public final class FastItemModelCache {
             return;
         }
         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
-        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-        GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-        GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
-        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
-        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE, 12L);
-        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 16L);
-        GL11.glNormalPointer(GL11.GL_BYTE, VERTEX_STRIDE, 24L);
+        enableAndBindItemPointers();
         GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, vertCount);
         GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
         GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
