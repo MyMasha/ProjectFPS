@@ -42,39 +42,31 @@ pub struct Java8Probe {
     pub label: String,
 }
 
+#[inline]
+fn parse_leading_u32(s: &str) -> Option<u32> {
+    let end = s.bytes().take_while(u8::is_ascii_digit).count();
+    (end > 0).then(|| s[..end].parse::<u32>().ok()).flatten()
+}
+
 /// Extrait le numéro d'update Java 8 à partir d'une chaîne de version ou de dossier
 /// (ex: `"1.8.0_442"` -> `442`, `"jre-8.0.432.6-hotspot"` -> `432`, `"jdk8u412-b08-jre"` -> `412`, `"jre-legacy"` -> `51`).
 pub fn parse_java8_update_number(raw: &str) -> Option<u32> {
-    let s = raw.trim().trim_matches('"');
-    let low = s.to_ascii_lowercase();
-
-    if let Some(idx) = low.rfind("1.8.0_") {
-        let rest = &low[idx + 6..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(u) = digits.parse::<u32>() {
+    let low = raw.trim().trim_matches('"').to_ascii_lowercase();
+    for marker in ["1.8.0_", "8.0."] {
+        if let Some(u) = low
+            .rfind(marker)
+            .and_then(|idx| parse_leading_u32(&low[idx + marker.len()..]))
+        {
             return Some(u);
         }
     }
-    if let Some(idx) = low.rfind("8.0.") {
-        let rest = &low[idx + 4..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(u) = digits.parse::<u32>() {
-            return Some(u);
-        }
+    if let Some(u) = low
+        .rmatch_indices("8u")
+        .find_map(|(idx, _)| parse_leading_u32(&low[idx + 2..]))
+    {
+        return Some(u);
     }
-    for (idx, _) in low.rmatch_indices("8u") {
-        let rest = &low[idx + 2..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            if let Ok(u) = digits.parse::<u32>() {
-                return Some(u);
-            }
-        }
-    }
-    if low.contains("jre-legacy") {
-        return Some(51);
-    }
-    None
+    low.contains("jre-legacy").then_some(51)
 }
 
 /// Inspecte une installation Java à partir du chemin `.../bin/javaw.exe` (sans lancer de sous-processus bloquant).
@@ -233,37 +225,62 @@ fn open_trusted_stream(
     api_url: Option<&str>,
     browser_url: &str,
 ) -> Result<ureq::Response, String> {
-    if let Some(aurl) = api_url {
-        if is_trusted_github_api_url(aurl) {
-            let req = no_redirect_agent
-                .get(aurl)
-                .set("Accept", "application/octet-stream")
-                .set("User-Agent", USER_AGENT)
-                .set("X-GitHub-Api-Version", "2022-11-28");
-            match req.call() {
-                Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => {
-                    if let Some(loc) = r
-                        .header("Location")
-                        .and_then(|l| resolve_https_redirect_location(aurl, l))
-                    {
-                        return fetch_trusted_redirect_chain(no_redirect_agent, &loc);
-                    }
-                }
-                Ok(r) if (200..300).contains(&r.status()) => return Ok(r),
-                Ok(_) => {}
-                Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, redirect_resp)) => {
-                    if let Some(loc) = redirect_resp
-                        .header("Location")
-                        .and_then(|l| resolve_https_redirect_location(aurl, l))
-                    {
-                        return fetch_trusted_redirect_chain(no_redirect_agent, &loc);
-                    }
-                }
-                Err(_) => {}
-            }
+    if let Some(aurl) = api_url.filter(|u| is_trusted_github_api_url(u)) {
+        let req = no_redirect_agent
+            .get(aurl)
+            .set("Accept", "application/octet-stream")
+            .set("User-Agent", USER_AGENT)
+            .set("X-GitHub-Api-Version", "2022-11-28");
+        let redirect_resp = match req.call() {
+            Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => Some(r),
+            Ok(r) if (200..300).contains(&r.status()) => return Ok(r),
+            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, r)) => Some(r),
+            _ => None,
+        };
+        if let Some(loc) = redirect_resp
+            .as_ref()
+            .and_then(|r| r.header("Location"))
+            .and_then(|l| resolve_https_redirect_location(aurl, l))
+        {
+            return fetch_trusted_redirect_chain(no_redirect_agent, &loc);
         }
     }
     fetch_trusted_redirect_chain(no_redirect_agent, browser_url)
+}
+
+fn verify_file_sha256_or_remove(
+    path: &Path,
+    expected_sha256: &str,
+    on_mismatch: impl FnOnce(&str) -> String,
+) -> Result<(), String> {
+    let got_sha = sha256_file_hex(path).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })?;
+    if !got_sha.eq_ignore_ascii_case(expected_sha256) {
+        let _ = std::fs::remove_file(path);
+        return Err(on_mismatch(&got_sha));
+    }
+    Ok(())
+}
+
+fn atomic_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let tmp = with_appended_ext(dst, "part");
+    if let Err(e) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(dst);
+    std::fs::rename(&tmp, dst).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn needs_file_sync(src: &Path, dst: &Path) -> bool {
+    match (std::fs::metadata(src), std::fs::metadata(dst)) {
+        (Ok(sm), Ok(dm)) => sm.len() != dm.len(),
+        (Ok(_), Err(_)) => true,
+        _ => false,
+    }
 }
 
 fn stream_download_to_file(
@@ -307,8 +324,7 @@ fn stream_download_to_file(
             }
             out.write_all(&buf[..n])
                 .map_err(|e| format!("Écriture disque: {e}"))?;
-            if total > 0 {
-                let pct = ((downloaded * 100) / total).min(99) as u8;
+            if let Some(pct) = (downloaded * 100).checked_div(total).map(|p| p.min(99) as u8) {
                 if pct >= last_pct + 10 {
                     last_pct = pct;
                     on_progress(pct);
@@ -496,14 +512,9 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
         },
     )?;
 
-    let got_sha = sha256_file_hex(&zip_dest).map_err(|e| {
-        let _ = std::fs::remove_file(&zip_dest);
-        e
+    verify_file_sha256_or_remove(&zip_dest, &expected_sha256, |_| {
+        "Intégrité SHA-256 invalide pour l'archive Eclipse Temurin JRE 8.".to_owned()
     })?;
-    if !got_sha.eq_ignore_ascii_case(&expected_sha256) {
-        let _ = std::fs::remove_file(&zip_dest);
-        return Err("Intégrité SHA-256 invalide pour l'archive Eclipse Temurin JRE 8.".to_owned());
-    }
 
     let _ = proxy.send_event(AppEvent::LogLine(
         "[Java 8] Extraction du runtime Temurin Java 8 64-bit...".to_owned(),
@@ -645,28 +656,12 @@ fn copy_zink_dlls_from_staging(staging: &Path, cache_dir: &Path) -> Result<(), S
             "Bibliothèque Vulkan '{VULKAN_CORE_DLL}' absente de {VULKAN_ZINK_ASSET_NAME}."
         )
     })?;
-    let core_dst = cache_dir.join(VULKAN_CORE_DLL);
-    let core_tmp = with_appended_ext(&core_dst, "part");
-    std::fs::copy(&core_found, &core_tmp)
+    atomic_copy_file(&core_found, &cache_dir.join(VULKAN_CORE_DLL))
         .map_err(|e| format!("Installation '{VULKAN_CORE_DLL}' impossible : {e}"))?;
-    let _ = std::fs::remove_file(&core_dst);
-    std::fs::rename(&core_tmp, &core_dst).map_err(|e| {
-        let _ = std::fs::remove_file(&core_tmp);
-        format!("Validation '{VULKAN_CORE_DLL}' impossible : {e}")
-    })?;
 
     for opt_dll in VULKAN_OPTIONAL_COMPANION_DLLS {
         if let Some(found) = find_dll_recursively(staging, opt_dll) {
-            let dst = cache_dir.join(opt_dll);
-            let tmp = with_appended_ext(&dst, "part");
-            if std::fs::copy(&found, &tmp).is_ok() {
-                let _ = std::fs::remove_file(&dst);
-                if std::fs::rename(&tmp, &dst).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-            }
+            let _ = atomic_copy_file(&found, &cache_dir.join(opt_dll));
         }
     }
     Ok(())
@@ -781,16 +776,11 @@ fn ensure_vulkan_zink_dlls_downloaded(
         )
     })?;
 
-    let got_sha = sha256_file_hex(&zip_dest).map_err(|e| {
-        let _ = std::fs::remove_file(&zip_dest);
-        e
-    })?;
-    if !got_sha.eq_ignore_ascii_case(&want_sha) {
-        let _ = std::fs::remove_file(&zip_dest);
-        return Err(format!(
+    verify_file_sha256_or_remove(&zip_dest, &want_sha, |got_sha| {
+        format!(
             "Intégrité SHA-256 invalide pour {VULKAN_ZINK_ASSET_NAME} (attendu {want_sha}, reçu {got_sha})."
-        ));
-    }
+        )
+    })?;
 
     let staging = cache_dir.join("staging");
     let _ = std::fs::remove_dir_all(&staging);
@@ -917,7 +907,10 @@ pub fn patch_opengl32_dll_references_in_place(buf: &mut [u8]) -> usize {
     let mut i = 0usize;
     let limit = buf.len() - REPL.len();
     while i <= limit {
-        if buf[i + 12] == 0 && buf[i..i + 12].eq_ignore_ascii_case(&TARGET[..12]) {
+        if buf[i + 12] == 0
+            && (buf[i] | 0x20) == b'o'
+            && buf[i..i + 12].eq_ignore_ascii_case(&TARGET[..12])
+        {
             buf[i..i + REPL.len()].copy_from_slice(REPL);
             count += 1;
             i += REPL.len();
@@ -952,32 +945,16 @@ fn deploy_vulkan_zink_to_target_dir(zink_dir: &Path, target_dir: &Path) -> Resul
             continue;
         }
         let dst_dll = target_dir.join(dll);
-        let need_copy = match (std::fs::metadata(&src_dll), std::fs::metadata(&dst_dll)) {
-            (Ok(sm), Ok(dm)) => sm.len() != dm.len(),
-            (Ok(_), Err(_)) => true,
-            _ => false,
-        };
-        if need_copy {
-            let tmp_dll = with_appended_ext(&dst_dll, "part");
-            std::fs::copy(&src_dll, &tmp_dll)
+        if needs_file_sync(&src_dll, &dst_dll) {
+            atomic_copy_file(&src_dll, &dst_dll)
                 .map_err(|e| format!("Déploiement Vulkan '{dll}' : {e}"))?;
-            let _ = std::fs::remove_file(&dst_dll);
-            std::fs::rename(&tmp_dll, &dst_dll).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_dll);
-                format!("Validation Vulkan '{dll}' : {e}")
-            })?;
         }
     }
 
     // Génère zinkgl32.dll (hors Windows KnownDLLs) et patche lwjgl64.dll dans natives-1.8.9-vulkan
     let core_dst = target_dir.join(VULKAN_CORE_DLL);
     let alias_dst = target_dir.join("zinkgl32.dll");
-    let need_alias = match (std::fs::metadata(&core_dst), std::fs::metadata(&alias_dst)) {
-        (Ok(sm), Ok(dm)) => sm.len() != dm.len(),
-        (Ok(_), Err(_)) => true,
-        _ => false,
-    };
-    if need_alias {
+    if needs_file_sync(&core_dst, &alias_dst) {
         let mut bytes = std::fs::read(&core_dst)
             .map_err(|e| format!("Lecture '{VULKAN_CORE_DLL}' pour zinkgl32.dll : {e}"))?;
         patch_opengl32_dll_references_in_place(&mut bytes);
@@ -1096,9 +1073,11 @@ mod tests {
         std::fs::create_dir_all(base_mc.join("config")).unwrap();
         std::fs::write(base_mc.join("options.txt"), "fov:0.5\n").unwrap();
 
-        let mut prefs = LauncherPrefs::default();
-        prefs.game_dir = base_mc.to_string_lossy().to_string();
-        prefs.instance_flavor = crate::config::InstanceFlavor::Standard;
+        let mut prefs = LauncherPrefs {
+            game_dir: base_mc.to_string_lossy().to_string(),
+            instance_flavor: crate::config::InstanceFlavor::Standard,
+            ..Default::default()
+        };
         assert_eq!(resolve_active_game_dir(&prefs), prefs.game_dir);
 
         prefs.instance_flavor = crate::config::InstanceFlavor::VulkanBeta;
