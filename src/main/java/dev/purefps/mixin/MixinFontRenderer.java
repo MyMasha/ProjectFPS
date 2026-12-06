@@ -4,6 +4,7 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.FastFontCaches;
 import dev.purefps.core.FastSkullCache;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.Tessellator;
@@ -37,6 +38,12 @@ import java.util.Locale;
  */
 @Mixin(FontRenderer.class)
 public abstract class MixinFontRenderer {
+
+    @Unique
+    private static final float PUREFPS_INV_128 = 1.0F / 128.0F;
+
+    @Unique
+    private static final float PUREFPS_INV_256 = 1.0F / 256.0F;
 
     @Shadow
     @Final
@@ -135,6 +142,16 @@ public abstract class MixinFontRenderer {
         }
     }
 
+    @Unique
+    private void purefps$endStringBatch() {
+        if (this.purefps$stringBatchDepth > 0) {
+            this.purefps$stringBatchDepth--;
+        }
+        if (this.purefps$stringBatchDepth == 0 && !FastFontBatcher.isOuterBatchActive()) {
+            FastFontBatcher.flushIfPending();
+        }
+    }
+
     /**
      * @author MashClient
      * @reason Zéro CallbackInfoReturnable, 1 seul applyNickHider par chaîne (shadow+fg partagés), batching continu
@@ -158,12 +175,7 @@ public abstract class MixinFontRenderer {
                 i = this.renderString(text, x, y, color, false);
             }
         } finally {
-            if (this.purefps$stringBatchDepth > 0) {
-                this.purefps$stringBatchDepth--;
-            }
-            if (this.purefps$stringBatchDepth == 0 && !FastFontBatcher.isOuterBatchActive()) {
-                FastFontBatcher.flushIfPending();
-            }
+            this.purefps$endStringBatch();
         }
         return i;
     }
@@ -181,13 +193,25 @@ public abstract class MixinFontRenderer {
         try {
             return this.renderString(processed, x, y, color, dropShadow);
         } finally {
-            if (this.purefps$stringBatchDepth > 0) {
-                this.purefps$stringBatchDepth--;
-            }
-            if (this.purefps$stringBatchDepth == 0 && !FastFontBatcher.isOuterBatchActive()) {
-                FastFontBatcher.flushIfPending();
-            }
+            this.purefps$endStringBatch();
         }
+    }
+
+    @Unique
+    private void purefps$drawImmediateGlyphQuad(float u0, float v0, float u1, float v1, float drawW, float italicOff) {
+        float x = this.posX;
+        float y = this.posY;
+        float yBot = y + 7.99F;
+        GL11.glBegin(GL11.GL_TRIANGLE_STRIP);
+        GL11.glTexCoord2f(u0, v0);
+        GL11.glVertex3f(x + italicOff, y, 0.0F);
+        GL11.glTexCoord2f(u0, v1);
+        GL11.glVertex3f(x - italicOff, yBot, 0.0F);
+        GL11.glTexCoord2f(u1, v0);
+        GL11.glVertex3f(x + drawW + italicOff, y, 0.0F);
+        GL11.glTexCoord2f(u1, v1);
+        GL11.glVertex3f(x + drawW - italicOff, yBot, 0.0F);
+        GL11.glEnd();
     }
 
     /**
@@ -223,27 +247,22 @@ public abstract class MixinFontRenderer {
         }
 
         GlStateManager.color(this.purefps$curR, this.purefps$curG, this.purefps$curB, this.purefps$curA);
-        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) {
-            int texId = this.purefps$resolveAsciiGlTextureId();
-            if (texId > 0) {
-                GlStateManager.bindTexture(texId);
-            } else {
-                this.bindTexture(this.locationFontTexture);
-            }
+        int texId = (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) ? this.purefps$resolveAsciiGlTextureId() : -1;
+        if (texId > 0) {
+            GlStateManager.bindTexture(texId);
         } else {
             this.bindTexture(this.locationFontTexture);
         }
 
-        GL11.glBegin(GL11.GL_TRIANGLE_STRIP);
-        GL11.glTexCoord2f((float) col / 128.0F, (float) row / 128.0F);
-        GL11.glVertex3f(this.posX + italicOff, this.posY, 0.0F);
-        GL11.glTexCoord2f((float) col / 128.0F, ((float) row + 7.99F) / 128.0F);
-        GL11.glVertex3f(this.posX - italicOff, this.posY + 7.99F, 0.0F);
-        GL11.glTexCoord2f(((float) col + widthMinusEps - 1.0F) / 128.0F, (float) row / 128.0F);
-        GL11.glVertex3f(this.posX + widthMinusEps - 1.0F + italicOff, this.posY, 0.0F);
-        GL11.glTexCoord2f(((float) col + widthMinusEps - 1.0F) / 128.0F, ((float) row + 7.99F) / 128.0F);
-        GL11.glVertex3f(this.posX + widthMinusEps - 1.0F - italicOff, this.posY + 7.99F, 0.0F);
-        GL11.glEnd();
+        float drawW = widthMinusEps - 1.0F;
+        this.purefps$drawImmediateGlyphQuad(
+                (float) col * PUREFPS_INV_128,
+                (float) row * PUREFPS_INV_128,
+                ((float) col + drawW) * PUREFPS_INV_128,
+                ((float) row + 7.99F) * PUREFPS_INV_128,
+                drawW,
+                italicOff
+        );
         return (float) w;
     }
 
@@ -264,12 +283,12 @@ public abstract class MixinFontRenderer {
         float texV = (float) (((ch & 255) >>> 4) * 16);
         float span = glyphEnd - glyphStart - 0.02F;
         float italicSkew = italic ? 1.0F : 0.0F;
-        float invAtlas = 1.0F / 256.0F;
-        float u0 = texU * invAtlas;
-        float v0 = texV * invAtlas;
-        float u1 = (texU + span) * invAtlas;
-        float v1 = (texV + 15.98F) * invAtlas;
+        float u0 = texU * PUREFPS_INV_256;
+        float v0 = texV * PUREFPS_INV_256;
+        float u1 = (texU + span) * PUREFPS_INV_256;
+        float v1 = (texV + 15.98F) * PUREFPS_INV_256;
         float drawW = span * 0.5F;
+        float advance = (glyphEnd - glyphStart) * 0.5F + 1.0F;
 
         if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer && this.purefps$stringBatchDepth > 0) {
             int pageTexId = this.purefps$resolveUnicodePageGlTextureId(pageIndex);
@@ -289,24 +308,15 @@ public abstract class MixinFontRenderer {
                         this.purefps$curB,
                         this.purefps$curA
                 );
-                return (glyphEnd - glyphStart) * 0.5F + 1.0F;
+                return advance;
             }
         }
 
         FastFontBatcher.flushIfPending();
         GlStateManager.color(this.purefps$curR, this.purefps$curG, this.purefps$curB, this.purefps$curA);
         this.bindTexture(this.getUnicodePageLocation(pageIndex));
-        GL11.glBegin(GL11.GL_TRIANGLE_STRIP);
-        GL11.glTexCoord2f(u0, v0);
-        GL11.glVertex3f(this.posX + italicSkew, this.posY, 0.0F);
-        GL11.glTexCoord2f(u0, v1);
-        GL11.glVertex3f(this.posX - italicSkew, this.posY + 7.99F, 0.0F);
-        GL11.glTexCoord2f(u1, v0);
-        GL11.glVertex3f(this.posX + drawW + italicSkew, this.posY, 0.0F);
-        GL11.glTexCoord2f(u1, v1);
-        GL11.glVertex3f(this.posX + drawW - italicSkew, this.posY + 7.99F, 0.0F);
-        GL11.glEnd();
-        return (glyphEnd - glyphStart) * 0.5F + 1.0F;
+        this.purefps$drawImmediateGlyphQuad(u0, v0, u1, v1, drawW, italicSkew);
+        return advance;
     }
 
     /**
@@ -383,7 +393,7 @@ public abstract class MixinFontRenderer {
             return 0;
         }
         text = FastFontCaches.applyNickHider(text);
-        net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
+        Minecraft mc = Minecraft.getMinecraft();
         final boolean useCache = PureFPSConfig.enabled
                 && PureFPSConfig.fastFontRenderer
                 && mc != null
@@ -406,12 +416,10 @@ public abstract class MixinFontRenderer {
             if (charWidth < 0 && i < len - 1) {
                 ++i;
                 ch = text.charAt(i);
-                if (ch != 'l' && ch != 'L') {
-                    if (ch == 'r' || ch == 'R') {
-                        bold = false;
-                    }
-                } else {
+                if (ch == 'l' || ch == 'L') {
                     bold = true;
+                } else if (ch == 'r' || ch == 'R') {
+                    bold = false;
                 }
                 charWidth = 0;
             }
@@ -429,24 +437,29 @@ public abstract class MixinFontRenderer {
     }
 
     @Unique
+    private int purefps$resolveGlTextureId(ResourceLocation loc) {
+        if (this.renderEngine == null || loc == null) {
+            return -1;
+        }
+        ITextureObject tex = this.renderEngine.getTexture(loc);
+        if (tex == null) {
+            this.bindTexture(loc);
+            tex = this.renderEngine.getTexture(loc);
+        }
+        return tex != null ? tex.getGlTextureId() : -1;
+    }
+
+    @Unique
     private int purefps$resolveAsciiGlTextureId() {
         int texId = this.purefps$asciiGlTextureId;
         if (texId > 0) {
             return texId;
         }
-        if (this.renderEngine != null && this.locationFontTexture != null) {
-            ITextureObject tex = this.renderEngine.getTexture(this.locationFontTexture);
-            if (tex == null) {
-                this.bindTexture(this.locationFontTexture);
-                tex = this.renderEngine.getTexture(this.locationFontTexture);
-            }
-            if (tex != null) {
-                texId = tex.getGlTextureId();
-                this.purefps$asciiGlTextureId = texId;
-                return texId;
-            }
+        texId = this.purefps$resolveGlTextureId(this.locationFontTexture);
+        if (texId > 0) {
+            this.purefps$asciiGlTextureId = texId;
         }
-        return -1;
+        return texId;
     }
 
     @Unique
@@ -458,24 +471,10 @@ public abstract class MixinFontRenderer {
         if (cached > 0) {
             return cached;
         }
-        if (this.renderEngine == null) {
-            return -1;
-        }
-        ResourceLocation loc = this.getUnicodePageLocation(page);
-        if (loc == null) {
-            return -1;
-        }
-        ITextureObject tex = this.renderEngine.getTexture(loc);
-        if (tex == null) {
-            this.bindTexture(loc);
-            tex = this.renderEngine.getTexture(loc);
-        }
-        if (tex != null) {
-            int id = tex.getGlTextureId();
-            if (id > 0) {
-                this.purefps$unicodePageTexIds[page] = id;
-                return id;
-            }
+        int id = this.purefps$resolveGlTextureId(this.getUnicodePageLocation(page));
+        if (id > 0) {
+            this.purefps$unicodePageTexIds[page] = id;
+            return id;
         }
         return -1;
     }

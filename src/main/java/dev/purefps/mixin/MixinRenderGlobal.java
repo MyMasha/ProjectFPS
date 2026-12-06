@@ -143,20 +143,22 @@ public class MixinRenderGlobal {
     @Unique
     private Set<EnumFacing> purefps$visCacheResult = null;
 
-    @Inject(method = "loadRenderers", at = @At("HEAD"))
-    private void purefps$clearRegionArenasOnReload(CallbackInfo ci) {
+    @Unique
+    private void purefps$resetRenderCaches() {
         this.purefps$settledYaw = Float.NaN;
         this.purefps$visCacheResult = null;
         PUREFPS_RENDER_INFOS.clear();
         MenuUnloadManager.onWorldChangeOrUnload();
     }
 
+    @Inject(method = "loadRenderers", at = @At("HEAD"))
+    private void purefps$clearRegionArenasOnReload(CallbackInfo ci) {
+        this.purefps$resetRenderCaches();
+    }
+
     @Inject(method = "deleteAllDisplayLists", at = @At("HEAD"))
     private void purefps$clearRegionArenasOnDeleteAll(CallbackInfo ci) {
-        this.purefps$settledYaw = Float.NaN;
-        this.purefps$visCacheResult = null;
-        PUREFPS_RENDER_INFOS.clear();
-        MenuUnloadManager.onWorldChangeOrUnload();
+        this.purefps$resetRenderCaches();
     }
 
     @Inject(method = "notifyLightSet", at = @At("HEAD"), cancellable = true)

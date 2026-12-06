@@ -212,30 +212,27 @@ public class MixinEntityRenderer {
         }
     }
 
+    @Unique
+    private boolean purefps$shouldSkipRain(float partialTicks) {
+        if (!PureFPSConfig.enabled) {
+            return false;
+        }
+        if (MashFlags.weatherChangerEnabled) {
+            return MashFlags.weatherMode == 0;
+        }
+        return this.mc == null || this.mc.theWorld == null || this.mc.theWorld.getRainStrength(partialTicks) <= 0.0F;
+    }
+
     @Inject(method = "renderRainSnow", at = @At("HEAD"), cancellable = true)
     private void purefps$skipClearWeatherRainRender(float partialTicks, CallbackInfo ci) {
-        if (!PureFPSConfig.enabled) {
-            return;
-        }
-        if (MashFlags.weatherChangerEnabled && MashFlags.weatherMode == 0) {
-            ci.cancel();
-            return;
-        }
-        if (!MashFlags.weatherChangerEnabled && (this.mc == null || this.mc.theWorld == null || this.mc.theWorld.getRainStrength(partialTicks) <= 0.0F)) {
+        if (this.purefps$shouldSkipRain(partialTicks)) {
             ci.cancel();
         }
     }
 
     @Inject(method = "addRainParticles", at = @At("HEAD"), cancellable = true)
     private void purefps$skipClearWeatherRainTicks(CallbackInfo ci) {
-        if (!PureFPSConfig.enabled) {
-            return;
-        }
-        if (MashFlags.weatherChangerEnabled && MashFlags.weatherMode == 0) {
-            ci.cancel();
-            return;
-        }
-        if (!MashFlags.weatherChangerEnabled && (this.mc == null || this.mc.theWorld == null || this.mc.theWorld.getRainStrength(1.0F) <= 0.0F)) {
+        if (this.purefps$shouldSkipRain(1.0F)) {
             ci.cancel();
         }
     }

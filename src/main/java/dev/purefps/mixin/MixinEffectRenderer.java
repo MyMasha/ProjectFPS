@@ -255,24 +255,23 @@ public abstract class MixinEffectRenderer {
         Block block = state.getBlock();
         if (!block.isAir(this.worldObj, pos) && !block.addDestroyEffects(this.worldObj, pos, (EffectRenderer) (Object) this)) {
             state = block.getActualState(state, this.worldObj, pos);
-            final int grid = 2;
             int bx = pos.getX();
             int by = pos.getY();
             int bz = pos.getZ();
             int stateId = Block.getStateId(state);
 
-            for (int ix = 0; ix < grid; ++ix) {
-                for (int iy = 0; iy < grid; ++iy) {
-                    for (int iz = 0; iz < grid; ++iz) {
-                        double px = (double) bx + ((double) ix + 0.5D) / (double) grid;
-                        double py = (double) by + ((double) iy + 0.5D) / (double) grid;
-                        double pz = (double) bz + ((double) iz + 0.5D) / (double) grid;
+            for (int ix = 0; ix < 2; ++ix) {
+                double ox = (ix + 0.5D) * 0.5D;
+                double vx = ox - 0.5D;
+                for (int iy = 0; iy < 2; ++iy) {
+                    double oy = (iy + 0.5D) * 0.5D;
+                    double vy = oy - 0.5D;
+                    for (int iz = 0; iz < 2; ++iz) {
+                        double oz = (iz + 0.5D) * 0.5D;
                         EntityDiggingFX fx = (EntityDiggingFX) PUREFPS_DIGGING_FACTORY.getEntityFX(
                                 0, this.worldObj,
-                                px, py, pz,
-                                px - (double) bx - 0.5D,
-                                py - (double) by - 0.5D,
-                                pz - (double) bz - 0.5D,
+                                bx + ox, by + oy, bz + oz,
+                                vx, vy, oz - 0.5D,
                                 stateId
                         );
                         if (fx != null) {

@@ -389,20 +389,12 @@ public final class NanoUiRenderer {
                         GL20.glUseProgram(programId);
                         if (hasGL30 && ringVaoId > 0) {
                             GL30.glBindVertexArray(ringVaoId);
-                            if (ringMode && baseVert > 0) {
-                                GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
-                            } else {
-                                GL11.glDrawElements(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L);
-                            }
+                            drawIndexedTriangles(ringMode, baseVert, indexCount);
                             GL30.glBindVertexArray(0);
                         } else {
                             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
                             enableAndBindVboAttribs();
-                            if (ringMode && baseVert > 0) {
-                                GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
-                            } else {
-                                GL11.glDrawElements(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L);
-                            }
+                            drawIndexedTriangles(ringMode, baseVert, indexCount);
                             disableAttribs();
                             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
                         }
@@ -412,28 +404,7 @@ public final class NanoUiRenderer {
                     }
                 } catch (Exception | LinkageError ignored) {
                     vboFailed = true;
-                    if (hasGL30 && ringVaoId > 0) {
-                        try {
-                            GL30.glBindVertexArray(0);
-                        } catch (Exception | LinkageError ignored2) {
-                        }
-                    }
-                    try {
-                        disableAttribs();
-                    } catch (Exception | LinkageError ignored2) {
-                    }
-                    try {
-                        GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
-                    } catch (Exception | LinkageError ignored2) {
-                    }
-                    try {
-                        GL20.glUseProgram(0);
-                    } catch (Exception | LinkageError ignored2) {
-                    }
-                    try {
-                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-                    } catch (Exception | LinkageError ignored2) {
-                    }
+                    safeCleanupVboState();
                 }
             }
 
@@ -444,13 +415,7 @@ public final class NanoUiRenderer {
                 }
                 GL20.glUseProgram(programId);
                 try {
-                    GL20.glEnableVertexAttribArray(attrPos);
-                    GL20.glEnableVertexAttribArray(attrLocalHalf);
-                    GL20.glEnableVertexAttribArray(attrParams);
-                    GL20.glEnableVertexAttribArray(attrFillTop);
-                    GL20.glEnableVertexAttribArray(attrFillBot);
-                    GL20.glEnableVertexAttribArray(attrBorderCol);
-
+                    enableAttribs();
                     buf.limit(uploadBytes);
                     buf.position(0);
                     GL20.glVertexAttribPointer(attrPos, 2, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, buf);
@@ -464,7 +429,6 @@ public final class NanoUiRenderer {
                     GL20.glVertexAttribPointer(attrFillBot, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, buf);
                     buf.position(44);
                     GL20.glVertexAttribPointer(attrBorderCol, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, buf);
-
                     GL11.glDrawArrays(GL11.GL_QUADS, 0, vertCount);
                 } finally {
                     disableAttribs();
@@ -478,13 +442,35 @@ public final class NanoUiRenderer {
         }
     }
 
-    private static void enableAndBindVboAttribs() {
+    private static void drawIndexedTriangles(boolean ringMode, int baseVert, int indexCount) {
+        if (ringMode && baseVert > 0) {
+            GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
+        } else {
+            GL11.glDrawElements(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L);
+        }
+    }
+
+    private static void safeCleanupVboState() {
+        if (hasGL30 && ringVaoId > 0) {
+            try { GL30.glBindVertexArray(0); } catch (Exception | LinkageError ignored) {}
+        }
+        try { disableAttribs(); } catch (Exception | LinkageError ignored) {}
+        try { GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0); } catch (Exception | LinkageError ignored) {}
+        try { GL20.glUseProgram(0); } catch (Exception | LinkageError ignored) {}
+        try { OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0); } catch (Exception | LinkageError ignored) {}
+    }
+
+    private static void enableAttribs() {
         GL20.glEnableVertexAttribArray(attrPos);
         GL20.glEnableVertexAttribArray(attrLocalHalf);
         GL20.glEnableVertexAttribArray(attrParams);
         GL20.glEnableVertexAttribArray(attrFillTop);
         GL20.glEnableVertexAttribArray(attrFillBot);
         GL20.glEnableVertexAttribArray(attrBorderCol);
+    }
+
+    private static void enableAndBindVboAttribs() {
+        enableAttribs();
         GL20.glVertexAttribPointer(attrPos, 2, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, 0L);
         GL20.glVertexAttribPointer(attrLocalHalf, 4, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, 8L);
         GL20.glVertexAttribPointer(attrParams, 3, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, 24L);
@@ -510,6 +496,17 @@ public final class NanoUiRenderer {
         batchActive = false;
     }
 
+    private static int compileShader(int type, String src) {
+        int id = GL20.glCreateShader(type);
+        GL20.glShaderSource(id, src);
+        GL20.glCompileShader(id);
+        if (GL20.glGetShaderi(id, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
+            GL20.glDeleteShader(id);
+            return 0;
+        }
+        return id;
+    }
+
     private static boolean ensureShader() {
         if (shaderState != 0) {
             return shaderState == 1;
@@ -522,21 +519,14 @@ public final class NanoUiRenderer {
             }
             hasGL30 = caps.OpenGL30;
             hasGL32 = caps.OpenGL32;
-            int vs = GL20.glCreateShader(GL20.GL_VERTEX_SHADER);
-            GL20.glShaderSource(vs, VERTEX_SHADER_SRC);
-            GL20.glCompileShader(vs);
-            if (GL20.glGetShaderi(vs, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
-                GL20.glDeleteShader(vs);
+            int vs = compileShader(GL20.GL_VERTEX_SHADER, VERTEX_SHADER_SRC);
+            if (vs == 0) {
                 shaderState = -1;
                 return false;
             }
-
-            int fs = GL20.glCreateShader(GL20.GL_FRAGMENT_SHADER);
-            GL20.glShaderSource(fs, FRAGMENT_SHADER_SRC);
-            GL20.glCompileShader(fs);
-            if (GL20.glGetShaderi(fs, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
+            int fs = compileShader(GL20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
+            if (fs == 0) {
                 GL20.glDeleteShader(vs);
-                GL20.glDeleteShader(fs);
                 shaderState = -1;
                 return false;
             }
@@ -708,7 +698,7 @@ public final class NanoUiRenderer {
             drawRoundedRect(x0 - thicknessGui * 0.5F, minY, thicknessGui, Math.max(0.5F, len), thicknessGui * 0.5F, argb, 0, 0.0F);
             return;
         }
-        float len = (float) Math.hypot(dx, dy);
+        float len = (float) Math.sqrt((double) dx * dx + (double) dy * dy);
         if (len < 0.01F) {
             drawCircle(x0, y0, thicknessGui * 0.5F, argb);
             return;
@@ -771,12 +761,10 @@ public final class NanoUiRenderer {
         }
     }
 
-    /**
-     * Interrupteur pilule or chaud style Launcher Singularity (36x19 px en viewport Bureau).
-     */
-    public static void drawLauncherSwitch(float x, float y, boolean active, boolean hovered, float alphaFactor) {
-        float w = 36.0F;
-        float h = 19.0F;
+    private static void drawPillSwitch(
+            float x, float y, float w, float h, int idleBorderOff, float borderPx, float knobR, float knobInset,
+            boolean active, boolean hovered, float alphaFactor
+    ) {
         int trackTop;
         int trackBot;
         int border;
@@ -789,7 +777,7 @@ public final class NanoUiRenderer {
         } else {
             trackTop = hovered ? 0xFF1A1E28 : 0xFF11141B;
             trackBot = hovered ? 0xFF141720 : 0xFF0C0E14;
-            border = hovered ? 0x55EAB354 : 0x30FFFFFF;
+            border = hovered ? 0x55EAB354 : idleBorderOff;
             knob = hovered ? 0xFFD8DEE9 : 0xFF8C95A8;
         }
         drawRoundedGradient(
@@ -797,12 +785,17 @@ public final class NanoUiRenderer {
                 scaleAlpha(trackTop, alphaFactor),
                 scaleAlpha(trackBot, alphaFactor),
                 scaleAlpha(border, alphaFactor),
-                1.1F
+                borderPx
         );
-        float knobR = 6.6F;
-        float knobCx = active ? (x + w - 9.6F) : (x + 9.6F);
-        float knobCy = y + h * 0.5F;
-        drawCircle(knobCx, knobCy, knobR, scaleAlpha(knob, alphaFactor));
+        float knobCx = active ? (x + w - knobInset) : (x + knobInset);
+        drawCircle(knobCx, y + h * 0.5F, knobR, scaleAlpha(knob, alphaFactor));
+    }
+
+    /**
+     * Interrupteur pilule or chaud style Launcher Singularity (36x19 px en viewport Bureau).
+     */
+    public static void drawLauncherSwitch(float x, float y, boolean active, boolean hovered, float alphaFactor) {
+        drawPillSwitch(x, y, 36.0F, 19.0F, 0x30FFFFFF, 1.1F, 6.6F, 9.6F, active, hovered, alphaFactor);
     }
 
     public static void drawToggleSwitch(float x, float y, boolean active, boolean hovered) {
@@ -813,34 +806,7 @@ public final class NanoUiRenderer {
      * Interrupteur pilule compact style Lunar Client (28x15 px en viewport Bureau).
      */
     public static void drawCompactSwitch(float x, float y, boolean active, boolean hovered, float alphaFactor) {
-        float w = 28.0F;
-        float h = 15.0F;
-        int trackTop;
-        int trackBot;
-        int border;
-        int knob;
-        if (active) {
-            trackTop = hovered ? 0xFFF7CA77 : 0xFFEBB65B;
-            trackBot = hovered ? 0xFFE29B39 : 0xFFCE8B2E;
-            border = 0x88FFE6B3;
-            knob = 0xFF0B0D12;
-        } else {
-            trackTop = hovered ? 0xFF1A1E28 : 0xFF11141B;
-            trackBot = hovered ? 0xFF141720 : 0xFF0C0E14;
-            border = hovered ? 0x55EAB354 : 0x2CFFFFFF;
-            knob = hovered ? 0xFFD8DEE9 : 0xFF8C95A8;
-        }
-        drawRoundedGradient(
-                x, y, w, h, h * 0.5F,
-                scaleAlpha(trackTop, alphaFactor),
-                scaleAlpha(trackBot, alphaFactor),
-                scaleAlpha(border, alphaFactor),
-                1.0F
-        );
-        float knobR = 5.1F;
-        float knobCx = active ? (x + w - 7.5F) : (x + 7.5F);
-        float knobCy = y + h * 0.5F;
-        drawCircle(knobCx, knobCy, knobR, scaleAlpha(knob, alphaFactor));
+        drawPillSwitch(x, y, 28.0F, 15.0F, 0x2CFFFFFF, 1.0F, 5.1F, 7.5F, active, hovered, alphaFactor);
     }
 
     public static void drawSlider(float x, float y, float w, float fraction, int accentArgb, boolean hovered) {
@@ -859,6 +825,16 @@ public final class NanoUiRenderer {
 
     private static final ResourceLocation MASH_MARK_TEX =
             new ResourceLocation("purefps", "textures/gui/mash_mark.png");
+
+    private static final float[] STAR_COS = new float[10];
+    private static final float[] STAR_SIN = new float[10];
+    static {
+        for (int i = 0; i < 10; i++) {
+            double ang = -Math.PI * 0.5 + i * (Math.PI / 5.0);
+            STAR_COS[i] = (float) Math.cos(ang);
+            STAR_SIN[i] = (float) Math.sin(ang);
+        }
+    }
 
     /**
      * Dessine le logo haute définition MashClient (128x128 4x SSAA RGBA filtré GL_LINEAR).
@@ -969,20 +945,21 @@ public final class NanoUiRenderer {
         float firstX = 0.0F;
         float firstY = 0.0F;
         float stroke = filled ? 1.25F : 1.15F;
+        float fillSpoke = filled ? Math.max(1.4F, size * 0.145F) : 0.0F;
 
         for (int i = 0; i < 10; i++) {
-            double ang = -Math.PI * 0.5 + i * (Math.PI / 5.0);
-            float rad = (i % 2 == 0) ? rOut : rIn;
-            float px = cx + (float) Math.cos(ang) * rad;
-            float py = cy + (float) Math.sin(ang) * rad;
+            boolean outer = (i & 1) == 0;
+            float rad = outer ? rOut : rIn;
+            float px = cx + STAR_COS[i] * rad;
+            float py = cy + STAR_SIN[i] * rad;
             if (i == 0) {
                 firstX = px;
                 firstY = py;
             } else {
                 drawLine(prevX, prevY, px, py, stroke, argb);
             }
-            if (filled && (i % 2 == 0)) {
-                drawLine(cx, cy, px, py, Math.max(1.4F, size * 0.145F), argb);
+            if (filled && outer) {
+                drawLine(cx, cy, px, py, fillSpoke, argb);
             }
             prevX = px;
             prevY = py;

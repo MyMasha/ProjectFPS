@@ -55,6 +55,9 @@ public class GuiPureMainMenu extends GuiScreen {
 
     private float lastUiAlpha = 1.0F;
     private int lastHoveredAction = -1;
+    private String cachedLastSrvRaw = null;
+    private boolean cachedLastSrvEn = false;
+    private String cachedLastSrvTrimmed = null;
 
     public static boolean consumeBypassFlag() {
         if (bypassOnce) {
@@ -66,6 +69,12 @@ public class GuiPureMainMenu extends GuiScreen {
 
     private static boolean hasLastServer() {
         return PureFPSConfig.lastServerIp != null && !PureFPSConfig.lastServerIp.trim().isEmpty();
+    }
+
+    private static String resolveLastServerName() {
+        return (PureFPSConfig.lastServerName != null && !PureFPSConfig.lastServerName.isEmpty())
+                ? PureFPSConfig.lastServerName
+                : PureFPSConfig.lastServerIp;
     }
 
     @Override
@@ -319,11 +328,13 @@ public class GuiPureMainMenu extends GuiScreen {
         smallF.drawCentered("Options", STACK_X + subW + SUB_GAP + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F, mulAlpha(optHov ? 0xFFFFFFFF : 0xFFB8C1D4, uiAlpha), false);
         smallF.drawCentered("Mods", STACK_X + (subW + SUB_GAP) * 2.0F + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F, mulAlpha(fmlHov ? 0xFFFFFFFF : 0xFFB8C1D4, uiAlpha), false);
         if (showLastSrv) {
-            String srvLabel = (PureFPSConfig.lastServerName != null && !PureFPSConfig.lastServerName.isEmpty())
-                    ? PureFPSConfig.lastServerName
-                    : PureFPSConfig.lastServerIp;
-            String trimmedSrv = smallF.trimToWidth((en ? "Join " : "Rejoindre ") + srvLabel, STACK_W - 34.0F);
-            smallF.drawString(trimmedSrv, STACK_X + 26.0F, lastSrvY + (LAST_SRV_H - smallF.getHeight()) * 0.5F + 0.5F, mulAlpha(lastSrvHov ? 0xFFFFDF9E : 0xFFD8DFEC, uiAlpha));
+            String srvLabel = resolveLastServerName();
+            if (cachedLastSrvTrimmed == null || cachedLastSrvEn != en || !srvLabel.equals(cachedLastSrvRaw)) {
+                cachedLastSrvRaw = srvLabel;
+                cachedLastSrvEn = en;
+                cachedLastSrvTrimmed = smallF.trimToWidth((en ? "Join " : "Rejoindre ") + srvLabel, STACK_W - 34.0F);
+            }
+            smallF.drawString(cachedLastSrvTrimmed, STACK_X + 26.0F, lastSrvY + (LAST_SRV_H - smallF.getHeight()) * 0.5F + 0.5F, mulAlpha(lastSrvHov ? 0xFFFFDF9E : 0xFFD8DFEC, uiAlpha));
         }
         if (topHint != null) {
             smallF.drawCentered(topHint, hintX + hintW * 0.5F, TOP_Y + TOP_BTN_SZ + 11.0F, mulAlpha(0xFFECEFF6, uiAlpha), false);
@@ -382,10 +393,7 @@ public class GuiPureMainMenu extends GuiScreen {
             case ACT_LAST_SERVER:
                 if (hasLastServer()) {
                     MashAudioEngine.playJoinAction();
-                    String name = (PureFPSConfig.lastServerName != null && !PureFPSConfig.lastServerName.isEmpty())
-                            ? PureFPSConfig.lastServerName
-                            : PureFPSConfig.lastServerIp;
-                    ServerData last = new ServerData(name, PureFPSConfig.lastServerIp, false);
+                    ServerData last = new ServerData(resolveLastServerName(), PureFPSConfig.lastServerIp, false);
                     this.mc.displayGuiScreen(new GuiConnecting(this, this.mc, last));
                 }
                 break;

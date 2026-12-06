@@ -2,10 +2,10 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.SmartAnimations;
+import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.renderer.texture.TextureMap;
-import net.minecraft.client.renderer.texture.TextureUtil;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -59,7 +59,7 @@ public abstract class MixinTextureMap extends AbstractTexture {
             }
         }
 
-        net.minecraft.client.renderer.GlStateManager.bindTexture(this.getGlTextureId());
+        GlStateManager.bindTexture(this.getGlTextureId());
 
         if (isBlocksAtlas && PureFPSConfig.enabled && PureFPSConfig.smartAnimations) {
             int skipped = 0;

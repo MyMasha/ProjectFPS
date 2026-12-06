@@ -25,7 +25,6 @@ import java.awt.Color;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /**
  * Menu des modules MashClient 4.4 (touche RSHIFT) :
@@ -70,6 +69,11 @@ public class GuiMashClientMenu extends GuiScreen {
         }
     }
 
+    private static final NavTab[] NAV_TABS = NavTab.values();
+    private static final PureFPSProfile[] FOOTER_PROFILES = {PureFPSProfile.FPS, PureFPSProfile.BALANCED, PureFPSProfile.QUALITY};
+    private static final String[] PROFILE_NAMES_EN = {"FPS", "Balanced", "Quality"};
+    private static final String[] PROFILE_NAMES_FR = {"FPS", "Équilibré", "Qualité"};
+
     private static NavTab persistedTab = NavTab.ALL;
     private static String persistedSearch = "";
 
@@ -111,6 +115,8 @@ public class GuiMashClientMenu extends GuiScreen {
     private float resizeStartScale = 1.0F;
     private HudSnapEngine.SnapResult activeSnap = null;
     private final List<HudSnapEngine.Box> snapScratchBoxes = new ArrayList<>(68);
+    private final float[] tabWidthsScratch = new float[NAV_TABS.length];
+    private final StringBuilder uiFmtSb = new StringBuilder(64);
 
     private float panelX;
     private float panelY;
@@ -141,15 +147,45 @@ public class GuiMashClientMenu extends GuiScreen {
         }
     }
 
-    @Override
-    public void initGui() {
-        this.openedAtMs = System.currentTimeMillis();
+    private void resetDragAndInputState(boolean clearKeybind) {
         this.draggingHud = false;
         this.resizingHud = false;
         this.activeSnap = null;
         this.activeDraggingSlider = null;
         this.activeColorDragChannel = -1;
-        this.listeningKeybind = null;
+        if (clearKeybind) {
+            this.listeningKeybind = null;
+        }
+    }
+
+    private void openInspector(MashModule m) {
+        this.inspectedModule = m;
+        this.inspectorScroll = 0.0F;
+        this.inspectorScrollTarget = 0.0F;
+        this.expandedColorSetting = null;
+        this.activeDraggingSlider = null;
+        this.activeColorDragChannel = -1;
+    }
+
+    private float computeTabWidths(SmoothFontRenderer smallF) {
+        float totalW = 8.0F;
+        for (int i = 0; i < NAV_TABS.length; i++) {
+            float tw = smallF.getStringWidth(NAV_TABS[i].pillLabel()) + 30.0F;
+            this.tabWidthsScratch[i] = tw;
+            totalW += tw;
+        }
+        return totalW;
+    }
+
+    private static float smoothScroll(float current, float target) {
+        float next = current + (target - current) * 0.32F;
+        return Math.abs(target - next) < 0.1F ? target : next;
+    }
+
+    @Override
+    public void initGui() {
+        this.openedAtMs = System.currentTimeMillis();
+        resetDragAndInputState(true);
         Keyboard.enableRepeatEvents(true);
         MashModules.ensureRegistered();
         rebuildFilteredList();
@@ -158,12 +194,7 @@ public class GuiMashClientMenu extends GuiScreen {
     @Override
     public void onGuiClosed() {
         Keyboard.enableRepeatEvents(false);
-        this.draggingHud = false;
-        this.resizingHud = false;
-        this.activeSnap = null;
-        this.activeDraggingSlider = null;
-        this.activeColorDragChannel = -1;
-        this.listeningKeybind = null;
+        resetDragAndInputState(true);
         persistedTab = this.currentTab;
         persistedSearch = this.searchQuery;
         MashModules.saveAsyncIfDirty();
@@ -192,10 +223,6 @@ public class GuiMashClientMenu extends GuiScreen {
         this.panelH = Math.min(596.0F, Math.max(450.0F, dh - 72.0F));
         this.panelX = (dw - this.panelW) * 0.5F;
         this.panelY = (dh - this.panelH) * 0.5F;
-    }
-
-    private static float computeTabWidth(NavTab tab, SmoothFontRenderer smallF) {
-        return smallF.getStringWidth(tab.pillLabel()) + 30.0F;
     }
 
     private static void drawNavTabIcon(NavTab tab, float cx, float cy, float size, int argb) {
@@ -264,11 +291,7 @@ public class GuiMashClientMenu extends GuiScreen {
 
         if ((draggingHud || resizingHud || activeDraggingSlider != null || activeColorDragChannel >= 0)
                 && Mouse.isCreated() && !Mouse.isButtonDown(0)) {
-            draggingHud = false;
-            resizingHud = false;
-            activeSnap = null;
-            activeDraggingSlider = null;
-            activeColorDragChannel = -1;
+            resetDragAndInputState(false);
             MashModules.saveAsyncIfDirty();
         }
 
@@ -293,14 +316,8 @@ public class GuiMashClientMenu extends GuiScreen {
                     clamp((dmx - activeColorBarX) / Math.max(1.0F, activeColorBarW), 0.0F, 1.0F));
         }
 
-        gridScroll += (gridScrollTarget - gridScroll) * 0.32F;
-        if (Math.abs(gridScrollTarget - gridScroll) < 0.1F) {
-            gridScroll = gridScrollTarget;
-        }
-        inspectorScroll += (inspectorScrollTarget - inspectorScroll) * 0.32F;
-        if (Math.abs(inspectorScrollTarget - inspectorScroll) < 0.1F) {
-            inspectorScroll = inspectorScrollTarget;
-        }
+        gridScroll = smoothScroll(gridScroll, gridScrollTarget);
+        inspectorScroll = smoothScroll(inspectorScroll, inspectorScrollTarget);
 
         boolean canvasPeek = hudCanvasMode || draggingHud || resizingHud || Keyboard.isKeyDown(Keyboard.KEY_TAB);
         float targetAlpha = hudCanvasMode ? 0.0F : ((draggingHud || resizingHud || Keyboard.isKeyDown(Keyboard.KEY_TAB)) ? 0.10F : 1.0F);
@@ -489,8 +506,15 @@ public class GuiMashClientMenu extends GuiScreen {
             NanoUiRenderer.drawCircle(sx + sw + 1.5F, sy + sh + 1.5F, 3.3F, 0xFFF5B85C);
             NanoUiRenderer.drawCircle(sx + sw + 1.5F, sy + sh + 1.5F, 1.4F, 0xFF0A0B0E);
 
-            coordBadge = selectedHud.getDisplayName() + "  \u00B7  " + Math.round(sx) + ", " + Math.round(sy)
-                    + String.format(Locale.US, "  (%.2fx)", selectedHud.getScale());
+            int scaleCents = Math.round(selectedHud.getScale() * 100.0F);
+            int scaleFrac = Math.abs(scaleCents % 100);
+            uiFmtSb.setLength(0);
+            uiFmtSb.append(selectedHud.getDisplayName()).append("  \u00B7  ")
+                    .append(Math.round(sx)).append(", ").append(Math.round(sy))
+                    .append("  (").append(scaleCents / 100).append('.');
+            if (scaleFrac < 10) uiFmtSb.append('0');
+            uiFmtSb.append(scaleFrac).append("x)");
+            coordBadge = uiFmtSb.toString();
             badgeW = SmoothFontRenderer.small().getStringWidth(coordBadge) + 12.0F;
             badgeX = clamp(sx + sw * 0.5F - badgeW * 0.5F, 4.0F, Math.max(4.0F, this.width - badgeW - 4.0F));
             badgeY = (sy > 20.0F) ? (sy - 16.5F) : (sy + sh + 5.0F);
@@ -523,14 +547,7 @@ public class GuiMashClientMenu extends GuiScreen {
         SmoothFontRenderer smallF = SmoothFontRenderer.uiSmall();
         SmoothFontRenderer boldSmallF = SmoothFontRenderer.uiBoldSmall();
 
-        NavTab[] tabs = NavTab.values();
-        float[] tabWidths = new float[tabs.length];
-        float tabsTotalW = 8.0F;
-        for (int i = 0; i < tabs.length; i++) {
-            float tw = computeTabWidth(tabs[i], smallF);
-            tabWidths[i] = tw;
-            tabsTotalW += tw;
-        }
+        float tabsTotalW = computeTabWidths(smallF);
         float closeBtnX = px + pw - 38.0F;
         float tabsPillX = closeBtnX - tabsTotalW - 10.0F;
         float tabsPillY = py + 8.0F;
@@ -566,9 +583,9 @@ public class GuiMashClientMenu extends GuiScreen {
                 mulAlpha(0xD80C0F17, alpha), mulAlpha(0x1EFFFFFF, alpha), 1.0F
         );
         float curTabX = tabsPillX + 4.0F;
-        for (int i = 0; i < tabs.length; i++) {
-            float tw = tabWidths[i];
-            boolean sel = currentTab == tabs[i];
+        for (int i = 0; i < NAV_TABS.length; i++) {
+            float tw = tabWidthsScratch[i];
+            boolean sel = currentTab == NAV_TABS[i];
             boolean hov = interactive && inside(dmx, dmy, curTabX, tabsPillY + 3.0F, tw, 24.0F);
             if (sel || hov) {
                 NanoUiRenderer.drawRoundedRect(
@@ -579,7 +596,7 @@ public class GuiMashClientMenu extends GuiScreen {
                 );
             }
             int iconCol = sel ? 0xFFFFDF9E : (hov ? 0xFFF2F4F8 : 0xFF7F889E);
-            drawNavTabIcon(tabs[i], curTabX + 11.5F, tabsPillY + 15.0F, 9.5F, mulAlpha(iconCol, alpha));
+            drawNavTabIcon(NAV_TABS[i], curTabX + 11.5F, tabsPillY + 15.0F, 9.5F, mulAlpha(iconCol, alpha));
             curTabX += tw;
         }
 
@@ -626,7 +643,6 @@ public class GuiMashClientMenu extends GuiScreen {
         // Pied de page compact (36px)
         float footY = py + ph - FOOTER_H;
         PureFPSProfile activeProf = PureFPSConfig.activeProfile;
-        PureFPSProfile[] profs = {PureFPSProfile.FPS, PureFPSProfile.BALANCED, PureFPSProfile.QUALITY};
         NanoUiRenderer.drawRoundedRect(
                 px + 18.0F, footY + 5.0F, 214.0F, 26.0F, 7.0F,
                 mulAlpha(0xFF0C0F17, alpha), mulAlpha(0x1EFFFFFF, alpha), 1.0F
@@ -634,7 +650,7 @@ public class GuiMashClientMenu extends GuiScreen {
         float fpW = 68.0F;
         for (int i = 0; i < 3; i++) {
             float bx = px + 21.0F + i * (fpW + 2.0F);
-            boolean sel = activeProf == profs[i];
+            boolean sel = activeProf == FOOTER_PROFILES[i];
             boolean hov = interactive && inside(dmx, dmy, bx, footY + 7.5F, fpW, 21.0F);
             if (sel || hov) {
                 NanoUiRenderer.drawRoundedRect(
@@ -675,8 +691,9 @@ public class GuiMashClientMenu extends GuiScreen {
 
         NanoUiRenderer.endBatch();
 
-        String secTitle = currentTab.headerTitle() + "  \u00B7  " + filteredModules.size();
-        headerF.drawString(secTitle, px + 20.0F, subY + 13.5F, mulAlpha(0xFFF7F4EC, alpha));
+        uiFmtSb.setLength(0);
+        uiFmtSb.append(currentTab.headerTitle()).append("  \u00B7  ").append(filteredModules.size());
+        headerF.drawString(uiFmtSb.toString(), px + 20.0F, subY + 13.5F, mulAlpha(0xFFF7F4EC, alpha));
 
         boldSmallF.beginBatch();
         boldSmallF.drawString("MASHCLIENT", px + 43.0F, py + 17.5F, mulAlpha(0xFFF7F4EC, alpha));
@@ -684,12 +701,12 @@ public class GuiMashClientMenu extends GuiScreen {
 
         smallF.beginBatch();
         curTabX = tabsPillX + 4.0F;
-        for (int i = 0; i < tabs.length; i++) {
-            float tw = tabWidths[i];
-            boolean sel = currentTab == tabs[i];
+        for (int i = 0; i < NAV_TABS.length; i++) {
+            float tw = tabWidthsScratch[i];
+            boolean sel = currentTab == NAV_TABS[i];
             boolean hov = interactive && inside(dmx, dmy, curTabX, tabsPillY + 3.0F, tw, 24.0F);
             int col = sel ? 0xFFFFDF9E : (hov ? 0xFFF7F4EC : 0xFF9AA3B8);
-            smallF.drawString(tabs[i].pillLabel(), curTabX + 21.0F, tabsPillY + 9.5F, mulAlpha(col, alpha));
+            smallF.drawString(NAV_TABS[i].pillLabel(), curTabX + 21.0F, tabsPillY + 9.5F, mulAlpha(col, alpha));
             curTabX += tw;
         }
 
@@ -699,8 +716,8 @@ public class GuiMashClientMenu extends GuiScreen {
             searchDisplay = en ? "Search modules..." : "Rechercher un module...";
             searchCol = 0xFF6E778D;
         } else {
-            String caret = (searchFocused && ((System.currentTimeMillis() / 450L) & 1L) == 0L) ? "|" : "";
-            searchDisplay = searchQuery + caret;
+            boolean showCaret = searchFocused && ((System.currentTimeMillis() / 450L) & 1L) == 0L;
+            searchDisplay = showCaret ? (searchQuery + "|") : searchQuery;
             searchCol = 0xFFF2F4F8;
         }
         float maxSearchTxtW = searchW - (searchQuery.isEmpty() ? 36.0F : 58.0F);
@@ -708,10 +725,10 @@ public class GuiMashClientMenu extends GuiScreen {
 
         smallF.drawString(en ? "Edit HUD" : "Éditer HUD", hudBtnX + 27.0F, hudBtnY + 9.5F, mulAlpha(0xFF93DDFF, alpha));
 
-        String[] profNames = en ? new String[]{"FPS", "Balanced", "Quality"} : new String[]{"FPS", "Équilibré", "Qualité"};
+        String[] profNames = en ? PROFILE_NAMES_EN : PROFILE_NAMES_FR;
         for (int i = 0; i < 3; i++) {
             float bx = px + 21.0F + i * (fpW + 2.0F);
-            boolean sel = activeProf == profs[i];
+            boolean sel = activeProf == FOOTER_PROFILES[i];
             smallF.drawCentered(profNames[i], bx + fpW * 0.5F, footY + 13.0F, mulAlpha(sel ? 0xFFFFDF9E : 0xFF949CB0, alpha), false);
         }
 
@@ -727,7 +744,10 @@ public class GuiMashClientMenu extends GuiScreen {
                 mulAlpha(0xFFFFDF9E, alpha), false
         );
 
-        String rightTele = MashModules.getActiveCount() + (en ? " active  \u00B7  " : " actifs  \u00B7  ") + Minecraft.getDebugFPS() + " FPS";
+        uiFmtSb.setLength(0);
+        uiFmtSb.append(MashModules.getActiveCount()).append(en ? " active  \u00B7  " : " actifs  \u00B7  ")
+                .append(Minecraft.getDebugFPS()).append(" FPS");
+        String rightTele = uiFmtSb.toString();
         smallF.drawString(rightTele, px + pw - smallF.getStringWidth(rightTele) - 20.0F, footY + 13.0F, mulAlpha(0xFF7D869C, alpha));
         smallF.endBatch();
 
@@ -1210,19 +1230,13 @@ public class GuiMashClientMenu extends GuiScreen {
         }
 
         SmoothFontRenderer smallF = SmoothFontRenderer.uiSmall();
-        NavTab[] tabs = NavTab.values();
-        float[] tabWidths = new float[tabs.length];
-        float tabsTotalW = 8.0F;
-        for (int i = 0; i < tabs.length; i++) {
-            tabWidths[i] = computeTabWidth(tabs[i], smallF);
-            tabsTotalW += tabWidths[i];
-        }
+        float tabsTotalW = computeTabWidths(smallF);
         float tabsPillX = closeBtnX - tabsTotalW - 10.0F;
         float curTabX = tabsPillX + 4.0F;
-        for (int i = 0; i < tabs.length; i++) {
-            float tw = tabWidths[i];
+        for (int i = 0; i < NAV_TABS.length; i++) {
+            float tw = tabWidthsScratch[i];
             if (mouseButton == 0 && inside(dmx, dmy, curTabX, py + 11.0F, tw, 24.0F)) {
-                this.currentTab = tabs[i];
+                this.currentTab = NAV_TABS[i];
                 rebuildFilteredList();
                 playClick();
                 return;
@@ -1260,12 +1274,11 @@ public class GuiMashClientMenu extends GuiScreen {
         }
 
         float footY = py + ph - FOOTER_H;
-        PureFPSProfile[] profs = {PureFPSProfile.FPS, PureFPSProfile.BALANCED, PureFPSProfile.QUALITY};
         float fpW = 68.0F;
         for (int i = 0; i < 3; i++) {
             float bx = px + 21.0F + i * (fpW + 2.0F);
             if (mouseButton == 0 && inside(dmx, dmy, bx, footY + 7.5F, fpW, 21.0F)) {
-                PureFPSConfig.applyProfile(profs[i], true);
+                PureFPSConfig.applyProfile(FOOTER_PROFILES[i], true);
                 MashModules.syncFromPureConfig();
                 playClick();
                 return;
@@ -1317,12 +1330,7 @@ public class GuiMashClientMenu extends GuiScreen {
                     }
                     boolean gearClick = mouseButton == 0 && inside(dmx, dmy, cx + cardW - 64.0F, cy + 13.0F, 25.0F, 24.0F);
                     if (mouseButton == 1 || gearClick) {
-                        inspectedModule = (inspectedModule == m && gearClick) ? null : m;
-                        inspectorScroll = 0.0F;
-                        inspectorScrollTarget = 0.0F;
-                        expandedColorSetting = null;
-                        activeDraggingSlider = null;
-                        activeColorDragChannel = -1;
+                        openInspector((inspectedModule == m && gearClick) ? null : m);
                         if (m.isHudWidget() && m.isEnabled()) {
                             selectedHud = m;
                         }
@@ -1350,12 +1358,7 @@ public class GuiMashClientMenu extends GuiScreen {
             selectedHud = hitHud;
             if (mouseButton == 1) {
                 hudCanvasMode = false;
-                inspectedModule = hitHud;
-                inspectorScroll = 0.0F;
-                inspectorScrollTarget = 0.0F;
-                expandedColorSetting = null;
-                activeDraggingSlider = null;
-                activeColorDragChannel = -1;
+                openInspector(hitHud);
                 playClick();
                 return true;
             }
@@ -1398,10 +1401,7 @@ public class GuiMashClientMenu extends GuiScreen {
             return;
         }
         if (btn == 0 && inside(dmx, dmy, ix + iw - 29.0F, iy + 7.0F, 24.0F, 24.0F)) {
-            inspectedModule = null;
-            expandedColorSetting = null;
-            activeDraggingSlider = null;
-            activeColorDragChannel = -1;
+            openInspector(null);
             playClick();
             return;
         }
@@ -1507,11 +1507,7 @@ public class GuiMashClientMenu extends GuiScreen {
         if (draggingHud || resizingHud || activeDraggingSlider != null || activeColorDragChannel >= 0) {
             MashModules.saveAsyncIfDirty();
         }
-        draggingHud = false;
-        resizingHud = false;
-        activeSnap = null;
-        activeDraggingSlider = null;
-        activeColorDragChannel = -1;
+        resetDragAndInputState(false);
         super.mouseReleased(mouseX, mouseY, state);
     }
 
