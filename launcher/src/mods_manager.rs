@@ -4,6 +4,7 @@
 //! - Diagnostic anti-crash croisant les rapports d'erreur Forge/JVM avec les mods tiers installés.
 
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
@@ -31,11 +32,21 @@ struct JarMetadata {
     class_packages: BTreeSet<String>,
 }
 
+struct ModFileEntry {
+    path: PathBuf,
+    file_name: String,
+    enabled: bool,
+    size_kb: u64,
+}
+
+fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 fn strip_suffix_ascii_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if s.len() < suffix.len() {
-        return None;
-    }
-    let split = s.len() - suffix.len();
+    let split = s.len().checked_sub(suffix.len())?;
     if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
         Some(&s[..split])
     } else {
@@ -43,64 +54,61 @@ fn strip_suffix_ascii_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a st
     }
 }
 
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> CmpOrdering {
+    a.bytes()
+        .map(|x| x.to_ascii_lowercase())
+        .cmp(b.bytes().map(|x| x.to_ascii_lowercase()))
+}
+
 pub fn is_core_mashclient_jar(file_name: &str) -> bool {
-    let low = file_name.trim().to_ascii_lowercase();
-    let base = low.strip_suffix(".disabled").unwrap_or(&low);
-    base.ends_with(".jar")
-        && (base.starts_with("purefps-")
-            || base.starts_with("mashclient-")
-            || base.starts_with("pureclient-")
-            || base == "purefps.jar")
+    let trimmed = file_name.trim();
+    let base = strip_suffix_ascii_ignore_case(trimmed, ".disabled").unwrap_or(trimmed);
+    strip_suffix_ascii_ignore_case(base, ".jar").is_some()
+        && (starts_with_ascii_ignore_case(base, "purefps-")
+            || starts_with_ascii_ignore_case(base, "mashclient-")
+            || starts_with_ascii_ignore_case(base, "pureclient-")
+            || base.eq_ignore_ascii_case("purefps.jar"))
 }
 
 fn is_safe_single_filename(file_name: &str) -> bool {
-    if file_name.is_empty()
-        || file_name != file_name.trim()
-        || file_name.bytes().any(|b| b < 0x20 || b == 0x7F)
-        || file_name.contains('/')
-        || file_name.contains('\\')
-        || file_name.contains(':')
-        || file_name.contains("..")
-        || file_name
-            .chars()
-            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
-    {
+    let has_forbidden = file_name.bytes().any(|b| {
+        b < 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*')
+    });
+    if file_name.is_empty() || file_name != file_name.trim() || file_name.contains("..") || has_forbidden {
         return false;
     }
     let mut comps = Path::new(file_name).components();
-    let is_single_normal = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-    if !is_single_normal {
+    if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
         return false;
     }
     let base = strip_suffix_ascii_ignore_case(file_name, ".disabled").unwrap_or(file_name);
-    let Some(stem) = strip_suffix_ascii_ignore_case(base, ".jar") else {
-        return false;
-    };
-    !stem.trim().is_empty()
+    strip_suffix_ascii_ignore_case(base, ".jar").is_some_and(|stem| !stem.trim().is_empty())
+}
+
+fn validate_mutable_mod(file_name: &str, core_err: &str) -> Result<(), String> {
+    if !is_safe_single_filename(file_name) {
+        return Err("Nom de fichier mod invalide.".to_owned());
+    }
+    if is_core_mashclient_jar(file_name) {
+        return Err(core_err.to_owned());
+    }
+    Ok(())
 }
 
 fn is_valid_jar_archive(path: &Path) -> bool {
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
+    let Ok(mut file) = File::open(path) else { return false; };
     let mut magic = [0u8; 4];
-    if file.read_exact(&mut magic).is_err() || &magic != b"PK\x03\x04" {
-        return false;
-    }
-    zip::ZipArchive::new(file).is_ok()
+    file.read_exact(&mut magic).is_ok() && &magic == b"PK\x03\x04" && zip::ZipArchive::new(file).is_ok()
 }
 
 fn resolve_confined_mod_file(mods_dir: &Path, file_name: &str) -> Result<PathBuf, String> {
     let target = mods_dir.join(file_name);
-    let meta = std::fs::symlink_metadata(&target)
-        .map_err(|_| format!("Mod introuvable : {file_name}"))?;
+    let meta = std::fs::symlink_metadata(&target).map_err(|_| format!("Mod introuvable : {file_name}"))?;
     if !meta.file_type().is_file() {
         return Err("Opération refusée : seuls les fichiers réguliers dans mods/ sont autorisés.".to_owned());
     }
-    let canon_dir = std::fs::canonicalize(mods_dir)
-        .map_err(|e| format!("Dossier mods invalide : {e}"))?;
-    let canon_target = std::fs::canonicalize(&target)
-        .map_err(|e| format!("Chemin mod invalide : {e}"))?;
+    let canon_dir = std::fs::canonicalize(mods_dir).map_err(|e| format!("Dossier mods invalide : {e}"))?;
+    let canon_target = std::fs::canonicalize(&target).map_err(|e| format!("Chemin mod invalide : {e}"))?;
     if canon_target.parent() != Some(canon_dir.as_path()) {
         return Err("Chemin mod hors du dossier mods/ refusé par sécurité.".to_owned());
     }
@@ -109,31 +117,25 @@ fn resolve_confined_mod_file(mods_dir: &Path, file_name: &str) -> Result<PathBuf
 
 fn humanize_jar_stem(file_name: &str) -> String {
     let base = strip_suffix_ascii_ignore_case(file_name, ".disabled").unwrap_or(file_name);
-    let stem = strip_suffix_ascii_ignore_case(base, ".jar").unwrap_or(base);
-    stem.replace('_', " ")
+    strip_suffix_ascii_ignore_case(base, ".jar").unwrap_or(base).replace('_', " ")
 }
 
 fn sanitize_mcmod_json(raw: &str) -> String {
     // Certains mods 1.8.9 anciens contiennent des retours à la ligne littéraux dans les chaînes JSON de `mcmod.info`
-    raw.chars()
-        .map(|c| match c {
-            '\r' | '\n' | '\t' => ' ',
-            other => other,
-        })
-        .collect()
+    raw.chars().map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c }).collect()
 }
 
-fn parse_mcmod_info_value(val: &serde_json::Value) -> Option<(Option<String>, Option<String>, Option<String>)> {
+fn parse_mcmod_info_value(
+    val: &serde_json::Value,
+) -> Option<(Option<String>, Option<String>, Option<String>)> {
     let first_obj = if let Some(arr) = val.as_array() {
         arr.first()?.as_object()?
-    } else if let Some(obj) = val.as_object() {
-        if let Some(list) = obj.get("modList").and_then(serde_json::Value::as_array) {
-            list.first()?.as_object()?
-        } else {
-            obj
-        }
     } else {
-        return None;
+        let obj = val.as_object()?;
+        match obj.get("modList").and_then(serde_json::Value::as_array) {
+            Some(list) => list.first()?.as_object()?,
+            None => obj,
+        }
     };
 
     let str_field = |k: &str| -> Option<String> {
@@ -150,12 +152,8 @@ fn parse_mcmod_info_value(val: &serde_json::Value) -> Option<(Option<String>, Op
 
 fn inspect_jar_archive(path: &Path, collect_packages: bool) -> JarMetadata {
     let mut meta = JarMetadata::default();
-    let Ok(file) = File::open(path) else {
-        return meta;
-    };
-    let Ok(mut archive) = zip::ZipArchive::new(file) else {
-        return meta;
-    };
+    let Ok(file) = File::open(path) else { return meta; };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else { return meta; };
 
     if let Ok(mcmod) = archive.by_name("mcmod.info") {
         let mut raw_bytes = Vec::new();
@@ -174,45 +172,39 @@ fn inspect_jar_archive(path: &Path, collect_packages: bool) -> JarMetadata {
     }
 
     if collect_packages {
-        let len = archive.len().min(4000);
-        for i in 0..len {
-            let Ok(entry) = archive.by_index_raw(i) else {
-                continue;
-            };
+        for i in 0..archive.len().min(4000) {
+            let Ok(entry) = archive.by_index_raw(i) else { continue; };
             let name = entry.name();
             if !name.ends_with(".class") || name.contains('$') || name.starts_with("META-INF/") {
                 continue;
             }
-            let parts: Vec<&str> = name.split('/').collect();
-            if parts.len() >= 3 {
-                let pkg2 = format!("{}.{}", parts[0], parts[1]);
-                let pkg3 = if parts.len() >= 4 {
-                    Some(format!("{}.{}.{}", parts[0], parts[1], parts[2]))
-                } else {
-                    None
-                };
-                let ignored = matches!(
-                    pkg2.as_str(),
-                    "net.minecraft"
-                        | "net.minecraftforge"
-                        | "cpw.mods"
-                        | "org.spongepowered"
-                        | "org.apache"
-                        | "org.lwjgl"
-                        | "com.google"
-                        | "com.mojang"
-                        | "io.netty"
-                        | "dev.purefps"
-                        | "javax.annotation"
-                        | "kotlin.Metadata"
-                );
-                if !ignored {
-                    if let Some(p3) = pkg3 {
-                        meta.class_packages.insert(p3);
-                    } else {
-                        meta.class_packages.insert(pkg2);
-                    }
+            let mut parts = name.split('/');
+            let (Some(p0), Some(p1), Some(p2)) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            let ignored = matches!(
+                (p0, p1),
+                ("net", "minecraft" | "minecraftforge")
+                    | ("cpw", "mods")
+                    | ("org", "spongepowered" | "apache" | "lwjgl")
+                    | ("com", "google" | "mojang")
+                    | ("io", "netty")
+                    | ("dev", "purefps")
+                    | ("javax", "annotation")
+                    | ("kotlin", "Metadata")
+            );
+            if !ignored {
+                let has_p3 = parts.next().is_some();
+                let cap = p0.len() + p1.len() + 1 + if has_p3 { p2.len() + 1 } else { 0 };
+                let mut pkg = String::with_capacity(cap);
+                pkg.push_str(p0);
+                pkg.push('.');
+                pkg.push_str(p1);
+                if has_p3 {
+                    pkg.push('.');
+                    pkg.push_str(p2);
                 }
+                meta.class_packages.insert(pkg);
             }
         }
     }
@@ -220,13 +212,13 @@ fn inspect_jar_archive(path: &Path, collect_packages: bool) -> JarMetadata {
     meta
 }
 
-pub fn list_installed_mods(game_dir: &str) -> Vec<InstalledModEntry> {
+fn collect_mod_files(game_dir: &str, include_disabled: bool) -> Vec<ModFileEntry> {
     let mods_dir = Path::new(game_dir).join("mods");
     let Ok(entries) = std::fs::read_dir(&mods_dir) else {
         return Vec::new();
     };
 
-    let mut list = Vec::new();
+    let mut out = Vec::new();
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -234,33 +226,51 @@ pub fn list_installed_mods(game_dir: &str) -> Vec<InstalledModEntry> {
         if !ft.is_file() {
             continue;
         }
-        let path = entry.path();
-        let file_name = entry.file_name().to_string_lossy().to_string();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
         if !is_safe_single_filename(&file_name) {
             continue;
         }
-        let low = file_name.to_ascii_lowercase();
-        let enabled = if low.ends_with(".jar") {
+        let enabled = if strip_suffix_ascii_ignore_case(&file_name, ".jar").is_some() {
             true
-        } else if low.ends_with(".jar.disabled") {
+        } else if include_disabled
+            && strip_suffix_ascii_ignore_case(&file_name, ".jar.disabled").is_some()
+        {
             false
         } else {
             continue;
         };
+        let size_kb = if include_disabled {
+            entry.metadata().map(|m| m.len().div_ceil(1024)).unwrap_or(0)
+        } else {
+            0
+        };
+        out.push(ModFileEntry {
+            path: entry.path(),
+            file_name,
+            enabled,
+            size_kb,
+        });
+    }
+    out
+}
 
-        let is_core = is_core_mashclient_jar(&file_name);
-        let size_kb = entry.metadata().map(|m| m.len().div_ceil(1024)).unwrap_or(0);
-        let meta = inspect_jar_archive(&path, false);
+pub fn list_installed_mods(game_dir: &str) -> Vec<InstalledModEntry> {
+    let files = collect_mod_files(game_dir, true);
+    let mut list = Vec::with_capacity(files.len());
+
+    for mf in files {
+        let is_core = is_core_mashclient_jar(&mf.file_name);
+        let meta = inspect_jar_archive(&mf.path, false);
 
         let display_name = if is_core {
             "MashClient Core (PureFPS)".to_owned()
         } else {
-            meta.name.unwrap_or_else(|| humanize_jar_stem(&file_name))
+            meta.name.unwrap_or_else(|| humanize_jar_stem(&mf.file_name))
         };
 
         let version = meta.version.or_else(|| {
             if is_core {
-                crate::updater::extract_purefps_jar_semver(&file_name)
+                crate::updater::extract_purefps_jar_semver(&mf.file_name)
                     .map(crate::updater::format_semver)
             } else {
                 None
@@ -268,28 +278,28 @@ pub fn list_installed_mods(game_dir: &str) -> Vec<InstalledModEntry> {
         });
 
         list.push(InstalledModEntry {
-            file_name,
+            file_name: mf.file_name,
             display_name,
             modid: meta.modid,
             version,
-            enabled,
+            enabled: mf.enabled,
             is_core,
-            size_kb,
+            size_kb: mf.size_kb,
         });
     }
 
     list.sort_by(|a, b| {
-        b.is_core.cmp(&a.is_core).then_with(|| {
-            a.display_name
-                .to_ascii_lowercase()
-                .cmp(&b.display_name.to_ascii_lowercase())
-        })
+        b.is_core
+            .cmp(&a.is_core)
+            .then_with(|| cmp_ascii_ignore_case(&a.display_name, &b.display_name))
     });
     list
 }
 
 fn copy_file_atomic_into_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    let parent = dst.parent().ok_or_else(|| "Dossier mods cible invalide.".to_owned())?;
+    let parent = dst
+        .parent()
+        .ok_or_else(|| "Dossier mods cible invalide.".to_owned())?;
     let pid = std::process::id();
     let mut created_tmp: Option<(PathBuf, File)> = None;
     let mut last_err = String::new();
@@ -339,7 +349,8 @@ fn copy_file_atomic_into_dir(src: &Path, dst: &Path) -> Result<(), String> {
 
 pub fn import_mod_jars(game_dir: &str, source_paths: &[PathBuf]) -> Result<usize, String> {
     let mods_dir = Path::new(game_dir).join("mods");
-    std::fs::create_dir_all(&mods_dir).map_err(|e| format!("Création du dossier mods impossible: {e}"))?;
+    std::fs::create_dir_all(&mods_dir)
+        .map_err(|e| format!("Création du dossier mods impossible: {e}"))?;
 
     let mut imported = 0usize;
     for src in source_paths {
@@ -352,17 +363,22 @@ pub fn import_mod_jars(game_dir: &str, source_paths: &[PathBuf]) -> Result<usize
         let Some(fname_os) = src.file_name() else {
             continue;
         };
-        let fname = fname_os.to_string_lossy().to_string();
-        if !is_safe_single_filename(&fname) || !fname.to_ascii_lowercase().ends_with(".jar") {
+        let fname = fname_os.to_string_lossy();
+        if !is_safe_single_filename(&fname) || strip_suffix_ascii_ignore_case(&fname, ".jar").is_none() {
             continue;
         }
         if is_core_mashclient_jar(&fname) {
-            return Err("Le moteur principal PureFPS est déjà géré automatiquement par MashClient.".to_owned());
+            return Err(
+                "Le moteur principal PureFPS est déjà géré automatiquement par MashClient."
+                    .to_owned(),
+            );
         }
         if !is_valid_jar_archive(src) {
-            return Err(format!("Le fichier '{fname}' n'est pas une archive JAR/ZIP valide."));
+            return Err(format!(
+                "Le fichier '{fname}' n'est pas une archive JAR/ZIP valide."
+            ));
         }
-        let dst = mods_dir.join(&fname);
+        let dst = mods_dir.join(fname.as_ref());
         if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
             if !dst_meta.file_type().is_file() {
                 return Err(format!(
@@ -384,23 +400,20 @@ pub fn import_mod_jars(game_dir: &str, source_paths: &[PathBuf]) -> Result<usize
 }
 
 pub fn toggle_mod_file(game_dir: &str, file_name: &str) -> Result<(String, bool), String> {
-    if !is_safe_single_filename(file_name) {
-        return Err("Nom de fichier mod invalide.".to_owned());
-    }
-    if is_core_mashclient_jar(file_name) {
-        return Err("Le moteur principal MashClient ne peut pas être désactivé ici.".to_owned());
-    }
+    validate_mutable_mod(
+        file_name,
+        "Le moteur principal MashClient ne peut pas être désactivé ici.",
+    )?;
 
     let mods_dir = Path::new(game_dir).join("mods");
     let src = resolve_confined_mod_file(&mods_dir, file_name)?;
 
-    let (new_name, now_enabled) = if let Some(stripped) =
-        strip_suffix_ascii_ignore_case(file_name, ".disabled")
-    {
-        (stripped.to_owned(), true)
-    } else {
-        (format!("{file_name}.disabled"), false)
-    };
+    let (new_name, now_enabled) =
+        if let Some(stripped) = strip_suffix_ascii_ignore_case(file_name, ".disabled") {
+            (stripped.to_owned(), true)
+        } else {
+            (format!("{file_name}.disabled"), false)
+        };
 
     if !is_safe_single_filename(&new_name) {
         return Err("Nom de fichier cible invalide.".to_owned());
@@ -412,17 +425,16 @@ pub fn toggle_mod_file(game_dir: &str, file_name: &str) -> Result<(String, bool)
             "Un fichier nommé '{new_name}' existe déjà dans mods/ (opération annulée par sécurité)."
         ));
     }
-    std::fs::rename(&src, &dst).map_err(|e| format!("Impossible de renommer '{file_name}' : {e}"))?;
+    std::fs::rename(&src, &dst)
+        .map_err(|e| format!("Impossible de renommer '{file_name}' : {e}"))?;
     Ok((new_name, now_enabled))
 }
 
 pub fn delete_mod_file(game_dir: &str, file_name: &str) -> Result<(), String> {
-    if !is_safe_single_filename(file_name) {
-        return Err("Nom de fichier mod invalide.".to_owned());
-    }
-    if is_core_mashclient_jar(file_name) {
-        return Err("Le moteur principal MashClient ne peut pas être supprimé.".to_owned());
-    }
+    validate_mutable_mod(
+        file_name,
+        "Le moteur principal MashClient ne peut pas être supprimé.",
+    )?;
 
     let mods_dir = Path::new(game_dir).join("mods");
     let raw_target = mods_dir.join(file_name);
@@ -445,43 +457,39 @@ fn is_fml_errored_state_token(tok: &str) -> bool {
 }
 
 fn is_fml_errored_line(trimmed: &str) -> bool {
-    if let Some(first_tok) = trimmed.split_whitespace().next() {
-        if is_fml_errored_state_token(first_tok) {
-            return true;
-        }
+    if trimmed
+        .split_whitespace()
+        .next()
+        .is_some_and(is_fml_errored_state_token)
+    {
+        return true;
     }
-    if trimmed.starts_with('|') {
-        if let Some(state_col) = trimmed.split('|').nth(1) {
-            if is_fml_errored_state_token(state_col.trim()) {
-                return true;
-            }
-        }
-    }
-    false
+    trimmed.starts_with('|')
+        && trimmed
+            .split('|')
+            .nth(1)
+            .is_some_and(|col| is_fml_errored_state_token(col.trim()))
+}
+
+fn is_token_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
 }
 
 fn contains_delimited_token(haystack_low: &str, needle_low: &str) -> bool {
     if needle_low.is_empty() {
         return false;
     }
+    let bytes = haystack_low.as_bytes();
     let mut start = 0usize;
     while let Some(rel) = haystack_low[start..].find(needle_low) {
         let pos = start + rel;
         let end = pos + needle_low.len();
-        let left_ok = pos == 0
-            || haystack_low[..pos]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-        let right_ok = end == haystack_low.len()
-            || haystack_low[end..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        let left_ok = pos == 0 || !is_token_word_byte(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_token_word_byte(bytes[end]);
         if left_ok && right_ok {
             return true;
         }
-        start = pos + needle_low.len();
+        start = end;
     }
     false
 }
@@ -492,60 +500,48 @@ pub fn identify_suspected_crash_mod(game_dir: &str, crash_text: &str) -> Option<
     if crash_text.trim().is_empty() {
         return None;
     }
-    let mods_dir = Path::new(game_dir).join("mods");
-    let entries = std::fs::read_dir(&mods_dir).ok()?;
 
     struct Candidate {
         file_name: String,
+        file_name_low: String,
         modid_low: Option<String>,
         packages: BTreeSet<String>,
     }
 
-    let mut candidates = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let fname = entry.file_name().to_string_lossy().to_string();
-        if !is_safe_single_filename(&fname)
-            || !fname.to_ascii_lowercase().ends_with(".jar")
-            || is_core_mashclient_jar(&fname)
-        {
-            continue;
-        }
-        let meta = inspect_jar_archive(&path, true);
-        candidates.push(Candidate {
-            file_name: fname,
-            modid_low: meta.modid.map(|m| m.to_ascii_lowercase()),
-            packages: meta.class_packages,
-        });
-    }
+    let mut candidates: Vec<Candidate> = collect_mod_files(game_dir, false)
+        .into_iter()
+        .filter(|mf| !is_core_mashclient_jar(&mf.file_name))
+        .map(|mf| {
+            let meta = inspect_jar_archive(&mf.path, true);
+            let file_name_low = mf.file_name.to_ascii_lowercase();
+            Candidate {
+                file_name: mf.file_name,
+                file_name_low,
+                modid_low: meta.modid.map(|m| m.to_ascii_lowercase()),
+                packages: meta.class_packages,
+            }
+        })
+        .collect();
 
     if candidates.is_empty() {
         return None;
     }
     candidates.sort_by(|a, b| a.file_name.cmp(&b.file_name));
 
-    let crash_low = crash_text.to_ascii_lowercase();
-
     // 1. Mention explicite Forge : `Caught exception from <modid>` ou état d'erreur FML (`UE`, `UCE`, `UCHE`, `UCHIE`, `UCHIJE`, `UCHIJAE`)
     for line in crash_text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Caught exception from ") {
             let blamed = rest
-                .split(|c: char| c.is_whitespace() || c == '(' || c == ':')
+                .split(|c: char| c.is_whitespace() || matches!(c, '(' | ':'))
                 .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+                .unwrap_or("");
             if !blamed.is_empty() {
-                if let Some(hit) = candidates
-                    .iter()
-                    .find(|c| c.modid_low.as_deref() == Some(blamed.as_str()))
-                {
+                if let Some(hit) = candidates.iter().find(|c| {
+                    c.modid_low
+                        .as_deref()
+                        .is_some_and(|mid| mid.eq_ignore_ascii_case(blamed))
+                }) {
                     return Some(hit.file_name.clone());
                 }
             }
@@ -554,13 +550,14 @@ pub fn identify_suspected_crash_mod(game_dir: &str, crash_text: &str) -> Option<
         if is_fml_errored_line(trimmed) {
             let line_low = trimmed.to_ascii_lowercase();
             for c in &candidates {
-                if line_low.contains(&c.file_name.to_ascii_lowercase()) {
+                if line_low.contains(&c.file_name_low) {
                     return Some(c.file_name.clone());
                 }
-                if let Some(ref mid) = c.modid_low {
-                    if mid.len() >= 3 && contains_delimited_token(&line_low, mid) {
-                        return Some(c.file_name.clone());
-                    }
+                if c.modid_low
+                    .as_deref()
+                    .is_some_and(|mid| mid.len() >= 3 && contains_delimited_token(&line_low, mid))
+                {
+                    return Some(c.file_name.clone());
                 }
             }
         }
@@ -568,27 +565,28 @@ pub fn identify_suspected_crash_mod(game_dir: &str, crash_text: &str) -> Option<
 
     // 2. Correspondance directe dans la pile d'appels Java (`at com.example.mod.Class.method`)
     for line in crash_text.lines() {
-        let t = line.trim().strip_prefix("[STDERR] ").unwrap_or(line.trim()).trim();
+        let trimmed = line.trim();
+        let t = trimmed.strip_prefix("[STDERR] ").unwrap_or(trimmed).trim();
         let Some(frame) = t.strip_prefix("at ") else {
             continue;
         };
         for c in &candidates {
-            if c.packages
-                .iter()
-                .any(|pkg| frame.strip_prefix(pkg.as_str()).is_some_and(|rest| rest.starts_with('.')))
-            {
+            if c.packages.iter().any(|pkg| {
+                frame
+                    .strip_prefix(pkg.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+            }) {
                 return Some(c.file_name.clone());
             }
         }
     }
 
     // 3. Mention explicite du nom d'archive `.jar` sur une ligne d'erreur Mixin / CoreMod
+    let crash_low = crash_text.to_ascii_lowercase();
     for line in crash_low.lines() {
         if line.contains("mixin") || line.contains("coremod") || line.contains("transformer") {
-            for c in &candidates {
-                if line.contains(&c.file_name.to_ascii_lowercase()) {
-                    return Some(c.file_name.clone());
-                }
+            if let Some(hit) = candidates.iter().find(|c| line.contains(&c.file_name_low)) {
+                return Some(hit.file_name.clone());
             }
         }
     }
@@ -601,7 +599,13 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn write_dummy_mod_jar(path: &Path, modid: &str, name: &str, version: &str, class_entry: &str) {
+    fn write_dummy_mod_jar(
+        path: &Path,
+        modid: &str,
+        name: &str,
+        version: &str,
+        class_entry: &str,
+    ) {
         let f = File::create(path).unwrap();
         let mut zip = zip::ZipWriter::new(f);
         let opts = zip::write::SimpleFileOptions::default();
@@ -719,7 +723,10 @@ mod tests {
         // Package prefix boundary: `com.example.foo` must NOT blame `com.example.foobar.Other`
         let unrelated_trace =
             "java.lang.RuntimeException\n\tat com.example.foobar.Other.run(Other.java:12)\n";
-        assert_eq!(identify_suspected_crash_mod(&game_dir_str, unrelated_trace), None);
+        assert_eq!(
+            identify_suspected_crash_mod(&game_dir_str, unrelated_trace),
+            None
+        );
 
         // FML PreInit/Init error states (`UCHE`, `UCHIE`) must be detected
         let fml_trace = "\tUCHIE\tfoo{1.0} [Foo Mod] (BomMod-1.0.jar)\n";
@@ -731,4 +738,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
-
