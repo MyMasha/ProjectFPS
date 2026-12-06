@@ -100,16 +100,22 @@ const NATIVE_JARS_64: &[(&str, &[&str])] = &[
     (r"tv\twitch\twitch-external-platform\4.5\twitch-external-platform-4.5-natives-windows-64.jar", &["c3cde57891b935d41b6680a9c5e1502eeab76d86"]),
 ];
 
+const USER_AGENT: &str = concat!("MashClient/", env!("CARGO_PKG_VERSION"));
+
 pub fn offline_uuid_hex(username: &str) -> String {
-    let input = format!("OfflinePlayer:{username}");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut input = String::with_capacity("OfflinePlayer:".len() + username.len());
+    input.push_str("OfflinePlayer:");
+    input.push_str(username);
     let mut bytes = md5::compute(input.as_bytes()).0;
     bytes[6] = (bytes[6] & 0x0f) | 0x30;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let mut hex = String::with_capacity(32);
+    let mut hex = Vec::with_capacity(32);
     for b in bytes {
-        hex.push_str(&format!("{b:02x}"));
+        hex.push(HEX[(b >> 4) as usize]);
+        hex.push(HEX[(b & 0x0f) as usize]);
     }
-    hex
+    String::from_utf8(hex).unwrap_or_default()
 }
 
 /// Si le mod `purefps-*.jar` est absent ou plus ancien que le Launcher dans l'instance active,
@@ -120,8 +126,7 @@ pub fn auto_fetch_mod_jar_if_needed(
     proxy: &EventLoopProxy<AppEvent>,
 ) {
     let launcher_ver = parse_semver(LAUNCHER_VERSION).unwrap_or((1, 0, 0));
-    let cur_mod = installed_mod_version(target_game_dir);
-    if cur_mod.is_some_and(|v| v >= launcher_ver) {
+    if installed_mod_version(target_game_dir).is_some_and(|v| v >= launcher_ver) {
         return;
     }
 
@@ -137,6 +142,13 @@ pub fn auto_fetch_mod_jar_if_needed(
             let _ = download_and_install_update(&plan, target_game_dir, proxy);
         }
     }
+}
+
+struct BestJarCandidate {
+    is_legacy: bool,
+    version: (u32, u32, u32),
+    name: String,
+    path: PathBuf,
 }
 
 pub fn sync_pureclient_jar(game_dir: &str) -> Result<String, String> {
@@ -167,7 +179,7 @@ pub fn sync_pureclient_jar(game_dir: &str) -> Result<String, String> {
         search_dirs.push(PathBuf::from("."));
     }
 
-    let mut best_jar: Option<(bool, (u32, u32, u32), String, PathBuf)> = None;
+    let mut best_jar: Option<BestJarCandidate> = None;
     for dir in &search_dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -177,31 +189,42 @@ pub fn sync_pureclient_jar(game_dir: &str) -> Result<String, String> {
             if !path.is_file() {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().to_string();
+            let os_name = entry.file_name();
+            let name = os_name.to_string_lossy();
             if let Some(ver) = extract_purefps_jar_semver(&name) {
                 let is_legacy = is_legacy_pre_v1_mod_version(ver, launcher_ver);
                 let replace = match &best_jar {
                     None => true,
-                    Some((cur_legacy, cur_ver, _, cur_path)) => {
+                    Some(cur) => {
                         // Une version publique non-legacy (1.x) a toujours priorité sur un ancien JAR 3.x/4.x hérité
-                        if *cur_legacy != is_legacy {
+                        if cur.is_legacy != is_legacy {
                             !is_legacy
                         } else {
-                            ver > *cur_ver
-                                || (ver == *cur_ver
-                                    && cur_path.parent() == Some(mods_dir.as_path())
+                            ver > cur.version
+                                || (ver == cur.version
+                                    && cur.path.parent() == Some(mods_dir.as_path())
                                     && path.parent() != Some(mods_dir.as_path()))
                         }
                     }
                 };
                 if replace {
-                    best_jar = Some((is_legacy, ver, name, path));
+                    best_jar = Some(BestJarCandidate {
+                        is_legacy,
+                        version: ver,
+                        name: name.into_owned(),
+                        path,
+                    });
                 }
             }
         }
     }
 
-    if let Some((_, _, jar_name, src_path)) = best_jar {
+    if let Some(BestJarCandidate {
+        name: jar_name,
+        path: src_path,
+        ..
+    }) = best_jar
+    {
         let target_jar = mods_dir.join(&jar_name);
         let same_file = src_path == target_jar
             || (target_jar.exists()
@@ -221,8 +244,9 @@ pub fn sync_pureclient_jar(game_dir: &str) -> Result<String, String> {
         }
         if let Ok(entries) = std::fs::read_dir(&mods_dir) {
             for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if extract_purefps_jar_semver(&name).is_some() && name != jar_name {
+                let os_name = entry.file_name();
+                let name = os_name.to_string_lossy();
+                if extract_purefps_jar_semver(&name).is_some() && name.as_ref() != jar_name {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -255,13 +279,9 @@ impl Sha1 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
+        let (words, _) = block.as_chunks::<4>();
+        for (wi, &chunk) in w[..16].iter_mut().zip(words) {
+            *wi = u32::from_be_bytes(chunk);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -286,11 +306,9 @@ impl Sha1 {
             b = a;
             a = temp;
         }
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
+        for (st, delta) in self.state.iter_mut().zip([a, b, c, d, e]) {
+            *st = st.wrapping_add(delta);
+        }
     }
 
     fn update(&mut self, mut data: &[u8]) {
@@ -306,52 +324,49 @@ impl Sha1 {
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
+        let (blocks, rem) = data.as_chunks::<64>();
+        for block in blocks {
+            self.compress(block);
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
     fn finalize_hex(mut self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let bit_len = self.total_bits;
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
         if self.buf_len > 56 {
-            for b in &mut self.buf[self.buf_len..64] {
-                *b = 0;
-            }
+            self.buf[self.buf_len..64].fill(0);
             let block = self.buf;
             self.compress(&block);
             self.buf = [0u8; 64];
             self.buf_len = 0;
         } else {
-            for b in &mut self.buf[self.buf_len..56] {
-                *b = 0;
-            }
+            self.buf[self.buf_len..56].fill(0);
         }
         self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
         let block = self.buf;
         self.compress(&block);
 
-        let mut out = String::with_capacity(40);
+        let mut hex = Vec::with_capacity(40);
         for word in self.state {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "{word:08x}");
+            for b in word.to_be_bytes() {
+                hex.push(HEX[(b >> 4) as usize]);
+                hex.push(HEX[(b & 0x0f) as usize]);
+            }
         }
-        out
+        String::from_utf8(hex).unwrap_or_default()
     }
 }
 
 fn sha1_file_hex(path: &Path) -> Result<String, String> {
     let mut f = File::open(path).map_err(|e| format!("Lecture SHA-1 {}: {e}", path.display()))?;
     let mut hasher = Sha1::new();
-    let mut buf = [0u8; 32 * 1024];
+    let mut buf = [0u8; 64 * 1024];
     loop {
         let n = f
             .read(&mut buf)
@@ -373,6 +388,7 @@ fn is_valid_sha1_hex(s: &str) -> bool {
 /// référence à `javax/naming/InitialContext`, contrairement au JAR vulnérable d'origine.
 /// Retourne `true` (rejet par sécurité) si `JndiLookup.class` référence JNDI ou si l'archive ZIP est illisible.
 fn jar_has_vulnerable_jndi_lookup(path: &Path) -> bool {
+    const TARGET_SUFFIX: &str = "jndilookup.class";
     let Ok(f) = File::open(path) else {
         return true;
     };
@@ -383,24 +399,27 @@ fn jar_has_vulnerable_jndi_lookup(path: &Path) -> bool {
         let Ok(entry) = archive.by_index(i) else {
             return true;
         };
-        if entry
-            .name()
-            .to_ascii_lowercase()
-            .ends_with("jndilookup.class")
-        {
+        let name = entry.name();
+        let is_jndi_class = name
+            .len()
+            .checked_sub(TARGET_SUFFIX.len())
+            .is_some_and(|split| {
+                name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(TARGET_SUFFIX)
+            });
+        if is_jndi_class {
             if entry.size() > 64 * 1024 {
                 return true;
             }
-            let mut bytes = Vec::new();
+            let mut bytes = Vec::with_capacity(entry.size().min(64 * 1024) as usize);
             if entry.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024
             {
                 return true;
             }
-            let has_jndi = bytes.windows(b"javax/naming".len()).any(|w| w == b"javax/naming")
+            if bytes.windows(b"javax/naming".len()).any(|w| w == b"javax/naming")
                 || bytes
                     .windows(b"InitialContext".len())
-                    .any(|w| w == b"InitialContext");
-            if has_jndi {
+                    .any(|w| w == b"InitialContext")
+            {
                 return true;
             }
         }
@@ -411,8 +430,7 @@ fn jar_has_vulnerable_jndi_lookup(path: &Path) -> bool {
 fn is_valid_library_file(path: &Path, is_log4j_core: bool, expected_sha1s: &[&str]) -> bool {
     if !path
         .metadata()
-        .map(|m| m.is_file() && m.len() > 64)
-        .unwrap_or(false)
+        .is_ok_and(|m| m.is_file() && m.len() > 64)
     {
         return false;
     }
@@ -464,9 +482,12 @@ fn is_trusted_mc_download_url(url: &str) -> bool {
         "github.com",
         "githubusercontent.com",
     ];
-    ALLOWED_MC_HOSTS
-        .iter()
-        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    ALLOWED_MC_HOSTS.iter().any(|d| {
+        host == *d
+            || (host.len() > d.len()
+                && host.ends_with(d)
+                && host.as_bytes()[host.len() - d.len() - 1] == b'.')
+    })
 }
 
 fn open_trusted_mc_download(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, String> {
@@ -475,18 +496,8 @@ fn open_trusted_mc_download(agent: &ureq::Agent, url: &str) -> Result<ureq::Resp
         if !is_trusted_mc_download_url(&current) {
             return Err(format!("Refused untrusted or non-HTTPS download URL: {current}"));
         }
-        match agent
-            .get(&current)
-            .set("User-Agent", &format!("MashClient/{LAUNCHER_VERSION}"))
-            .call()
-        {
-            Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
-                let loc = resp
-                    .header("Location")
-                    .and_then(|l| crate::updater::resolve_https_redirect_location(&current, l))
-                    .ok_or_else(|| format!("Redirect missing valid Location header for {current}"))?;
-                current = loc;
-            }
+        let redirect_resp = match agent.get(&current).set("User-Agent", USER_AGENT).call() {
+            Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => resp,
             Ok(resp) if (200..300).contains(&resp.status()) => return Ok(resp),
             Ok(resp) => {
                 return Err(format!(
@@ -494,15 +505,13 @@ fn open_trusted_mc_download(agent: &ureq::Agent, url: &str) -> Result<ureq::Resp
                     resp.status()
                 ));
             }
-            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, redirect_resp)) => {
-                let loc = redirect_resp
-                    .header("Location")
-                    .and_then(|l| crate::updater::resolve_https_redirect_location(&current, l))
-                    .ok_or_else(|| format!("Redirect missing valid Location header for {current}"))?;
-                current = loc;
-            }
+            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, resp)) => resp,
             Err(e) => return Err(format!("Download failed for {current}: {e}")),
-        }
+        };
+        current = redirect_resp
+            .header("Location")
+            .and_then(|l| crate::updater::resolve_https_redirect_location(&current, l))
+            .ok_or_else(|| format!("Redirect missing valid Location header for {current}"))?;
     }
     Err(format!("Too many HTTPS redirects while downloading {url}"))
 }
@@ -534,22 +543,40 @@ fn download_file_to_path(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = unique_part_path(dst);
-    let mut reader = resp.into_reader().take(MAX_LIBRARY_DOWNLOAD_BYTES + 1);
+    let mut reader = resp.into_reader();
     let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
-    let copy_res = std::io::copy(&mut reader, &mut out)
-        .and_then(|written| out.flush().map(|()| written));
-    drop(out);
-    let written = match copy_res {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-    };
+    let mut buf = [0u8; 64 * 1024];
+    let mut written: u64 = 0;
+    let mut magic = [0u8; 4];
+    let mut magic_len = 0usize;
+    let mut hasher = (!expected_sha1s.is_empty()).then(Sha1::new);
 
-    if written > MAX_LIBRARY_DOWNLOAD_BYTES {
+    let stream_res: Result<(), String> = (|| {
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > MAX_LIBRARY_DOWNLOAD_BYTES {
+                return Err(format!("Size limit exceeded while downloading {url}"));
+            }
+            if magic_len < 4 {
+                let take = (4 - magic_len).min(n);
+                magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+                magic_len += take;
+            }
+            if let Some(ref mut h) = hasher {
+                h.update(&buf[..n]);
+            }
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        }
+        out.flush().map_err(|e| e.to_string())
+    })();
+    drop(out);
+    if let Err(e) = stream_res {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Size limit exceeded while downloading {url}"));
+        return Err(e);
     }
 
     let is_jar = dst
@@ -560,22 +587,12 @@ fn download_file_to_path(
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Empty or truncated download from {url}"));
     }
-    if is_jar {
-        let mut magic = [0u8; 4];
-        let valid_zip = File::open(&tmp)
-            .and_then(|mut f| f.read_exact(&mut magic))
-            .map(|_| &magic == b"PK\x03\x04")
-            .unwrap_or(false);
-        if !valid_zip {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("Invalid JAR header received from {url}"));
-        }
+    if is_jar && (magic_len < 4 || &magic != b"PK\x03\x04") {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Invalid JAR header received from {url}"));
     }
-    if !expected_sha1s.is_empty() {
-        let got_sha1 = sha1_file_hex(&tmp).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e
-        })?;
+    if let Some(h) = hasher {
+        let got_sha1 = h.finalize_hex();
         if !expected_sha1s
             .iter()
             .any(|want| got_sha1.eq_ignore_ascii_case(want))
@@ -592,8 +609,7 @@ fn download_file_to_path(
     std::fs::rename(&tmp, dst).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
-    })?;
-    Ok(())
+    })
 }
 
 fn copy_dir_tree_missing(src_dir: &Path, dst_dir: &Path) {
@@ -663,6 +679,18 @@ fn build_library_candidate_urls(rel_url: &str) -> Vec<String> {
     candidate_urls
 }
 
+fn copy_cached_file_to_dst(src: &Path, dst: &Path) -> bool {
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::copy(src, dst).is_ok() {
+        true
+    } else {
+        let _ = std::fs::remove_file(dst);
+        false
+    }
+}
+
 /// Ensures 100% standalone availability of all 1.8.9 + Forge 11.15.1.2318 libraries,
 /// 64-bit natives, `minecraft-1.8.9-client.jar`, and `assets/indexes/1.8.json` + `assets/objects`.
 pub fn ensure_standalone_189_files(
@@ -682,12 +710,7 @@ pub fn ensure_standalone_189_files(
         PathBuf::from(&appdata).join("MashClient").join("libraries"),
     ];
 
-    let all_required: Vec<(&str, &[&str])> = REQUIRED_LIBRARIES_189_FORGE
-        .iter()
-        .chain(NATIVE_JARS_64.iter())
-        .copied()
-        .collect();
-    let total_libs = all_required.len().max(1);
+    let total_libs = (REQUIRED_LIBRARIES_189_FORGE.len() + NATIVE_JARS_64.len()).max(1);
     let mut downloaded_libs = 0usize;
     let mut cached_libs = 0usize;
 
@@ -702,16 +725,20 @@ pub fn ensure_standalone_189_files(
 
     let mut http_agent: Option<ureq::Agent> = None;
 
-    for (lib_idx, (rel, pinned_sha1s)) in all_required.iter().enumerate() {
+    for (lib_idx, &(rel, pinned_sha1s)) in REQUIRED_LIBRARIES_189_FORGE
+        .iter()
+        .chain(NATIVE_JARS_64.iter())
+        .enumerate()
+    {
         let rel_os = rel.replace('\\', std::path::MAIN_SEPARATOR_STR);
         let dst = lib_root.join(&rel_os);
         let file_label = Path::new(&rel_os)
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| rel.to_string());
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel.to_owned());
         let lib_pct = (12 + ((lib_idx + 1) * 30) / total_libs).min(42) as u8;
 
-        let is_log4j_core = rel.to_ascii_lowercase().contains("log4j-core");
+        let is_log4j_core = rel.contains("log4j-core");
 
         if is_valid_library_file(&dst, is_log4j_core, pinned_sha1s) {
             cached_libs += 1;
@@ -731,37 +758,19 @@ pub fn ensure_standalone_189_files(
         }
 
         // 1. Check existing local caches on disk (.minecraft/libraries)
-        let mut copied_locally = false;
-        for cache_root in &local_lib_caches {
+        let mut copied_locally = local_lib_caches.iter().any(|cache_root| {
             let local_candidate = cache_root.join(&rel_os);
-            if local_candidate != dst
+            local_candidate != dst
                 && is_valid_library_file(&local_candidate, is_log4j_core, pinned_sha1s)
-            {
-                if let Some(parent) = dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if std::fs::copy(&local_candidate, &dst).is_ok() {
-                    copied_locally = true;
-                    break;
-                } else {
-                    let _ = std::fs::remove_file(&dst);
-                }
-            }
-        }
+                && copy_cached_file_to_dst(&local_candidate, &dst)
+        });
         if !copied_locally && rel.ends_with("minecraft-1.8.9-client.jar") {
             let vanilla_jar = default_mc_root
                 .join("versions")
                 .join("1.8.9")
                 .join("1.8.9.jar");
             if is_valid_library_file(&vanilla_jar, false, pinned_sha1s) {
-                if let Some(parent) = dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if std::fs::copy(&vanilla_jar, &dst).is_ok() {
-                    copied_locally = true;
-                } else {
-                    let _ = std::fs::remove_file(&dst);
-                }
+                copied_locally = copy_cached_file_to_dst(&vanilla_jar, &dst);
             }
         }
         if copied_locally {
@@ -872,15 +881,9 @@ pub fn ensure_standalone_189_files(
                 && local_idx.is_file()
                 && sha1_file_hex(&local_idx)
                     .is_ok_and(|h| h.eq_ignore_ascii_case(EXPECTED_ASSET_INDEX_18_SHA1))
+                && copy_cached_file_to_dst(&local_idx, &index_dst)
             {
-                if let Some(parent) = index_dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if std::fs::copy(&local_idx, &index_dst).is_ok() {
-                    break;
-                } else {
-                    let _ = std::fs::remove_file(&index_dst);
-                }
+                break;
             }
         }
         if !index_dst.is_file() {
@@ -949,7 +952,7 @@ pub fn ensure_standalone_189_files(
         if let Ok(idx_json) = serde_json::from_str::<serde_json::Value>(&idx_raw) {
             if let Some(objs) = idx_json.get("objects").and_then(serde_json::Value::as_object) {
                 let mut missing_hashes: Vec<String> = Vec::new();
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = std::collections::HashSet::with_capacity(objs.len());
                 for entry in objs.values() {
                     let Some(hash) = entry.get("hash").and_then(serde_json::Value::as_str) else {
                         continue;
@@ -973,24 +976,13 @@ pub fn ensure_standalone_189_files(
                             let _ = std::fs::remove_file(&obj_path);
                         }
                         // Try local caches first (avec vérification SHA-1)
-                        let mut copied = false;
-                        for asset_cache in &local_asset_caches {
+                        let copied = local_asset_caches.iter().any(|asset_cache| {
                             let cand = asset_cache.join("objects").join(sub).join(&hash_low);
-                            if cand.is_file()
+                            cand.is_file()
                                 && sha1_file_hex(&cand)
                                     .is_ok_and(|h| h.eq_ignore_ascii_case(&hash_low))
-                            {
-                                if let Some(p) = obj_path.parent() {
-                                    let _ = std::fs::create_dir_all(p);
-                                }
-                                if std::fs::copy(&cand, &obj_path).is_ok() {
-                                    copied = true;
-                                    break;
-                                } else {
-                                    let _ = std::fs::remove_file(&obj_path);
-                                }
-                            }
-                        }
+                                && copy_cached_file_to_dst(&cand, &obj_path)
+                        });
                         if !copied {
                             missing_hashes.push(hash_low);
                         }
@@ -1018,8 +1010,9 @@ pub fn ensure_standalone_189_files(
                     let queue = Arc::new(Mutex::new(VecDeque::from(missing_hashes)));
                     let done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                     let failed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let mut handles = Vec::new();
-                    for _ in 0..8 {
+                    let worker_count = total_missing.min(8);
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for _ in 0..worker_count {
                         let q = Arc::clone(&queue);
                         let done = Arc::clone(&done_count);
                         let failed = Arc::clone(&failed_count);
@@ -1044,7 +1037,7 @@ pub fn ensure_standalone_189_files(
                                 }
                                 let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
                                 let asset_pct = (46 + ((cur * 22) / total_missing)).min(68) as u8;
-                                if cur % 6 == 0 || cur == total_missing {
+                                if cur.is_multiple_of(6) || cur == total_missing {
                                     tl_worker.emit_progress(
                                         &p_log,
                                         3,
@@ -1054,7 +1047,7 @@ pub fn ensure_standalone_189_files(
                                         cur == total_missing,
                                     );
                                 }
-                                if cur % 100 == 0 || cur == total_missing {
+                                if cur.is_multiple_of(100) || cur == total_missing {
                                     let _ = p_log.send_event(AppEvent::LogLine(format!(
                                         "[MashClient] Assets 1.8.9: {cur}/{total_missing}..."
                                     )));
@@ -1100,10 +1093,6 @@ pub fn ensure_standalone_189_files(
         true,
     );
     Ok(())
-}
-
-pub fn extract_natives_if_needed(libraries_dir: &str) -> Result<PathBuf, String> {
-    extract_natives_if_needed_for_flavor(libraries_dir, false)
 }
 
 pub fn extract_natives_if_needed_for_flavor(
@@ -1285,38 +1274,29 @@ fn query_virtual_screen_metrics() -> (i32, i32, i32, i32) {
     (0, 0, 0, 0)
 }
 
-fn is_borderless_enabled_for_game_dir(game_dir: &Path) -> bool {
-    let props = game_dir.join("config").join("purefps.properties");
-    if let Ok(content) = std::fs::read_to_string(props) {
-        for line in content.lines() {
-            if let Some(rest) = line.trim().strip_prefix("borderlessFullscreen=") {
-                return !rest.trim().eq_ignore_ascii_case("false");
-            }
-        }
-    }
-    true
-}
-
-fn is_borderless_dwm_safe_for_game_dir(game_dir: &Path) -> bool {
-    let props = game_dir.join("config").join("purefps.properties");
-    if let Ok(content) = std::fs::read_to_string(props) {
-        for line in content.lines() {
-            if let Some(rest) = line.trim().strip_prefix("borderlessDwmSafe=") {
-                return rest.trim().eq_ignore_ascii_case("true");
-            }
-        }
-    }
-    false
-}
-
 fn compute_launch_window_dimensions(game_dir: &Path, screen_w: u32, screen_h: u32) -> (u32, u32) {
-    if is_borderless_enabled_for_game_dir(game_dir) && is_borderless_dwm_safe_for_game_dir(game_dir) {
+    let mut borderless = true;
+    let mut dwm_safe = false;
+    if let Ok(content) = std::fs::read_to_string(game_dir.join("config").join("purefps.properties")) {
+        for line in content.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("borderlessFullscreen=") {
+                borderless = !rest.trim().eq_ignore_ascii_case("false");
+            } else if let Some(rest) = t.strip_prefix("borderlessDwmSafe=") {
+                dwm_safe = rest.trim().eq_ignore_ascii_case("true");
+            }
+        }
+    }
+    if borderless && dwm_safe {
         let (vx, vy, vw, vh) = query_virtual_screen_metrics();
         resolve_dwm_safe_borderless_size(screen_w, screen_h, vx, vy, vw, vh)
     } else {
         (screen_w.max(854), screen_h.max(480))
     }
 }
+
+#[cfg(windows)]
+const LWJGL_CLASS_W: [u16; 6] = [b'L' as u16, b'W' as u16, b'J' as u16, b'G' as u16, b'L' as u16, 0];
 
 #[cfg(windows)]
 fn detect_new_lwjgl_window(existing_hwnd: usize) -> Option<usize> {
@@ -1331,11 +1311,15 @@ fn detect_new_lwjgl_window(existing_hwnd: usize) -> Option<usize> {
         ) -> *mut c_void;
         fn IsWindowVisible(hWnd: *mut c_void) -> i32;
     }
-    let cls: [u16; 6] = [b'L' as u16, b'W' as u16, b'J' as u16, b'G' as u16, b'L' as u16, 0];
     unsafe {
         let mut cur: *mut c_void = core::ptr::null_mut();
         loop {
-            cur = FindWindowExW(core::ptr::null_mut(), cur, cls.as_ptr(), core::ptr::null());
+            cur = FindWindowExW(
+                core::ptr::null_mut(),
+                cur,
+                LWJGL_CLASS_W.as_ptr(),
+                core::ptr::null(),
+            );
             if cur.is_null() {
                 break;
             }
@@ -1353,11 +1337,7 @@ fn detect_new_lwjgl_window(existing_hwnd: usize) -> Option<usize> {
 #[cfg(windows)]
 fn promote_and_focus_lwjgl_window(existing_hwnd: usize) -> Option<usize> {
     let hwnd = detect_new_lwjgl_window(existing_hwnd)?;
-    if crate::win_compat::focus_window_nonblocking(hwnd) {
-        Some(hwnd)
-    } else {
-        None
-    }
+    crate::win_compat::focus_window_nonblocking(hwnd).then_some(hwnd)
 }
 
 #[cfg(windows)]
@@ -1368,9 +1348,8 @@ fn current_visible_lwjgl_hwnd() -> usize {
         fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> *mut c_void;
         fn IsWindowVisible(hWnd: *mut c_void) -> i32;
     }
-    let cls: [u16; 6] = [b'L' as u16, b'W' as u16, b'J' as u16, b'G' as u16, b'L' as u16, 0];
     unsafe {
-        let hwnd = FindWindowW(cls.as_ptr(), core::ptr::null());
+        let hwnd = FindWindowW(LWJGL_CLASS_W.as_ptr(), core::ptr::null());
         if !hwnd.is_null() && IsWindowVisible(hwnd) != 0 {
             hwnd as usize
         } else {
@@ -1421,13 +1400,11 @@ fn spawn_display_ready_watcher(
             if start.elapsed() >= Duration::from_secs(20) {
                 let target_hwnd = crate::win_compat::find_visible_window_for_pid(child_pid)
                     .or_else(|| detect_new_lwjgl_window(pre_existing_lwjgl));
-                if let Some(hwnd) = target_hwnd {
-                    if !crate::win_compat::is_hwnd_hung(hwnd) {
-                        menu_ready_flag.store(true, Ordering::Relaxed);
-                        stop_flag.store(true, Ordering::Relaxed);
-                        let _ = proxy.send_event(AppEvent::MinecraftMenuReady);
-                        return;
-                    }
+                if target_hwnd.is_some_and(|hwnd| !crate::win_compat::is_hwnd_hung(hwnd)) {
+                    menu_ready_flag.store(true, Ordering::Relaxed);
+                    stop_flag.store(true, Ordering::Relaxed);
+                    let _ = proxy.send_event(AppEvent::MinecraftMenuReady);
+                    return;
                 }
             }
             std::thread::sleep(Duration::from_millis(40));
@@ -1435,10 +1412,7 @@ fn spawn_display_ready_watcher(
     });
 }
 
-/// Surveille la fenêtre LWJGL de `javaw.exe` (`IsHungAppWindow`), le fichier `.purefps_hang_dump.txt`
-/// produit par `ClientHangWatchdog.java` et l'absence prolongée d'activité au démarrage.
-/// Dès qu'un vrai blocage « Not Responding » est détecté, envoie une longue liste diagnostique précise à l'UI.
-fn spawn_game_hang_watchdog(
+struct HangWatchdogContext {
     child_pid: u32,
     game_dir: PathBuf,
     launch_time: SystemTime,
@@ -1447,30 +1421,38 @@ fn spawn_game_hang_watchdog(
     stop_flag: Arc<AtomicBool>,
     menu_ready_flag: Arc<AtomicBool>,
     manual_diag_flag: Arc<AtomicBool>,
-) {
+}
+
+/// Surveille la fenêtre LWJGL de `javaw.exe` (`IsHungAppWindow`), le fichier `.purefps_hang_dump.txt`
+/// produit par `ClientHangWatchdog.java` et l'absence prolongée d'activité au démarrage.
+/// Dès qu'un vrai blocage « Not Responding » est détecté, envoie une longue liste diagnostique précise à l'UI.
+fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) {
     std::thread::spawn(move || {
         let mut consecutive_hung_secs: u64 = 0;
         let mut reported_for_current_stall = false;
         let mut warned_slow_startup = false;
         let mut cached_hwnd: Option<usize> = None;
-        let hang_dump_path = game_dir.join("config").join(".purefps_hang_dump.txt");
+        let hang_dump_path = ctx.game_dir.join("config").join(".purefps_hang_dump.txt");
+        let emit_hang = |reason: &str, secs: u64| {
+            let report = ctx
+                .timeline
+                .build_not_responding_report(Some(ctx.child_pid), reason, secs, true);
+            let _ = ctx.proxy.send_event(AppEvent::GameHangDetected(report));
+        };
 
-        while !stop_flag.load(Ordering::Relaxed) {
+        while !ctx.stop_flag.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_secs(1));
-            if stop_flag.load(Ordering::Relaxed) {
+            if ctx.stop_flag.load(Ordering::Relaxed) {
                 break;
             }
 
             // 1. Demande manuelle depuis le bouton « Diagnostic » de la barre de chargement
-            if manual_diag_flag.swap(false, Ordering::AcqRel) {
-                let silent = timeline.seconds_since_last_activity();
-                let report = timeline.build_not_responding_report(
-                    Some(child_pid),
+            if ctx.manual_diag_flag.swap(false, Ordering::AcqRel) {
+                let silent = ctx.timeline.seconds_since_last_activity();
+                emit_hang(
                     "Diagnostic détaillé demandé pendant le chargement",
                     consecutive_hung_secs.max(silent),
-                    true,
                 );
-                let _ = proxy.send_event(AppEvent::GameHangDetected(report));
                 reported_for_current_stall = true;
                 continue;
             }
@@ -1479,28 +1461,25 @@ fn spawn_game_hang_watchdog(
             let active_hwnd = match cached_hwnd {
                 Some(h) if crate::win_compat::is_hwnd_valid(h) => Some(h),
                 _ => {
-                    cached_hwnd = crate::win_compat::find_visible_window_for_pid(child_pid);
+                    cached_hwnd = crate::win_compat::find_visible_window_for_pid(ctx.child_pid);
                     cached_hwnd
                 }
             };
             if let Some(hwnd) = active_hwnd {
                 if crate::win_compat::is_hwnd_hung(hwnd) {
                     consecutive_hung_secs += 1;
-                    if consecutive_hung_secs == 4 && !menu_ready_flag.load(Ordering::Relaxed) {
-                        timeline.emit_stall_warning(
-                            &proxy,
+                    if consecutive_hung_secs == 4 && !ctx.menu_ready_flag.load(Ordering::Relaxed) {
+                        ctx.timeline.emit_stall_warning(
+                            &ctx.proxy,
                             "Fenêtre Minecraft momentanément occupée — analyse en cours...".to_owned(),
                         );
                     }
                     if consecutive_hung_secs >= 8 && !reported_for_current_stall {
                         reported_for_current_stall = true;
-                        let report = timeline.build_not_responding_report(
-                            Some(child_pid),
+                        emit_hang(
                             "Fenêtre Minecraft ne répond plus (Windows IsHungAppWindow)",
                             consecutive_hung_secs,
-                            true,
                         );
-                        let _ = proxy.send_event(AppEvent::GameHangDetected(report));
                     }
                     continue;
                 } else if consecutive_hung_secs > 0 {
@@ -1512,31 +1491,25 @@ fn spawn_game_hang_watchdog(
             // 3. Surveillance du dump produit en temps réel par ClientHangWatchdog.java dans la JVM
             if !reported_for_current_stall {
                 if let Ok(meta) = std::fs::metadata(&hang_dump_path) {
-                    let is_fresh = meta
-                        .modified()
-                        .map(|m| m >= launch_time)
-                        .unwrap_or(false);
+                    let is_fresh = meta.modified().is_ok_and(|m| m >= ctx.launch_time);
                     if is_fresh && meta.len() > 32 {
                         reported_for_current_stall = true;
-                        let report = timeline.build_not_responding_report(
-                            Some(child_pid),
+                        emit_hang(
                             "Thread principal Minecraft (Client thread) figé — pile JVM capturée",
                             consecutive_hung_secs.max(8),
-                            true,
                         );
-                        let _ = proxy.send_event(AppEvent::GameHangDetected(report));
                         continue;
                     }
                 }
             }
 
             // 4. Surveillance d'un blocage silencieux avant l'apparition du menu principal
-            if !menu_ready_flag.load(Ordering::Relaxed) {
-                let silent_secs = timeline.seconds_since_last_activity();
+            if !ctx.menu_ready_flag.load(Ordering::Relaxed) {
+                let silent_secs = ctx.timeline.seconds_since_last_activity();
                 if silent_secs >= 14 && !warned_slow_startup {
                     warned_slow_startup = true;
-                    timeline.emit_stall_warning(
-                        &proxy,
+                    ctx.timeline.emit_stall_warning(
+                        &ctx.proxy,
                         format!(
                             "Étape lente ({silent_secs}s sans nouvelle sortie Forge) — cliquez sur Diagnostic si le jeu semble bloqué"
                         ),
@@ -1544,13 +1517,10 @@ fn spawn_game_hang_watchdog(
                 }
                 if silent_secs >= 30 && !reported_for_current_stall {
                     reported_for_current_stall = true;
-                    let report = timeline.build_not_responding_report(
-                        Some(child_pid),
+                    emit_hang(
                         "Démarrage Minecraft bloqué (aucune progression Forge depuis 30s)",
                         silent_secs,
-                        true,
                     );
-                    let _ = proxy.send_event(AppEvent::GameHangDetected(report));
                 }
                 if silent_secs < 5 {
                     warned_slow_startup = false;
@@ -1655,6 +1625,32 @@ const FATAL_LOG_MARKERS: &[&str] = &[
     "A fatal error has been detected by the Java Runtime Environment",
 ];
 
+fn build_crash_report_info(
+    title: &str,
+    summary: String,
+    details: String,
+    exit_code: Option<i32>,
+    report_path: Option<String>,
+    suspected_mod_file: Option<String>,
+) -> CrashReportInfo {
+    let crash_location = crate::diagnostics::extract_crash_location_from_text(&details);
+    let thread_stack_lines = crate::diagnostics::extract_stack_lines_from_text(&details);
+    CrashReportInfo {
+        title: title.to_owned(),
+        summary,
+        details,
+        exit_code,
+        report_path,
+        suspected_mod_file,
+        is_not_responding: false,
+        crash_location,
+        environment_lines: Vec::new(),
+        diagnostic_steps: Vec::new(),
+        thread_stack_lines,
+        can_force_kill: false,
+    }
+}
+
 pub fn detect_recent_crash_in_dirs(
     dirs: &[PathBuf],
     since: SystemTime,
@@ -1666,16 +1662,17 @@ pub fn detect_recent_crash_in_dirs(
     // 1. Rapports officiels Minecraft (`crash-reports/crash-*.txt`) et JVM (`hs_err_pid*.log`)
     let mut newest_report: Option<(SystemTime, PathBuf)> = None;
     for dir in dirs {
-        if let Some(cand) = find_newest_matching_file(&dir.join("crash-reports"), cutoff, |n| {
-            n.starts_with("crash-") && n.ends_with(".txt")
-        }) {
-            if newest_report.as_ref().is_none_or(|(t, _)| cand.0 > *t) {
-                newest_report = Some(cand);
-            }
-        }
-        if let Some(cand) = find_newest_matching_file(dir, cutoff, |n| {
-            n.starts_with("hs_err_pid") && n.ends_with(".log")
-        }) {
+        for cand in [
+            find_newest_matching_file(&dir.join("crash-reports"), cutoff, |n| {
+                n.starts_with("crash-") && n.ends_with(".txt")
+            }),
+            find_newest_matching_file(dir, cutoff, |n| {
+                n.starts_with("hs_err_pid") && n.ends_with(".log")
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if newest_report.as_ref().is_none_or(|(t, _)| cand.0 > *t) {
                 newest_report = Some(cand);
             }
@@ -1688,22 +1685,14 @@ pub fn detect_recent_crash_in_dirs(
             let suspected_mod_file = dirs.iter().find_map(|d| {
                 crate::mods_manager::identify_suspected_crash_mod(&d.to_string_lossy(), &text)
             });
-            let crash_location = crate::diagnostics::extract_crash_location_from_text(&text);
-            let thread_stack_lines = crate::diagnostics::extract_stack_lines_from_text(&text);
-            return Some(CrashReportInfo {
-                title: "Minecraft a planté".to_owned(),
+            return Some(build_crash_report_info(
+                "Minecraft a planté",
                 summary,
-                details: text,
+                text,
                 exit_code,
-                report_path: Some(report_path.to_string_lossy().to_string()),
+                Some(report_path.to_string_lossy().into_owned()),
                 suspected_mod_file,
-                is_not_responding: false,
-                crash_location,
-                environment_lines: Vec::new(),
-                diagnostic_steps: Vec::new(),
-                thread_stack_lines,
-                can_force_kill: false,
-            });
+            ));
         }
     }
 
@@ -1755,22 +1744,14 @@ pub fn detect_recent_crash_in_dirs(
                     &dir.to_string_lossy(),
                     &tail_text,
                 );
-                let crash_location = crate::diagnostics::extract_crash_location_from_text(&snippet);
-                let thread_stack_lines = crate::diagnostics::extract_stack_lines_from_text(&snippet);
-                return Some(CrashReportInfo {
-                    title: "Erreur au lancement de Minecraft".to_owned(),
+                return Some(build_crash_report_info(
+                    "Erreur au lancement de Minecraft",
                     summary,
-                    details: snippet,
+                    snippet,
                     exit_code,
-                    report_path: Some(log_path.to_string_lossy().to_string()),
+                    Some(log_path.to_string_lossy().into_owned()),
                     suspected_mod_file,
-                    is_not_responding: false,
-                    crash_location,
-                    environment_lines: Vec::new(),
-                    diagnostic_steps: Vec::new(),
-                    thread_stack_lines,
-                    can_force_kill: false,
-                });
+                ));
             }
         }
     }
@@ -1818,28 +1799,19 @@ pub fn detect_recent_crash_in_dirs(
             .first()
             .map(|d| d.join("logs").join("latest.log"))
             .filter(|p| p.is_file())
-            .map(|p| p.to_string_lossy().to_string());
+            .map(|p| p.to_string_lossy().into_owned());
 
         let suspected_mod_file = dirs.iter().find_map(|d| {
             crate::mods_manager::identify_suspected_crash_mod(&d.to_string_lossy(), &details)
         });
-        let crash_location = crate::diagnostics::extract_crash_location_from_text(&details);
-        let thread_stack_lines = crate::diagnostics::extract_stack_lines_from_text(&details);
-
-        return Some(CrashReportInfo {
-            title: "Minecraft s'est fermé avec une erreur".to_owned(),
+        return Some(build_crash_report_info(
+            "Minecraft s'est fermé avec une erreur",
             summary,
             details,
             exit_code,
-            report_path: fallback_log,
+            fallback_log,
             suspected_mod_file,
-            is_not_responding: false,
-            crash_location,
-            environment_lines: Vec::new(),
-            diagnostic_steps: Vec::new(),
-            thread_stack_lines,
-            can_force_kill: false,
-        });
+        ));
     }
 
     None
@@ -2196,68 +2168,78 @@ fn run_direct_jvm_inner(
         let orig_path = std::env::var("PATH").unwrap_or_default();
         let vk_bin_str = effective_java
             .parent()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| p.to_string_lossy())
             .unwrap_or_default();
         let new_path = format!("{};{vk_bin_str};{orig_path}", natives_dir.display());
         let zink_shader_cache = app_storage_dir().join("cache").join("zink-shaders");
         let _ = std::fs::create_dir_all(&zink_shader_cache);
         cmd.env("PATH", new_path)
-            .env("GALLIUM_DRIVER", "zink")
-            .env("MESA_LOADER_DRIVER_OVERRIDE", "zink")
-            .env("LIBGL_ALWAYS_SOFTWARE", "0")
-            .env("zink_shader_object_enable", "true")
-            .env("mesa_no_error", "true")
-            .env("MESA_NO_ERROR", "1")
-            .env("GALLIUM_THREAD", "1")
-            .env("mesa_glthread", "true")
-            .env("mesa_glthread_driver", "true")
-            .env("MESA_VK_WSI_PRESENT_MODE", "immediate")
-            .env("MESA_SHADER_CACHE_DISABLE", "false")
             .env("MESA_SHADER_CACHE_DIR", &zink_shader_cache)
-            .env("MESA_SHADER_CACHE_MAX_SIZE", "2G")
-            .env("WGL_SWAP_INTERVAL", "0")
-            .env("wgl_swap_interval", "0")
-            .env("wgl_frame_latency", "2")
-            .env("vblank_mode", "0");
+            .envs([
+                ("GALLIUM_DRIVER", "zink"),
+                ("MESA_LOADER_DRIVER_OVERRIDE", "zink"),
+                ("LIBGL_ALWAYS_SOFTWARE", "0"),
+                ("zink_shader_object_enable", "true"),
+                ("mesa_no_error", "true"),
+                ("MESA_NO_ERROR", "1"),
+                ("GALLIUM_THREAD", "1"),
+                ("mesa_glthread", "true"),
+                ("mesa_glthread_driver", "true"),
+                ("MESA_VK_WSI_PRESENT_MODE", "immediate"),
+                ("MESA_SHADER_CACHE_DISABLE", "false"),
+                ("MESA_SHADER_CACHE_MAX_SIZE", "2G"),
+                ("WGL_SWAP_INTERVAL", "0"),
+                ("wgl_swap_interval", "0"),
+                ("wgl_frame_latency", "2"),
+                ("vblank_mode", "0"),
+            ]);
     }
     if let Some(ref ini_path) = alsoft_ini {
         cmd.env("ALSOFT_CONF", ini_path);
     }
-    cmd.arg(format!("-Xms{}M", min_mem_mb))
-        .arg(format!("-Xmx{}M", ram_mb))
-        .arg("-XX:+IgnoreUnrecognizedVMOptions")
-        .arg("-XX:+UnlockExperimentalVMOptions")
-        .arg("-XX:+UseG1GC")
-        .arg(format!("-XX:ParallelGCThreads={parallel_gc_threads}"))
-        .arg(format!("-XX:ConcGCThreads={conc_gc_threads}"))
-        .arg("-XX:G1NewSizePercent=20")
-        .arg("-XX:G1MaxNewSizePercent=40")
-        .arg("-XX:MaxGCPauseMillis=15")
-        .arg("-XX:InitiatingHeapOccupancyPercent=45")
-        .arg("-XX:G1MixedGCCountTarget=8")
-        .arg("-XX:G1MixedGCLiveThresholdPercent=65")
-        .arg("-XX:G1HeapWastePercent=5")
-        .arg("-XX:G1ReservePercent=20")
-        .arg(format!("-XX:G1HeapRegionSize={region_size_mb}M"))
-        .arg("-XX:SoftRefLRUPolicyMSPerMB=50")
-        .arg("-XX:+AlwaysPreTouch")
-        .arg("-XX:+DisableExplicitGC")
-        .arg("-XX:+ParallelRefProcEnabled")
-        .arg("-XX:+PerfDisableSharedMem")
-        .arg("-XX:ReservedCodeCacheSize=256M")
-        .arg("-XX:InitialCodeCacheSize=64M")
-        .arg("-XX:MaxInlineLevel=15")
-        .arg("-XX:FreqInlineSize=500")
-        .arg("-XX:InlineSmallCode=2000")
-        .arg("-XX:BiasedLockingStartupDelay=0")
-        .arg("-Dsun.java2d.dpiaware=true")
-        .arg("-Djava.net.preferIPv4Stack=true")
-        .arg("-Dlog4j2.formatMsgNoLookups=true")
-        .arg("-Dfml.ignoreInvalidMinecraftCertificates=true")
-        .arg("-Dfml.ignorePatchDiscrepancies=true")
-        .arg("-Dorg.lwjgl.opengl.Display.allowSoftwareOpenGL=false")
-        .arg("-Dorg.lwjgl.opengl.Window.undecorated=true")
-        .arg("-Dpurefps.seamlessLaunch=true");
+    cmd.args([
+        format!("-Xms{min_mem_mb}M"),
+        format!("-Xmx{ram_mb}M"),
+    ])
+    .args([
+        "-XX:+IgnoreUnrecognizedVMOptions",
+        "-XX:+UnlockExperimentalVMOptions",
+        "-XX:+UseG1GC",
+    ])
+    .args([
+        format!("-XX:ParallelGCThreads={parallel_gc_threads}"),
+        format!("-XX:ConcGCThreads={conc_gc_threads}"),
+        format!("-XX:G1HeapRegionSize={region_size_mb}M"),
+    ])
+    .args([
+        "-XX:G1NewSizePercent=20",
+        "-XX:G1MaxNewSizePercent=40",
+        "-XX:MaxGCPauseMillis=15",
+        "-XX:InitiatingHeapOccupancyPercent=45",
+        "-XX:G1MixedGCCountTarget=8",
+        "-XX:G1MixedGCLiveThresholdPercent=65",
+        "-XX:G1HeapWastePercent=5",
+        "-XX:G1ReservePercent=20",
+        "-XX:SoftRefLRUPolicyMSPerMB=50",
+        "-XX:+AlwaysPreTouch",
+        "-XX:+DisableExplicitGC",
+        "-XX:+ParallelRefProcEnabled",
+        "-XX:+PerfDisableSharedMem",
+        "-XX:ReservedCodeCacheSize=256M",
+        "-XX:InitialCodeCacheSize=64M",
+        "-XX:MaxInlineLevel=15",
+        "-XX:FreqInlineSize=500",
+        "-XX:InlineSmallCode=2000",
+        "-XX:BiasedLockingStartupDelay=0",
+        "-Dsun.java2d.dpiaware=true",
+        "-Djava.net.preferIPv4Stack=true",
+        "-Dlog4j2.formatMsgNoLookups=true",
+        "-Dfml.ignoreInvalidMinecraftCertificates=true",
+        "-Dfml.ignorePatchDiscrepancies=true",
+        "-Dorg.lwjgl.opengl.Display.allowSoftwareOpenGL=false",
+        "-Dorg.lwjgl.opengl.Window.undecorated=true",
+        "-Dpurefps.seamlessLaunch=true",
+    ]);
     if is_vulkan {
         cmd.arg("-Dpurefps.rendererBackend=vulkan");
         if let Some(ref vk_dll) = vulkan_dll_in_natives {
@@ -2294,8 +2276,8 @@ fn run_direct_jvm_inner(
             .flatten()
             .flatten()
             .any(|entry| {
-                let fname = entry.file_name().to_string_lossy().to_string();
-                if extract_purefps_jar_semver(&fname).is_none() {
+                let os_name = entry.file_name();
+                if extract_purefps_jar_semver(&os_name.to_string_lossy()).is_none() {
                     return false;
                 }
                 File::open(entry.path())
@@ -2316,7 +2298,8 @@ fn run_direct_jvm_inner(
         if let Ok(entries) = std::fs::read_dir(&storage_dir) {
             let now = SystemTime::now();
             for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
+                let os_name = entry.file_name();
+                let name = os_name.to_string_lossy();
                 if name.starts_with(".session_token_") && name.ends_with(".tmp") {
                     let is_stale = entry
                         .metadata()
@@ -2382,33 +2365,37 @@ fn run_direct_jvm_inner(
     };
 
     let clean_uuid = crate::auth::normalize_mc_uuid(&uuid);
+    let win_w_str = win_w.to_string();
+    let win_h_str = win_h.to_string();
     cmd.arg(format!("-Djava.library.path={}", natives_dir.display()))
         .arg(format!("-Dorg.lwjgl.librarypath={}", natives_dir.display()))
-        .arg("-cp")
-        .arg(classpath)
-        .arg("net.minecraft.launchwrapper.Launch")
-        .arg("--username")
-        .arg(&username)
-        .arg("--version")
-        .arg("1.8.9")
-        .arg("--gameDir")
-        .arg(&active_game_dir)
-        .arg("--assetsDir")
-        .arg(&prefs.assets_dir)
-        .arg("--assetIndex")
-        .arg("1.8")
-        .arg("--uuid")
-        .arg(&clean_uuid)
-        .arg("--accessToken")
-        .arg(&cli_access_token)
-        .arg("--userType")
-        .arg(&user_type)
-        .arg("--width")
-        .arg(win_w.to_string())
-        .arg("--height")
-        .arg(win_h.to_string())
-        .arg("--tweakClass")
-        .arg("net.minecraftforge.fml.common.launcher.FMLTweaker");
+        .args([
+            "-cp",
+            &classpath,
+            "net.minecraft.launchwrapper.Launch",
+            "--username",
+            &username,
+            "--version",
+            "1.8.9",
+            "--gameDir",
+            &active_game_dir,
+            "--assetsDir",
+            &prefs.assets_dir,
+            "--assetIndex",
+            "1.8",
+            "--uuid",
+            &clean_uuid,
+            "--accessToken",
+            &cli_access_token,
+            "--userType",
+            &user_type,
+            "--width",
+            &win_w_str,
+            "--height",
+            &win_h_str,
+            "--tweakClass",
+            "net.minecraftforge.fml.common.launcher.FMLTweaker",
+        ]);
 
     if !use_quick_bridge_file {
         if let Some(ref srv) = prefs.selected_server {
@@ -2482,16 +2469,25 @@ fn run_direct_jvm_inner(
         Arc::clone(&menu_ready_flag),
     );
 
-    spawn_game_hang_watchdog(
+    spawn_game_hang_watchdog(HangWatchdogContext {
         child_pid,
-        PathBuf::from(&active_game_dir),
+        game_dir: PathBuf::from(&active_game_dir),
         launch_time,
-        Arc::clone(timeline),
-        proxy.clone(),
-        Arc::clone(&stop_hang_watchdog),
-        Arc::clone(&menu_ready_flag),
-        Arc::clone(manual_diag_flag),
-    );
+        timeline: Arc::clone(timeline),
+        proxy: proxy.clone(),
+        stop_flag: Arc::clone(&stop_hang_watchdog),
+        menu_ready_flag: Arc::clone(&menu_ready_flag),
+        manual_diag_flag: Arc::clone(manual_diag_flag),
+    });
+
+    fn push_console_tail(tail: &Mutex<VecDeque<String>>, line: &str) {
+        if let Ok(mut guard) = tail.lock() {
+            if guard.len() >= 180 {
+                guard.pop_front();
+            }
+            guard.push_back(line.to_owned());
+        }
+    }
 
     let console_tail: Arc<Mutex<VecDeque<String>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(180)));
@@ -2525,12 +2521,7 @@ fn run_direct_jvm_inner(
                     stop_on_ready.store(true, Ordering::Relaxed);
                     let _ = p_out.send_event(AppEvent::MinecraftMenuReady);
                 }
-                if let Ok(mut guard) = tail_out.lock() {
-                    if guard.len() >= 180 {
-                        guard.pop_front();
-                    }
-                    guard.push_back(line.clone());
-                }
+                push_console_tail(&tail_out, &line);
                 let _ = p_out.send_event(AppEvent::LogLine(line));
             }
         })
@@ -2545,12 +2536,7 @@ fn run_direct_jvm_inner(
             for line in reader.lines().map_while(Result::ok) {
                 let tagged = format!("[STDERR] {line}");
                 let _ = tl_err.observe_game_log_line(&tagged);
-                if let Ok(mut guard) = tail_err.lock() {
-                    if guard.len() >= 180 {
-                        guard.pop_front();
-                    }
-                    guard.push_back(tagged.clone());
-                }
+                push_console_tail(&tail_err, &tagged);
                 let _ = p_err.send_event(AppEvent::LogLine(tagged));
             }
         })
@@ -2692,7 +2678,7 @@ mod tests {
         .unwrap();
 
         let detected_log =
-            detect_recent_crash_in_dirs(&[tmp.clone()], since, &[], None).expect("doit détecter fml log");
+            detect_recent_crash_in_dirs(std::slice::from_ref(&tmp), since, &[], None).expect("doit détecter fml log");
         assert!(detected_log.summary.contains("InvalidInjectionException"));
 
         std::fs::write(
@@ -2702,7 +2688,7 @@ mod tests {
         .unwrap();
 
         let detected_rep =
-            detect_recent_crash_in_dirs(&[tmp.clone()], since, &[], Some(-1)).expect("doit détecter crash-report");
+            detect_recent_crash_in_dirs(std::slice::from_ref(&tmp), since, &[], Some(-1)).expect("doit détecter crash-report");
         assert_eq!(detected_rep.summary, "Initializing game");
         assert_eq!(detected_rep.exit_code, Some(-1));
 
