@@ -66,6 +66,9 @@ public abstract class MixinMinecraft {
     private boolean fullscreen;
 
     @Shadow
+    public boolean skipRenderWorld;
+
+    @Shadow
     public abstract void toggleFullscreen();
 
     @Unique
@@ -112,7 +115,7 @@ public abstract class MixinMinecraft {
             }
             return BlackHoleEmergenceRenderer.isBootEmergenceComplete() ? 120 : 240;
         }
-        return this.gameSettings.limitFramerate;
+        return this.gameSettings != null ? this.gameSettings.limitFramerate : 60;
     }
 
     /**
@@ -280,7 +283,7 @@ public abstract class MixinMinecraft {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;clear(I)V", ordinal = 0)
     )
     private void purefps$skipRedundantPreWorldClear(int mask) {
-        if (!PureFPSConfig.enabled || this.theWorld == null) {
+        if (!PureFPSConfig.enabled || this.theWorld == null || this.skipRenderWorld) {
             net.minecraft.client.renderer.GlStateManager.clear(mask);
         }
     }
@@ -288,8 +291,10 @@ public abstract class MixinMinecraft {
     @Inject(method = "shutdownMinecraftApplet", at = @At("HEAD"))
     private void purefps$flushDirtyConfigOnShutdown(CallbackInfo ci) {
         dev.purefps.core.ClientHangWatchdog.shutdown();
-        GpuFramePacer.release();
-        dev.purefps.core.FastFontBatcher.deleteGlResources();
+        if (Display.isCreated()) {
+            GpuFramePacer.release();
+            dev.purefps.core.FastFontBatcher.deleteGlResources();
+        }
         dev.purefps.module.MashModules.saveNow();
         PureFPSConfig.save();
     }

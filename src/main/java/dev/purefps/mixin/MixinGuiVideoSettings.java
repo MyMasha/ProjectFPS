@@ -13,12 +13,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(GuiVideoSettings.class)
 public abstract class MixinGuiVideoSettings extends GuiScreen {
 
+    @org.spongepowered.asm.mixin.Unique
     private static final int MASHCLIENT_BUTTON_ID = 28189;
 
     @Inject(method = "initGui", at = @At("RETURN"))
     private void purefps$addVideoSettingsButton(CallbackInfo ci) {
         for (GuiButton btn : this.buttonList) {
-            if (btn.id == 200) {
+            if (btn != null && btn.id == 200) {
                 btn.xPosition = this.width / 2 - 155;
                 btn.width = 150;
                 break;
@@ -36,8 +37,10 @@ public abstract class MixinGuiVideoSettings extends GuiScreen {
 
     @Inject(method = "actionPerformed", at = @At("HEAD"), cancellable = true)
     private void purefps$onMashClientButtonClicked(GuiButton button, CallbackInfo ci) {
-        if (button.enabled && button.id == MASHCLIENT_BUTTON_ID) {
-            this.mc.gameSettings.saveOptions();
+        if (button != null && button.enabled && button.id == MASHCLIENT_BUTTON_ID && this.mc != null) {
+            if (this.mc.gameSettings != null) {
+                this.mc.gameSettings.saveOptions();
+            }
             this.mc.displayGuiScreen(new GuiMashClientMenu(this));
             ci.cancel();
         }

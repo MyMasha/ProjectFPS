@@ -148,4 +148,17 @@ public class MixinOpenGlHelper {
             }
         }
     }
+
+    @org.spongepowered.asm.mixin.injection.Inject(
+            method = "glDeleteFramebuffers",
+            at = @org.spongepowered.asm.mixin.injection.At("HEAD")
+    )
+    private static void purefps$invalidateOnDeleteFramebuffer(
+            int framebufferIn,
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci
+    ) {
+        if (framebufferIn >= 0 && GlStateCache.boundFramebuffer == framebufferIn) {
+            GlStateCache.invalidateFramebuffer();
+        }
+    }
 }

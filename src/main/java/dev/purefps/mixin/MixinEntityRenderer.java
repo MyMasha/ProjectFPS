@@ -200,13 +200,15 @@ public class MixinEntityRenderer {
 
     @Inject(method = "orientCamera", at = @At("RETURN"))
     private void purefps$endFreelookOrient(float partialTicks, CallbackInfo ci) {
-        if (this.purefps$swappedFreelookAngles && this.mc != null && this.mc.thePlayer != null) {
-            EntityPlayerSP p = this.mc.thePlayer;
-            p.rotationYaw = this.purefps$realYaw;
-            p.prevRotationYaw = this.purefps$realPrevYaw;
-            p.rotationPitch = this.purefps$realPitch;
-            p.prevRotationPitch = this.purefps$realPrevPitch;
+        if (this.purefps$swappedFreelookAngles) {
             this.purefps$swappedFreelookAngles = false;
+            if (this.mc != null && this.mc.thePlayer != null) {
+                EntityPlayerSP p = this.mc.thePlayer;
+                p.rotationYaw = this.purefps$realYaw;
+                p.prevRotationYaw = this.purefps$realPrevYaw;
+                p.rotationPitch = this.purefps$realPitch;
+                p.prevRotationPitch = this.purefps$realPrevPitch;
+            }
         }
     }
 
@@ -290,9 +292,11 @@ public class MixinEntityRenderer {
 
     @Inject(method = "updateLightmap", at = @At("RETURN"))
     private void purefps$endFullbrightLightmap(float partialTicks, CallbackInfo ci) {
-        if (this.purefps$overrodeGamma && this.mc != null && this.mc.gameSettings != null) {
-            this.mc.gameSettings.gammaSetting = this.purefps$savedGamma;
+        if (this.purefps$overrodeGamma) {
             this.purefps$overrodeGamma = false;
+            if (this.mc != null && this.mc.gameSettings != null) {
+                this.mc.gameSettings.gammaSetting = this.purefps$savedGamma;
+            }
         }
     }
 

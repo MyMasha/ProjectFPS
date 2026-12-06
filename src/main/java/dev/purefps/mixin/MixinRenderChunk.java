@@ -362,9 +362,6 @@ public abstract class MixinRenderChunk {
                                 this.postRenderBlocks(layer, x, y, z, wr, compiledchunk);
                             }
                         }
-                        if (lastForgeLayer != null) {
-                            ForgeHooksClient.setRenderLayer(null);
-                        }
                         if (trackAnims) {
                             SmartAnimations.finishChunkBuild(compiledchunk);
                             trackAnims = false;
@@ -375,6 +372,9 @@ public abstract class MixinRenderChunk {
                             compiledchunk.setVisibility(visGraph.computeVisibility());
                         }
                     } finally {
+                        if (lastForgeLayer != null) {
+                            ForgeHooksClient.setRenderLayer(null);
+                        }
                         if (trackAnims) {
                             SmartAnimations.abortChunkBuild();
                         }

@@ -181,9 +181,18 @@ public abstract class MixinVertexBuffer implements FastVertexBuffer {
         return this.purefps$customEboId;
     }
 
+    @Unique
+    private void purefps$deleteCustomEbo() {
+        if (this.purefps$customEboId >= 0) {
+            OpenGlHelper.glDeleteBuffers(this.purefps$customEboId);
+            this.purefps$customEboId = -1;
+        }
+    }
+
     @Override
     public void purefps$uploadCustomIndexBuffer(ByteBuffer sortedUshortIndices, int quadCount) {
-        if (sortedUshortIndices == null || quadCount <= 0) {
+        if (sortedUshortIndices == null || quadCount <= 0 || quadCount > dev.purefps.core.QuadIndexBuffer.MAX_USHORT_QUADS) {
+            this.purefps$deleteCustomEbo();
             return;
         }
         if (this.purefps$customEboId < 0) {
@@ -214,6 +223,7 @@ public abstract class MixinVertexBuffer implements FastVertexBuffer {
 
     @Inject(method = "bufferData", at = @At("HEAD"), cancellable = true)
     private void purefps$fastOrphanedChunkUpload(ByteBuffer byteBuffer, CallbackInfo ci) {
+        this.purefps$deleteCustomEbo();
         if (!PureFPSConfig.enabled || this.vertexFormat != DefaultVertexFormats.BLOCK) {
             this.purefps$releaseArenaSlot();
             this.purefps$antiSeamReady = false;
@@ -288,10 +298,7 @@ public abstract class MixinVertexBuffer implements FastVertexBuffer {
     @Inject(method = "deleteGlBuffers", at = @At("HEAD"))
     private void purefps$resetAllocationTracking(CallbackInfo ci) {
         this.purefps$releaseArenaSlot();
-        if (this.purefps$customEboId >= 0) {
-            OpenGlHelper.glDeleteBuffers(this.purefps$customEboId);
-            this.purefps$customEboId = -1;
-        }
+        this.purefps$deleteCustomEbo();
         this.purefps$allocatedBytes = 0;
         this.purefps$antiSeamReady = false;
         this.purefps$indexedArenaChunk = false;

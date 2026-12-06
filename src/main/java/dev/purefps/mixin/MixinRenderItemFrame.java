@@ -121,38 +121,50 @@ public abstract class MixinRenderItemFrame extends Render<EntityItemFrame> {
             return;
         }
 
-        GlStateManager.pushMatrix();
         BlockPos blockpos = entity.getHangingPosition();
-        double d0 = (double) blockpos.getX() - entity.posX + x;
-        double d1 = (double) blockpos.getY() - entity.posY + y;
-        double d2 = (double) blockpos.getZ() - entity.posZ + z;
-        GlStateManager.translate(d0 + 0.5D, d1 + 0.5D, d2 + 0.5D);
-        GlStateManager.rotate(180.0F - entity.rotationYaw, 0.0F, 1.0F, 0.0F);
-        this.renderManager.renderEngine.bindTexture(TextureMap.locationBlocksTexture);
-
-        BlockRendererDispatcher brd = this.mc.getBlockRendererDispatcher();
-        int gen = FastItemFrameRenderer.getReloadGeneration();
-        if (gen != this.purefps$cachedModelGen || this.purefps$cachedNormalModel == null || this.purefps$cachedMapModel == null) {
-            ModelManager modelManager = brd.getBlockModelShapes().getModelManager();
-            this.purefps$cachedNormalModel = modelManager.getModel(this.itemFrameModel);
-            this.purefps$cachedMapModel = modelManager.getModel(this.mapModel);
-            this.purefps$cachedModelGen = gen;
+        if (blockpos == null) {
+            return;
         }
-        IBakedModel frameBakedModel = isFilledMap ? this.purefps$cachedMapModel : this.purefps$cachedNormalModel;
 
         GlStateManager.pushMatrix();
-        GlStateManager.translate(-0.5F, -0.5F, -0.5F);
-        FastItemFrameRenderer.renderFrameBorderCached(brd.getBlockModelRenderer(), frameBakedModel, isFilledMap);
-        GlStateManager.popMatrix();
+        try {
+            double d0 = (double) blockpos.getX() - entity.posX + x;
+            double d1 = (double) blockpos.getY() - entity.posY + y;
+            double d2 = (double) blockpos.getZ() - entity.posZ + z;
+            GlStateManager.translate(d0 + 0.5D, d1 + 0.5D, d2 + 0.5D);
+            GlStateManager.rotate(180.0F - entity.rotationYaw, 0.0F, 1.0F, 0.0F);
+            this.renderManager.renderEngine.bindTexture(TextureMap.locationBlocksTexture);
 
-        if (displayed != null) {
-            GlStateManager.translate(0.0F, 0.0F, 0.4375F);
-            this.purefps$renderDisplayedItemFast(entity, displayed, distSq);
+            BlockRendererDispatcher brd = this.mc.getBlockRendererDispatcher();
+            int gen = FastItemFrameRenderer.getReloadGeneration();
+            if (gen != this.purefps$cachedModelGen || this.purefps$cachedNormalModel == null || this.purefps$cachedMapModel == null) {
+                ModelManager modelManager = brd.getBlockModelShapes().getModelManager();
+                this.purefps$cachedNormalModel = modelManager.getModel(this.itemFrameModel);
+                this.purefps$cachedMapModel = modelManager.getModel(this.mapModel);
+                this.purefps$cachedModelGen = gen;
+            }
+            IBakedModel frameBakedModel = isFilledMap ? this.purefps$cachedMapModel : this.purefps$cachedNormalModel;
+
+            GlStateManager.pushMatrix();
+            try {
+                GlStateManager.translate(-0.5F, -0.5F, -0.5F);
+                FastItemFrameRenderer.renderFrameBorderCached(brd.getBlockModelRenderer(), frameBakedModel, isFilledMap);
+            } finally {
+                GlStateManager.popMatrix();
+            }
+
+            if (displayed != null) {
+                GlStateManager.translate(0.0F, 0.0F, 0.4375F);
+                this.purefps$renderDisplayedItemFast(entity, displayed, distSq);
+            }
+        } finally {
+            GlStateManager.popMatrix();
         }
 
-        GlStateManager.popMatrix();
-
-        if (this.renderManager.pointedEntity == entity && displayed != null && displayed.hasDisplayName()) {
+        if (this.renderManager.pointedEntity == entity
+                && entity.facingDirection != null
+                && displayed != null
+                && displayed.hasDisplayName()) {
             this.renderName(
                     entity,
                     x + (double) ((float) entity.facingDirection.getFrontOffsetX() * 0.3F),

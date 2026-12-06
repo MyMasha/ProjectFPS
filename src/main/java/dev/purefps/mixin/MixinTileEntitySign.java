@@ -40,6 +40,13 @@ public class MixinTileEntitySign implements SignTextCacheAccess {
 
     @Override
     public String purefps$getCachedLine(int index, IChatComponent rawComponent, FontRenderer fontRenderer) {
+        if (index < 0 || index >= 4) {
+            if (rawComponent == null || fontRenderer == null) {
+                return "";
+            }
+            List<IChatComponent> fallback = GuiUtilRenderComponents.splitText(rawComponent, 90, fontRenderer, false, true);
+            return (fallback != null && !fallback.isEmpty()) ? fallback.get(0).getFormattedText() : "";
+        }
         if (rawComponent == null) {
             this.purefps$lastRaw[index] = null;
             this.purefps$cachedFormatted[index] = "";
@@ -63,6 +70,9 @@ public class MixinTileEntitySign implements SignTextCacheAccess {
 
     @Override
     public int purefps$getCachedHalfWidth(int index) {
+        if (index < 0 || index >= 4) {
+            return 0;
+        }
         return this.purefps$cachedHalfWidths[index];
     }
 

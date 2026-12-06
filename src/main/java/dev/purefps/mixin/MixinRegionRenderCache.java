@@ -39,6 +39,8 @@ public class MixinRegionRenderCache {
     private void purefps$attachPooledArrays(World worldIn, BlockPos posFromIn, BlockPos posToIn, int subIn, CallbackInfo ci) {
         if (this.combinedLights != null && this.combinedLights.length == 0) {
             this.combinedLights = RegionCachePool.acquireLights();
+        }
+        if (this.blockStates != null && this.blockStates.length == 0) {
             this.blockStates = RegionCachePool.acquireStates();
         }
     }

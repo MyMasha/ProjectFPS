@@ -49,6 +49,9 @@ public abstract class MixinTileEntityRendererDispatcher {
      */
     @Overwrite
     public void renderTileEntity(TileEntity tileentityIn, float partialTicks, int destroyStage) {
+        if (tileentityIn == null) {
+            return;
+        }
         double distSq = tileentityIn.getDistanceSq(this.entityX, this.entityY, this.entityZ);
         if (PureFPSConfig.enabled && destroyStage < 0
                 && PureFPSConfig.tileEntityDistanceCulling
@@ -65,7 +68,7 @@ public abstract class MixinTileEntityRendererDispatcher {
             if (!tileentityIn.hasFastRenderer()) {
                 int combined = (PureFPSConfig.enabled && tileentityIn instanceof dev.purefps.core.TileEntityLightCache)
                         ? ((dev.purefps.core.TileEntityLightCache) tileentityIn).purefps$getCachedCombinedLight(this.worldObj, blockpos)
-                        : this.worldObj.getCombinedLight(blockpos, 0);
+                        : (this.worldObj != null && blockpos != null ? this.worldObj.getCombinedLight(blockpos, 0) : 0);
                 int lx = combined & 0xFFFF;
                 int ly = (combined >>> 16) & 0xFFFF;
                 OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, (float) lx, (float) ly);

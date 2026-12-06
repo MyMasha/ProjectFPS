@@ -120,6 +120,18 @@ public abstract class MixinEffectRenderer {
                 }
             }
         }
+        int finalSize = list.size();
+        if (finalSize > size) {
+            for (int i = size; i < finalSize; i++) {
+                EntityFX spawned = list.get(i);
+                if (spawned != null && !spawned.isDead) {
+                    if (write != i) {
+                        list.set(write, spawned);
+                    }
+                    write++;
+                }
+            }
+        }
         // Troncature O(dead) depuis la fin (0 décalage mémoire dans ArrayList)
         for (int i = list.size() - 1; i >= write; i--) {
             list.remove(i);
@@ -132,6 +144,9 @@ public abstract class MixinEffectRenderer {
             return;
         }
         ci.cancel();
+        if (entityIn == null) {
+            return;
+        }
 
         boolean anyParticles = false;
         for (int i = 0; i < 3 && !anyParticles; i++) {
@@ -155,67 +170,69 @@ public abstract class MixinEffectRenderer {
         boolean cullFrustum = PureFPSConfig.particleFrustumCulling;
         boolean glStateOpened = false;
 
-        for (int layer = 0; layer < 3; ++layer) {
-            for (int alphaIdx = 0; alphaIdx < 2; ++alphaIdx) {
-                List<EntityFX> list = this.fxLayers[layer][alphaIdx];
-                int size = list.size();
-                if (size == 0) {
-                    continue;
-                }
-
-                Tessellator tessellator = null;
-                WorldRenderer worldrenderer = null;
-                boolean layerStarted = false;
-
-                for (int k = 0; k < size; ++k) {
-                    EntityFX entityfx = list.get(k);
-                    if (entityfx == null) {
-                        continue;
-                    }
-                    if (cullFrustum && !OcclusionCuller.isParticleInFrustum(entityfx.posX, entityfx.posY, entityfx.posZ, 1.0F)) {
-                        PureFPSConfig.frameParticlesAccumulator++;
+        try {
+            for (int layer = 0; layer < 3; ++layer) {
+                for (int alphaIdx = 0; alphaIdx < 2; ++alphaIdx) {
+                    List<EntityFX> list = this.fxLayers[layer][alphaIdx];
+                    int size = list.size();
+                    if (size == 0) {
                         continue;
                     }
 
-                    if (!glStateOpened) {
-                        GlStateManager.enableBlend();
-                        GlStateManager.blendFunc(770, 771);
-                        GlStateManager.alphaFunc(516, 0.003921569F);
-                        glStateOpened = true;
-                    }
-                    if (!layerStarted) {
-                        GlStateManager.depthMask(alphaIdx == 1);
-                        if (layer == 1) {
-                            this.renderer.bindTexture(TextureMap.locationBlocksTexture);
-                        } else {
-                            this.renderer.bindTexture(particleTextures);
+                    Tessellator tessellator = null;
+                    WorldRenderer worldrenderer = null;
+                    boolean layerStarted = false;
+
+                    for (int k = 0; k < size; ++k) {
+                        EntityFX entityfx = list.get(k);
+                        if (entityfx == null) {
+                            continue;
                         }
-                        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-                        tessellator = Tessellator.getInstance();
-                        worldrenderer = tessellator.getWorldRenderer();
-                        worldrenderer.begin(7, DefaultVertexFormats.PARTICLE_POSITION_TEX_COLOR_LMAP);
-                        layerStarted = true;
+                        if (cullFrustum && !OcclusionCuller.isParticleInFrustum(entityfx.posX, entityfx.posY, entityfx.posZ, 1.0F)) {
+                            PureFPSConfig.frameParticlesAccumulator++;
+                            continue;
+                        }
+
+                        if (!glStateOpened) {
+                            GlStateManager.enableBlend();
+                            GlStateManager.blendFunc(770, 771);
+                            GlStateManager.alphaFunc(516, 0.003921569F);
+                            glStateOpened = true;
+                        }
+                        if (!layerStarted) {
+                            GlStateManager.depthMask(alphaIdx == 1);
+                            if (layer == 1) {
+                                this.renderer.bindTexture(TextureMap.locationBlocksTexture);
+                            } else {
+                                this.renderer.bindTexture(particleTextures);
+                            }
+                            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                            tessellator = Tessellator.getInstance();
+                            worldrenderer = tessellator.getWorldRenderer();
+                            worldrenderer.begin(7, DefaultVertexFormats.PARTICLE_POSITION_TEX_COLOR_LMAP);
+                            layerStarted = true;
+                        }
+
+                        try {
+                            entityfx.renderParticle(worldrenderer, entityIn, partialTicks, rotX, rotXZ, rotZ, rotYZ, rotXY);
+                        } catch (Exception | LinkageError throwable) {
+                            CrashReport report = CrashReport.makeCrashReport(throwable, "Rendering Particle");
+                            report.makeCategory("Particle being rendered");
+                            throw new ReportedException(report);
+                        }
                     }
 
-                    try {
-                        entityfx.renderParticle(worldrenderer, entityIn, partialTicks, rotX, rotXZ, rotZ, rotYZ, rotXY);
-                    } catch (Exception | LinkageError throwable) {
-                        CrashReport report = CrashReport.makeCrashReport(throwable, "Rendering Particle");
-                        report.makeCategory("Particle being rendered");
-                        throw new ReportedException(report);
+                    if (layerStarted) {
+                        tessellator.draw();
                     }
-                }
-
-                if (layerStarted) {
-                    tessellator.draw();
                 }
             }
-        }
-
-        if (glStateOpened) {
-            GlStateManager.depthMask(true);
-            GlStateManager.disableBlend();
-            GlStateManager.alphaFunc(516, 0.1F);
+        } finally {
+            if (glStateOpened) {
+                GlStateManager.depthMask(true);
+                GlStateManager.disableBlend();
+                GlStateManager.alphaFunc(516, 0.1F);
+            }
         }
     }
 
@@ -232,6 +249,9 @@ public abstract class MixinEffectRenderer {
             return;
         }
         ci.cancel();
+        if (this.worldObj == null || pos == null || state == null) {
+            return;
+        }
         Block block = state.getBlock();
         if (!block.isAir(this.worldObj, pos) && !block.addDestroyEffects(this.worldObj, pos, (EffectRenderer) (Object) this)) {
             state = block.getActualState(state, this.worldObj, pos);

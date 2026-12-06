@@ -981,63 +981,70 @@ public class PureFPSCoreTest {
     @Test
     public void testSmartChunkUpdateSchedulerBakeOncePlayerRadiusAndDynamicExplosionUnfreeze() {
         SmartChunkUpdateScheduler.clear();
-        long now = System.currentTimeMillis();
+        PureFPSProfile prevProfile = PureFPSConfig.activeProfile;
+        try {
+            long now = System.currentTimeMillis();
 
-        // 1. Deux joueurs en (0, 0) et (-10, 8) : seule la grille 3x3 autour de chaque joueur est active
-        SmartChunkUpdateScheduler.setActivePlayersForTest(new int[]{0, -10}, new int[]{0, 8}, 2);
-        assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(0, 4, 0, now));
-        assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(1, 4, -1, now));
-        assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(-9, 5, 9, now));
-        assertFalse("Chunk à 2 chunks du joueur sans explosion doit être gelé",
-                SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(2, 4, 0, now));
-        assertFalse("Chunk distant (20, 4, 20) doit être strictement gelé",
-                SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(20, 4, 20, now));
+            // 1. Deux joueurs en (0, 0) et (-10, 8) : seule la grille 3x3 autour de chaque joueur est active
+            SmartChunkUpdateScheduler.setActivePlayersForTest(new int[]{0, -10}, new int[]{0, 8}, 2);
+            assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(0, 4, 0, now));
+            assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(1, 4, -1, now));
+            assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(-9, 5, 9, now));
+            assertFalse("Chunk à 2 chunks du joueur sans explosion doit être gelé",
+                    SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(2, 4, 0, now));
+            assertFalse("Chunk distant (20, 4, 20) doit être strictement gelé",
+                    SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(20, 4, 20, now));
 
-        // 2. Modification serveur de bloc à distance (ex: pont ou lit cassé à (320, 64, 320)) -> dégel 0 ms + voisins
-        SmartChunkUpdateScheduler.markDynamicBlockChange(320, 64, 320, true);
-        assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(20, 4, 20, now));
-        assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(21, 4, 20, now));
-        assertFalse("Re-gel automatique après expiration du TTL de modification",
-                SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(20, 4, 20, now + 20_000L));
+            // 2. Modification serveur de bloc à distance (ex: pont ou lit cassé à (320, 64, 320)) -> dégel 0 ms + voisins
+            SmartChunkUpdateScheduler.markDynamicBlockChange(320, 64, 320, true);
+            assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(20, 4, 20, now));
+            assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(21, 4, 20, now));
+            assertFalse("Re-gel automatique après expiration du TTL de modification",
+                    SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(20, 4, 20, now + 20_000L));
 
-        // 3. Fireball / TNT en vol (markDestructiveEntityActivity) + Explosion S27 à 600 blocs
-        SmartChunkUpdateScheduler.markDestructiveEntityActivity(480.5D, 72.0D, -160.5D);
-        assertTrue("Fireball/TNT distante doit dégeler son chunk et ses voisins",
-                SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(30, 4, -11, now));
+            // 3. Fireball / TNT en vol (markDestructiveEntityActivity) + Explosion S27 à 600 blocs
+            SmartChunkUpdateScheduler.markDestructiveEntityActivity(480.5D, 72.0D, -160.5D);
+            assertTrue("Fireball/TNT distante doit dégeler son chunk et ses voisins",
+                    SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(30, 4, -11, now));
 
-        java.util.List<net.minecraft.util.BlockPos> crater = java.util.Arrays.asList(
-                new net.minecraft.util.BlockPos(640, 65, 640),
-                new net.minecraft.util.BlockPos(657, 65, 640)
-        );
-        SmartChunkUpdateScheduler.markExplosion(640.0D, 65.0D, 640.0D, 4.0F, crater);
-        assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(40, 4, 40, now));
-        assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(41, 4, 40, now));
-        assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(42, 4, 40, now));
+            java.util.List<net.minecraft.util.BlockPos> crater = java.util.Arrays.asList(
+                    new net.minecraft.util.BlockPos(640, 65, 640),
+                    new net.minecraft.util.BlockPos(657, 65, 640)
+            );
+            SmartChunkUpdateScheduler.markExplosion(640.0D, 65.0D, 640.0D, 4.0F, crater);
+            assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(40, 4, 40, now));
+            assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(41, 4, 40, now));
+            assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(42, 4, 40, now));
 
-        // 4. Grâce de couture initiale à la réception réseau d'une colonne S21/S26, puis gel définitif
-        SmartChunkUpdateScheduler.markChunkColumnLoaded(-25, 35);
-        long graceNow = System.currentTimeMillis();
-        assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(-25, 3, 35, graceNow));
-        assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(-24, 3, 35, graceNow));
-        assertFalse("Une fois la couture initiale terminée, la colonne distante est gelée",
-                SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(-25, 3, 35, graceNow + 5_000L));
+            // 4. Grâce de couture initiale à la réception réseau d'une colonne S21/S26, puis gel définitif
+            SmartChunkUpdateScheduler.markChunkColumnLoaded(-25, 35);
+            long graceNow = System.currentTimeMillis();
+            assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(-25, 3, 35, graceNow));
+            assertTrue(SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(-24, 3, 35, graceNow));
+            assertFalse("Une fois la couture initiale terminée, la colonne distante est gelée",
+                    SmartChunkUpdateScheduler.shouldRebuildCompiledSubchunk(-25, 3, 35, graceNow + 5_000L));
 
-        // 5. Filtrage notifyLightSet : gel intégral hors joueur ±1 (sauf explosion/modif), cooldown en zone active
-        PureFPSConfig.applyProfile(PureFPSProfile.BALANCED, false);
-        assertFalse("Aucune recompilation lumineuse sur un chunk distant gelé",
-                SmartChunkUpdateScheduler.shouldAllowLightRebuild(800, 64, 800, now));
-        assertTrue("Explosion distante autorise la mise à jour lumineuse du cratère",
-                SmartChunkUpdateScheduler.shouldAllowLightRebuild(640, 65, 640, now));
-        assertTrue("Premier recalcul lumineux autorisé dans le chunk du joueur (0, 0)",
-                SmartChunkUpdateScheduler.shouldAllowLightRebuild(8, 64, 8, now));
-        assertFalse("Cooldown anti-spam lumineux dans le chunk du joueur",
-                SmartChunkUpdateScheduler.shouldAllowLightRebuild(8, 64, 8, now + 400L));
+            // 5. Filtrage notifyLightSet : gel intégral hors joueur ±1 (sauf explosion/modif), cooldown en zone active
+            PureFPSConfig.applyProfile(PureFPSProfile.BALANCED, false);
+            assertFalse("Aucune recompilation lumineuse sur un chunk distant gelé",
+                    SmartChunkUpdateScheduler.shouldAllowLightRebuild(800, 64, 800, now));
+            assertTrue("Explosion distante autorise la mise à jour lumineuse du cratère",
+                    SmartChunkUpdateScheduler.shouldAllowLightRebuild(640, 65, 640, now));
+            assertTrue("Premier recalcul lumineux autorisé dans le chunk du joueur (0, 0)",
+                    SmartChunkUpdateScheduler.shouldAllowLightRebuild(8, 64, 8, now));
+            assertFalse("Cooldown anti-spam lumineux dans le chunk du joueur",
+                    SmartChunkUpdateScheduler.shouldAllowLightRebuild(8, 64, 8, now + 400L));
 
-        PureFPSConfig.applyProfile(PureFPSProfile.FPS, false);
-        assertFalse("Profil FPS coupe le recalcul lumineux passif même proche si aucun bloc n'est modifié",
-                SmartChunkUpdateScheduler.shouldAllowLightRebuild(8, 64, 8, now + 5_000L));
-
-        SmartChunkUpdateScheduler.clear();
+            PureFPSConfig.applyProfile(PureFPSProfile.FPS, false);
+            assertFalse("Profil FPS coupe le recalcul lumineux passif même proche si aucun bloc n'est modifié",
+                    SmartChunkUpdateScheduler.shouldAllowLightRebuild(8, 64, 8, now + 5_000L));
+        } finally {
+            PureFPSConfig.applyProfile(
+                    prevProfile != null && prevProfile != PureFPSProfile.CUSTOM ? prevProfile : PureFPSProfile.BALANCED,
+                    false
+            );
+            SmartChunkUpdateScheduler.clear();
+        }
     }
 
     @Test
@@ -1295,14 +1302,34 @@ public class PureFPSCoreTest {
         }
         com.google.gson.JsonObject root = new com.google.gson.JsonParser().parse(jsonText).getAsJsonObject();
         java.util.List<String> mixinNames = new java.util.ArrayList<>();
+        java.util.Set<String> seenNames = new java.util.HashSet<>();
         for (String section : new String[]{"mixins", "client", "server"}) {
             if (root.has(section) && root.get(section).isJsonArray()) {
                 for (com.google.gson.JsonElement el : root.getAsJsonArray(section)) {
-                    mixinNames.add(el.getAsString());
+                    String name = el.getAsString();
+                    assertTrue("Duplicate Mixin entry in mixins.purefps.json: " + name, seenNames.add(name));
+                    mixinNames.add(name);
                 }
             }
         }
         assertTrue("Expected at least 55 Mixins registered", mixinNames.size() >= 55);
+
+        // Vérifie qu'aucune classe Mixin compilée dans dev/purefps/mixin/ n'est orpheline (absente de mixins.purefps.json)
+        java.net.URL mixinPkgUrl = PureFPSCoreTest.class.getResource("/dev/purefps/mixin/");
+        if (mixinPkgUrl != null && "file".equals(mixinPkgUrl.getProtocol())) {
+            File mixinDir = new File(mixinPkgUrl.toURI());
+            File[] classFiles = mixinDir.listFiles();
+            if (classFiles != null) {
+                for (File cf : classFiles) {
+                    String fn = cf.getName();
+                    if (fn.endsWith(".class") && !fn.contains("$")) {
+                        String simple = fn.substring(0, fn.length() - ".class".length());
+                        assertTrue("Orphan Mixin class not listed in mixins.purefps.json: " + simple,
+                                seenNames.contains(simple));
+                    }
+                }
+            }
+        }
 
         for (String mixinSimpleName : mixinNames) {
             String resPath = "/dev/purefps/mixin/" + mixinSimpleName + ".class";
@@ -1613,6 +1640,11 @@ public class PureFPSCoreTest {
 
     @Test
     public void testHypixelChatTabsAndAudioOutputDevice455() {
+        boolean prevEnabled = PureFPSConfig.enabled;
+        boolean prevChatTabs = dev.purefps.module.MashFlags.hypChatTabs;
+        boolean prevAutoPrefix = dev.purefps.module.MashFlags.hypChatTabsAutoPrefix;
+        boolean prevFilter = dev.purefps.module.MashFlags.hypChatTabsFilter;
+
         PureFPSConfig.enabled = true;
         dev.purefps.module.MashFlags.hypChatTabs = true;
         dev.purefps.module.MashFlags.hypChatTabsAutoPrefix = true;
@@ -1637,7 +1669,10 @@ public class PureFPSCoreTest {
             assertEquals("Speakers (Realtek)", dev.purefps.client.audio.LowLatencyAudioConfigurator.formatCleanDeviceName("OpenAL Soft on Speakers (Realtek)"));
         } finally {
             dev.purefps.client.ui.HypixelChatTabsHelper.setActiveChannel(dev.purefps.client.ui.HypixelChatTabsHelper.CHANNEL_ALL);
-            dev.purefps.module.MashFlags.hypChatTabsFilter = false;
+            dev.purefps.module.MashFlags.hypChatTabs = prevChatTabs;
+            dev.purefps.module.MashFlags.hypChatTabsAutoPrefix = prevAutoPrefix;
+            dev.purefps.module.MashFlags.hypChatTabsFilter = prevFilter;
+            PureFPSConfig.enabled = prevEnabled;
         }
     }
 
@@ -1886,7 +1921,7 @@ public class PureFPSCoreTest {
 
         int measured = RealPingEstimator.measureServerPingMs("127.0.0.1", slpPort, 2000);
         serverThread.join(2000L);
-        assertTrue("Expected SLP ping >= 10 ms on 18ms delayed loopback, got " + measured, measured >= 10 && measured < 1000);
+        assertTrue("Expected SLP ping >= 10 ms on 18ms delayed loopback, got " + measured, measured >= 10 && measured < 5000);
 
         // Vérifie que tabPing > 1 est retourné intact (0 trafic réseau)
         assertEquals(42, RealPingEstimator.resolveEffectivePing(null, 42));

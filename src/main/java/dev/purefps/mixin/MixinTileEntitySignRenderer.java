@@ -74,19 +74,22 @@ public abstract class MixinTileEntitySignRenderer extends TileEntitySpecialRende
             }
             try {
                 SignTextCacheAccess cache = (SignTextCacheAccess) te;
-                int lineCount = te.signText.length;
-                int baseY = -lineCount * 5;
-                for (int k = 0; k < lineCount; ++k) {
-                    IChatComponent comp = te.signText[k];
-                    if (comp == null) {
-                        continue;
-                    }
-                    String line = cache.purefps$getCachedLine(k, comp, fontRenderer);
-                    if (k == te.lineBeingEdited) {
-                        String edited = "> " + line + " <";
-                        fontRenderer.drawString(edited, -fontRenderer.getStringWidth(edited) / 2, k * 10 + baseY, 0);
-                    } else if (!line.isEmpty()) {
-                        fontRenderer.drawString(line, -cache.purefps$getCachedHalfWidth(k), k * 10 + baseY, 0);
+                if (te.signText != null) {
+                    int lineCount = te.signText.length;
+                    int baseY = -lineCount * 5;
+                    for (int k = 0; k < lineCount; ++k) {
+                        IChatComponent comp = te.signText[k];
+                        if (comp == null) {
+                            continue;
+                        }
+                        String line = cache.purefps$getCachedLine(k, comp, fontRenderer);
+                        if (k == te.lineBeingEdited) {
+                            String edited = "> " + line + " <";
+                            fontRenderer.drawString(edited, -fontRenderer.getStringWidth(edited) / 2, k * 10 + baseY, 0);
+                        } else if (!line.isEmpty()) {
+                            int halfW = (k < 4) ? cache.purefps$getCachedHalfWidth(k) : (fontRenderer.getStringWidth(line) / 2);
+                            fontRenderer.drawString(line, -halfW, k * 10 + baseY, 0);
+                        }
                     }
                 }
             } finally {

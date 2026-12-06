@@ -67,6 +67,9 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
 
     @Inject(method = "initGui", at = @At("RETURN"))
     private void purefps$onInitGuiReturn(CallbackInfo ci) {
+        if (this.mc == null || this.mc.getResourcePackRepository() == null) {
+            return;
+        }
         ResourcePackRepository repo = this.mc.getResourcePackRepository();
         this.purefps$rootDir = repo.getDirResourcepacks();
         if (this.purefps$rootDir != null && !this.purefps$rootDir.exists()) {
@@ -104,7 +107,9 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
         if (button != null && button.enabled && button.id == 2) {
             File targetDir = (this.purefps$currentDir != null)
                     ? this.purefps$currentDir
-                    : this.mc.getResourcePackRepository().getDirResourcepacks();
+                    : (this.mc != null && this.mc.getResourcePackRepository() != null
+                    ? this.mc.getResourcePackRepository().getDirResourcepacks()
+                    : null);
             if (targetDir != null) {
                 ResourcePackBrowserHelper.openFolderInFileManager(targetDir);
                 ci.cancel();
