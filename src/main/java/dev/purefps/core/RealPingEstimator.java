@@ -52,11 +52,22 @@ public final class RealPingEstimator {
     private static volatile long lastProbeStartMs = 0L;
     private static volatile int consecutiveFailures = 0;
 
-    // Cache DNS de l'endpoint résolu (évite une résolution DNS toutes les 7 s)
-    private static volatile String cachedDnsHost = "";
-    private static volatile int cachedDnsPort = -1;
-    private static volatile InetSocketAddress cachedDnsEndpoint = null;
-    private static volatile long cachedDnsTimeMs = 0L;
+    private static final class DnsCacheEntry {
+        final String host;
+        final int port;
+        final InetSocketAddress endpoint;
+        final long resolvedAtMs;
+
+        DnsCacheEntry(String host, int port, InetSocketAddress endpoint, long resolvedAtMs) {
+            this.host = host;
+            this.port = port;
+            this.endpoint = endpoint;
+            this.resolvedAtMs = resolvedAtMs;
+        }
+    }
+
+    // Cache DNS atomique de l'endpoint résolu (évite une résolution DNS toutes les 7 s et tout tearing inter-threads)
+    private static volatile DnsCacheEntry cachedDnsEntry = null;
 
     // Filtre médian sur les 3 derniers échantillons pour éliminer tout pic isolé
     private static final int[] SAMPLE_RING = new int[3];
@@ -71,10 +82,7 @@ public final class RealPingEstimator {
         estimatedPingMs = -1;
         lastProbeStartMs = 0L;
         consecutiveFailures = 0;
-        cachedDnsHost = "";
-        cachedDnsPort = -1;
-        cachedDnsEndpoint = null;
-        cachedDnsTimeMs = 0L;
+        cachedDnsEntry = null;
         synchronized (SAMPLE_RING) {
             sampleCount = 0;
             sampleCursor = 0;
@@ -182,19 +190,16 @@ public final class RealPingEstimator {
 
     private static InetSocketAddress resolveEndpointCached(String host, int port) {
         long now = System.currentTimeMillis();
-        InetSocketAddress cached = cachedDnsEndpoint;
-        if (cached != null
-                && port == cachedDnsPort
-                && host.equals(cachedDnsHost)
-                && (now - cachedDnsTimeMs) < DNS_CACHE_TTL_MS) {
-            return cached;
+        DnsCacheEntry entry = cachedDnsEntry;
+        if (entry != null
+                && port == entry.port
+                && host.equals(entry.host)
+                && (now - entry.resolvedAtMs) < DNS_CACHE_TTL_MS) {
+            return entry.endpoint;
         }
         InetSocketAddress fresh = new InetSocketAddress(host, port);
         if (!fresh.isUnresolved()) {
-            cachedDnsHost = host;
-            cachedDnsPort = port;
-            cachedDnsEndpoint = fresh;
-            cachedDnsTimeMs = now;
+            cachedDnsEntry = new DnsCacheEntry(host, port, fresh, now);
         }
         return fresh;
     }
@@ -277,7 +282,7 @@ public final class RealPingEstimator {
             out.flush();
 
             int pongLen = readVarInt(in);
-            if (pongLen <= 0 || pongLen > 64) {
+            if (pongLen < 9 || pongLen > 64) {
                 return tcpConnectMs;
             }
             int pongId = readVarInt(in);

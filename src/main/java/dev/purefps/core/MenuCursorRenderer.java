@@ -175,6 +175,9 @@ public final class MenuCursorRenderer {
             float y1,
             int fillArgb
     ) {
+        boolean pushedMatrices = false;
+        boolean enabledClientArrays = false;
+        boolean useVbo = false;
         try {
             GlStateManager.viewport(0, 0, dispW, dispH);
             GlStateManager.matrixMode(GL11.GL_PROJECTION);
@@ -185,6 +188,7 @@ public final class MenuCursorRenderer {
             GlStateManager.matrixMode(GL11.GL_MODELVIEW);
             GlStateManager.pushMatrix();
             GlStateManager.loadIdentity();
+            pushedMatrices = true;
 
             GlStateManager.disableDepth();
             GlStateManager.depthMask(false);
@@ -211,7 +215,7 @@ public final class MenuCursorRenderer {
             putV(quadBuf, x0, y0, 0.0F, 0.0F);
             quadBuf.flip();
 
-            boolean useVbo = OpenGlHelper.vboSupported;
+            useVbo = OpenGlHelper.vboSupported;
             if (useVbo) {
                 if (quadVboId <= 0) {
                     quadVboId = OpenGlHelper.glGenBuffers();
@@ -221,6 +225,7 @@ public final class MenuCursorRenderer {
                     GL15.glBufferData(GL15.GL_ARRAY_BUFFER, quadBuf, GL15.GL_STREAM_DRAW);
                     GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
                     GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                    enabledClientArrays = true;
                     GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, 0L);
                     GL11.glTexCoordPointer(2, GL11.GL_FLOAT, 16, 8L);
                 } else {
@@ -228,8 +233,12 @@ public final class MenuCursorRenderer {
                 }
             }
             if (!useVbo) {
+                if (OpenGlHelper.vboSupported) {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                }
                 GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
                 GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                enabledClientArrays = true;
                 quadBuf.position(0);
                 GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, quadBuf);
                 quadBuf.position(8);
@@ -250,25 +259,37 @@ public final class MenuCursorRenderer {
             GlStateManager.color(fillR, fillG, fillB, 1.0F);
             GlStateManager.bindTexture(fillTexId);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
-
-            GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-            GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
-            if (useVbo) {
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-            }
-
-            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-            GlStateManager.colorMask(true, true, true, true);
-            GlStateManager.depthMask(true);
-            GlStateManager.enableAlpha();
-            GlStateManager.tryBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ZERO);
-
-            GlStateManager.matrixMode(GL11.GL_MODELVIEW);
-            GlStateManager.popMatrix();
-            GlStateManager.matrixMode(GL11.GL_PROJECTION);
-            GlStateManager.popMatrix();
-            GlStateManager.matrixMode(GL11.GL_MODELVIEW);
         } catch (Exception | LinkageError ignored) {
+        } finally {
+            if (enabledClientArrays) {
+                try {
+                    GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                    GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            if (useVbo) {
+                try {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            if (pushedMatrices) {
+                try {
+                    GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                    GlStateManager.colorMask(true, true, true, true);
+                    GlStateManager.depthMask(true);
+                    GlStateManager.enableAlpha();
+                    GlStateManager.tryBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ZERO);
+
+                    GlStateManager.matrixMode(GL11.GL_MODELVIEW);
+                    GlStateManager.popMatrix();
+                    GlStateManager.matrixMode(GL11.GL_PROJECTION);
+                    GlStateManager.popMatrix();
+                    GlStateManager.matrixMode(GL11.GL_MODELVIEW);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
         }
     }
 

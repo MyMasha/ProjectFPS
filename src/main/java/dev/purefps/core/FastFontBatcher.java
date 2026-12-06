@@ -430,28 +430,39 @@ public final class FastFontBatcher {
             }
             OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
 
-            glyphVaoId = GL30.glGenVertexArrays();
-            GL30.glBindVertexArray(glyphVaoId);
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-            GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-            GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-            GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-            GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, 0L);
-            GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, 12L);
-            GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE_BYTES, 20L);
+            if (glyphVaoId <= 0) {
+                glyphVaoId = GL30.glGenVertexArrays();
+                if (glyphVaoId > 0) {
+                    GL30.glBindVertexArray(glyphVaoId);
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
+                    GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+                    GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                    GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                    GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
+                    GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, 0L);
+                    GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, 12L);
+                    GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE_BYTES, 20L);
+                }
+            }
 
-            decorVaoId = GL30.glGenVertexArrays();
-            GL30.glBindVertexArray(decorVaoId);
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-            GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-            GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-            GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, 0L);
-            GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE_BYTES, 20L);
+            if (decorVaoId <= 0) {
+                decorVaoId = GL30.glGenVertexArrays();
+                if (decorVaoId > 0) {
+                    GL30.glBindVertexArray(decorVaoId);
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
+                    GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+                    GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                    GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
+                    GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, 0L);
+                    GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE_BYTES, 20L);
+                }
+            }
 
             GL30.glBindVertexArray(0);
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            if (glyphVaoId <= 0 || decorVaoId <= 0) {
+                return false;
+            }
         }
         return true;
     }
@@ -481,9 +492,12 @@ public final class FastFontBatcher {
             );
             if (mapped != null) {
                 mappedScratch = mapped;
-                mapped.clear();
-                mapped.put(src);
-                GL15.glUnmapBuffer(GL15.GL_ARRAY_BUFFER);
+                try {
+                    mapped.clear();
+                    mapped.put(src);
+                } finally {
+                    GL15.glUnmapBuffer(GL15.GL_ARRAY_BUFFER);
+                }
                 return baseVert;
             }
         }
@@ -515,9 +529,12 @@ public final class FastFontBatcher {
                     OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
                     int baseVert = uploadSliceToRing(buf, verts, true);
                     GL30.glBindVertexArray(glyphVaoId);
-                    GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
-                    GL30.glBindVertexArray(0);
-                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                    try {
+                        GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
+                    } finally {
+                        GL30.glBindVertexArray(0);
+                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                    }
                 } else if (useLegacyVbo) {
                     drawLegacyVbo(buf, verts, true);
                 } else {
@@ -529,19 +546,25 @@ public final class FastFontBatcher {
                 ByteBuffer dbuf = ensureDecorBuffer();
                 int decorIndexCount = (decorVerts >> 2) * 6;
                 GlStateManager.disableTexture2D();
-                if (useRingVao) {
-                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-                    int baseVert = uploadSliceToRing(dbuf, decorVerts, true);
-                    GL30.glBindVertexArray(decorVaoId);
-                    GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, decorIndexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
-                    GL30.glBindVertexArray(0);
-                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-                } else if (useLegacyVbo) {
-                    drawLegacyVbo(dbuf, decorVerts, false);
-                } else {
-                    drawClientArrays(dbuf, decorVerts, false);
+                try {
+                    if (useRingVao) {
+                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
+                        int baseVert = uploadSliceToRing(dbuf, decorVerts, true);
+                        GL30.glBindVertexArray(decorVaoId);
+                        try {
+                            GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, decorIndexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
+                        } finally {
+                            GL30.glBindVertexArray(0);
+                            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                        }
+                    } else if (useLegacyVbo) {
+                        drawLegacyVbo(dbuf, decorVerts, false);
+                    } else {
+                        drawClientArrays(dbuf, decorVerts, false);
+                    }
+                } finally {
+                    GlStateManager.enableTexture2D();
                 }
-                GlStateManager.enableTexture2D();
             }
 
             // Restaure l'état couleur exact attendu par Vanilla après glColorPointer

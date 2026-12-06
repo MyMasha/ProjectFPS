@@ -51,6 +51,7 @@ public final class EntityModelBatcher {
     // Pile matricielle 4x4 colonne-majeure (même convention qu'OpenGL)
     private static final float[] STACK = new float[MAX_STACK_DEPTH * 16];
     private static int stackTop = 0;
+    private static int stackOverflowDepth = 0;
     private static final float[] TMP_MAT = new float[16];
 
     private static final ByteBuffer CPU_BUF = ByteBuffer.allocateDirect(MAX_BATCH_VERTS * VERTEX_STRIDE)
@@ -114,6 +115,7 @@ public final class EntityModelBatcher {
         }
         if (batchDepth == 0) {
             stackTop = 0;
+            stackOverflowDepth = 0;
             setIdentity(0);
             queuedVerts = 0;
             writeByteOffset = 0;
@@ -132,6 +134,7 @@ public final class EntityModelBatcher {
             capturing = false;
             flush();
             stackTop = 0;
+            stackOverflowDepth = 0;
             setIdentity(0);
         }
     }
@@ -143,6 +146,7 @@ public final class EntityModelBatcher {
         writeByteOffset = 0;
         CPU_BUF.clear();
         stackTop = 0;
+        stackOverflowDepth = 0;
         setIdentity(0);
     }
 
@@ -150,6 +154,7 @@ public final class EntityModelBatcher {
 
     public static void onPushMatrix() {
         if (stackTop + 1 >= MAX_STACK_DEPTH) {
+            stackOverflowDepth++;
             return;
         }
         int src = stackTop * 16;
@@ -158,6 +163,10 @@ public final class EntityModelBatcher {
     }
 
     public static void onPopMatrix() {
+        if (stackOverflowDepth > 0) {
+            stackOverflowDepth--;
+            return;
+        }
         if (stackTop > 0) {
             stackTop--;
         }
@@ -324,7 +333,11 @@ public final class EntityModelBatcher {
         float m03 = STACK[o + 12], m13 = STACK[o + 13], m23 = STACK[o + 14];
 
         for (int c = 0, cCount = cubes.size(); c < cCount; c++) {
-            TexturedQuad[] quads = ((MixinModelBoxAccessor) cubes.get(c)).purefps$getQuadList();
+            ModelBox box = cubes.get(c);
+            if (box == null) {
+                continue;
+            }
+            TexturedQuad[] quads = ((MixinModelBoxAccessor) box).purefps$getQuadList();
             if (quads == null) {
                 continue;
             }
@@ -341,11 +354,17 @@ public final class EntityModelBatcher {
                 PositionTextureVertex pv1 = quad.vertexPositions[1];
                 PositionTextureVertex pv2 = quad.vertexPositions[2];
                 PositionTextureVertex pv3 = quad.vertexPositions[3];
+                if (pv0 == null || pv1 == null || pv2 == null || pv3 == null) {
+                    continue;
+                }
 
                 Vec3 v0 = pv0.vector3D;
                 Vec3 v1 = pv1.vector3D;
                 Vec3 v2 = pv2.vector3D;
                 Vec3 v3 = pv3.vector3D;
+                if (v0 == null || v1 == null || v2 == null || v3 == null) {
+                    continue;
+                }
 
                 // Normale locale exacte de Vanilla TexturedQuad.draw : (v2 - v1) x (v0 - v1)
                 float e1x = (float) (v2.xCoord - v1.xCoord);
@@ -419,7 +438,11 @@ public final class EntityModelBatcher {
         CPU_BUF.clear();
 
         for (int c = 0, cCount = cubes.size(); c < cCount; c++) {
-            TexturedQuad[] quads = ((MixinModelBoxAccessor) cubes.get(c)).purefps$getQuadList();
+            ModelBox box = cubes.get(c);
+            if (box == null) {
+                continue;
+            }
+            TexturedQuad[] quads = ((MixinModelBoxAccessor) box).purefps$getQuadList();
             if (quads == null) {
                 continue;
             }
@@ -436,11 +459,17 @@ public final class EntityModelBatcher {
                 PositionTextureVertex pv1 = quad.vertexPositions[1];
                 PositionTextureVertex pv2 = quad.vertexPositions[2];
                 PositionTextureVertex pv3 = quad.vertexPositions[3];
+                if (pv0 == null || pv1 == null || pv2 == null || pv3 == null) {
+                    continue;
+                }
 
                 Vec3 v0 = pv0.vector3D;
                 Vec3 v1 = pv1.vector3D;
                 Vec3 v2 = pv2.vector3D;
                 Vec3 v3 = pv3.vector3D;
+                if (v0 == null || v1 == null || v2 == null || v3 == null) {
+                    continue;
+                }
 
                 float e1x = (float) (v2.xCoord - v1.xCoord);
                 float e1y = (float) (v2.yCoord - v1.yCoord);
@@ -617,9 +646,12 @@ public final class EntityModelBatcher {
                 );
                 if (mapped != null) {
                     mappedScratch = mapped;
-                    mapped.clear();
-                    mapped.put(CPU_BUF);
-                    GL15.glUnmapBuffer(OpenGlHelper.GL_ARRAY_BUFFER);
+                    try {
+                        mapped.clear();
+                        mapped.put(CPU_BUF);
+                    } finally {
+                        GL15.glUnmapBuffer(OpenGlHelper.GL_ARRAY_BUFFER);
+                    }
                     uploaded = true;
                 }
             }
@@ -629,24 +661,29 @@ public final class EntityModelBatcher {
 
             if (ringVaoId > 0) {
                 GL30.glBindVertexArray(ringVaoId);
-                GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, count);
-                GL30.glBindVertexArray(0);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                try {
+                    GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, count);
+                } finally {
+                    GL30.glBindVertexArray(0);
+                }
             } else {
                 OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
                 GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
                 GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
                 GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
-                GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
-                GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 12L);
-                GL11.glNormalPointer(GL11.GL_FLOAT, VERTEX_STRIDE, 20L);
-                GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, count);
-                GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
-                GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                try {
+                    GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
+                    GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 12L);
+                    GL11.glNormalPointer(GL11.GL_FLOAT, VERTEX_STRIDE, 20L);
+                    GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, count);
+                } finally {
+                    GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
+                    GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                    GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
+                }
             }
         } finally {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             CPU_BUF.clear();
         }
     }

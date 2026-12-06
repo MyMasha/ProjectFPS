@@ -24,12 +24,20 @@ public final class PrimitiveQuadSorter {
             float cameraY,
             float cameraZ
     ) {
+        if (rawIntBuffer == null || rawFloatBuffer == null || vertexIntSize <= 0) {
+            return;
+        }
         int quadCount = vertexCount / 4;
         if (quadCount <= 1) {
             return;
         }
 
         int quadIntStride = vertexIntSize * 4;
+        int requiredInts = quadCount * quadIntStride;
+        if (requiredInts <= 0 || requiredInts > rawIntBuffer.capacity() || requiredInts > rawFloatBuffer.capacity()) {
+            return;
+        }
+
         SortScratch scratch = SCRATCH.get();
         scratch.ensureCapacity(quadCount, quadIntStride);
 
@@ -39,80 +47,94 @@ public final class PrimitiveQuadSorter {
         int[] tempQuad = scratch.tempQuad;
         int[] moveQuad = scratch.moveQuad;
 
-        // 1. Calcul des distances au carré des centres de chaque quad vers la caméra
-        for (int i = 0; i < quadCount; i++) {
-            int base = i * quadIntStride;
-            float x0 = rawFloatBuffer.get(base);
-            float y0 = rawFloatBuffer.get(base + 1);
-            float z0 = rawFloatBuffer.get(base + 2);
-
-            int v1 = base + vertexIntSize;
-            float x1 = rawFloatBuffer.get(v1);
-            float y1 = rawFloatBuffer.get(v1 + 1);
-            float z1 = rawFloatBuffer.get(v1 + 2);
-
-            int v2 = v1 + vertexIntSize;
-            float x2 = rawFloatBuffer.get(v2);
-            float y2 = rawFloatBuffer.get(v2 + 1);
-            float z2 = rawFloatBuffer.get(v2 + 2);
-
-            int v3 = v2 + vertexIntSize;
-            float x3 = rawFloatBuffer.get(v3);
-            float y3 = rawFloatBuffer.get(v3 + 1);
-            float z3 = rawFloatBuffer.get(v3 + 2);
-
-            float dx = (x0 + x1 + x2 + x3) * 0.25f - cameraX;
-            float dy = (y0 + y1 + y2 + y3) * 0.25f - cameraY;
-            float dz = (z0 + z1 + z2 + z3) * 0.25f - cameraZ;
-
-            distances[i] = dx * dx + dy * dy + dz * dz;
-            indices[i] = i;
-            visited[i] = false;
-        }
-
-        // 2. Tri décroissant (du plus loin au plus proche pour le blending alpha) sans boxing
-        dualPivotDescSort(indices, distances, 0, quadCount - 1);
-
-        // 3. Permutation cyclique directe dans rawIntBuffer sans allouer d'IntBuffer.slice()
+        int savedFloatLimit = rawFloatBuffer.limit();
+        int savedFloatPos = rawFloatBuffer.position();
         int savedLimit = rawIntBuffer.limit();
         int savedPos = rawIntBuffer.position();
-        rawIntBuffer.limit(quadCount * quadIntStride);
 
-        for (int start = 0; start < quadCount; start++) {
-            if (visited[start]) {
-                continue;
+        try {
+            if (savedFloatLimit < requiredInts) {
+                rawFloatBuffer.limit(requiredInts);
             }
-            int from = indices[start];
-            if (from == start) {
+
+            // 1. Calcul des distances au carré des centres de chaque quad vers la caméra
+            for (int i = 0; i < quadCount; i++) {
+                int base = i * quadIntStride;
+                float x0 = rawFloatBuffer.get(base);
+                float y0 = rawFloatBuffer.get(base + 1);
+                float z0 = rawFloatBuffer.get(base + 2);
+
+                int v1 = base + vertexIntSize;
+                float x1 = rawFloatBuffer.get(v1);
+                float y1 = rawFloatBuffer.get(v1 + 1);
+                float z1 = rawFloatBuffer.get(v1 + 2);
+
+                int v2 = v1 + vertexIntSize;
+                float x2 = rawFloatBuffer.get(v2);
+                float y2 = rawFloatBuffer.get(v2 + 1);
+                float z2 = rawFloatBuffer.get(v2 + 2);
+
+                int v3 = v2 + vertexIntSize;
+                float x3 = rawFloatBuffer.get(v3);
+                float y3 = rawFloatBuffer.get(v3 + 1);
+                float z3 = rawFloatBuffer.get(v3 + 2);
+
+                float dx = (x0 + x1 + x2 + x3) * 0.25f - cameraX;
+                float dy = (y0 + y1 + y2 + y3) * 0.25f - cameraY;
+                float dz = (z0 + z1 + z2 + z3) * 0.25f - cameraZ;
+
+                float dist = dx * dx + dy * dy + dz * dz;
+                distances[i] = Float.isNaN(dist) ? 0.0f : dist;
+                indices[i] = i;
+                visited[i] = false;
+            }
+
+            // 2. Tri décroissant (du plus loin au plus proche pour le blending alpha) sans boxing
+            dualPivotDescSort(indices, distances, 0, quadCount - 1);
+
+            // 3. Permutation cyclique directe dans rawIntBuffer sans allouer d'IntBuffer.slice()
+            rawIntBuffer.position(0);
+            rawIntBuffer.limit(requiredInts);
+
+            for (int start = 0; start < quadCount; start++) {
+                if (visited[start]) {
+                    continue;
+                }
+                int from = indices[start];
+                if (from == start) {
+                    visited[start] = true;
+                    continue;
+                }
+
+                // Sauvegarder le quad à 'from'
+                rawIntBuffer.position(from * quadIntStride);
+                rawIntBuffer.get(tempQuad, 0, quadIntStride);
+
+                int current = from;
+                int next = indices[current];
+                while (current != start) {
+                    rawIntBuffer.position(next * quadIntStride);
+                    rawIntBuffer.get(moveQuad, 0, quadIntStride);
+
+                    rawIntBuffer.position(current * quadIntStride);
+                    rawIntBuffer.put(moveQuad, 0, quadIntStride);
+
+                    visited[current] = true;
+                    current = next;
+                    next = indices[current];
+                }
+
+                rawIntBuffer.position(start * quadIntStride);
+                rawIntBuffer.put(tempQuad, 0, quadIntStride);
                 visited[start] = true;
-                continue;
             }
-
-            // Sauvegarder le quad à 'from'
-            rawIntBuffer.position(from * quadIntStride);
-            rawIntBuffer.get(tempQuad, 0, quadIntStride);
-
-            int current = from;
-            int next = indices[current];
-            while (current != start) {
-                rawIntBuffer.position(next * quadIntStride);
-                rawIntBuffer.get(moveQuad, 0, quadIntStride);
-
-                rawIntBuffer.position(current * quadIntStride);
-                rawIntBuffer.put(moveQuad, 0, quadIntStride);
-
-                visited[current] = true;
-                current = next;
-                next = indices[current];
-            }
-
-            rawIntBuffer.position(start * quadIntStride);
-            rawIntBuffer.put(tempQuad, 0, quadIntStride);
-            visited[start] = true;
+        } finally {
+            rawFloatBuffer.limit(savedFloatLimit);
+            rawFloatBuffer.position(savedFloatPos);
+            rawIntBuffer.position(0);
+            rawIntBuffer.limit(savedLimit);
+            rawIntBuffer.position(savedPos);
         }
-
-        rawIntBuffer.limit(savedLimit);
-        rawIntBuffer.position(savedPos);
     }
 
     private static void dualPivotDescSort(int[] indices, float[] distances, int low, int high) {
@@ -149,10 +171,10 @@ public final class PrimitiveQuadSorter {
             int j = high;
 
             while (i <= j) {
-                while (distances[indices[i]] > pivotDist) {
+                while (i <= high && distances[indices[i]] > pivotDist) {
                     i++;
                 }
-                while (distances[indices[j]] < pivotDist) {
+                while (j >= low && distances[indices[j]] < pivotDist) {
                     j--;
                 }
                 if (i <= j) {

@@ -51,6 +51,9 @@ public final class MenuUnloadManager {
         SmartChunkUpdateScheduler.clear();
         IslandCoreCuller.clearCurrentThread();
         OcclusionCuller.setActiveCamera(null);
+        RenderItemContext.currentLivingEntity = null;
+        RenderItemContext.currentLivingDistSq = -1.0D;
+        RenderItemContext.currentLivingIsSelf = false;
         RealPingEstimator.reset();
         PureFPSConfig.unloadedIslandCoresTotal = 0;
         PureFPSConfig.throttledStaticUpdatesTotal = 0;

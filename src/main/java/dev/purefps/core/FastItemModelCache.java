@@ -287,21 +287,41 @@ public final class FastItemModelCache {
      * Déplie N quads au format 28 octets/sommet (DefaultVertexFormats.ITEM) en 6*N sommets GL_TRIANGLES (0,1,2, 2,3,0).
      */
     static void expandQuads28ToTriangles(ByteBuffer src, int quadCount, ByteBuffer dst) {
-        dst.clear();
-        int sOff = 0;
-        int dOff = 0;
-        for (int q = 0; q < quadCount; q++) {
-            copyVertex28(src, sOff,      dst, dOff);       // v0
-            copyVertex28(src, sOff + 28, dst, dOff + 28);  // v1
-            copyVertex28(src, sOff + 56, dst, dOff + 56);  // v2
-            copyVertex28(src, sOff + 56, dst, dOff + 84);  // v2
-            copyVertex28(src, sOff + 84, dst, dOff + 112); // v3
-            copyVertex28(src, sOff,      dst, dOff + 140); // v0
-            sOff += 112;
-            dOff += 168;
+        if (src == null || dst == null || quadCount <= 0) {
+            if (dst != null) {
+                dst.position(0);
+                dst.limit(0);
+            }
+            return;
         }
-        dst.position(0);
-        dst.limit(dOff);
+        int requiredSrcBytes = quadCount * (VERTEX_STRIDE * 4);
+        int prevPos = src.position();
+        int prevLimit = src.limit();
+        dst.clear();
+        try {
+            if (prevLimit < requiredSrcBytes && src.capacity() >= requiredSrcBytes) {
+                src.limit(requiredSrcBytes);
+            }
+            src.position(0);
+            int sOff = 0;
+            int dOff = 0;
+            for (int q = 0; q < quadCount; q++) {
+                copyVertex28(src, sOff,      dst, dOff);       // v0
+                copyVertex28(src, sOff + 28, dst, dOff + 28);  // v1
+                copyVertex28(src, sOff + 56, dst, dOff + 56);  // v2
+                copyVertex28(src, sOff + 56, dst, dOff + 84);  // v2
+                copyVertex28(src, sOff + 84, dst, dOff + 112); // v3
+                copyVertex28(src, sOff,      dst, dOff + 140); // v0
+                sOff += 112;
+                dOff += 168;
+            }
+            dst.position(0);
+            dst.limit(dOff);
+        } finally {
+            src.position(0);
+            src.limit(prevLimit);
+            src.position(prevPos);
+        }
     }
 
     private static void copyVertex28(ByteBuffer src, int sOff, ByteBuffer dst, int dOff) {
@@ -339,17 +359,17 @@ public final class FastItemModelCache {
             nextShadow.position(0);
             nextShadow.put(arenaShadow);
         }
-        arenaShadow = nextShadow;
-        arenaCapacityVerts = newCap;
 
         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
         if (arenaUsedVerts > 0) {
-            arenaShadow.position(0);
-            arenaShadow.limit(arenaCapacityVerts * VERTEX_STRIDE);
-            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, arenaShadow, GL15.GL_STATIC_DRAW);
+            nextShadow.position(0);
+            nextShadow.limit(newCap * VERTEX_STRIDE);
+            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, nextShadow, GL15.GL_STATIC_DRAW);
         } else {
-            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, (long) arenaCapacityVerts * VERTEX_STRIDE, GL15.GL_STATIC_DRAW);
+            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, (long) newCap * VERTEX_STRIDE, GL15.GL_STATIC_DRAW);
         }
+        arenaShadow = nextShadow;
+        arenaCapacityVerts = newCap;
 
         if (vaoSupported && arenaVaoId <= 0) {
             arenaVaoId = GL30.glGenVertexArrays();

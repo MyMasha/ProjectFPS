@@ -120,7 +120,7 @@ public final class OcclusionCuller {
         double dx = entity.posX - camX;
         double dy = entity.posY - camY;
         double dz = entity.posZ - camZ;
-        return (dx * dx + dy * dy + dz * dz) > (double) (maxDist * maxDist);
+        return (dx * dx + dy * dy + dz * dz) > (double) maxDist * (double) maxDist;
     }
 
     /**
@@ -133,7 +133,7 @@ public final class OcclusionCuller {
             double dy = entity.posY - camY;
             double dz = entity.posZ - camZ;
             int cap = Math.min(PureFPSConfig.maxEntityRenderDistance, 36);
-            return (dx * dx + dy * dy + dz * dz) > (double) (cap * cap);
+            return (dx * dx + dy * dy + dz * dz) > (double) cap * (double) cap;
         }
         if (entity instanceof EntityItemFrame && PureFPSConfig.fastItemFrames) {
             EntityItemFrame frame = (EntityItemFrame) entity;
@@ -150,7 +150,7 @@ public final class OcclusionCuller {
             double dx = entity.posX - camX;
             double dy = entity.posY - camY;
             double dz = entity.posZ - camZ;
-            return (dx * dx + dy * dy + dz * dz) > (double) (cap * cap);
+            return (dx * dx + dy * dy + dz * dz) > (double) cap * (double) cap;
         }
         return false;
     }
@@ -229,9 +229,15 @@ public final class OcclusionCuller {
             double endX, double endY, double endZ,
             VoxelOpaquePredicate predicate
     ) {
+        if (predicate == null) {
+            return false;
+        }
         double dx = endX - startX;
         double dy = endY - startY;
         double dz = endZ - startZ;
+        if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
+            return false;
+        }
 
         int bx = MathHelper.floor_double(startX);
         int by = MathHelper.floor_double(startY);
@@ -261,25 +267,30 @@ public final class OcclusionCuller {
                 : (stepZ < 0 ? ((startZ - bz) * tDeltaZ) : Double.POSITIVE_INFINITY);
 
         for (int i = 0; i < MAX_DDA_STEPS; i++) {
+            double tEntered;
             if (tMaxX < tMaxY) {
                 if (tMaxX < tMaxZ) {
+                    tEntered = tMaxX;
                     bx += stepX;
                     tMaxX += tDeltaX;
                 } else {
+                    tEntered = tMaxZ;
                     bz += stepZ;
                     tMaxZ += tDeltaZ;
                 }
             } else {
                 if (tMaxY < tMaxZ) {
+                    tEntered = tMaxY;
                     by += stepY;
                     tMaxY += tDeltaY;
                 } else {
+                    tEntered = tMaxZ;
                     bz += stepZ;
                     tMaxZ += tDeltaZ;
                 }
             }
 
-            if (bx == endBX && by == endBY && bz == endBZ) {
+            if (tEntered >= 1.0D || (bx == endBX && by == endBY && bz == endBZ)) {
                 return false;
             }
             if ((by & ~255) == 0 && predicate.isOpaqueFullCube(bx, by, bz)) {
@@ -301,6 +312,9 @@ public final class OcclusionCuller {
         double dx = endX - startX;
         double dy = endY - startY;
         double dz = endZ - startZ;
+        if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
+            return false;
+        }
 
         int bx = MathHelper.floor_double(startX);
         int by = MathHelper.floor_double(startY);
@@ -338,25 +352,30 @@ public final class OcclusionCuller {
         BlockPos.MutableBlockPos pos = RAY_POS;
 
         for (int i = 0; i < MAX_DDA_STEPS; i++) {
+            double tEntered;
             if (tMaxX < tMaxY) {
                 if (tMaxX < tMaxZ) {
+                    tEntered = tMaxX;
                     bx += stepX;
                     tMaxX += tDeltaX;
                 } else {
+                    tEntered = tMaxZ;
                     bz += stepZ;
                     tMaxZ += tDeltaZ;
                 }
             } else {
                 if (tMaxY < tMaxZ) {
+                    tEntered = tMaxY;
                     by += stepY;
                     tMaxY += tDeltaY;
                 } else {
+                    tEntered = tMaxZ;
                     bz += stepZ;
                     tMaxZ += tDeltaZ;
                 }
             }
 
-            if (bx == endBX && by == endBY && bz == endBZ) {
+            if (tEntered >= 1.0D || (bx == endBX && by == endBY && bz == endBZ)) {
                 return false;
             }
             if ((by & ~255) != 0) {
@@ -378,6 +397,9 @@ public final class OcclusionCuller {
                     continue;
                 }
                 int sy = by >> 4;
+                if (sy >= cachedStorages.length) {
+                    continue;
+                }
                 if (sy != cachedSubY) {
                     cachedSubY = sy;
                     ExtendedBlockStorage storage = cachedStorages[sy];

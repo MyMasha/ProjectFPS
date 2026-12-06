@@ -30,11 +30,11 @@ public final class FastNametagRenderer {
             RenderManager renderManager,
             FontRenderer fontRenderer
     ) {
-        if (str == null || str.isEmpty() || fontRenderer == null || renderManager == null || renderManager.livingPlayer == null) {
+        if (entity == null || str == null || str.isEmpty() || fontRenderer == null || renderManager == null || renderManager.livingPlayer == null) {
             return;
         }
         double distSq = entity.getDistanceSqToEntity(renderManager.livingPlayer);
-        if (distSq > (double) (maxDistance * maxDistance)) {
+        if (distSq > (double) maxDistance * (double) maxDistance) {
             return;
         }
 

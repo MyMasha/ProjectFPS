@@ -16,9 +16,12 @@ public final class FastArrayQueueList<E> extends LinkedList<E> {
     private int head;
     private int tail;
 
+    private static final int MAX_CAPACITY = 1 << 30;
+
     public FastArrayQueueList(int initialPowerOfTwoCapacity) {
         int cap = 16;
-        while (cap < initialPowerOfTwoCapacity) {
+        int target = Math.min(initialPowerOfTwoCapacity, MAX_CAPACITY);
+        while (cap < target) {
             cap <<= 1;
         }
         this.elements = new Object[cap];
@@ -93,6 +96,9 @@ public final class FastArrayQueueList<E> extends LinkedList<E> {
     private void grow() {
         Object[] oldBuf = this.elements;
         int oldCap = oldBuf.length;
+        if (oldCap >= MAX_CAPACITY) {
+            throw new IllegalStateException("FastArrayQueueList capacity overflow");
+        }
         int newCap = oldCap << 1;
         Object[] newBuf = new Object[newCap];
         int h = this.head;

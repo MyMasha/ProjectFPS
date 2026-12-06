@@ -61,6 +61,9 @@ public final class ParticlePhysicsHelper {
         if (dx == 0.0D && dy == 0.0D && dz == 0.0D) {
             return;
         }
+        if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
+            return;
+        }
 
         AxisAlignedBB bb = fx.getEntityBoundingBox();
         if (bb == null) {
@@ -73,6 +76,10 @@ public final class ParticlePhysicsHelper {
         double curMaxX = bb.maxX;
         double curMaxY = bb.maxY;
         double curMaxZ = bb.maxZ;
+        if (!Double.isFinite(curMinX) || !Double.isFinite(curMinY) || !Double.isFinite(curMinZ)
+                || !Double.isFinite(curMaxX) || !Double.isFinite(curMaxY) || !Double.isFinite(curMaxZ)) {
+            return;
+        }
 
         if (fx.noClip || fx.worldObj == null) {
             setOrMutateParticleBB(fx, bb, curMinX + dx, curMinY + dy, curMinZ + dz, curMaxX + dx, curMaxY + dy, curMaxZ + dz);
@@ -149,6 +156,9 @@ public final class ParticlePhysicsHelper {
 
                 for (int y = yStart; y < yEnd; y++) {
                     int sy = y >> 4;
+                    if (sy >= cachedStorages.length) {
+                        break;
+                    }
                     if (sy != cachedSubY) {
                         cachedSubY = sy;
                         ExtendedBlockStorage st = cachedStorages[sy];

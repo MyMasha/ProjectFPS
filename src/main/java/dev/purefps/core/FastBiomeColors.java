@@ -125,6 +125,9 @@ public final class FastBiomeColors {
     }
 
     public static int getBlendedColor(IBlockAccess access, BlockPos pos, int mode) {
+        if (access == null || pos == null) {
+            return 0xFFFFFF;
+        }
         ThreadState st = STATE.get();
         st.ensureAccess(access);
 
@@ -168,6 +171,9 @@ public final class FastBiomeColors {
             for (int dz = -1; dz <= 1; dz++) {
                 int z = cz + dz;
                 BiomeGenBase biome = st.getBiomeCached(access, mpos, x, cy, z);
+                if (biome == null) {
+                    biome = BiomeGenBase.plains;
+                }
                 int c;
                 if (mode == MODE_GRASS) {
                     mpos.set(x, cy, z);
@@ -195,6 +201,9 @@ public final class FastBiomeColors {
     }
 
     public static int getUnbufferedColor(IBlockAccess access, BlockPos pos, int mode) {
+        if (access == null || pos == null) {
+            return 0xFFFFFF;
+        }
         BlockPos.MutableBlockPos mpos = STATE.get().scratchPos;
         int cx = pos.getX();
         int cy = pos.getY();
@@ -206,6 +215,9 @@ public final class FastBiomeColors {
             for (int dz = -1; dz <= 1; dz++) {
                 mpos.set(cx + dx, cy, cz + dz);
                 BiomeGenBase biome = access.getBiomeGenForCoords(mpos);
+                if (biome == null) {
+                    biome = BiomeGenBase.plains;
+                }
                 int c = (mode == MODE_GRASS)
                         ? biome.getGrassColorAtPos(mpos)
                         : (mode == MODE_FOLIAGE ? biome.getFoliageColorAtPos(mpos) : biome.getWaterColorMultiplier());

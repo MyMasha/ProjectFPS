@@ -79,7 +79,11 @@ public final class RegionLayerArena {
         if (vboId < 0) {
             int initCap = (layerOrdinal <= 1) ? INITIAL_SOLID_VERTICES : INITIAL_ALPHA_VERTICES;
             int cap = nextSafeCapacity(initCap, requiredVertices);
-            vboId = OpenGlHelper.glGenBuffers();
+            int genVbo = OpenGlHelper.glGenBuffers();
+            if (genVbo <= 0) {
+                return;
+            }
+            vboId = genVbo;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
             GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, (long) cap * VERTEX_STRIDE_BYTES, GL15.GL_STATIC_DRAW);
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
@@ -100,6 +104,9 @@ public final class RegionLayerArena {
         int newCap = nextSafeCapacity(capacityVertices, requiredVertices);
 
         int newVbo = OpenGlHelper.glGenBuffers();
+        if (newVbo <= 0) {
+            return;
+        }
         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, newVbo);
         GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, (long) newCap * VERTEX_STRIDE_BYTES, GL15.GL_STATIC_DRAW);
 
@@ -113,11 +120,21 @@ public final class RegionLayerArena {
                 GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, 0);
                 GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, 0);
             } else {
-                ByteBuffer tmp = ByteBuffer.allocateDirect((int) copyBytes).order(ByteOrder.nativeOrder());
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
-                GL15.glGetBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, 0L, tmp);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, newVbo);
-                GL15.glBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, 0L, tmp);
+                int chunkCap = (int) Math.min(copyBytes, 4L * 1024L * 1024L);
+                ByteBuffer tmp = ByteBuffer.allocateDirect(chunkCap).order(ByteOrder.nativeOrder());
+                long offset = 0L;
+                while (offset < copyBytes) {
+                    int step = (int) Math.min((long) chunkCap, copyBytes - offset);
+                    tmp.position(0);
+                    tmp.limit(step);
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
+                    GL15.glGetBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, offset, tmp);
+                    tmp.position(0);
+                    tmp.limit(step);
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, newVbo);
+                    GL15.glBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, offset, tmp);
+                    offset += step;
+                }
             }
         }
 
@@ -131,6 +148,7 @@ public final class RegionLayerArena {
     }
 
     private void rebuildHardwareVao() {
+        boolean boundVao = false;
         try {
             // Prépare l'EBO avant de lier le VAO afin de ne jamais polluer le VAO courant
             int eboId = indexedQuads
@@ -144,6 +162,7 @@ public final class RegionLayerArena {
                 return;
             }
             GL30.glBindVertexArray(vaoId);
+            boundVao = true;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
             if (indexedQuads && eboId > 0) {
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
@@ -165,8 +184,25 @@ public final class RegionLayerArena {
 
             OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
             GL30.glBindVertexArray(0);
+            boundVao = false;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         } catch (Exception | LinkageError ignored) {
+            if (boundVao) {
+                try {
+                    GL30.glBindVertexArray(0);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
+            try {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            } catch (Exception | LinkageError ignored2) {
+            }
+            if (vaoId > 0) {
+                try {
+                    GL30.glDeleteVertexArrays(vaoId);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
             vaoId = -1;
             vaoFailed = true;
         }

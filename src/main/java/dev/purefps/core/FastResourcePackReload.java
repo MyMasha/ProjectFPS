@@ -157,6 +157,7 @@ public final class FastResourcePackReload {
         if (children == null) {
             return;
         }
+        java.util.Arrays.sort(children, (a, b) -> a.getName().compareTo(b.getName()));
         for (File child : children) {
             String rel = relPrefix + "/" + child.getName();
             if (child.isDirectory()) {
