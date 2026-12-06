@@ -1714,11 +1714,7 @@
     if (plungeActive || activeCrashReport) return;
     const targetEl = e.target instanceof Element ? e.target : null;
     if (!targetEl) return;
-    if (
-      targetEl.closest("#module-settings-modal") ||
-      targetEl.closest("#account-modal") ||
-      targetEl.closest("#save-profile-modal")
-    ) {
+    if (targetEl.closest(".modal-backdrop")) {
       return;
     }
     const card = targetEl.closest("[data-mod-id]");
@@ -1833,12 +1829,38 @@
     sendIpc({ cmd: "set_profile", profile: prof });
   }
 
+  const OVERLAY_MODAL_IDS = [
+    "account-modal",
+    "hud-studio-modal",
+    "save-profile-modal",
+    "module-settings-modal",
+    "quick-servers-popover"
+  ];
+
+  function setModalOpen(id, open) {
+    const el = $(id);
+    if (el) el.classList.toggle("open", !!open);
+  }
+
+  function renderModalHead(titleHtml, closeAction, closeLabel) {
+    return `<div class="modal-head"><div class="modal-title">${titleHtml}</div><button type="button" class="btn-outline" style="height:28px;" onclick="${closeAction}">${closeLabel}</button></div>`;
+  }
+
+  function copyTextToClipboard(text, toastMsg) {
+    if (hasNativeIpc()) {
+      sendIpc({ cmd: "copy_code", code: text });
+    } else if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+    if (toastMsg) showToast(toastMsg, false);
+  }
+
   function openSaveProfileModal() {
     MashSfx.click();
     saveProfileModalOpen = true;
-    const inp = document.getElementById("inp-custom-profile-name");
+    const inp = $("inp-custom-profile-name");
     if (inp) inp.value = "";
-    document.getElementById("save-profile-modal").classList.add("open");
+    setModalOpen("save-profile-modal", true);
     setTimeout(() => { if (inp) inp.focus(); }, 30);
   }
 
@@ -1846,11 +1868,11 @@
     if (!saveProfileModalOpen) return;
     MashSfx.click();
     saveProfileModalOpen = false;
-    document.getElementById("save-profile-modal").classList.remove("open");
+    setModalOpen("save-profile-modal", false);
   }
 
   function confirmSaveCustomProfile() {
-    const inp = document.getElementById("inp-custom-profile-name");
+    const inp = $("inp-custom-profile-name");
     const name = ((inp && inp.value) || "").trim();
     if (!name) {
       showToast(t("Please enter a profile name.", "Indiquez un nom de profil."), true);
@@ -1858,7 +1880,7 @@
     }
     MashSfx.click();
     saveProfileModalOpen = false;
-    document.getElementById("save-profile-modal").classList.remove("open");
+    setModalOpen("save-profile-modal", false);
     if (!hasNativeIpc()) {
       const id = "prof_" + Date.now();
       state.custom_profiles = (state.custom_profiles || []).concat([{ id, name }]);
@@ -1929,7 +1951,7 @@
     MashSfx.click();
     hudStudioOpen = true;
     renderHudStudio();
-    document.getElementById("hud-studio-modal").classList.add("open");
+    setModalOpen("hud-studio-modal", true);
   }
 
   function closeHudStudio() {
@@ -1937,7 +1959,7 @@
     MashSfx.click();
     hudStudioOpen = false;
     hudDragState = null;
-    document.getElementById("hud-studio-modal").classList.remove("open");
+    setModalOpen("hud-studio-modal", false);
   }
 
   function renderHudStudio() {
@@ -2184,10 +2206,7 @@
     quickServersPopoverOpen = false;
     listeningKeyTarget = null;
     activeModModalId = null;
-    ["account-modal", "hud-studio-modal", "save-profile-modal", "module-settings-modal", "quick-servers-popover"].forEach((id) => {
-      const el = document.getElementById(id);
-      if (el) el.classList.remove("open");
-    });
+    OVERLAY_MODAL_IDS.forEach((id) => setModalOpen(id, false));
     document.body.classList.add("plunging");
     syncMenuAmbient();
     MashSfx.playPlunge();
@@ -2335,7 +2354,7 @@
     activeModSettingKey = settingKey || null;
     activeModCustomTitle = customTitle || null;
     renderModuleSettingsModal();
-    $("module-settings-modal").classList.add("open");
+    setModalOpen("module-settings-modal", true);
   }
 
   function closeModuleSettingsModal() {
@@ -2345,7 +2364,7 @@
     activeModModalId = null;
     activeModSettingKey = null;
     activeModCustomTitle = null;
-    $("module-settings-modal").classList.remove("open");
+    setModalOpen("module-settings-modal", false);
     if (hudStudioOpen) renderHudStudio();
   }
 
@@ -2852,8 +2871,7 @@
     activeCrashTab = "all";
     MashSfx.toggle(false);
     renderCrashModalContent();
-    const modal = document.getElementById("crash-modal");
-    if (modal) modal.classList.add("open");
+    setModalOpen("crash-modal", true);
   }
 
   function renderCrashModalContent() {
@@ -2985,8 +3003,7 @@
   function closeCrashModal() {
     MashSfx.click();
     activeCrashReport = null;
-    const modal = document.getElementById("crash-modal");
-    if (modal) modal.classList.remove("open");
+    setModalOpen("crash-modal", false);
   }
 
   function copyCrashDetails() {
@@ -3019,13 +3036,10 @@
     if (r.details) {
       sections.push("Raw Details:\n" + r.details);
     }
-    const fullText = sections.join("\n\n");
-    if (hasNativeIpc()) {
-      sendIpc({ cmd: "copy_code", code: fullText });
-    } else if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(fullText).catch(() => {});
-    }
-    showToast(t("Full diagnostic copied to clipboard.", "Diagnostic complet copié dans le presse-papiers."), false);
+    copyTextToClipboard(
+      sections.join("\n\n"),
+      t("Full diagnostic copied to clipboard.", "Diagnostic complet copié dans le presse-papiers.")
+    );
   }
 
   function openCrashReportFile() {
@@ -3038,7 +3052,7 @@
     MashSfx.click();
     accountModalManualOpen = true;
     renderAccountModal();
-    document.getElementById("account-modal").classList.add("open");
+    setModalOpen("account-modal", true);
   }
 
   function closeAccountModal() {
@@ -3048,7 +3062,7 @@
       state.device_code = null;
       sendIpc({ cmd: "cancel_ms_login" });
     }
-    document.getElementById("account-modal").classList.remove("open");
+    setModalOpen("account-modal", false);
   }
 
   function startMicrosoftDeviceFlow() {
@@ -3075,16 +3089,12 @@
   }
 
   function renderAccountModal() {
-    const modal = document.getElementById("account-modal");
-    const box = document.getElementById("account-modal-body");
+    const box = $("account-modal-body");
 
     if (state.device_code) {
-      modal.classList.add("open");
+      setModalOpen("account-modal", true);
       box.innerHTML = `
-        <div class="modal-head">
-          <div class="modal-title">${t("Microsoft Sign-In", "Connexion Microsoft")}</div>
-          <button type="button" class="btn-outline" style="height:28px;" onclick="closeAccountModal()">${t("Cancel", "Annuler")}</button>
-        </div>
+        ${renderModalHead(t("Microsoft Sign-In", "Connexion Microsoft"), "closeAccountModal()", t("Cancel", "Annuler"))}
         <p style="font-size:12.5px;color:var(--text-secondary);">
           ${t("Enter this code on the Microsoft page opened in your browser.", "Entrez ce code sur la page Microsoft ouverte dans votre navigateur.")}
         </p>
@@ -3101,13 +3111,19 @@
     }
 
     if (!accountModalManualOpen) {
-      modal.classList.remove("open");
+      setModalOpen("account-modal", false);
       return;
     }
 
     const accounts = Array.isArray(state.accounts) && state.accounts.length > 0
       ? state.accounts
       : (state.account ? [{ username: state.account.username, uuid: state.account.uuid, active: true }] : []);
+
+    const accountsHead = renderModalHead(
+      t("Microsoft Accounts", "Comptes Microsoft"),
+      "closeAccountModal()",
+      t("Close", "Fermer")
+    );
 
     if (accounts.length > 0) {
       let listHtml = "";
@@ -3129,10 +3145,7 @@
       }
 
       box.innerHTML = `
-        <div class="modal-head">
-          <div class="modal-title">${t("Microsoft Accounts", "Comptes Microsoft")}</div>
-          <button type="button" class="btn-outline" style="height:28px;" onclick="closeAccountModal()">${t("Close", "Fermer")}</button>
-        </div>
+        ${accountsHead}
         <div class="acc-list">${listHtml}</div>
         <div class="modal-actions">
           <button type="button" class="btn-gold" style="height:32px;font-size:12px;" onclick="startMicrosoftDeviceFlow()">${t("+ Add Account", "+ Ajouter un compte")}</button>
@@ -3141,10 +3154,7 @@
       `;
     } else {
       box.innerHTML = `
-        <div class="modal-head">
-          <div class="modal-title">${t("Microsoft Accounts", "Comptes Microsoft")}</div>
-          <button type="button" class="btn-outline" style="height:28px;" onclick="closeAccountModal()">${t("Close", "Fermer")}</button>
-        </div>
+        ${accountsHead}
         <p style="font-size:12px;color:var(--text-secondary);">
           ${t("Connect one or more Microsoft accounts to switch in one click.", "Connectez un ou plusieurs comptes Microsoft pour basculer en un clic.")}
         </p>
@@ -3878,8 +3888,10 @@
 
   function copyCurrentDeviceCode() {
     if (state.device_code && state.device_code.user_code) {
-      sendIpc({ cmd: "copy_code", code: state.device_code.user_code });
-      showToast(t("Code " + state.device_code.user_code + " copied.", "Code " + state.device_code.user_code + " copié."), false);
+      copyTextToClipboard(
+        state.device_code.user_code,
+        t("Code " + state.device_code.user_code + " copied.", "Code " + state.device_code.user_code + " copié.")
+      );
     }
   }
 

@@ -10,15 +10,13 @@
 mod auth;
 mod config;
 mod diagnostics;
-mod dialog;
+mod fs_utils;
 mod mods_manager;
+mod net;
+mod platform;
 mod runner;
 mod runtimes;
-mod tray;
 mod updater;
-mod win_compat;
-#[cfg(all(target_os = "windows", not(target_env = "msvc")))]
-mod webview2_gnu_shim;
 
 use auth::{
     copy_to_windows_clipboard, open_verification_browser, poll_device_code_until_complete,
@@ -38,10 +36,11 @@ use config::{
     PublicAccountView, PureClientSettings, PureProfile, QuickServerEntry,
 };
 use diagnostics::{LaunchProgressInfo, UiHangWatchdog};
+use fs_utils::{ends_with_ci, is_regular_file, starts_with_ci};
 use mods_manager::InstalledModEntry;
+use platform::{is_unc_or_control_path, SingleInstanceGuard, SystemTray};
 use runner::{
-    auto_fetch_mod_jar_if_needed, focus_visible_lwjgl_window, has_visible_lwjgl_window,
-    offline_uuid_hex, run_direct_jvm_blocking, CrashReportInfo,
+    auto_fetch_mod_jar_if_needed, offline_uuid_hex, run_direct_jvm_blocking, CrashReportInfo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -53,9 +52,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, Size};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopProxy, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
-use tray::{SingleInstanceGuard, SystemTray};
 use updater::{
     check_for_updates, cleanup_old_launcher_binary, download_and_install_update, format_semver,
     installed_mod_version, parse_semver, restart_launcher_process, sanitize_repo, InstallOutcome,
@@ -70,46 +68,6 @@ const WINDOW_ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
 const MAX_IPC_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
-/// Résout un exécutable système Windows par chemin absolu depuis `%SystemRoot%` (empêche le détournement via PATH/CWD).
-fn windows_system_exe(relative: &str) -> PathBuf {
-    let root = std::env::var("SystemRoot")
-        .or_else(|_| std::env::var("WINDIR"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| {
-            !s.is_empty()
-                && !is_unc_or_control_path(s)
-                && Path::new(s).is_absolute()
-                && !Path::new(s)
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir))
-        })
-        .unwrap_or_else(|| r"C:\Windows".to_owned());
-    Path::new(&root).join(relative)
-}
-
-fn is_unc_or_control_path(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let starts_with_two_seps = bytes.len() >= 2
-        && matches!(bytes[0], b'\\' | b'/')
-        && matches!(bytes[1], b'\\' | b'/');
-    starts_with_two_seps || bytes.iter().any(|&b| b < 0x20 || b == 0x7F)
-}
-
-/// Retire le préfixe verbatim Windows `\\?\` uniquement pour un lecteur local (`\\?\C:\...`),
-/// jamais pour `\\?\UNC\...`, afin que `explorer.exe /select,` et `notepad.exe` acceptent le chemin.
-fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
-        {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
-}
-
 /// Vérifie qu'un rapport de crash ouvert par IPC appartient strictement au dossier Minecraft actif
 /// ou au dossier de diagnostics MashClient (`crash-reports/*.txt`, `logs/*.log`, ou `hs_err_pid*.log`).
 fn is_safe_crash_report_path(raw_path: &str, game_dir: &str) -> Option<PathBuf> {
@@ -118,7 +76,7 @@ fn is_safe_crash_report_path(raw_path: &str, game_dir: &str) -> Option<PathBuf> 
         return None;
     }
     let p = Path::new(clean);
-    if !std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()) {
+    if !is_regular_file(p) {
         return None;
     }
     let canon_file = std::fs::canonicalize(p).ok()?;
@@ -145,9 +103,7 @@ fn is_safe_crash_report_path(raw_path: &str, game_dir: &str) -> Option<PathBuf> 
             }
             (Some(file), None, None) => {
                 let f = file.to_string_lossy();
-                f.len() >= 14
-                    && f.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("hs_err_pid"))
-                    && f.get(f.len() - 4..).is_some_and(|s| s.eq_ignore_ascii_case(".log"))
+                f.len() >= 14 && starts_with_ci(&f, "hs_err_pid") && ends_with_ci(&f, ".log")
             }
             _ => false,
         };
@@ -237,105 +193,6 @@ fn validate_game_dir_path(raw: &str) -> Result<String, String> {
         return Err("Dossier système refusé comme répertoire de jeu Minecraft.".to_owned());
     }
     Ok(clean.to_owned())
-}
-
-#[cfg(windows)]
-mod win32_win {
-    use core::ffi::c_void;
-    use tao::platform::windows::WindowExtWindows;
-    use tao::window::Window;
-
-    const SW_HIDE: i32 = 0;
-    const SW_SHOW: i32 = 5;
-    const SW_RESTORE: i32 = 9;
-    const GWL_EXSTYLE: i32 = -20;
-    const WS_EX_APPWINDOW: isize = 0x0004_0000;
-    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
-        fn ShowWindow(hWnd: *mut c_void, nCmdShow: i32) -> i32;
-        fn IsWindowVisible(hWnd: *mut c_void) -> i32;
-        fn IsIconic(hWnd: *mut c_void) -> i32;
-        fn GetWindowLongPtrW(hWnd: *mut c_void, nIndex: i32) -> isize;
-        fn SetWindowLongPtrW(hWnd: *mut c_void, nIndex: i32, dwNewLong: isize) -> isize;
-        fn BringWindowToTop(hWnd: *mut c_void) -> i32;
-        fn SetForegroundWindow(hWnd: *mut c_void) -> i32;
-    }
-
-    pub fn allow_any_foreground_window() {
-        unsafe {
-            let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
-        }
-    }
-
-    /// Masque instantanément le HWND sous Windows SANS quitter le plein écran au préalable
-    /// (évite à 100% le flash/rétrécissement vers 1240×780) et retire le bouton de la barre des tâches
-    /// pour ne laisser que l'icône MashClient dans la zone de notification en bas à droite (System Tray).
-    pub fn hide_window_to_tray(window: &Window) {
-        let hwnd = window.hwnd() as *mut c_void;
-        if !hwnd.is_null() {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let _ =
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW);
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
-        let _ = window.set_skip_taskbar(true);
-        window.set_visible(false);
-    }
-
-    pub fn restore_window_from_tray(window: &Window) {
-        let _ = window.set_skip_taskbar(false);
-        window.set_fullscreen(None);
-        let hwnd = window.hwnd() as *mut c_void;
-        if !hwnd.is_null() {
-            unsafe {
-                let was_hidden = IsWindowVisible(hwnd) == 0;
-                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let _ =
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW);
-                if was_hidden || IsIconic(hwnd) != 0 {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = BringWindowToTop(hwnd);
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
-        window.set_visible(true);
-        window.set_minimized(false);
-        window.set_focus();
-    }
-
-    pub fn window_hwnd_bits(window: &Window) -> usize {
-        window.hwnd() as usize
-    }
-}
-
-#[cfg(not(windows))]
-mod win32_win {
-    use tao::window::Window;
-
-    pub fn allow_any_foreground_window() {}
-
-    pub fn hide_window_to_tray(window: &Window) {
-        window.set_visible(false);
-    }
-
-    pub fn restore_window_from_tray(window: &Window) {
-        window.set_fullscreen(None);
-        window.set_visible(true);
-        window.set_minimized(false);
-        window.set_focus();
-    }
-
-    pub fn window_hwnd_bits(_window: &Window) -> usize {
-        0
-    }
 }
 
 #[derive(Debug)]
@@ -776,7 +633,7 @@ impl Controller {
             java_status_label,
             java_needs_upgrade,
             java_installing: false,
-            os_compat_label: win_compat::detect_windows_version().display_name,
+            os_compat_label: platform::detect_windows_version().display_name,
             game_running: false,
             launch_in_flight: Arc::new(AtomicBool::new(false)),
             dialog_open: Arc::new(AtomicBool::new(false)),
@@ -836,7 +693,7 @@ impl Controller {
     }
 
     fn collect_env_diagnostic_lines(&self) -> Vec<String> {
-        let hw = win_compat::collect_system_hardware_info();
+        let hw = platform::collect_system_hardware_info();
         vec![
             format!("Système : {}", hw.os_label),
             format!("Carte graphique : {}", hw.gpu_name),
@@ -1147,7 +1004,7 @@ impl Controller {
         window.set_minimized(false);
         window.set_visible(true);
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-        win_compat::apply_window_win10_11_styling(win32_win::window_hwnd_bits(window), true);
+        platform::apply_window_win10_11_styling(platform::window_hwnd_bits(window), true);
         window.set_always_on_top(true);
         window.set_focus();
         self.push_launch_progress(webview);
@@ -1169,7 +1026,7 @@ impl Controller {
 
         Self::set_webview_suspended(webview, true);
         window.set_always_on_top(false);
-        win32_win::hide_window_to_tray(window);
+        platform::hide_window_to_tray(window);
         tray.set_game_running_mode(in_game);
     }
 
@@ -1204,8 +1061,8 @@ impl Controller {
 
         window.set_always_on_top(false);
         window.set_cursor_visible(true);
-        win32_win::restore_window_from_tray(window);
-        win_compat::apply_window_win10_11_styling(win32_win::window_hwnd_bits(window), false);
+        platform::restore_window_from_tray(window);
+        platform::apply_window_win10_11_styling(platform::window_hwnd_bits(window), false);
     }
 
     fn try_schedule_seamless_handoff(
@@ -1221,8 +1078,8 @@ impl Controller {
             self.handoff_dispatched = true;
             // Relâche `always_on_top` et place de façon non-bloquante la fenêtre OpenGL LWJGL au premier plan
             window.set_always_on_top(false);
-            win32_win::allow_any_foreground_window();
-            focus_visible_lwjgl_window();
+            platform::allow_any_foreground_window();
+            platform::focus_visible_lwjgl_window();
 
             let expected_id = self.curtain_id;
             let p = proxy.clone();
@@ -1664,7 +1521,7 @@ fn handle_ipc(
             let p = proxy.clone();
             std::thread::spawn(move || {
                 let _guard = dlg_guard;
-                if let Some(dest) = dialog::pick_save_json_dialog(&suggested_file) {
+                if let Some(dest) = platform::pick_save_json_dialog(&suggested_file) {
                     let (message, is_error) = match export_profile_bundle_to_path(
                         &dest,
                         &prof_name,
@@ -1685,7 +1542,7 @@ fn handle_ipc(
             let p = proxy.clone();
             std::thread::spawn(move || {
                 let _guard = dlg_guard;
-                if let Some(src) = dialog::pick_open_json_dialog() {
+                if let Some(src) = platform::pick_open_json_dialog() {
                     let _ = p.send_event(AppEvent::ProfileImported(
                         import_profile_bundle_from_path(&src),
                     ));
@@ -1745,7 +1602,7 @@ fn handle_ipc(
             let p = proxy.clone();
             std::thread::spawn(move || {
                 let _guard = dlg_guard;
-                let picked = dialog::pick_jar_files_dialog();
+                let picked = platform::pick_jar_files_dialog();
                 if !picked.is_empty() {
                     let res = mods_manager::import_mod_jars(&active_dir, &picked);
                     let _ = p.send_event(AppEvent::ModsImported(res));
@@ -1780,10 +1637,10 @@ fn handle_ipc(
         }
         IpcCommand::OpenCrashReport { path } => {
             if let Some(safe_path) = is_safe_crash_report_path(&path, &ctrl.active_game_dir()) {
-                let launch_path = strip_windows_verbatim_prefix(&safe_path);
-                let notepad = windows_system_exe(r"System32\notepad.exe");
+                let launch_path = platform::strip_windows_verbatim_prefix(&safe_path);
+                let notepad = platform::windows_system_exe(r"System32\notepad.exe");
                 if Command::new(&notepad).arg(&launch_path).spawn().is_err() {
-                    let explorer = windows_system_exe("explorer.exe");
+                    let explorer = platform::windows_system_exe("explorer.exe");
                     let _ = Command::new(&explorer)
                         .arg(format!("/select,{}", launch_path.display()))
                         .spawn();
@@ -1798,7 +1655,7 @@ fn handle_ipc(
         }
         IpcCommand::ForceKillGame => {
             let pid = ctrl.active_game_pid.swap(0, Ordering::AcqRel);
-            let killed = pid != 0 && win_compat::terminate_pid_forcefully(pid);
+            let killed = pid != 0 && platform::terminate_pid_forcefully(pid);
             ctrl.game_running = false;
             ctrl.restore_normal_window(window, webview, tray);
             if killed {
@@ -2122,7 +1979,7 @@ fn handle_ipc(
         IpcCommand::OpenModsFolder => {
             let mods_dir = Path::new(&ctrl.active_game_dir()).join("mods");
             let _ = std::fs::create_dir_all(&mods_dir);
-            let explorer = windows_system_exe("explorer.exe");
+            let explorer = platform::windows_system_exe("explorer.exe");
             let _ = Command::new(&explorer).arg(mods_dir).spawn();
         }
         IpcCommand::CheckUpdates { manual } => {
@@ -2242,7 +2099,7 @@ fn build_mash_webview(
 
 fn main() -> wry::Result<()> {
     // Active immédiatement la compatibilité DPI Per-Monitor V2 Windows 10/11 avant toute création de fenêtre
-    win_compat::enable_process_dpi_awareness();
+    platform::enable_process_dpi_awareness();
 
     let after_update = std::env::args().any(|arg| arg == "--after-update");
     let Some(mut single_instance) = SingleInstanceGuard::acquire(after_update) else {
@@ -2287,7 +2144,7 @@ fn main() -> wry::Result<()> {
         Err(e) => {
             ui_watchdog.stop();
             tray.shutdown();
-            win_compat::show_native_error_box(
+            platform::show_native_error_box(
                 "MashClient — Erreur fenêtre",
                 &format!("Impossible de créer la fenêtre principale de MashClient : {e}"),
             );
@@ -2295,7 +2152,7 @@ fn main() -> wry::Result<()> {
         }
     };
 
-    win_compat::apply_window_win10_11_styling(win32_win::window_hwnd_bits(&window), false);
+    platform::apply_window_win10_11_styling(platform::window_hwnd_bits(&window), false);
 
     ui_watchdog.set_op("Initialisation Microsoft Edge WebView2 (Windows 10/11)");
     let webview_data_dir = app_storage_dir().join("webview2-cache");
@@ -2319,8 +2176,8 @@ fn main() -> wry::Result<()> {
                 Err(second_err) => {
                     ui_watchdog.stop();
                     tray.shutdown();
-                    let wv2_present = win_compat::is_webview2_runtime_installed();
-                    let os_name = win_compat::detect_windows_version().display_name;
+                    let wv2_present = platform::is_webview2_runtime_installed();
+                    let os_name = platform::detect_windows_version().display_name;
                     let msg = if !wv2_present {
                         format!(
                             "MashClient nécessite le composant Microsoft Edge WebView2 Runtime sur {os_name}.\n\n\
@@ -2335,7 +2192,7 @@ fn main() -> wry::Result<()> {
                              Détail technique : {first_err} / {second_err}"
                         )
                     };
-                    win_compat::show_native_error_box(
+                    platform::show_native_error_box(
                         "MashClient — Compatibilité Windows 10/11",
                         &msg,
                     );
@@ -2752,7 +2609,7 @@ fn main() -> wry::Result<()> {
                 }
                 AppEvent::CurtainSafetyTimeout(id) => {
                     if ctrl.curtain_active && ctrl.curtain_id == id {
-                        if ctrl.mc_menu_ready || has_visible_lwjgl_window() {
+                        if ctrl.mc_menu_ready || platform::has_visible_lwjgl_window() {
                             ctrl.plunge_darkness_reached = true;
                             ctrl.mc_menu_ready = true;
                             if !ctrl.handoff_dispatched {
@@ -2840,15 +2697,15 @@ mod tests {
     #[test]
     fn test_strip_windows_verbatim_prefix_only_strips_local_drives() {
         assert_eq!(
-            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\Test\crash.txt")),
+            platform::strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\Test\crash.txt")),
             PathBuf::from(r"C:\Users\Test\crash.txt")
         );
         assert_eq!(
-            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\crash.txt")),
+            platform::strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\crash.txt")),
             PathBuf::from(r"\\?\UNC\server\share\crash.txt")
         );
         assert_eq!(
-            strip_windows_verbatim_prefix(Path::new("/tmp/crash.txt")),
+            platform::strip_windows_verbatim_prefix(Path::new("/tmp/crash.txt")),
             PathBuf::from("/tmp/crash.txt")
         );
     }

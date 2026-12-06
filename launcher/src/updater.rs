@@ -5,20 +5,25 @@
 //! - Auto-remplacement atomique à chaud sous Windows (`MashClient.exe` -> `.exe.old`) avec restauration automatique en cas d'erreur.
 
 use crate::config::app_storage_dir;
+use crate::fs_utils::{
+    copy_file_atomic, ends_with_ci, hex_encode_lower, replace_file_atomic, starts_with_ci,
+    strip_suffix_ci, unique_part_path, with_appended_ext,
+};
+use crate::net::{
+    build_no_redirect_agent, fetch_trusted_github_api_get, fetch_trusted_text_asset,
+    open_trusted_github_asset_stream, GhApiError,
+};
 use crate::AppEvent;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
 use tao::event_loop::EventLoopProxy;
 
 pub const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const OFFICIAL_GITHUB_REPO: &str = "MyMasha/ProjectFPS";
 const USER_AGENT: &str = "MashClient-Updater/1.0.0";
-const GH_API_VERSION: &str = "2022-11-28";
 const MAX_UPDATE_ASSET_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024;
 
@@ -116,29 +121,6 @@ struct GhAsset {
     size: u64,
 }
 
-#[inline]
-fn starts_with_ci(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.is_char_boundary(prefix.len())
-        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-#[inline]
-fn ends_with_ci(s: &str, suffix: &str) -> bool {
-    let Some(split) = s.len().checked_sub(suffix.len()) else {
-        return false;
-    };
-    s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix)
-}
-
-#[inline]
-fn host_matches_domain(host: &str, domain: &str) -> bool {
-    host == domain
-        || (host.len() > domain.len()
-            && host.ends_with(domain)
-            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
-}
-
 impl GhAsset {
     fn to_plan(&self) -> ReleaseAssetPlan {
         ReleaseAssetPlan {
@@ -154,8 +136,8 @@ impl GhAsset {
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     let mut s = raw.trim();
     for suffix in [".jar", ".exe", ".zip"] {
-        if ends_with_ci(s, suffix) {
-            s = &s[..s.len() - suffix.len()];
+        if let Some(stripped) = strip_suffix_ci(s, suffix) {
+            s = stripped;
         }
     }
     for prefix in [
@@ -297,68 +279,6 @@ pub fn sanitize_repo(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Extrait et valide strictement le nom d'hôte ASCII d'une URL `https://` :
-/// rejette les antislashs (`\`, différentiel WHATWG), `@`, ports autres que 443,
-/// caractères de contrôle/espaces, labels vides et caractères hors `[a-z0-9.-]`.
-pub fn extract_valid_https_host(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://")?;
-    if url.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let host_raw = match authority.rsplit_once(':') {
-        Some((h, "443")) => h,
-        Some(_) => return None,
-        None => authority,
-    };
-    if host_raw.is_empty()
-        || host_raw.len() > 253
-        || host_raw.starts_with('.')
-        || host_raw.ends_with('.')
-        || host_raw.contains("..")
-    {
-        return None;
-    }
-    let host = host_raw.to_ascii_lowercase();
-    if !host
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-    {
-        return None;
-    }
-    if host
-        .split('.')
-        .any(|lbl| lbl.is_empty() || lbl.starts_with('-') || lbl.ends_with('-'))
-    {
-        return None;
-    }
-    Some(host)
-}
-
-pub fn is_trusted_github_api_url(url: &str) -> bool {
-    url.starts_with("https://api.github.com/repos/")
-        && extract_valid_https_host(url).is_some_and(|h| h == "api.github.com")
-}
-
-pub fn is_trusted_download_url(url: &str) -> bool {
-    let Some(host) = extract_valid_https_host(url) else {
-        return false;
-    };
-
-    const ALLOWED_SUFFIXES: &[&str] = &[
-        "github.com",
-        "api.github.com",
-        "githubusercontent.com",
-        "adoptium.net",
-    ];
-    ALLOWED_SUFFIXES
-        .iter()
-        .any(|d| host_matches_domain(&host, d))
-}
-
 /// Implémentation FIPS 180-4 SHA-256 autonome (sans dépendance externe) pour vérifier l'intégrité des binaires.
 pub struct Sha256 {
     state: [u32; 8],
@@ -453,7 +373,6 @@ impl Sha256 {
     }
 
     pub fn finalize_hex(mut self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let bit_len = self.total_bits;
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -470,14 +389,11 @@ impl Sha256 {
         let block = self.buf;
         self.compress(&block);
 
-        let mut hex = Vec::with_capacity(64);
-        for word in self.state {
-            for b in word.to_be_bytes() {
-                hex.push(HEX[(b >> 4) as usize]);
-                hex.push(HEX[(b & 0x0f) as usize]);
-            }
+        let mut digest = [0u8; 32];
+        for (dst, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *dst = word.to_be_bytes();
         }
-        String::from_utf8(hex).unwrap_or_default()
+        hex_encode_lower(&digest)
     }
 }
 
@@ -513,99 +429,6 @@ pub fn parse_sha256sums(raw: &str) -> std::collections::BTreeMap<String, String>
         }
     }
     map
-}
-
-pub(crate) fn resolve_https_redirect_location(current_url: &str, location: &str) -> Option<String> {
-    let loc = location.trim();
-    if loc.is_empty() || loc.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') {
-        return None;
-    }
-    if loc.starts_with('/') && !loc.starts_with("//") {
-        let host = extract_valid_https_host(current_url)?;
-        Some(format!("https://{host}{loc}"))
-    } else {
-        Some(loc.to_owned())
-    }
-}
-
-pub(crate) enum GhApiError {
-    Status(u16),
-    Other(String),
-}
-
-enum HttpStep {
-    Ok(Box<ureq::Response>),
-    Redirect(Option<String>),
-    Status(u16),
-    Err(String),
-}
-
-fn call_no_redirect_step(req: ureq::Request, current_url: &str) -> HttpStep {
-    let extract_loc = |resp: &ureq::Response| {
-        resp.header("Location")
-            .and_then(|l| resolve_https_redirect_location(current_url, l))
-    };
-    match req.call() {
-        Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
-            HttpStep::Redirect(extract_loc(&resp))
-        }
-        Ok(resp) if (200..300).contains(&resp.status()) => HttpStep::Ok(Box::new(resp)),
-        Ok(resp) => HttpStep::Status(resp.status()),
-        Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, redirect_resp)) => {
-            HttpStep::Redirect(extract_loc(&redirect_resp))
-        }
-        Err(ureq::Error::Status(code, _)) => HttpStep::Status(code),
-        Err(e) => HttpStep::Err(e.to_string()),
-    }
-}
-
-pub(crate) fn fetch_trusted_github_api_get(
-    no_redirect_agent: &ureq::Agent,
-    initial_url: &str,
-    accept: &str,
-) -> Result<ureq::Response, GhApiError> {
-    let mut current = initial_url.to_owned();
-    for _ in 0..=5 {
-        if !is_trusted_github_api_url(&current) {
-            return Err(GhApiError::Other(format!(
-                "URL API GitHub refusée (domaine ou protocole non fiable) : {current}"
-            )));
-        }
-        match call_no_redirect_step(apply_gh_headers(no_redirect_agent.get(&current), accept), &current) {
-            HttpStep::Ok(resp) => return Ok(*resp),
-            HttpStep::Redirect(Some(loc)) => current = loc,
-            HttpStep::Redirect(None) => {
-                return Err(GhApiError::Other(
-                    "Redirection API GitHub sans en-tête Location valide.".to_owned(),
-                ));
-            }
-            HttpStep::Status(code) => return Err(GhApiError::Status(code)),
-            HttpStep::Err(e) => return Err(GhApiError::Other(e)),
-        }
-    }
-    Err(GhApiError::Other(
-        "Trop de redirections HTTPS sur l'API GitHub.".to_owned(),
-    ))
-}
-
-fn build_no_redirect_agent() -> Result<ureq::Agent, String> {
-    let tls = Arc::new(
-        native_tls::TlsConnector::new()
-            .map_err(|e| format!("Initialisation TLS impossible: {e}"))?,
-    );
-    Ok(ureq::AgentBuilder::new()
-        .tls_connector(tls)
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(90))
-        .timeout_write(Duration::from_secs(10))
-        .build())
-}
-
-fn apply_gh_headers(req: ureq::Request, accept: &str) -> ureq::Request {
-    req.set("Accept", accept)
-        .set("User-Agent", USER_AGENT)
-        .set("X-GitHub-Api-Version", GH_API_VERSION)
 }
 
 fn is_installer_exe_name(lower_name: &str) -> bool {
@@ -646,13 +469,14 @@ pub fn check_for_updates(
     game_dir: &str,
 ) -> Result<UpdateCheckOutcome, String> {
     let repo = sanitize_repo(raw_repo)?;
-    let no_redirect = build_no_redirect_agent()?;
+    let no_redirect = build_no_redirect_agent(10, 90, 10)?;
 
     let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let rel: GhRelease = match fetch_trusted_github_api_get(
         &no_redirect,
         &latest_url,
         "application/vnd.github+json",
+        USER_AGENT,
     ) {
         Ok(resp) => resp
             .into_json::<GhRelease>()
@@ -663,6 +487,7 @@ pub fn check_for_updates(
                 &no_redirect,
                 &repo_url,
                 "application/vnd.github+json",
+                USER_AGENT,
             ) {
                 Ok(_) => Ok(UpdateCheckOutcome::NoReleaseYet { repo }),
                 Err(GhApiError::Status(401 | 403)) => Err(
@@ -751,76 +576,31 @@ pub fn check_for_updates(
     }))
 }
 
-pub fn fetch_trusted_redirect_chain(
-    no_redirect_agent: &ureq::Agent,
-    initial_url: &str,
-) -> Result<ureq::Response, String> {
-    let mut current = initial_url.to_owned();
-    for _ in 0..=5 {
-        if !is_trusted_download_url(&current) {
-            return Err(format!("URL de téléchargement refusée (domaine ou protocole non fiable) : {current}"));
-        }
-        match call_no_redirect_step(
-            no_redirect_agent.get(&current).set("User-Agent", USER_AGENT),
-            &current,
-        ) {
-            HttpStep::Ok(resp) => return Ok(*resp),
-            HttpStep::Redirect(Some(loc)) => current = loc,
-            HttpStep::Redirect(None) => {
-                return Err("Redirection HTTPS sans en-tête Location valide.".to_owned());
-            }
-            HttpStep::Status(code) => {
-                return Err(format!(
-                    "Statut HTTP inattendu {code} lors du téléchargement."
-                ));
-            }
-            HttpStep::Err(e) => return Err(format!("Téléchargement échoué: {e}")),
-        }
-    }
-    Err("Trop de redirections HTTPS lors du téléchargement.".to_owned())
-}
-
 fn open_github_asset_stream(
     no_redirect_agent: &ureq::Agent,
     asset: &ReleaseAssetPlan,
 ) -> Result<ureq::Response, String> {
-    if is_trusted_github_api_url(&asset.api_url) {
-        let api_req = apply_gh_headers(
-            no_redirect_agent.get(&asset.api_url),
-            "application/octet-stream",
-        );
-        match call_no_redirect_step(api_req, &asset.api_url) {
-            HttpStep::Ok(resp) => return Ok(*resp),
-            HttpStep::Redirect(Some(loc)) => {
-                // Valide strictement chaque redirection HTTPS
-                return fetch_trusted_redirect_chain(no_redirect_agent, &loc);
-            }
-            HttpStep::Redirect(None) | HttpStep::Status(_) | HttpStep::Err(_) => {}
-        }
-    }
-
-    // Repli direct via browser_download_url sur hôte HTTPS vérifié uniquement
-    if !asset.browser_download_url.is_empty() {
-        fetch_trusted_redirect_chain(no_redirect_agent, &asset.browser_download_url)
-            .map_err(|e2| format!("Téléchargement '{}' impossible: {e2}", asset.name))
-    } else {
-        Err(format!("URL API GitHub non fiable ou inaccessible pour '{}'.", asset.name))
-    }
+    open_trusted_github_asset_stream(
+        no_redirect_agent,
+        Some(asset.api_url.as_str()),
+        &asset.browser_download_url,
+        USER_AGENT,
+    )
+    .map_err(|e| format!("Téléchargement '{}' impossible: {e}", asset.name))
 }
 
 fn fetch_release_checksums(
     no_redirect_agent: &ureq::Agent,
     asset: &ReleaseAssetPlan,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let resp = open_github_asset_stream(no_redirect_agent, asset)?;
-    let mut raw = String::new();
-    resp.into_reader()
-        .take(MAX_CHECKSUMS_BYTES + 1)
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("Lecture SHA256SUMS.txt impossible: {e}"))?;
-    if (raw.len() as u64) > MAX_CHECKSUMS_BYTES {
-        return Err("Fichier SHA256SUMS.txt refusé : taille supérieure à la limite autorisée.".to_owned());
-    }
+    let raw = fetch_trusted_text_asset(
+        no_redirect_agent,
+        Some(asset.api_url.as_str()),
+        &asset.browser_download_url,
+        USER_AGENT,
+        MAX_CHECKSUMS_BYTES,
+        "SHA256SUMS.txt",
+    )?;
     Ok(parse_sha256sums(&raw))
 }
 
@@ -943,7 +723,7 @@ pub fn download_and_install_update(
     game_dir: &str,
     proxy: &EventLoopProxy<AppEvent>,
 ) -> Result<InstallOutcome, String> {
-    let no_redirect_agent = build_no_redirect_agent()?;
+    let no_redirect_agent = build_no_redirect_agent(10, 90, 10)?;
     let updates_dir = app_storage_dir().join("updates");
     std::fs::create_dir_all(&updates_dir)
         .map_err(|e| format!("Création dossier updates: {e}"))?;
@@ -965,8 +745,8 @@ pub fn download_and_install_update(
         let ver_tuple = parse_semver(&plan.version)
             .ok_or_else(|| format!("Version de mise à jour invalide : '{}'", plan.version))?;
         let canonical_name = format!("purefps-{}.jar", format_semver(ver_tuple));
-        let part_path = updates_dir.join(format!("{canonical_name}.part"));
         let final_cache_path = updates_dir.join(&canonical_name);
+        let part_path = unique_part_path(&final_cache_path);
         let expected_jar_sha = checksums
             .get(&jar.name.to_ascii_lowercase())
             .or_else(|| checksums.get(&canonical_name.to_ascii_lowercase()))
@@ -993,11 +773,8 @@ pub fn download_and_install_update(
         )?;
         completed_bytes += dl_bytes;
 
-        let _ = std::fs::remove_file(&final_cache_path);
-        if let Err(e) = std::fs::rename(&part_path, &final_cache_path) {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(format!("Validation archive {canonical_name}: {e}"));
-        }
+        replace_file_atomic(&part_path, &final_cache_path)
+            .map_err(|e| format!("Validation archive {canonical_name}: {e}"))?;
 
         // Purge les anciennes versions dans le cache `updates/`
         purge_old_purefps_jars(&updates_dir, &canonical_name);
@@ -1006,15 +783,8 @@ pub fn download_and_install_update(
         let mods_dir = Path::new(game_dir).join("mods");
         if std::fs::create_dir_all(&mods_dir).is_ok() {
             let target_mod = mods_dir.join(&canonical_name);
-            let tmp_mod = mods_dir.join(format!("{canonical_name}.part"));
-            let deployed = std::fs::copy(&final_cache_path, &tmp_mod).is_ok() && {
-                let _ = std::fs::remove_file(&target_mod);
-                std::fs::rename(&tmp_mod, &target_mod).is_ok()
-            };
-            if deployed {
+            if copy_file_atomic(&final_cache_path, &target_mod).is_ok() {
                 purge_old_purefps_jars(&mods_dir, &canonical_name);
-            } else {
-                let _ = std::fs::remove_file(&tmp_mod);
             }
         }
 
@@ -1092,13 +862,6 @@ pub fn download_and_install_update(
     })
 }
 
-fn with_appended_ext(base: &Path, suffix: &str) -> PathBuf {
-    let mut os = base.as_os_str().to_os_string();
-    os.push(".");
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
 /// Nettoie silencieusement au démarrage l'ancien binaire `.exe.old` laissé par une mise à jour précédente.
 pub fn cleanup_old_launcher_binary() {
     if let Ok(current_exe) = std::env::current_exe() {
@@ -1123,6 +886,10 @@ pub fn restart_launcher_process() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::{
+        is_trusted_github_api_url, is_trusted_release_download_url,
+        resolve_https_redirect_location,
+    };
 
     #[test]
     fn test_parse_semver_variants() {
@@ -1160,7 +927,7 @@ mod tests {
             ),
             Some("//evil.example/payload.exe".to_owned())
         );
-        assert!(!is_trusted_download_url("//evil.example/payload.exe"));
+        assert!(!is_trusted_release_download_url("//evil.example/payload.exe"));
         assert_eq!(
             resolve_https_redirect_location("https://github.com/a", "https://evil.example\\foo"),
             None
@@ -1182,19 +949,19 @@ mod tests {
 
     #[test]
     fn test_trusted_url_rejects_backslash_and_broad_clouds() {
-        assert!(is_trusted_download_url(
+        assert!(is_trusted_release_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset/foo"
         ));
-        assert!(is_trusted_download_url(
+        assert!(is_trusted_release_download_url(
             "https://github.com/MyMasha/ProjectFPS/releases/download/v1.0.0/MashClient.exe"
         ));
-        assert!(!is_trusted_download_url(
+        assert!(!is_trusted_release_download_url(
             r"https://evil.example\.github.com/payload.exe"
         ));
-        assert!(!is_trusted_download_url(
+        assert!(!is_trusted_release_download_url(
             "https://attacker.s3.amazonaws.com/payload.exe"
         ));
-        assert!(!is_trusted_download_url(
+        assert!(!is_trusted_release_download_url(
             "https://attacker.blob.core.windows.net/payload.exe"
         ));
         assert!(!is_trusted_github_api_url(

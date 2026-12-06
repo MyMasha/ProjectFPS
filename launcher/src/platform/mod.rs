@@ -1,13 +1,109 @@
-//! Couche de compatibilité Windows 10 & Windows 11 pour MashClient :
-//! - Détection réelle de version Windows (`RtlGetVersion` : distingue Windows 10 et Windows 11 / 22H2 / 23H2 / 24H2)
-//! - DPI Awareness Per-Monitor V2 (`SetProcessDpiAwarenessContext` + repli `shcore.dll`)
-//! - Style natif DWM Windows 10/11 (`DWMWA_USE_IMMERSIVE_DARK_MODE`, coins arrondis Win11 en mode fenêtré, zéro flash blanc)
-//! - Détection du runtime Microsoft Edge WebView2 + boîte d'erreur native Win32 en cas d'absence sur Windows 10
-//! - Presse-papiers Unicode natif (`CF_UNICODETEXT`) sans sous-processus bloquant `clip.exe` et sans corruption UTF-8
-//! - Activation de fenêtre LWJGL 100 % non-bloquante (`SWP_ASYNCWINDOWPOS`, zéro `AttachThreadInput`)
-//!   + détection Win32 `IsHungAppWindow` et collecte d'environnement matériel (GPU, RAM, DPI).
+//! Couche d'intégration OS / Windows unifiée pour MashClient :
+//! - Constantes processus (`CREATE_NO_WINDOW`, `ABOVE_NORMAL_PRIORITY_CLASS`) & helpers UTF-16 (`encode_wide_null`, `copy_utf16_bounded`)
+//! - Résolution sécurisée des exécutables système (`windows_system_exe`, `strip_windows_verbatim_prefix`, `is_unc_or_control_path`)
+//! - Compatibilité Windows 10/11 : `RtlGetVersion`, DPI Per-Monitor V2, DWM dark mode / coins arrondis Win11, détection WebView2
+//! - Presse-papiers Unicode (`CF_UNICODETEXT`), fenêtres Launcher/LWJGL (`hide_window_to_tray`, `restore_window_from_tray`,
+//!   `focus_window_nonblocking`, `IsHungAppWindow`), collecte matérielle (GPU, RAM, DPI)
+//! - Sous-modules natifs : `ui` (dialogues fichiers `comdlg32` + System Tray + instance unique) et `webview2_gnu_shim` (cross-build GNU).
+
+mod ui;
+#[cfg(all(target_os = "windows", not(target_env = "msvc")))]
+mod webview2_gnu_shim;
+
+pub use ui::{
+    pick_jar_files_dialog, pick_open_json_dialog, pick_save_json_dialog, SingleInstanceGuard,
+    SystemTray,
+};
 
 use serde::Serialize;
+use std::path::{Component, Path, PathBuf};
+
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+
+/// Encode une chaîne UTF-8 en tampon UTF-16 terminé par `\0` pour les API Win32 `*W`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn encode_wide_null(s: &str) -> Vec<u16> {
+    let mut v = Vec::with_capacity(s.len() + 1);
+    v.extend(s.encode_utf16());
+    v.push(0);
+    v
+}
+
+/// Copie une chaîne UTF-8 dans un tampon UTF-16 nul-terminé sans jamais couper une paire de surrogates
+/// ni inclure de caractère NUL embarqué.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn copy_utf16_bounded(dst: &mut [u16], text: &str, max_units: usize) {
+    let limit = max_units.min(dst.len().saturating_sub(1));
+    let mut pos = 0usize;
+    let mut tmp = [0u16; 2];
+    for ch in text.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        let encoded = ch.encode_utf16(&mut tmp);
+        if pos + encoded.len() > limit {
+            break;
+        }
+        dst[pos..pos + encoded.len()].copy_from_slice(encoded);
+        pos += encoded.len();
+    }
+    if pos < dst.len() {
+        dst[pos] = 0;
+    }
+}
+
+/// Décode un tampon UTF-16 jusqu'au premier `\0` et supprime les espaces superflus.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn utf16_slice_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().to_owned()
+}
+
+/// Détecte les chemins UNC (`\\server`, `//server`, `\/`, `/\`) et caractères de contrôle ASCII.
+pub fn is_unc_or_control_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let starts_with_two_seps = bytes.len() >= 2
+        && matches!(bytes[0], b'\\' | b'/')
+        && matches!(bytes[1], b'\\' | b'/');
+    starts_with_two_seps || bytes.iter().any(|&b| b < 0x20 || b == 0x7F)
+}
+
+/// Résout un exécutable système Windows par chemin absolu depuis `%SystemRoot%` (empêche le détournement via PATH/CWD).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_system_exe(relative: &str) -> PathBuf {
+    let root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| {
+            !s.is_empty()
+                && !is_unc_or_control_path(s)
+                && Path::new(s).is_absolute()
+                && !Path::new(s)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+        })
+        .unwrap_or_else(|| r"C:\Windows".to_owned());
+    Path::new(&root).join(relative)
+}
+
+/// Retire le préfixe verbatim Windows `\\?\` uniquement pour un lecteur local (`\\?\C:\...`),
+/// jamais pour `\\?\UNC\...`, afin que `explorer.exe /select,` et `notepad.exe` acceptent le chemin.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WindowsVersionInfo {
@@ -87,9 +183,14 @@ pub fn classify_windows_build(major: u32, minor: u32, build: u32) -> WindowsVers
 #[cfg(windows)]
 #[allow(clippy::upper_case_acronyms)]
 mod imp {
-    use super::{classify_windows_build, SystemHardwareInfo, WindowsVersionInfo};
+    use super::{
+        classify_windows_build, encode_wide_null, utf16_slice_to_string, SystemHardwareInfo,
+        WindowsVersionInfo,
+    };
     use core::ffi::{c_char, c_void, CStr};
     use std::ptr::{null, null_mut};
+    use tao::platform::windows::WindowExtWindows;
+    use tao::window::Window;
 
     type HWND = *mut c_void;
     type HMODULE = *mut c_void;
@@ -127,7 +228,22 @@ mod imp {
     const GCLP_HBRBACKGROUND: i32 = -10;
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+
     const LWJGL_UTF16: [u16; 5] = [b'L' as u16, b'W' as u16, b'J' as u16, b'G' as u16, b'L' as u16];
+    const LWJGL_CLASS_W: [u16; 6] = [
+        b'L' as u16,
+        b'W' as u16,
+        b'J' as u16,
+        b'G' as u16,
+        b'L' as u16,
+        0,
+    ];
 
     #[repr(C)]
     struct OsVersionInfoExW {
@@ -205,9 +321,22 @@ mod imp {
             lpDisplayDevice: *mut DisplayDeviceW,
             dwFlags: u32,
         ) -> i32;
+        fn GetSystemMetrics(nIndex: i32) -> i32;
+        fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
+        fn FindWindowExW(
+            hWndParent: HWND,
+            hWndChildAfter: HWND,
+            lpszClass: *const u16,
+            lpszWindow: *const u16,
+        ) -> HWND;
         fn IsHungAppWindow(hWnd: HWND) -> i32;
         fn IsWindow(hWnd: HWND) -> i32;
         fn IsWindowVisible(hWnd: HWND) -> i32;
+        fn IsIconic(hWnd: HWND) -> i32;
+        fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
+        fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
+        fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+        fn BringWindowToTop(hWnd: HWND) -> i32;
         fn EnumWindows(
             lpEnumFunc: unsafe extern "system" fn(HWND, isize) -> i32,
             lParam: isize,
@@ -253,20 +382,8 @@ mod imp {
         fn RegCloseKey(hKey: HKEY) -> i32;
     }
 
-    fn wide_z(s: &str) -> Vec<u16> {
-        let mut v = Vec::with_capacity(s.len() + 1);
-        v.extend(s.encode_utf16());
-        v.push(0);
-        v
-    }
-
-    fn utf16_slice_to_string(buf: &[u16]) -> String {
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..len]).trim().to_owned()
-    }
-
     unsafe fn get_loaded_proc(module: &str, proc: &CStr) -> Option<*const c_void> {
-        let mod_w = wide_z(module);
+        let mod_w = encode_wide_null(module);
         let hmod = GetModuleHandleW(mod_w.as_ptr());
         if hmod.is_null() {
             return None;
@@ -280,7 +397,7 @@ mod imp {
 
     impl SystemDll {
         unsafe fn load_system32(name: &str) -> Option<Self> {
-            let wide = wide_z(name);
+            let wide = encode_wide_null(name);
             let h = LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
             (!h.is_null()).then_some(Self(h))
         }
@@ -310,7 +427,7 @@ mod imp {
     }
 
     unsafe fn read_reg_sz(root: HKEY, subkey: &str, value_name_w: &[u16]) -> Option<String> {
-        let wide = wide_z(subkey);
+        let wide = encode_wide_null(subkey);
         let mut hkey: HKEY = null_mut();
         if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
             return None;
@@ -333,6 +450,63 @@ mod imp {
         } else {
             None
         }
+    }
+
+    pub fn allow_any_foreground_window() {
+        unsafe {
+            let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
+        }
+    }
+
+    /// Masque instantanément le HWND sous Windows SANS quitter le plein écran au préalable
+    /// (évite à 100% le flash/rétrécissement vers 1240×780) et retire le bouton de la barre des tâches
+    /// pour ne laisser que l'icône MashClient dans la zone de notification en bas à droite (System Tray).
+    pub fn hide_window_to_tray(window: &Window) {
+        let hwnd = window.hwnd() as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let _ = SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW,
+                );
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        let _ = window.set_skip_taskbar(true);
+        window.set_visible(false);
+    }
+
+    pub fn restore_window_from_tray(window: &Window) {
+        let _ = window.set_skip_taskbar(false);
+        window.set_fullscreen(None);
+        let hwnd = window.hwnd() as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                let was_hidden = IsWindowVisible(hwnd) == 0;
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let _ = SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW,
+                );
+                if was_hidden || IsIconic(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        window.set_visible(true);
+        window.set_minimized(false);
+        window.set_focus();
+    }
+
+    pub fn window_hwnd_bits(window: &Window) -> usize {
+        window.hwnd() as usize
     }
 
     pub fn detect_windows_version() -> WindowsVersionInfo {
@@ -438,7 +612,7 @@ mod imp {
                 r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
             ),
         ];
-        let val_name = wide_z("pv");
+        let val_name = encode_wide_null("pv");
         unsafe {
             subkeys.into_iter().any(|(root, path)| {
                 read_reg_sz(root, path, &val_name).is_some_and(|pv| !pv.is_empty() && pv != "0.0.0.0")
@@ -447,7 +621,7 @@ mod imp {
     }
 
     pub fn set_clipboard_unicode(text: &str) -> bool {
-        let utf16 = wide_z(text);
+        let utf16 = encode_wide_null(text);
         let Some(bytes) = utf16.len().checked_mul(core::mem::size_of::<u16>()) else {
             return false;
         };
@@ -488,8 +662,8 @@ mod imp {
     }
 
     pub fn show_native_error_box(title: &str, message: &str) {
-        let t = wide_z(title);
-        let m = wide_z(message);
+        let t = encode_wide_null(title);
+        let m = encode_wide_null(message);
         unsafe {
             let _ = MessageBoxW(
                 null_mut(),
@@ -555,6 +729,55 @@ mod imp {
         (ctx.lwjgl_hwnd != 0)
             .then_some(ctx.lwjgl_hwnd)
             .or_else(|| (ctx.fallback_hwnd != 0).then_some(ctx.fallback_hwnd))
+    }
+
+    pub fn query_virtual_screen_metrics() -> (i32, i32, i32, i32) {
+        unsafe {
+            (
+                GetSystemMetrics(76),
+                GetSystemMetrics(77),
+                GetSystemMetrics(78),
+                GetSystemMetrics(79),
+            )
+        }
+    }
+
+    pub fn detect_new_lwjgl_window(existing_hwnd: usize) -> Option<usize> {
+        unsafe {
+            let mut cur: HWND = null_mut();
+            loop {
+                cur = FindWindowExW(null_mut(), cur, LWJGL_CLASS_W.as_ptr(), null());
+                if cur.is_null() {
+                    break;
+                }
+                let addr = cur as usize;
+                if addr != existing_hwnd && IsWindowVisible(cur) != 0 {
+                    return Some(addr);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn current_visible_lwjgl_hwnd() -> usize {
+        unsafe {
+            let hwnd = FindWindowW(LWJGL_CLASS_W.as_ptr(), null());
+            if !hwnd.is_null() && IsWindowVisible(hwnd) != 0 {
+                hwnd as usize
+            } else {
+                0
+            }
+        }
+    }
+
+    pub fn has_visible_lwjgl_window() -> bool {
+        current_visible_lwjgl_hwnd() != 0
+    }
+
+    pub fn focus_visible_lwjgl_window() {
+        if let Some(hwnd) = detect_new_lwjgl_window(0) {
+            let _ = focus_window_nonblocking(hwnd);
+        }
     }
 
     /// Active une fenêtre LWJGL de manière 100 % non-bloquante :
@@ -673,6 +896,24 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::{classify_windows_build, SystemHardwareInfo, WindowsVersionInfo};
+    use tao::window::Window;
+
+    pub fn allow_any_foreground_window() {}
+
+    pub fn hide_window_to_tray(window: &Window) {
+        window.set_visible(false);
+    }
+
+    pub fn restore_window_from_tray(window: &Window) {
+        window.set_fullscreen(None);
+        window.set_visible(true);
+        window.set_minimized(false);
+        window.set_focus();
+    }
+
+    pub fn window_hwnd_bits(_window: &Window) -> usize {
+        0
+    }
 
     pub fn detect_windows_version() -> WindowsVersionInfo {
         classify_windows_build(0, 0, 0)
@@ -706,10 +947,23 @@ mod imp {
         None
     }
 
-    #[allow(dead_code)]
-    pub fn focus_window_nonblocking(_hwnd_bits: usize) -> bool {
+    pub fn query_virtual_screen_metrics() -> (i32, i32, i32, i32) {
+        (0, 0, 0, 0)
+    }
+
+    pub fn detect_new_lwjgl_window(_existing_hwnd: usize) -> Option<usize> {
+        None
+    }
+
+    pub fn current_visible_lwjgl_hwnd() -> usize {
+        0
+    }
+
+    pub fn has_visible_lwjgl_window() -> bool {
         false
     }
+
+    pub fn focus_visible_lwjgl_window() {}
 
     pub fn terminate_pid_forcefully(_pid: u32) -> bool {
         false
@@ -733,12 +987,13 @@ mod imp {
     }
 }
 
-#[cfg_attr(not(windows), allow(unused_imports))]
 pub use imp::{
-    apply_window_win10_11_styling, collect_system_hardware_info, detect_windows_version,
-    enable_process_dpi_awareness, find_visible_window_for_pid, focus_window_nonblocking,
-    is_hwnd_hung, is_hwnd_valid, is_webview2_runtime_installed, set_clipboard_unicode,
-    show_native_error_box, terminate_pid_forcefully,
+    allow_any_foreground_window, apply_window_win10_11_styling, collect_system_hardware_info,
+    current_visible_lwjgl_hwnd, detect_new_lwjgl_window, detect_windows_version,
+    enable_process_dpi_awareness, find_visible_window_for_pid, focus_visible_lwjgl_window,
+    has_visible_lwjgl_window, hide_window_to_tray, is_hwnd_hung, is_hwnd_valid,
+    is_webview2_runtime_installed, query_virtual_screen_metrics, restore_window_from_tray,
+    set_clipboard_unicode, show_native_error_box, terminate_pid_forcefully, window_hwnd_bits,
 };
 
 #[cfg(test)]
@@ -764,11 +1019,45 @@ mod tests {
 
     #[test]
     fn test_windows_10_11_manifest_xml_contains_required_settings() {
-        let manifest = include_str!("../assets/mashclient.manifest");
+        let manifest = include_str!("../../assets/mashclient.manifest");
         assert!(manifest.contains("{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"));
         assert!(manifest.contains("PerMonitorV2"));
         assert!(manifest.contains("longPathAware"));
         assert!(manifest.contains("Microsoft.Windows.Common-Controls"));
         assert!(manifest.contains("asInvoker"));
+    }
+
+    #[test]
+    fn test_utf16_helpers_and_windows_path_sanitization() {
+        let wide = encode_wide_null("MashClient");
+        assert_eq!(wide.last(), Some(&0));
+        assert_eq!(utf16_slice_to_string(&wide), "MashClient");
+
+        let mut buf = vec![0u16; 8];
+        // "aaa😀": 3 unités BMP + 2 unités surrogate = 5 unités ; avec limite 4, seul "aaa" doit être écrit
+        copy_utf16_bounded(&mut buf, "aaa\u{1F600}", 4);
+        assert_eq!(utf16_slice_to_string(&buf), "aaa");
+
+        assert!(is_unc_or_control_path(r"\\server\share"));
+        assert!(is_unc_or_control_path("//server/share"));
+        assert!(is_unc_or_control_path(r"\/server\share"));
+        assert!(is_unc_or_control_path(r"/\server\share"));
+        assert!(is_unc_or_control_path("C:\\test\nfoo"));
+        assert!(is_unc_or_control_path("C:\\test\x7f"));
+        assert!(!is_unc_or_control_path(r"C:\Users\Player\.PureFPS"));
+        assert!(!is_unc_or_control_path("/home/player/.PureFPS"));
+
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\Test\crash.txt")),
+            PathBuf::from(r"C:\Users\Test\crash.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\crash.txt")),
+            PathBuf::from(r"\\?\UNC\server\share\crash.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/tmp/crash.txt")),
+            PathBuf::from("/tmp/crash.txt")
+        );
     }
 }

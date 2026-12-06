@@ -4,17 +4,20 @@
 //!    tout en conservant le même dossier `.minecraft` unifié (resourcepacks, mondes, serveurs, configs).
 
 use crate::config::{app_storage_dir, LauncherPrefs};
-use crate::updater::{
-    fetch_trusted_github_api_get, fetch_trusted_redirect_chain, is_trusted_github_api_url,
-    parse_sha256sums, resolve_https_redirect_location, sanitize_repo, sha256_file_hex, GhApiError,
+use crate::fs_utils::{
+    copy_file_atomic, extract_zip_to_dir as extract_zip_bounded, replace_file_atomic,
+    unique_part_path, write_bytes_atomic,
 };
+use crate::net::{
+    build_no_redirect_agent, fetch_trusted_github_api_get, fetch_trusted_text_asset,
+    open_trusted_github_asset_stream, GhApiError,
+};
+use crate::updater::{parse_sha256sums, sanitize_repo, sha256_file_hex};
 use crate::AppEvent;
 use serde::Deserialize;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 use tao::event_loop::EventLoopProxy;
 
 pub const VULKAN_ZINK_ASSET_NAME: &str = "mashclient-vulkan-zink-win64.zip";
@@ -165,27 +168,6 @@ pub fn find_javaw_inside_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn with_appended_ext(base: &Path, suffix: &str) -> PathBuf {
-    let mut os = base.as_os_str().to_os_string();
-    os.push(".");
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-fn build_no_redirect_agent() -> Result<ureq::Agent, String> {
-    let tls = Arc::new(
-        native_tls::TlsConnector::new()
-            .map_err(|e| format!("Initialisation TLS impossible: {e}"))?,
-    );
-    Ok(ureq::AgentBuilder::new()
-        .tls_connector(tls)
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(12))
-        .timeout_read(Duration::from_secs(120))
-        .timeout_write(Duration::from_secs(12))
-        .build())
-}
-
 #[derive(Deserialize)]
 struct GhReleaseSimple {
     #[serde(default)]
@@ -203,51 +185,6 @@ struct GhAssetSimple {
     size: u64,
 }
 
-fn fetch_trusted_text_asset(
-    no_redirect_agent: &ureq::Agent,
-    api_url: Option<&str>,
-    browser_url: &str,
-) -> Result<String, String> {
-    let resp = open_trusted_stream(no_redirect_agent, api_url, browser_url)?;
-    let mut raw = String::new();
-    resp.into_reader()
-        .take(MAX_CHECKSUM_TEXT_BYTES + 1)
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("Lecture des empreintes SHA-256 impossible: {e}"))?;
-    if (raw.len() as u64) > MAX_CHECKSUM_TEXT_BYTES {
-        return Err("Fichier d'empreintes SHA-256 refusé : taille supérieure à la limite autorisée.".to_owned());
-    }
-    Ok(raw)
-}
-
-fn open_trusted_stream(
-    no_redirect_agent: &ureq::Agent,
-    api_url: Option<&str>,
-    browser_url: &str,
-) -> Result<ureq::Response, String> {
-    if let Some(aurl) = api_url.filter(|u| is_trusted_github_api_url(u)) {
-        let req = no_redirect_agent
-            .get(aurl)
-            .set("Accept", "application/octet-stream")
-            .set("User-Agent", USER_AGENT)
-            .set("X-GitHub-Api-Version", "2022-11-28");
-        let redirect_resp = match req.call() {
-            Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => Some(r),
-            Ok(r) if (200..300).contains(&r.status()) => return Ok(r),
-            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, r)) => Some(r),
-            _ => None,
-        };
-        if let Some(loc) = redirect_resp
-            .as_ref()
-            .and_then(|r| r.header("Location"))
-            .and_then(|l| resolve_https_redirect_location(aurl, l))
-        {
-            return fetch_trusted_redirect_chain(no_redirect_agent, &loc);
-        }
-    }
-    fetch_trusted_redirect_chain(no_redirect_agent, browser_url)
-}
-
 fn verify_file_sha256_or_remove(
     path: &Path,
     expected_sha256: &str,
@@ -261,18 +198,6 @@ fn verify_file_sha256_or_remove(
         return Err(on_mismatch(&got_sha));
     }
     Ok(())
-}
-
-fn atomic_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let tmp = with_appended_ext(dst, "part");
-    if let Err(e) = std::fs::copy(src, &tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    let _ = std::fs::remove_file(dst);
-    std::fs::rename(&tmp, dst).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
 }
 
 fn needs_file_sync(src: &Path, dst: &Path) -> bool {
@@ -290,7 +215,7 @@ fn stream_download_to_file(
     dest: &Path,
     mut on_progress: impl FnMut(u8),
 ) -> Result<(), String> {
-    let resp = open_trusted_stream(no_redirect_agent, api_url, browser_url)?;
+    let resp = open_trusted_github_asset_stream(no_redirect_agent, api_url, browser_url, USER_AGENT)?;
 
     let total = resp
         .header("Content-Length")
@@ -303,7 +228,7 @@ fn stream_download_to_file(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = with_appended_ext(dest, "part");
+    let tmp = unique_part_path(dest);
     let mut out = File::create(&tmp).map_err(|e| format!("Création fichier temporaire: {e}"))?;
     let mut reader = resp.into_reader();
     let mut buf = [0u8; 65_536];
@@ -348,76 +273,17 @@ fn stream_download_to_file(
         ));
     }
 
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
-    std::fs::rename(&tmp, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("Validation archive téléchargée: {e}")
-    })
+    replace_file_atomic(&tmp, dest).map_err(|e| format!("Validation archive téléchargée: {e}"))
 }
 
 fn extract_zip_to_dir(zip_path: &Path, target_dir: &Path) -> Result<(), String> {
-    let f = File::open(zip_path).map_err(|e| format!("Ouverture archive zip: {e}"))?;
-    let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("Archive zip invalide: {e}"))?;
-    if archive.len() > MAX_ZIP_ENTRIES {
-        return Err("Archive zip refusée : nombre excessif d'entrées.".to_owned());
-    }
-    std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
-
-    let mut total_extracted: u64 = 0;
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        // Refuse les liens symboliques à l'intérieur des archives ZIP
-        if entry
-            .unix_mode()
-            .is_some_and(|m| (m & 0o170000) == 0o120000)
-        {
-            continue;
-        }
-        if entry.size() > MAX_ZIP_ENTRY_BYTES {
-            return Err("Archive zip refusée : entrée décompressée trop volumineuse.".to_owned());
-        }
-        let Some(safe_rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            return Err(format!(
-                "Archive zip refusée : chemin non sécurisé détecté ('{}').",
-                entry.name()
-            ));
-        };
-        let out_path = target_dir.join(safe_rel);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&out_path)
-                .map_err(|e| format!("Création dossier '{}' échouée: {e}", out_path.display()))?;
-        } else {
-            if let Some(p) = out_path.parent() {
-                std::fs::create_dir_all(p)
-                    .map_err(|e| format!("Création dossier '{}' échouée: {e}", p.display()))?;
-            }
-            let mut out_f = File::create(&out_path)
-                .map_err(|e| format!("Extraction '{}' échouée: {e}", out_path.display()))?;
-            let mut limited = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
-            let copy_res = std::io::copy(&mut limited, &mut out_f)
-                .and_then(|written| out_f.flush().map(|()| written));
-            drop(out_f);
-            let written = match copy_res {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&out_path);
-                    return Err(format!("Copie '{}' échouée: {e}", out_path.display()));
-                }
-            };
-            if written > MAX_ZIP_ENTRY_BYTES {
-                let _ = std::fs::remove_file(&out_path);
-                return Err("Archive zip refusée : limite de décompression par fichier dépassée.".to_owned());
-            }
-            total_extracted = total_extracted.saturating_add(written);
-            if total_extracted > MAX_ZIP_TOTAL_BYTES {
-                let _ = std::fs::remove_file(&out_path);
-                return Err("Archive zip refusée : limite totale de décompression dépassée.".to_owned());
-            }
-        }
-    }
-    Ok(())
+    extract_zip_bounded(
+        zip_path,
+        target_dir,
+        MAX_ZIP_ENTRIES,
+        MAX_ZIP_ENTRY_BYTES,
+        MAX_ZIP_TOTAL_BYTES,
+    )
 }
 
 /// Télécharge et installe automatiquement la dernière version d'Eclipse Temurin JRE 8 x64 Windows (`8u400+`)
@@ -431,7 +297,7 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
         }
     }
 
-    let no_redirect = build_no_redirect_agent()?;
+    let no_redirect = build_no_redirect_agent(12, 120, 12)?;
     let _ = proxy.send_event(AppEvent::LogLine(
         "[Java 8] Recherche de la dernière version Eclipse Temurin JRE 8 x64...".to_owned(),
     ));
@@ -441,6 +307,7 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
         &no_redirect,
         api_url,
         "application/vnd.github+json",
+        USER_AGENT,
     )
     .map_err(|e| match e {
         GhApiError::Status(code) => format!("Impossible de joindre Adoptium GitHub Releases (HTTP {code})."),
@@ -472,6 +339,9 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
         &no_redirect,
         Some(sha_asset.url.as_str()),
         &sha_asset.browser_download_url,
+        USER_AGENT,
+        MAX_CHECKSUM_TEXT_BYTES,
+        "des empreintes SHA-256",
     )
     .map_err(|e| format!("Impossible de récupérer l'empreinte SHA-256 Adoptium : {e}"))?;
     let parsed_sha = parse_sha256sums(&raw_sha);
@@ -656,12 +526,12 @@ fn copy_zink_dlls_from_staging(staging: &Path, cache_dir: &Path) -> Result<(), S
             "Bibliothèque Vulkan '{VULKAN_CORE_DLL}' absente de {VULKAN_ZINK_ASSET_NAME}."
         )
     })?;
-    atomic_copy_file(&core_found, &cache_dir.join(VULKAN_CORE_DLL))
+    copy_file_atomic(&core_found, &cache_dir.join(VULKAN_CORE_DLL))
         .map_err(|e| format!("Installation '{VULKAN_CORE_DLL}' impossible : {e}"))?;
 
     for opt_dll in VULKAN_OPTIONAL_COMPANION_DLLS {
         if let Some(found) = find_dll_recursively(staging, opt_dll) {
-            let _ = atomic_copy_file(&found, &cache_dir.join(opt_dll));
+            let _ = copy_file_atomic(&found, &cache_dir.join(opt_dll));
         }
     }
     Ok(())
@@ -708,7 +578,7 @@ fn ensure_vulkan_zink_dlls_downloaded(
 
     // 2. Téléchargement depuis la GitHub Release officielle publique du dépôt MashClient (sans aucun jeton)
     let repo = sanitize_repo(&prefs.github_repo)?;
-    let no_redirect = build_no_redirect_agent()?;
+    let no_redirect = build_no_redirect_agent(12, 120, 12)?;
 
     let _ = proxy.send_event(AppEvent::LogLine(
         "[Vulkan Bêta] Téléchargement de la couche Vulkan Zink (Mesa3D x64)...".to_owned(),
@@ -725,6 +595,7 @@ fn ensure_vulkan_zink_dlls_downloaded(
         &no_redirect,
         &latest_api,
         "application/vnd.github+json",
+        USER_AGENT,
     ) {
         if let Ok(rel) = resp.into_json::<GhReleaseSimple>() {
             if let Some(a) = rel
@@ -744,6 +615,9 @@ fn ensure_vulkan_zink_dlls_downloaded(
                     &no_redirect,
                     Some(sum_asset.url.as_str()),
                     &sum_asset.browser_download_url,
+                    USER_AGENT,
+                    MAX_CHECKSUM_TEXT_BYTES,
+                    "des empreintes SHA-256",
                 ) {
                     let parsed = parse_sha256sums(&raw_sums);
                     expected_sha256 = parsed
@@ -921,17 +795,6 @@ pub fn patch_opengl32_dll_references_in_place(buf: &mut [u8]) -> usize {
     count
 }
 
-fn write_bytes_atomically(dst: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = with_appended_ext(dst, "tmp");
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| format!("Écriture temporaire '{}': {e}", tmp.display()))?;
-    let _ = std::fs::remove_file(dst);
-    std::fs::rename(&tmp, dst).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("Remplacement '{}': {e}", dst.display())
-    })
-}
-
 fn deploy_vulkan_zink_to_target_dir(zink_dir: &Path, target_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
     for dll in std::iter::once(&VULKAN_CORE_DLL).chain(VULKAN_OPTIONAL_COMPANION_DLLS.iter()) {
@@ -946,7 +809,7 @@ fn deploy_vulkan_zink_to_target_dir(zink_dir: &Path, target_dir: &Path) -> Resul
         }
         let dst_dll = target_dir.join(dll);
         if needs_file_sync(&src_dll, &dst_dll) {
-            atomic_copy_file(&src_dll, &dst_dll)
+            copy_file_atomic(&src_dll, &dst_dll)
                 .map_err(|e| format!("Déploiement Vulkan '{dll}' : {e}"))?;
         }
     }
@@ -958,14 +821,16 @@ fn deploy_vulkan_zink_to_target_dir(zink_dir: &Path, target_dir: &Path) -> Resul
         let mut bytes = std::fs::read(&core_dst)
             .map_err(|e| format!("Lecture '{VULKAN_CORE_DLL}' pour zinkgl32.dll : {e}"))?;
         patch_opengl32_dll_references_in_place(&mut bytes);
-        write_bytes_atomically(&alias_dst, &bytes)?;
+        write_bytes_atomic(&alias_dst, &bytes, false)
+            .map_err(|e| format!("Remplacement '{}': {e}", alias_dst.display()))?;
     }
 
     let lwjgl_dst = target_dir.join("lwjgl64.dll");
     if lwjgl_dst.is_file() && alias_dst.is_file() {
         if let Ok(mut lwjgl_bytes) = std::fs::read(&lwjgl_dst) {
             if patch_opengl32_dll_references_in_place(&mut lwjgl_bytes) > 0 {
-                write_bytes_atomically(&lwjgl_dst, &lwjgl_bytes)?;
+                write_bytes_atomic(&lwjgl_dst, &lwjgl_bytes, false)
+                    .map_err(|e| format!("Remplacement '{}': {e}", lwjgl_dst.display()))?;
             }
         }
     }

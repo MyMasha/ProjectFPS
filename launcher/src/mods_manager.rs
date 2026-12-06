@@ -3,15 +3,14 @@
 //! - Importation de `.jar`, activation/désactivation instantanée et suppression sécurisée (protège `purefps-*.jar`)
 //! - Diagnostic anti-crash croisant les rapports d'erreur Forge/JVM avec les mods tiers installés.
 
+use crate::fs_utils::{
+    cmp_ascii_ignore_case, copy_file_atomic, is_regular_file, starts_with_ci, strip_suffix_ci,
+};
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static MOD_IMPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledModEntry {
@@ -39,34 +38,13 @@ struct ModFileEntry {
     size_kb: u64,
 }
 
-fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
-    s.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
-fn strip_suffix_ascii_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    let split = s.len().checked_sub(suffix.len())?;
-    if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
-        Some(&s[..split])
-    } else {
-        None
-    }
-}
-
-fn cmp_ascii_ignore_case(a: &str, b: &str) -> CmpOrdering {
-    a.bytes()
-        .map(|x| x.to_ascii_lowercase())
-        .cmp(b.bytes().map(|x| x.to_ascii_lowercase()))
-}
-
 pub fn is_core_mashclient_jar(file_name: &str) -> bool {
     let trimmed = file_name.trim();
-    let base = strip_suffix_ascii_ignore_case(trimmed, ".disabled").unwrap_or(trimmed);
-    strip_suffix_ascii_ignore_case(base, ".jar").is_some()
-        && (starts_with_ascii_ignore_case(base, "purefps-")
-            || starts_with_ascii_ignore_case(base, "mashclient-")
-            || starts_with_ascii_ignore_case(base, "pureclient-")
+    let base = strip_suffix_ci(trimmed, ".disabled").unwrap_or(trimmed);
+    strip_suffix_ci(base, ".jar").is_some()
+        && (starts_with_ci(base, "purefps-")
+            || starts_with_ci(base, "mashclient-")
+            || starts_with_ci(base, "pureclient-")
             || base.eq_ignore_ascii_case("purefps.jar"))
 }
 
@@ -81,8 +59,8 @@ fn is_safe_single_filename(file_name: &str) -> bool {
     if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
         return false;
     }
-    let base = strip_suffix_ascii_ignore_case(file_name, ".disabled").unwrap_or(file_name);
-    strip_suffix_ascii_ignore_case(base, ".jar").is_some_and(|stem| !stem.trim().is_empty())
+    let base = strip_suffix_ci(file_name, ".disabled").unwrap_or(file_name);
+    strip_suffix_ci(base, ".jar").is_some_and(|stem| !stem.trim().is_empty())
 }
 
 fn validate_mutable_mod(file_name: &str, core_err: &str) -> Result<(), String> {
@@ -116,8 +94,8 @@ fn resolve_confined_mod_file(mods_dir: &Path, file_name: &str) -> Result<PathBuf
 }
 
 fn humanize_jar_stem(file_name: &str) -> String {
-    let base = strip_suffix_ascii_ignore_case(file_name, ".disabled").unwrap_or(file_name);
-    strip_suffix_ascii_ignore_case(base, ".jar").unwrap_or(base).replace('_', " ")
+    let base = strip_suffix_ci(file_name, ".disabled").unwrap_or(file_name);
+    strip_suffix_ci(base, ".jar").unwrap_or(base).replace('_', " ")
 }
 
 fn sanitize_mcmod_json(raw: &str) -> String {
@@ -230,11 +208,9 @@ fn collect_mod_files(game_dir: &str, include_disabled: bool) -> Vec<ModFileEntry
         if !is_safe_single_filename(&file_name) {
             continue;
         }
-        let enabled = if strip_suffix_ascii_ignore_case(&file_name, ".jar").is_some() {
+        let enabled = if strip_suffix_ci(&file_name, ".jar").is_some() {
             true
-        } else if include_disabled
-            && strip_suffix_ascii_ignore_case(&file_name, ".jar.disabled").is_some()
-        {
+        } else if include_disabled && strip_suffix_ci(&file_name, ".jar.disabled").is_some() {
             false
         } else {
             continue;
@@ -296,57 +272,6 @@ pub fn list_installed_mods(game_dir: &str) -> Vec<InstalledModEntry> {
     list
 }
 
-fn copy_file_atomic_into_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    let parent = dst
-        .parent()
-        .ok_or_else(|| "Dossier mods cible invalide.".to_owned())?;
-    let pid = std::process::id();
-    let mut created_tmp: Option<(PathBuf, File)> = None;
-    let mut last_err = String::new();
-    for _ in 0..16 {
-        let seq = MOD_IMPORT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".mod_import_{pid}_{seq}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(f) => {
-                created_tmp = Some((tmp, f));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                last_err = e.to_string();
-                break;
-            }
-        }
-    }
-    let (tmp, mut dst_file) = created_tmp.ok_or_else(|| {
-        if last_err.is_empty() {
-            "Impossible de créer un fichier temporaire dans mods/.".to_owned()
-        } else {
-            last_err
-        }
-    })?;
-
-    let copy_res = (|| -> std::io::Result<()> {
-        let mut src_file = File::open(src)?;
-        std::io::copy(&mut src_file, &mut dst_file)?;
-        dst_file.sync_all()
-    })();
-    drop(dst_file);
-    if let Err(e) = copy_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-
-    std::fs::rename(&tmp, dst).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
-}
-
 pub fn import_mod_jars(game_dir: &str, source_paths: &[PathBuf]) -> Result<usize, String> {
     let mods_dir = Path::new(game_dir).join("mods");
     std::fs::create_dir_all(&mods_dir)
@@ -354,17 +279,14 @@ pub fn import_mod_jars(game_dir: &str, source_paths: &[PathBuf]) -> Result<usize
 
     let mut imported = 0usize;
     for src in source_paths {
-        let is_regular = std::fs::symlink_metadata(src)
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false);
-        if !is_regular {
+        if !is_regular_file(src) {
             continue;
         }
         let Some(fname_os) = src.file_name() else {
             continue;
         };
         let fname = fname_os.to_string_lossy();
-        if !is_safe_single_filename(&fname) || strip_suffix_ascii_ignore_case(&fname, ".jar").is_none() {
+        if !is_safe_single_filename(&fname) || strip_suffix_ci(&fname, ".jar").is_none() {
             continue;
         }
         if is_core_mashclient_jar(&fname) {
@@ -391,7 +313,7 @@ pub fn import_mod_jars(game_dir: &str, source_paths: &[PathBuf]) -> Result<usize
             _ => src.as_path() == dst.as_path(),
         };
         if !same_file {
-            copy_file_atomic_into_dir(src, &dst)
+            copy_file_atomic(src, &dst)
                 .map_err(|e| format!("Impossible de copier '{fname}' dans mods/ : {e}"))?;
         }
         imported += 1;
@@ -408,12 +330,11 @@ pub fn toggle_mod_file(game_dir: &str, file_name: &str) -> Result<(String, bool)
     let mods_dir = Path::new(game_dir).join("mods");
     let src = resolve_confined_mod_file(&mods_dir, file_name)?;
 
-    let (new_name, now_enabled) =
-        if let Some(stripped) = strip_suffix_ascii_ignore_case(file_name, ".disabled") {
-            (stripped.to_owned(), true)
-        } else {
-            (format!("{file_name}.disabled"), false)
-        };
+    let (new_name, now_enabled) = if let Some(stripped) = strip_suffix_ci(file_name, ".disabled") {
+        (stripped.to_owned(), true)
+    } else {
+        (format!("{file_name}.disabled"), false)
+    };
 
     if !is_safe_single_filename(&new_name) {
         return Err("Nom de fichier cible invalide.".to_owned());

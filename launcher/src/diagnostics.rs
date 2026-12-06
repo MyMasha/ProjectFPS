@@ -12,7 +12,8 @@
 //!   enregistre un rapport sur disque et l'affiche à la reprise ou au démarrage suivant.
 
 use crate::config::app_storage_dir;
-use crate::win_compat::{collect_system_hardware_info, SystemHardwareInfo};
+use crate::fs_utils::{epoch_secs_now, find_ascii_ignore_case, write_text_atomic};
+use crate::platform::{collect_system_hardware_info, SystemHardwareInfo};
 use crate::AppEvent;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -24,15 +25,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tao::event_loop::EventLoopProxy;
 
 const MAX_TIMELINE_ITEMS: usize = 240;
 const MAX_RECENT_STEPS: usize = 5;
 const MAX_CONSOLE_RING: usize = 160;
 const UI_HANG_THRESHOLD_MS: u64 = 6_000;
-
-static DIAG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LaunchProgressInfo {
@@ -143,13 +142,6 @@ fn format_elapsed_tag(elapsed: Duration) -> String {
     let mins = secs / 60;
     let rem_secs = secs % 60;
     format!("+{mins:02}:{rem_secs:02}.{tenths}")
-}
-
-fn epoch_secs_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn monotonic_elapsed_ms(origin: Instant) -> u64 {
@@ -795,8 +787,7 @@ fn try_capture_external_jstack(java_path: &Path, pid: u32) -> Option<Vec<String>
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
         }
         let Ok(mut child) = cmd.spawn() else {
             continue;
@@ -870,26 +861,6 @@ fn read_fml_log_tail(game_dir: &Path, max_lines: usize) -> String {
         }
     }
     String::new()
-}
-
-/// Recherche insensible à la casse (ASCII pur) sans allocation.
-/// L'aiguille `needle_lower_ascii` doit être en minuscules ASCII pures.
-fn find_ascii_ignore_case(haystack: &str, needle_lower_ascii: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle_lower_ascii.as_bytes();
-    if n.is_empty() {
-        return Some(0);
-    }
-    let limit = h.len().checked_sub(n.len())?;
-    let first = n[0];
-    let first_upper = first.to_ascii_uppercase();
-    for i in 0..=limit {
-        let b = h[i];
-        if (b == first || b == first_upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
-            return Some(i);
-        }
-    }
-    None
 }
 
 /// Anonymise automatiquement un rapport de diagnostic avant affichage, sauvegarde ou copie :
@@ -1180,46 +1151,6 @@ fn format_diagnostic_report_text(
     sanitize_diagnostic_text(&out)
 }
 
-fn write_diag_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("diag");
-    let pid = std::process::id();
-    for _ in 0..16 {
-        let seq = DIAG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{base}.{pid}.{seq}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(mut f) => {
-                if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
-                    drop(f);
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(e);
-                }
-                drop(f);
-                return std::fs::rename(&tmp, path).inspect_err(|_| {
-                    let _ = std::fs::remove_file(&tmp);
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "unable to allocate unique temporary diagnostic file",
-    ))
-}
-
 pub fn save_diagnostic_report_file(dir: &Path, prefix: &str, content: &str) -> Option<String> {
     std::fs::create_dir_all(dir).ok()?;
     let ts = epoch_secs_now();
@@ -1234,7 +1165,7 @@ pub fn save_diagnostic_report_file(dir: &Path, prefix: &str, content: &str) -> O
             }
         }
     }
-    write_diag_file_atomic(&path, &clean).ok()?;
+    write_text_atomic(&path, &clean, false).ok()?;
     Some(path.to_string_lossy().into_owned())
 }
 
@@ -1349,7 +1280,7 @@ fn persist_pending_ui_hang_report(report: &CrashReportInfo) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(report) {
-        let _ = write_diag_file_atomic(&path, &json);
+        let _ = write_text_atomic(&path, &json, false);
     }
 }
 
