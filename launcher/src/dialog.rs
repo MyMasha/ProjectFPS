@@ -4,9 +4,21 @@
 
 use std::path::PathBuf;
 
+/// Décode un tampon UTF-16 `OPENFILENAMEW` en mode fichier unique (s'arrête au premier `\0`),
+/// évitant toute lecture de résidus du nom par défaut pré-rempli si l'utilisateur choisit un chemin plus court.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_ofn_single_buffer(buf: &[u16]) -> Option<PathBuf> {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if end == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+}
+
 /// Décode un tampon UTF-16 `OPENFILENAMEW` (`OFN_EXPLORER | OFN_ALLOWMULTISELECT`) :
 /// - Sélection simple : `"C:\\dossier\\fichier.jar\0\0"`
 /// - Sélection multiple : `"C:\\dossier\0mod1.jar\0mod2.jar\0\0"`
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_ofn_multiselect_buffer(buf: &[u16]) -> Vec<PathBuf> {
     let mut parts: Vec<String> = Vec::new();
     let mut start = 0usize;
@@ -33,6 +45,29 @@ pub fn parse_ofn_multiselect_buffer(buf: &[u16]) -> Vec<PathBuf> {
 
     let dir = PathBuf::from(&parts[0]);
     parts[1..].iter().map(|name| dir.join(name)).collect()
+}
+
+/// Copie une chaîne UTF-8 dans un tampon UTF-16 nul-terminé sans jamais couper une paire de surrogates
+/// ni inclure de caractère NUL embarqué.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn copy_utf16_bounded(dst: &mut [u16], text: &str, max_units: usize) {
+    let limit = max_units.min(dst.len().saturating_sub(1));
+    let mut pos = 0usize;
+    let mut tmp = [0u16; 2];
+    for ch in text.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        let encoded = ch.encode_utf16(&mut tmp);
+        if pos + encoded.len() > limit {
+            break;
+        }
+        dst[pos..pos + encoded.len()].copy_from_slice(encoded);
+        pos += encoded.len();
+    }
+    if pos < dst.len() {
+        dst[pos] = 0;
+    }
 }
 
 #[cfg(windows)]
@@ -80,20 +115,40 @@ mod win32_dlg {
         fn GetSaveFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
     }
 
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetForegroundWindow() -> *mut c_void;
-    }
-
     #[link(name = "ole32")]
     extern "system" {
         fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> i32;
+        fn CoUninitialize();
     }
 
-    fn ensure_com_sta() {
-        const COINIT_APARTMENTTHREADED: u32 = 0x2;
-        unsafe {
-            let _ = CoInitializeEx(core::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+    struct ComStaGuard {
+        should_uninit: bool,
+    }
+
+    impl ComStaGuard {
+        fn enter() -> Self {
+            const COINIT_APARTMENTTHREADED: u32 = 0x2;
+            const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+            let hr = unsafe {
+                CoInitializeEx(
+                    core::ptr::null_mut(),
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                )
+            };
+            // S_OK (0) ou S_FALSE (1) exigent tous deux un appel correspondant à CoUninitialize().
+            Self {
+                should_uninit: hr >= 0,
+            }
+        }
+    }
+
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
         }
     }
 
@@ -104,7 +159,7 @@ mod win32_dlg {
     }
 
     pub fn open_jar_files() -> Vec<PathBuf> {
-        ensure_com_sta();
+        let _com = ComStaGuard::enter();
         let filter: Vec<u16> = "Mods Minecraft 1.8.9 (*.jar)\0*.jar\0Tous les fichiers (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
@@ -114,7 +169,8 @@ mod win32_dlg {
         unsafe {
             let mut ofn: OPENFILENAMEW = core::mem::zeroed();
             ofn.l_struct_size = core::mem::size_of::<OPENFILENAMEW>() as u32;
-            ofn.hwnd_owner = GetForegroundWindow();
+            // Toujours null depuis un thread de travail pour éviter tout deadlock Win32 cross-thread.
+            ofn.hwnd_owner = core::ptr::null_mut();
             ofn.lpstr_filter = filter.as_ptr();
             ofn.n_filter_index = 1;
             ofn.lpstr_file = file_buf.as_mut_ptr();
@@ -135,7 +191,7 @@ mod win32_dlg {
     }
 
     pub fn open_json_profile() -> Option<PathBuf> {
-        ensure_com_sta();
+        let _com = ComStaGuard::enter();
         let filter: Vec<u16> = "Profil MashClient (*.json)\0*.json\0Tous les fichiers (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
@@ -145,7 +201,7 @@ mod win32_dlg {
         unsafe {
             let mut ofn: OPENFILENAMEW = core::mem::zeroed();
             ofn.l_struct_size = core::mem::size_of::<OPENFILENAMEW>() as u32;
-            ofn.hwnd_owner = GetForegroundWindow();
+            ofn.hwnd_owner = core::ptr::null_mut();
             ofn.lpstr_filter = filter.as_ptr();
             ofn.n_filter_index = 1;
             ofn.lpstr_file = file_buf.as_mut_ptr();
@@ -154,7 +210,7 @@ mod win32_dlg {
             ofn.flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
             if GetOpenFileNameW(&mut ofn) != 0 {
-                parse_ofn_multiselect_buffer(&file_buf).into_iter().next()
+                parse_ofn_single_buffer(&file_buf)
             } else {
                 None
             }
@@ -162,21 +218,19 @@ mod win32_dlg {
     }
 
     pub fn save_json_profile(default_name: &str) -> Option<PathBuf> {
-        ensure_com_sta();
+        let _com = ComStaGuard::enter();
         let filter: Vec<u16> = "Profil MashClient (*.json)\0*.json\0\0"
             .encode_utf16()
             .collect();
         let title = wide_z("Exporter le profil MashClient (.json)");
         let def_ext = wide_z("json");
         let mut file_buf = vec![0u16; 4096];
-        for (i, ch) in default_name.encode_utf16().take(240).enumerate() {
-            file_buf[i] = ch;
-        }
+        copy_utf16_bounded(&mut file_buf, default_name, 240);
 
         unsafe {
             let mut ofn: OPENFILENAMEW = core::mem::zeroed();
             ofn.l_struct_size = core::mem::size_of::<OPENFILENAMEW>() as u32;
-            ofn.hwnd_owner = GetForegroundWindow();
+            ofn.hwnd_owner = core::ptr::null_mut();
             ofn.lpstr_filter = filter.as_ptr();
             ofn.n_filter_index = 1;
             ofn.lpstr_file = file_buf.as_mut_ptr();
@@ -186,7 +240,7 @@ mod win32_dlg {
             ofn.flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
             if GetSaveFileNameW(&mut ofn) != 0 {
-                parse_ofn_multiselect_buffer(&file_buf).into_iter().next()
+                parse_ofn_single_buffer(&file_buf)
             } else {
                 None
             }
@@ -253,5 +307,27 @@ mod tests {
                 PathBuf::from(r"C:\Mods").join("ReplayMod.jar"),
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_ofn_single_ignores_leftover_default_name_bytes() {
+        // Simule un tampon pré-rempli avec un long nom par défaut suivi d'un chemin court écrit par GetSaveFileNameW
+        let mut buf = vec![0u16; 64];
+        copy_utf16_bounded(&mut buf, "VeryLongDefaultProfileName_1234567890.json", 60);
+        let chosen: Vec<u16> = r"C:\a.json".encode_utf16().chain(core::iter::once(0)).collect();
+        buf[..chosen.len()].copy_from_slice(&chosen);
+
+        assert_eq!(
+            parse_ofn_single_buffer(&buf),
+            Some(PathBuf::from(r"C:\a.json"))
+        );
+    }
+
+    #[test]
+    fn test_copy_utf16_bounded_does_not_split_surrogate_pair() {
+        let mut buf = vec![0u16; 8];
+        // "aaa😀": 3 unités BMP + 2 unités surrogate = 5 unités ; avec limite 4, seul "aaa" doit être écrit
+        copy_utf16_bounded(&mut buf, "aaa\u{1F600}", 4);
+        assert_eq!(parse_ofn_single_buffer(&buf), Some(PathBuf::from("aaa")));
     }
 }

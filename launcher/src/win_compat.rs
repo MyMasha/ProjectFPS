@@ -107,6 +107,7 @@ mod imp {
     const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
     const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002usize as HKEY;
     const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
 
     const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -237,6 +238,14 @@ mod imp {
             ulOptions: u32,
             samDesired: u32,
             phkResult: *mut HKEY,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hKey: HKEY,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
         ) -> i32;
         fn RegCloseKey(hKey: HKEY) -> i32;
     }
@@ -391,13 +400,32 @@ mod imp {
                 r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
             ),
         ];
+        let val_name = wide_z("pv");
         unsafe {
             for (root, path) in subkeys {
                 let wide = wide_z(path);
                 let mut hkey: HKEY = null_mut();
                 if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+                    let mut val_type: u32 = 0;
+                    let mut buf = [0u16; 128];
+                    let mut byte_len = (buf.len() * core::mem::size_of::<u16>()) as u32;
+                    let qres = RegQueryValueExW(
+                        hkey,
+                        val_name.as_ptr(),
+                        null_mut(),
+                        &mut val_type,
+                        buf.as_mut_ptr().cast::<u8>(),
+                        &mut byte_len,
+                    );
                     let _ = RegCloseKey(hkey);
-                    return true;
+                    if qres == 0 && val_type == REG_SZ && byte_len >= 2 {
+                        let units =
+                            (byte_len as usize / core::mem::size_of::<u16>()).min(buf.len());
+                        let pv = utf16_slice_to_string(&buf[..units]);
+                        if !pv.is_empty() && pv != "0.0.0.0" {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -406,12 +434,27 @@ mod imp {
 
     pub fn set_clipboard_unicode(text: &str) -> bool {
         let utf16: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
-        let bytes = utf16.len() * core::mem::size_of::<u16>();
+        let Some(bytes) = utf16.len().checked_mul(core::mem::size_of::<u16>()) else {
+            return false;
+        };
         unsafe {
-            if OpenClipboard(null_mut()) == 0 {
+            let mut opened = false;
+            for attempt in 0..5 {
+                if OpenClipboard(null_mut()) != 0 {
+                    opened = true;
+                    break;
+                }
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+            if !opened {
                 return false;
             }
-            let _ = EmptyClipboard();
+            if EmptyClipboard() == 0 {
+                let _ = CloseClipboard();
+                return false;
+            }
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
             if hmem.is_null() {
                 let _ = CloseClipboard();
@@ -465,6 +508,9 @@ mod imp {
     }
 
     unsafe extern "system" fn enum_pid_window_proc(hwnd: HWND, lparam: isize) -> i32 {
+        if lparam == 0 {
+            return 0;
+        }
         let ctx = &mut *(lparam as *mut EnumPidCtx);
         let mut pid: u32 = 0;
         let _ = GetWindowThreadProcessId(hwnd, &mut pid);
@@ -474,7 +520,8 @@ mod imp {
         let mut class_buf = [0u16; 64];
         let n = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
         if n > 0 {
-            let cls = String::from_utf16_lossy(&class_buf[..n as usize]);
+            let len = (n as usize).min(class_buf.len());
+            let cls = String::from_utf16_lossy(&class_buf[..len]);
             if cls == "LWJGL" {
                 ctx.lwjgl_hwnd = hwnd as usize;
                 return 0;
@@ -517,7 +564,7 @@ mod imp {
         }
         let hwnd = hwnd_bits as HWND;
         unsafe {
-            if IsWindowVisible(hwnd) == 0 || IsHungAppWindow(hwnd) != 0 {
+            if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsHungAppWindow(hwnd) != 0 {
                 return false;
             }
             let mut pid: u32 = 0;
@@ -559,7 +606,7 @@ mod imp {
     fn detect_primary_gpu_name() -> String {
         unsafe {
             let mut fallback = String::new();
-            for dev_idx in 0..8u32 {
+            for dev_idx in 0..32u32 {
                 let mut dd: DisplayDeviceW = core::mem::zeroed();
                 dd.cb = core::mem::size_of::<DisplayDeviceW>() as u32;
                 if EnumDisplayDevicesW(null(), dev_idx, &mut dd, 0) == 0 {
@@ -594,8 +641,8 @@ mod imp {
                     type GetDpiFn = unsafe extern "system" fn() -> u32;
                     let func: GetDpiFn = core::mem::transmute(p);
                     let dpi = func();
-                    if dpi >= 48 && dpi <= 576 {
-                        return (dpi * 100) / 96;
+                    if (48..=576).contains(&dpi) {
+                        return (dpi * 100 + 48) / 96;
                     }
                 }
             }
@@ -672,6 +719,7 @@ mod imp {
         None
     }
 
+    #[allow(dead_code)]
     pub fn focus_window_nonblocking(_hwnd_bits: usize) -> bool {
         false
     }
@@ -698,6 +746,7 @@ mod imp {
     }
 }
 
+#[cfg_attr(not(windows), allow(unused_imports))]
 pub use imp::{
     apply_window_win10_11_styling, collect_system_hardware_info, detect_windows_version,
     enable_process_dpi_awareness, find_visible_window_for_pid, focus_window_nonblocking,

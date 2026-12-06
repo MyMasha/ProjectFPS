@@ -9,15 +9,21 @@ fn main() {
 
     // Sécurité : le dépôt est public — aucun jeton GitHub n'est utilisé ni embarqué dans MashClient.exe.
 
+    let sanitize_single_line = |s: String| -> Option<String> {
+        s.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| line.replace(['\r', '\n'], ""))
+            .filter(|line| !line.is_empty())
+    };
+
     let env_ms_id = std::env::var("MASHCLIENT_MS_CLIENT_ID")
         .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .and_then(sanitize_single_line);
 
     let file_ms_id = std::fs::read_to_string(Path::new(".ms_client_id"))
         .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .and_then(sanitize_single_line);
 
     let resolved_ms_id = env_ms_id.or(file_ms_id).unwrap_or_default();
     println!("cargo:rustc-env=MASHCLIENT_EMBEDDED_MS_CLIENT_ID={resolved_ms_id}");
@@ -28,6 +34,13 @@ fn main() {
             stage_webview2_loader_dll_for_gnu();
         }
     }
+}
+
+fn parse_numeric_version_key(s: &str) -> Vec<u64> {
+    s.split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect()
 }
 
 fn embed_windows_exe_resources() {
@@ -45,24 +58,39 @@ fn embed_windows_exe_resources() {
     }
 
     let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0".to_owned());
-    let mut parts = pkg_ver.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
+    let core_ver = pkg_ver.split(['-', '+']).next().unwrap_or("1.0.0");
+    let mut parts = core_ver.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
     let v_maj = parts.next().unwrap_or(1);
     let v_min = parts.next().unwrap_or(0);
     let v_pat = parts.next().unwrap_or(0);
 
-    let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
+    let ico_escaped = ico_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('"', "");
     let out_path = PathBuf::from(&out_dir);
     let rc_script_full = out_path.join("mashclient_res.rc");
 
     let manifest_path = assets_dir.join("mashclient.manifest");
     let manifest_line = if manifest_path.is_file() {
         let out_manifest = out_path.join("mashclient.manifest");
-        let manifest_content = std::fs::read_to_string(&manifest_path)
-            .unwrap_or_default()
-            .replace("version=\"1.0.0.0\"", &format!("version=\"{v_maj}.{v_min}.{v_pat}.0\""));
-        let _ = std::fs::write(&out_manifest, manifest_content);
-        let manifest_escaped = out_manifest.to_string_lossy().replace('\\', "/");
-        format!("1 24 \"{manifest_escaped}\"\r\n")
+        if let Ok(raw_manifest) = std::fs::read_to_string(&manifest_path) {
+            let manifest_content = raw_manifest.replace(
+                "version=\"1.0.0.0\"",
+                &format!("version=\"{v_maj}.{v_min}.{v_pat}.0\""),
+            );
+            if std::fs::write(&out_manifest, manifest_content).is_ok() {
+                let manifest_escaped = out_manifest
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .replace('"', "");
+                format!("1 24 \"{manifest_escaped}\"\r\n")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
@@ -99,13 +127,16 @@ fn embed_windows_exe_resources() {
            END\r\n\
          END\r\n"
     );
-    let _ = std::fs::write(&rc_script_full, full_rc);
+    if std::fs::write(&rc_script_full, full_rc).is_err() {
+        return;
+    }
 
     let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if is_msvc {
         if let Some(rc_exe) = find_windows_rc_exe() {
             let res_output = out_path.join("mashclient_res.res");
-            let compiled = Command::new(&rc_exe)
+            let _ = std::fs::remove_file(&res_output);
+            let mut compiled = Command::new(&rc_exe)
                 .args(["/nologo", "/fo"])
                 .arg(&res_output)
                 .arg(&rc_script_full)
@@ -113,16 +144,19 @@ fn embed_windows_exe_resources() {
                 .is_ok_and(|s| s.success());
 
             if !compiled || !res_output.is_file() {
+                let _ = std::fs::remove_file(&res_output);
                 let minimal_rc = format!("1 ICON \"{ico_escaped}\"\r\n{manifest_line}");
-                let _ = std::fs::write(&rc_script_full, minimal_rc);
-                let _ = Command::new(&rc_exe)
-                    .args(["/nologo", "/fo"])
-                    .arg(&res_output)
-                    .arg(&rc_script_full)
-                    .status();
+                if std::fs::write(&rc_script_full, minimal_rc).is_ok() {
+                    compiled = Command::new(&rc_exe)
+                        .args(["/nologo", "/fo"])
+                        .arg(&res_output)
+                        .arg(&rc_script_full)
+                        .status()
+                        .is_ok_and(|s| s.success());
+                }
             }
 
-            if res_output.is_file() {
+            if compiled && res_output.is_file() {
                 println!(
                     "cargo:rustc-link-arg-bin=MashClient={}",
                     res_output.display()
@@ -134,7 +168,8 @@ fn embed_windows_exe_resources() {
 
     if let Some(windres) = find_windres_exe() {
         let obj_output = out_path.join("mashclient_res.o");
-        let compiled = Command::new(&windres)
+        let _ = std::fs::remove_file(&obj_output);
+        let mut compiled = Command::new(&windres)
             .arg("-i")
             .arg(&rc_script_full)
             .arg("-o")
@@ -143,17 +178,20 @@ fn embed_windows_exe_resources() {
             .is_ok_and(|s| s.success());
 
         if !compiled || !obj_output.is_file() {
+            let _ = std::fs::remove_file(&obj_output);
             let minimal_rc = format!("1 ICON \"{ico_escaped}\"\r\n{manifest_line}");
-            let _ = std::fs::write(&rc_script_full, minimal_rc);
-            let _ = Command::new(&windres)
-                .arg("-i")
-                .arg(&rc_script_full)
-                .arg("-o")
-                .arg(&obj_output)
-                .status();
+            if std::fs::write(&rc_script_full, minimal_rc).is_ok() {
+                compiled = Command::new(&windres)
+                    .arg("-i")
+                    .arg(&rc_script_full)
+                    .arg("-o")
+                    .arg(&obj_output)
+                    .status()
+                    .is_ok_and(|s| s.success());
+            }
         }
 
-        if obj_output.is_file() {
+        if compiled && obj_output.is_file() {
             println!(
                 "cargo:rustc-link-arg-bin=MashClient={}",
                 obj_output.display()
@@ -214,7 +252,12 @@ fn find_windows_rc_exe() -> Option<PathBuf> {
                         .is_some_and(|s| s.starts_with("10."))
             })
             .collect();
-        versions.sort();
+        versions.sort_by_key(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(parse_numeric_version_key)
+                .unwrap_or_default()
+        });
         versions.reverse();
         for ver_dir in versions {
             let candidate = ver_dir.join("x64").join("rc.exe");
@@ -231,9 +274,15 @@ fn stage_webview2_loader_dll_for_gnu() {
         return;
     };
     let dest = Path::new(&out_dir).join("WebView2Loader.dll");
-    if dest.is_file() {
+    if std::fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
         return;
     }
+
+    let arch_dir = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86") => "x86",
+        _ => "x64",
+    };
 
     let mut cargo_roots = Vec::new();
     if let Ok(ch) = std::env::var("CARGO_HOME") {
@@ -264,12 +313,26 @@ fn stage_webview2_loader_dll_for_gnu() {
                         .is_some_and(|s| s.starts_with("webview2-com-sys-"))
                 })
                 .collect();
-            matches.sort();
+            matches.sort_by_key(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|s| s.strip_prefix("webview2-com-sys-"))
+                    .map(parse_numeric_version_key)
+                    .unwrap_or_default()
+            });
             matches.reverse();
             for crate_dir in matches {
-                let dll = crate_dir.join("x64").join("WebView2Loader.dll");
-                if dll.is_file() && std::fs::copy(&dll, &dest).is_ok() {
-                    return;
+                let dll = crate_dir.join(arch_dir).join("WebView2Loader.dll");
+                if std::fs::metadata(&dll).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                    let tmp = Path::new(&out_dir)
+                        .join(format!("WebView2Loader.{}.tmp", std::process::id()));
+                    if std::fs::copy(&dll, &tmp).is_ok() {
+                        let _ = std::fs::remove_file(&dest);
+                        if std::fs::rename(&tmp, &dest).is_ok() {
+                            return;
+                        }
+                        let _ = std::fs::remove_file(&tmp);
+                    }
                 }
             }
         }
