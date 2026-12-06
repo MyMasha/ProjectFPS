@@ -134,6 +134,8 @@ fn format_elapsed_tag(elapsed: Duration) -> String {
     format!("+{mins:02}:{rem_secs:02}.{tenths}")
 }
 
+static DIAG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 fn epoch_secs_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -141,11 +143,8 @@ fn epoch_secs_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn epoch_ms_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+fn monotonic_elapsed_ms(origin: Instant) -> u64 {
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 impl DiagnosticTimeline {
@@ -207,7 +206,7 @@ impl DiagnosticTimeline {
         if let Ok(mut g) = self.inner.lock() {
             let now = Instant::now();
             g.last_activity_at = now;
-            let time = format_elapsed_tag(now.duration_since(g.started_at));
+            let time = format_elapsed_tag(now.saturating_duration_since(g.started_at));
             if g.entries.len() >= MAX_TIMELINE_ITEMS {
                 g.entries.pop_front();
             }
@@ -256,7 +255,7 @@ impl DiagnosticTimeline {
             if !force
                 && !stage_changed
                 && clamped_pct < 100
-                && now.duration_since(g.last_progress_emit) < Duration::from_millis(75)
+                && now.saturating_duration_since(g.last_progress_emit) < Duration::from_millis(75)
             {
                 return;
             }
@@ -269,7 +268,7 @@ impl DiagnosticTimeline {
                 total_steps: 7,
                 stage_title,
                 detail,
-                elapsed_secs: now.duration_since(g.started_at).as_secs(),
+                elapsed_secs: now.saturating_duration_since(g.started_at).as_secs(),
                 is_stalled: false,
                 stall_reason: None,
                 recent_steps: g.recent_steps.iter().cloned().collect(),
@@ -527,7 +526,7 @@ impl DiagnosticTimeline {
             &full_text,
         );
 
-        CrashReportInfo {
+        let mut report = CrashReportInfo {
             title: "Blocage détecté (Not Responding)".to_owned(),
             summary: format!(
                 "Le client ne répond plus depuis {hung_secs}s ({reason}). Localisation : {loc_display}"
@@ -542,7 +541,9 @@ impl DiagnosticTimeline {
             diagnostic_steps: steps,
             thread_stack_lines: stack_lines,
             can_force_kill,
-        }
+        };
+        sanitize_crash_report(&mut report);
+        report
     }
 
     /// Enrichit un rapport de crash classique (`CrashReportInfo`) avec la chronologie complète,
@@ -579,12 +580,8 @@ impl DiagnosticTimeline {
                 message: loc.clone(),
             });
         }
-        report.summary = sanitize_diagnostic_text(&report.summary);
-        report.details = sanitize_diagnostic_text(&report.details);
-        for step in &mut steps {
-            step.message = sanitize_diagnostic_text(&step.message);
-        }
         report.diagnostic_steps = steps;
+        sanitize_crash_report(&mut report);
         report
     }
 }
@@ -800,6 +797,10 @@ fn try_capture_external_jstack(java_path: &Path, pid: u32) -> Option<Vec<String>
             vec![pid.to_string(), "Thread.print".to_owned()],
         ),
         (bin_dir.join("jstack"), vec!["-l".to_owned(), pid.to_string()]),
+        (
+            bin_dir.join("jcmd"),
+            vec![pid.to_string(), "Thread.print".to_owned()],
+        ),
     ];
 
     for (tool, args) in candidates {
@@ -817,6 +818,15 @@ fn try_capture_external_jstack(java_path: &Path, pid: u32) -> Option<Vec<String>
         let Ok(mut child) = cmd.spawn() else {
             continue;
         };
+        // Draine stdout en parallèle dès le démarrage pour éviter tout deadlock sur le tampon de pipe OS (4 Ko sous Windows)
+        let reader_handle = child.stdout.take().map(|mut stdout| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.by_ref().take(64 * 1024).read_to_end(&mut buf);
+                let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+                buf
+            })
+        });
         let start = Instant::now();
         let finished = loop {
             match child.try_wait() {
@@ -831,12 +841,12 @@ fn try_capture_external_jstack(java_path: &Path, pid: u32) -> Option<Vec<String>
                 }
             }
         };
+        let captured = reader_handle.and_then(|h| h.join().ok()).unwrap_or_default();
         if !finished {
             continue;
         }
-        if let Some(mut stdout) = child.stdout.take() {
-            let mut raw = String::new();
-            let _ = stdout.take(64 * 1024).read_to_string(&mut raw);
+        if !captured.is_empty() {
+            let raw = String::from_utf8_lossy(&captured);
             let lines: Vec<String> = raw.lines().take(120).map(ToOwned::to_owned).collect();
             if !lines.is_empty() {
                 return Some(lines);
@@ -856,12 +866,21 @@ fn read_fml_log_tail(game_dir: &Path, max_lines: usize) -> String {
             continue;
         };
         let max_bytes = 20_480u64;
-        if len > max_bytes {
+        let seeked = len > max_bytes;
+        if seeked {
             let _ = f.seek(SeekFrom::Start(len - max_bytes));
         }
         let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_ok() {
-            let text = String::from_utf8_lossy(&buf);
+        if f.take(max_bytes + 4096).read_to_end(&mut buf).is_ok() {
+            let text_cow = String::from_utf8_lossy(&buf);
+            let text = if seeked {
+                match text_cow.find('\n') {
+                    Some(nl) => &text_cow[nl + 1..],
+                    None => text_cow.as_ref(),
+                }
+            } else {
+                text_cow.as_ref()
+            };
             let lines: Vec<&str> = text.lines().collect();
             let start = lines.len().saturating_sub(max_lines);
             if !lines.is_empty() {
@@ -874,7 +893,7 @@ fn read_fml_log_tail(game_dir: &Path, max_lines: usize) -> String {
 
 /// Anonymise automatiquement un rapport de diagnostic avant affichage, sauvegarde ou copie :
 /// - Masque le nom d'utilisateur dans les chemins (`C:\Users\<USER>\`, `/home/<USER>/`, `/Users/<USER>/`)
-/// - Supprime les jetons d'accès (`--accessToken`, `Bearer`, `github_pat_`, `ghp_`, `gho_`, `ghu_`, `ghs_`)
+/// - Supprime les jetons d'accès (`--accessToken`, `Bearer`, `github_pat_`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`)
 /// - Retire la section `Environment Variables:` des journaux `hs_err_pid*.log`
 pub fn sanitize_diagnostic_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -911,35 +930,119 @@ pub fn sanitize_diagnostic_text(raw: &str) -> String {
     out
 }
 
+fn sanitize_crash_report(report: &mut CrashReportInfo) {
+    report.summary = sanitize_diagnostic_text(&report.summary);
+    report.details = sanitize_diagnostic_text(&report.details);
+    if let Some(ref mut loc) = report.crash_location {
+        *loc = sanitize_diagnostic_text(loc);
+    }
+    for line in &mut report.environment_lines {
+        *line = sanitize_diagnostic_text(line);
+    }
+    for step in &mut report.diagnostic_steps {
+        step.message = sanitize_diagnostic_text(&step.message);
+    }
+    for line in &mut report.thread_stack_lines {
+        *line = sanitize_diagnostic_text(line);
+    }
+}
+
 fn sanitize_diagnostic_line(line: &str) -> String {
     let mut s = redact_user_paths(line);
     s = redact_prefixed_secret(&s, "--accessToken ");
     s = redact_prefixed_secret(&s, "--accessToken=");
     s = redact_prefixed_secret(&s, "Bearer ");
-    for pat in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_"] {
+    for pat in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
         s = redact_token_prefix(&s, pat);
     }
     s
 }
 
+fn detect_path_quote_delim(s: &str, marker_pos: usize) -> Option<char> {
+    let prefix = &s[..marker_pos];
+    let mut chars = prefix.chars().rev();
+    for _ in 0..6 {
+        let c = chars.next()?;
+        if c == '"' || c == '\'' {
+            return Some(c);
+        }
+        if !(c.is_ascii_alphabetic() || matches!(c, '\\' | '?' | '.')) {
+            return None;
+        }
+    }
+    None
+}
+
+fn find_user_segment_end(rest: &str, quote_delim: Option<char>) -> usize {
+    if let Some(q) = quote_delim {
+        return rest
+            .find(|c: char| matches!(c, '\\' | '/' | '\t' | '\r' | '\n') || c == q)
+            .unwrap_or(rest.len());
+    }
+    let basic_end = rest
+        .find(|c: char| matches!(c, '\\' | '/' | ' ' | '"' | '\'' | ')' | ']' | ',' | ';' | '\t'))
+        .unwrap_or(rest.len());
+    if rest.as_bytes().get(basic_end) == Some(&b' ') {
+        if let Some(sep_pos) = rest.find(|c: char| matches!(c, '\\' | '/')) {
+            let candidate = &rest[..sep_pos];
+            if !candidate.is_empty()
+                && candidate.len() <= 64
+                && !candidate.chars().any(|c| {
+                    matches!(
+                        c,
+                        ':' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '=' | '\t' | '\r' | '\n'
+                    )
+                })
+            {
+                let after_sep = rest[sep_pos + 1..].trim_start_matches('\\');
+                const PROFILE_SUBDIRS: &[&str] = &[
+                    "appdata",
+                    ".purefps",
+                    ".minecraft",
+                    "desktop",
+                    "documents",
+                    "downloads",
+                    "onedrive",
+                    "temp",
+                    ".local",
+                    ".config",
+                    ".cache",
+                ];
+                let next_comp = after_sep
+                    .split(|c: char| {
+                        matches!(c, '\\' | '/' | ' ' | '"' | '\'' | ')' | ']' | ',' | ';')
+                    })
+                    .next()
+                    .unwrap_or("");
+                if PROFILE_SUBDIRS
+                    .iter()
+                    .any(|d| next_comp.eq_ignore_ascii_case(d))
+                {
+                    return sep_pos;
+                }
+            }
+        }
+    }
+    basic_end
+}
+
 fn redact_user_paths(input: &str) -> String {
     let mut s = input.to_owned();
-    for marker in [r":\Users\", ":/Users/", "/home/", "/Users/"] {
+    for marker in [r":\\Users\\", r":\Users\", ":/Users/", "/home/", "/Users/"] {
         let mut cursor = 0usize;
+        let marker_low = marker.to_ascii_lowercase();
         while cursor < s.len() {
             let lower_slice = s[cursor..].to_ascii_lowercase();
-            let marker_low = marker.to_ascii_lowercase();
             let Some(rel) = lower_slice.find(&marker_low) else {
                 break;
             };
-            let start_user = cursor + rel + marker.len();
+            let marker_pos = cursor + rel;
+            let start_user = marker_pos + marker.len();
             if start_user >= s.len() {
                 break;
             }
-            let end_user = s[start_user..]
-                .find(|c: char| matches!(c, '\\' | '/' | ' ' | '"' | '\'' | ')' | ']' | ',' | ';' | '\t'))
-                .map(|off| start_user + off)
-                .unwrap_or(s.len());
+            let quote_delim = detect_path_quote_delim(&s, marker_pos);
+            let end_user = start_user + find_user_segment_end(&s[start_user..], quote_delim);
             if end_user > start_user && &s[start_user..end_user] != "<USER>" {
                 s.replace_range(start_user..end_user, "<USER>");
                 cursor = start_user + "<USER>".len();
@@ -962,14 +1065,46 @@ fn redact_prefixed_secret(input: &str, prefix: &str) -> String {
         let Some(rel) = lower_slice.find(&prefix_low) else {
             break;
         };
-        let start_tok = cursor + rel + prefix.len();
+        let mut start_tok = cursor + rel + prefix.len();
+        while let Some(ch) = s[start_tok..].chars().next() {
+            if ch == ' ' || ch == '\t' {
+                start_tok += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
         if start_tok >= s.len() {
             break;
         }
-        let end_tok = s[start_tok..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'))
-            .map(|off| start_tok + off)
-            .unwrap_or(s.len());
+        let quote_char = match s[start_tok..].chars().next() {
+            Some('"') => {
+                start_tok += 1;
+                Some('"')
+            }
+            Some('\'') => {
+                start_tok += 1;
+                Some('\'')
+            }
+            _ => None,
+        };
+        if start_tok >= s.len() {
+            break;
+        }
+        if s[start_tok..].starts_with("[REDACTED]") {
+            cursor = start_tok + "[REDACTED]".len();
+            continue;
+        }
+        let end_tok = if let Some(q) = quote_char {
+            s[start_tok..]
+                .find(|c: char| c == q || c.is_control())
+                .map(|off| start_tok + off)
+                .unwrap_or(s.len())
+        } else {
+            s[start_tok..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'))
+                .map(|off| start_tok + off)
+                .unwrap_or(s.len())
+        };
         if end_tok > start_tok {
             s.replace_range(start_tok..end_tok, "[REDACTED]");
             cursor = start_tok + "[REDACTED]".len();
@@ -1072,12 +1207,61 @@ fn format_diagnostic_report_text(
     sanitize_diagnostic_text(&out)
 }
 
+fn write_diag_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("diag");
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = DIAG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                drop(f);
+                return std::fs::rename(&tmp, path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "unable to allocate unique temporary diagnostic file",
+    ))
+}
+
 pub fn save_diagnostic_report_file(dir: &Path, prefix: &str, content: &str) -> Option<String> {
-    let _ = std::fs::create_dir_all(dir);
+    std::fs::create_dir_all(dir).ok()?;
     let ts = epoch_secs_now();
-    let path = dir.join(format!("{prefix}-{ts}.txt"));
     let clean = sanitize_diagnostic_text(content);
-    std::fs::write(&path, clean).ok()?;
+    let mut path = dir.join(format!("{prefix}-{ts}.txt"));
+    if path.exists() {
+        for n in 1..=99u32 {
+            let candidate = dir.join(format!("{prefix}-{ts}-{n}.txt"));
+            if !candidate.exists() {
+                path = candidate;
+                break;
+            }
+        }
+    }
+    write_diag_file_atomic(&path, &clean).ok()?;
     Some(path.to_string_lossy().to_string())
 }
 
@@ -1092,15 +1276,20 @@ pub struct UiHangWatchdog {
     started_at: Instant,
 }
 
+impl Drop for UiHangWatchdog {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl UiHangWatchdog {
     pub fn start(proxy: EventLoopProxy<AppEvent>) -> Self {
-        let now_ms = epoch_ms_now();
-        let last_heartbeat_ms = Arc::new(AtomicU64::new(now_ms));
+        let started_at = Instant::now();
+        let last_heartbeat_ms = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
         let current_op = Arc::new(Mutex::new("Initialisation du Launcher MashClient".to_owned()));
         let breadcrumbs: Arc<Mutex<VecDeque<DiagnosticItem>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(80)));
-        let started_at = Instant::now();
 
         let hb_watch = Arc::clone(&last_heartbeat_ms);
         let stop_watch = Arc::clone(&stopped);
@@ -1109,13 +1298,13 @@ impl UiHangWatchdog {
 
         std::thread::spawn(move || {
             let mut reported_for_stall = false;
-            while !stop_watch.load(Ordering::Relaxed) {
+            while !stop_watch.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1000));
-                if stop_watch.load(Ordering::Relaxed) {
+                if stop_watch.load(Ordering::Acquire) {
                     break;
                 }
-                let last = hb_watch.load(Ordering::Relaxed);
-                let now = epoch_ms_now();
+                let last = hb_watch.load(Ordering::Acquire);
+                let now = monotonic_elapsed_ms(started_at);
                 let silent_ms = now.saturating_sub(last);
                 if silent_ms >= UI_HANG_THRESHOLD_MS {
                     if !reported_for_stall {
@@ -1153,7 +1342,7 @@ impl UiHangWatchdog {
 
     pub fn heartbeat(&self) {
         self.last_heartbeat_ms
-            .store(epoch_ms_now(), Ordering::Relaxed);
+            .store(monotonic_elapsed_ms(self.started_at), Ordering::Release);
     }
 
     pub fn set_op(&self, op: impl Into<String>) {
@@ -1176,7 +1365,7 @@ impl UiHangWatchdog {
     }
 
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
+        self.stopped.store(true, Ordering::Release);
     }
 }
 
@@ -1190,7 +1379,7 @@ fn persist_pending_ui_hang_report(report: &CrashReportInfo) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(report) {
-        let _ = std::fs::write(path, json);
+        let _ = write_diag_file_atomic(&path, &json);
     }
 }
 
@@ -1252,7 +1441,7 @@ fn build_launcher_ui_hang_report(
         &details,
     );
 
-    CrashReportInfo {
+    let mut report = CrashReportInfo {
         title: "MashClient (Not Responding) détecté".to_owned(),
         summary: format!(
             "L'interface MashClient s'est figée pendant {silent_secs}s lors de l'étape : {op_name}."
@@ -1267,7 +1456,9 @@ fn build_launcher_ui_hang_report(
         diagnostic_steps: steps,
         thread_stack_lines: Vec::new(),
         can_force_kill: false,
-    }
+    };
+    sanitize_crash_report(&mut report);
+    report
 }
 
 #[cfg(test)]
@@ -1390,4 +1581,64 @@ Memory: Used 912 MB / Max 3072 MB
         assert!(clean.contains("Environment Variables: [REDACTED FOR PRIVACY]"));
         assert!(clean.contains("--- NEXT SECTION ---"));
     }
+
+    #[test]
+    fn test_sanitize_diagnostic_text_idempotent_quotes_spaces_and_escaped_paths() {
+        let raw = "JSON path : \"C:\\\\Users\\\\John Doe\\\\AppData\\\\Roaming\\\\.PureFPS\"\n\
+                   Plain space : C:\\Users\\John Doe\\AppData\\Local\\Temp\\x.log\n\
+                   Quoted : --accessToken \"eyJ.secret.jwt\" --accessToken   raw_tok_2 Bearer   \"b_tok\" ghr_1234567890\n\
+                   Prose : Path C:\\Users\\Alice is missing C:\\Users\\Bob\\AppData\\Roaming\n";
+        let once = sanitize_diagnostic_text(raw);
+        let twice = sanitize_diagnostic_text(&once);
+
+        // Strictly idempotent (must NOT produce `[REDACTED]]`)
+        assert_eq!(once, twice);
+        assert!(!once.contains("[REDACTED]]"));
+        assert!(!once.contains("John"));
+        assert!(!once.contains("Doe"));
+        assert!(!once.contains("Alice"));
+        assert!(!once.contains("Bob"));
+        assert!(!once.contains("eyJ.secret.jwt"));
+        assert!(!once.contains("raw_tok_2"));
+        assert!(!once.contains("b_tok"));
+        assert!(!once.contains("ghr_1234567890"));
+        assert!(once.contains(r#"C:\\Users\\<USER>\\AppData"#));
+        assert!(once.contains(r"C:\Users\<USER>\AppData"));
+        assert!(once.contains("is missing"));
+        assert!(once.contains("--accessToken \"[REDACTED]\""));
+        assert!(once.contains("--accessToken   [REDACTED]"));
+        assert!(once.contains("Bearer   \"[REDACTED]\""));
+        assert!(once.contains("[REDACTED_TOKEN]"));
+    }
+
+    #[test]
+    fn test_crash_report_sanitizes_all_structured_fields() {
+        let mut rep = CrashReportInfo {
+            title: "Crash".into(),
+            summary: r"Error in C:\Users\SecretName\AppData\Roaming\.PureFPS".into(),
+            details: "Bearer super_secret_xyz".into(),
+            exit_code: Some(1),
+            report_path: None,
+            suspected_mod_file: None,
+            is_not_responding: false,
+            crash_location: Some("/home/secretuser/mc/crash".into()),
+            environment_lines: vec![r"Dir: C:\Users\SecretName\.PureFPS".into()],
+            diagnostic_steps: vec![DiagnosticItem {
+                time: "+00:01.0".into(),
+                level: "info".into(),
+                stage: "CONFIG".into(),
+                message: r"Dossier: C:\Users\SecretName\AppData\Roaming\.PureFPS".into(),
+            }],
+            thread_stack_lines: vec!["--accessToken leak123".into()],
+            can_force_kill: false,
+        };
+        sanitize_crash_report(&mut rep);
+        assert!(!rep.summary.contains("SecretName"));
+        assert!(!rep.details.contains("super_secret_xyz"));
+        assert!(!rep.crash_location.as_deref().unwrap_or("").contains("secretuser"));
+        assert!(!rep.environment_lines[0].contains("SecretName"));
+        assert!(!rep.diagnostic_steps[0].message.contains("SecretName"));
+        assert!(!rep.thread_stack_lines[0].contains("leak123"));
+    }
 }
+

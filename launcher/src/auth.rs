@@ -6,7 +6,9 @@
 use crate::config::{effective_ms_client_id, MicrosoftAccount};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+#[cfg(windows)]
 use std::io::Write;
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,6 +18,10 @@ const MS_SCOPE: &str = "XboxLive.signin offline_access";
 const MS_DEVICE_ENDPOINT: &str =
     "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 const MS_TOKEN_ENDPOINT: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+
+fn default_device_code_interval() -> u64 {
+    5
+}
 
 fn require_ms_client_id() -> Result<String, String> {
     effective_ms_client_id().ok_or_else(|| {
@@ -29,6 +35,7 @@ pub struct DeviceCodeChallenge {
     pub user_code: String,
     pub verification_uri: String,
     pub expires_in: u64,
+    #[serde(default = "default_device_code_interval")]
     pub interval: u64,
 }
 
@@ -138,8 +145,13 @@ pub fn start_device_code_flow() -> Result<DeviceCodeChallenge, String> {
         Err(e) => return Err(format_http_failure("Microsoft OAuth2", e)),
     };
 
-    resp.into_json::<DeviceCodeChallenge>()
-        .map_err(|_| "Réponse Device Code Microsoft invalide.".to_owned())
+    let challenge = resp
+        .into_json::<DeviceCodeChallenge>()
+        .map_err(|_| "Réponse Device Code Microsoft invalide.".to_owned())?;
+    if challenge.device_code.trim().is_empty() || challenge.user_code.trim().is_empty() {
+        return Err("Réponse Device Code Microsoft incomplète.".to_owned());
+    }
+    Ok(challenge)
 }
 
 pub fn poll_device_code_until_complete(
@@ -150,19 +162,26 @@ pub fn poll_device_code_until_complete(
     let agent = http_agent()?;
     let mut poll_secs = challenge.interval.clamp(3, 15);
     let deadline = Instant::now() + Duration::from_secs(challenge.expires_in.min(900));
+    let mut consecutive_transient_errors = 0u32;
 
     while Instant::now() < deadline {
-        if cancel_flag.load(Ordering::Relaxed) {
+        if cancel_flag.load(Ordering::Acquire) {
             return Err("Connexion Microsoft annulée.".to_owned());
         }
 
-        // Attente fractionnée 250ms pour répondre instantanément au bouton Annuler
+        // Attente fractionnée 250ms pour répondre instantanément au bouton Annuler et respecter l'expiration
         let steps = poll_secs * 4;
         for _ in 0..steps {
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Acquire) {
                 return Err("Connexion Microsoft annulée.".to_owned());
             }
+            if Instant::now() >= deadline {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(250));
+        }
+        if Instant::now() >= deadline {
+            break;
         }
 
         let form = encode_form(&[
@@ -181,17 +200,32 @@ pub fn poll_device_code_until_complete(
                 let tok = ok_resp
                     .into_json::<OAuthTokenSuccess>()
                     .map_err(|_| "Jeton OAuth2 Microsoft illisible.".to_owned())?;
+                if tok.access_token.trim().is_empty() {
+                    return Err("Jeton OAuth2 Microsoft vide.".to_owned());
+                }
                 return complete_xbox_and_mc_chain(&agent, &tok.access_token, tok.refresh_token);
             }
-            Err(ureq::Error::Status(_code, err_resp)) => {
+            Err(ureq::Error::Status(code, err_resp)) => {
+                if code == 429 || (500..=599).contains(&code) {
+                    consecutive_transient_errors += 1;
+                    if consecutive_transient_errors >= 10 {
+                        return Err(format!("Service Microsoft OAuth2 indisponible (HTTP {code})."));
+                    }
+                    poll_secs = (poll_secs + 5).min(20);
+                    continue;
+                }
                 let parsed = err_resp
                     .into_json::<OAuthTokenError>()
                     .unwrap_or(OAuthTokenError {
                         error: String::new(),
                     });
                 match parsed.error.as_str() {
-                    "authorization_pending" => continue,
+                    "authorization_pending" => {
+                        consecutive_transient_errors = 0;
+                        continue;
+                    }
                     "slow_down" => {
+                        consecutive_transient_errors = 0;
                         poll_secs = (poll_secs + 5).min(20);
                         continue;
                     }
@@ -209,9 +243,15 @@ pub fn poll_device_code_until_complete(
                     }
                 }
             }
-            Err(ureq::Error::Transport(t)) => {
+            Err(ureq::Error::Transport(_)) => {
                 // Tolérance aux micro-coupures réseau pendant l'attente navigateur
-                let _ = t;
+                consecutive_transient_errors += 1;
+                if consecutive_transient_errors >= 20 {
+                    return Err(
+                        "Impossible de joindre Microsoft OAuth2 (perte réseau persistante)."
+                            .to_owned(),
+                    );
+                }
                 continue;
             }
         }
@@ -221,7 +261,11 @@ pub fn poll_device_code_until_complete(
 }
 
 pub fn normalize_mc_uuid(raw: &str) -> String {
-    raw.trim().chars().filter(|c| *c != '-').collect()
+    raw.trim()
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 pub fn refresh_microsoft_session(existing: &MicrosoftAccount) -> Result<MicrosoftAccount, String> {
@@ -267,13 +311,22 @@ pub fn refresh_microsoft_session(existing: &MicrosoftAccount) -> Result<Microsof
     let tok = resp
         .into_json::<OAuthTokenSuccess>()
         .map_err(|_| "Réponse de rafraîchissement Microsoft invalide.".to_owned())?;
+    if tok.access_token.trim().is_empty() {
+        return Err("Réponse de rafraîchissement Microsoft vide.".to_owned());
+    }
 
-    let next_refresh = if tok.refresh_token.is_empty() {
+    let next_refresh = if tok.refresh_token.trim().is_empty() {
         existing.refresh_token.clone()
     } else {
         tok.refresh_token
     };
     complete_xbox_and_mc_chain(&agent, &tok.access_token, next_refresh)
+}
+
+fn is_token_fresh_by_clock(obtained_epoch_secs: u64, now_epoch_secs: u64) -> bool {
+    obtained_epoch_secs > 0
+        && obtained_epoch_secs <= now_epoch_secs.saturating_add(300)
+        && now_epoch_secs.saturating_sub(obtained_epoch_secs) < 20 * 3600
 }
 
 /// Vérifie qu'un jeton `access_token` Minecraft en cache est réellement accepté par Mojang
@@ -282,15 +335,17 @@ pub fn refresh_microsoft_session(existing: &MicrosoftAccount) -> Result<Microsof
 /// `"The authentication servers are currently down for maintenance"` (HTTP 401 corps vide sur `sessionserver`).
 pub fn is_cached_mc_token_usable(acc: &MicrosoftAccount) -> bool {
     let tok = acc.access_token.trim();
-    if tok.is_empty() || tok == "0" {
+    if tok.is_empty()
+        || tok == "0"
+        || tok.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
         return false;
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let fresh_by_clock = acc.obtained_epoch_secs > 0
-        && now.saturating_sub(acc.obtained_epoch_secs) < 20 * 3600;
+    let fresh_by_clock = is_token_fresh_by_clock(acc.obtained_epoch_secs, now);
 
     let Ok(agent) = http_agent() else {
         return fresh_by_clock;
@@ -302,7 +357,7 @@ pub fn is_cached_mc_token_usable(acc: &MicrosoftAccount) -> bool {
         .call()
     {
         Ok(_) => true,
-        Err(ureq::Error::Status(401 | 403, _)) => false,
+        Err(ureq::Error::Status(401 | 403 | 404, _)) => false,
         Err(_) => fresh_by_clock,
     }
 }
@@ -315,14 +370,19 @@ fn complete_xbox_and_mc_chain(
     // 1. Xbox Live Authenticate (préfixe `d=` requis pour les jetons OAuth2 v2.0 consommateurs)
     let xbl = match request_xbl_token(agent, &format!("d={ms_access_token}")) {
         Ok(resp) => resp,
-        Err(_) => request_xbl_token(agent, ms_access_token)?,
+        Err((true, _)) => request_xbl_token(agent, ms_access_token).map_err(|(_, msg)| msg)?,
+        Err((false, msg)) => return Err(msg),
     };
 
-    let uhs = xbl
+    if xbl.token.trim().is_empty() {
+        return Err("Jeton Xbox Live vide.".to_owned());
+    }
+    let xbl_uhs = xbl
         .display_claims
         .xui
         .first()
-        .map(|x| x.uhs.clone())
+        .map(|x| x.uhs.trim().to_owned())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| "Identifiant Xbox UHS introuvable.".to_owned())?;
 
     // 2. XSTS Authorize
@@ -351,6 +411,12 @@ fn complete_xbox_and_mc_chain(
                 2_148_916_233 => {
                     "Ce compte Microsoft n'a pas encore de profil Xbox (connectez-vous une fois sur xbox.com)."
                 }
+                2_148_916_235 => {
+                    "Xbox Live n'est pas disponible dans la région associée à ce compte Microsoft."
+                }
+                2_148_916_236 | 2_148_916_237 => {
+                    "Vérification d'âge adulte requise sur le compte Microsoft (xbox.com)."
+                }
                 2_148_916_238 => {
                     "Compte mineur Microsoft : l'autorisation multijoueur d'un groupe familial Xbox est requise."
                 }
@@ -364,6 +430,16 @@ fn complete_xbox_and_mc_chain(
     let xsts: XblAuthResp = xsts_resp
         .into_json()
         .map_err(|_| "Réponse Xbox XSTS illisible.".to_owned())?;
+    if xsts.token.trim().is_empty() {
+        return Err("Jeton Xbox XSTS vide.".to_owned());
+    }
+    let uhs = xsts
+        .display_claims
+        .xui
+        .first()
+        .map(|x| x.uhs.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(xbl_uhs);
 
     // 3. Minecraft Services Login
     let mc_login_resp = agent
@@ -378,20 +454,42 @@ fn complete_xbox_and_mc_chain(
     let mc_login: McLoginResp = mc_login_resp
         .into_json()
         .map_err(|_| "Réponse Minecraft Services illisible.".to_owned())?;
+    if mc_login.access_token.trim().is_empty() {
+        return Err("Jeton Minecraft Services vide.".to_owned());
+    }
 
     // 4. Profil Minecraft Java (Pseudo + UUID)
-    let profile_resp = agent
+    let profile_resp = match agent
         .get("https://api.minecraftservices.com/minecraft/profile")
         .set("Authorization", &format!("Bearer {}", mc_login.access_token))
         .set("Accept", "application/json")
         .call()
-        .map_err(|_| {
-            "Ce compte Microsoft ne possède pas de licence Minecraft: Java Edition.".to_owned()
-        })?;
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => {
+            return Err(
+                "Ce compte Microsoft ne possède pas de licence Minecraft: Java Edition."
+                    .to_owned(),
+            );
+        }
+        Err(ureq::Error::Status(401 | 403, _)) => {
+            return Err(
+                "Autorisation Minecraft Services refusée lors de la lecture du profil.".to_owned(),
+            );
+        }
+        Err(e) => return Err(format_http_failure("Minecraft Profile", e)),
+    };
 
     let profile: McProfileResp = profile_resp
         .into_json()
         .map_err(|_| "Profil Minecraft illisible.".to_owned())?;
+    let clean_uuid = normalize_mc_uuid(&profile.id);
+    if profile.name.trim().is_empty()
+        || clean_uuid.len() != 32
+        || !clean_uuid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("Profil Minecraft retourné invalide (pseudo ou UUID manquant).".to_owned());
+    }
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -399,15 +497,16 @@ fn complete_xbox_and_mc_chain(
         .unwrap_or(0);
 
     Ok(MicrosoftAccount {
-        username: profile.name,
-        uuid: normalize_mc_uuid(&profile.id),
+        username: profile.name.trim().to_owned(),
+        uuid: clean_uuid,
         access_token: mc_login.access_token,
         refresh_token,
         obtained_epoch_secs: now,
     })
 }
 
-fn request_xbl_token(agent: &ureq::Agent, ticket: &str) -> Result<XblAuthResp, String> {
+/// Retourne `Err((retry_without_prefix, message))` pour ne retenter sans `d=` que sur refus HTTP 400/401.
+fn request_xbl_token(agent: &ureq::Agent, ticket: &str) -> Result<XblAuthResp, (bool, String)> {
     let payload = json!({
         "Properties": {
             "AuthMethod": "RPS",
@@ -423,10 +522,13 @@ fn request_xbl_token(agent: &ureq::Agent, ticket: &str) -> Result<XblAuthResp, S
         .set("Content-Type", "application/json")
         .set("Accept", "application/json")
         .send_json(payload)
-        .map_err(|e| format_http_failure("Xbox Live", e))?;
+        .map_err(|e| {
+            let retryable = matches!(e, ureq::Error::Status(400 | 401, _));
+            (retryable, format_http_failure("Xbox Live", e))
+        })?;
 
     resp.into_json::<XblAuthResp>()
-        .map_err(|_| "Réponse Xbox Live invalide.".to_owned())
+        .map_err(|_| (false, "Réponse Xbox Live invalide.".to_owned()))
 }
 
 fn http_agent() -> Result<ureq::Agent, String> {
@@ -434,6 +536,7 @@ fn http_agent() -> Result<ureq::Agent, String> {
         .map_err(|e| format!("Initialisation TLS Windows Schannel impossible: {e}"))?;
     Ok(ureq::AgentBuilder::new()
         .tls_connector(Arc::new(tls))
+        .redirects(0)
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
         .timeout_write(Duration::from_secs(10))
@@ -451,6 +554,7 @@ pub fn is_trusted_ms_verification_uri(url: &str) -> bool {
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
+#[cfg(windows)]
 fn windows_system_tool(relative: &str) -> std::path::PathBuf {
     let root = std::env::var("SystemRoot")
         .or_else(|_| std::env::var("WINDIR"))
@@ -468,30 +572,35 @@ pub fn open_verification_browser(url: &str) {
     if webbrowser::open(safe_url).is_ok() {
         return;
     }
-    let explorer = windows_system_tool("explorer.exe");
-    let _ = Command::new(&explorer).arg(safe_url).spawn();
+    #[cfg(windows)]
+    {
+        let explorer = windows_system_tool("explorer.exe");
+        let _ = Command::new(&explorer).arg(safe_url).spawn();
+    }
 }
 
 pub fn copy_to_windows_clipboard(text: &str) {
     if crate::win_compat::set_clipboard_unicode(text) {
         return;
     }
-    let clip = windows_system_tool(r"System32\clip.exe");
-    let mut cmd = Command::new(&clip);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    if let Ok(mut child) = cmd.spawn() {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
+        let clip = windows_system_tool(r"System32\clip.exe");
+        let mut cmd = Command::new(&clip);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let _ = child.wait();
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
     }
 }
 
@@ -576,5 +685,30 @@ mod tests {
             ..offline_acc
         };
         assert!(!is_cached_mc_token_usable(&empty_acc));
+        let crlf_acc = MicrosoftAccount {
+            access_token: "abc\r\nX-Injected: 1".into(),
+            ..empty_acc
+        };
+        assert!(!is_cached_mc_token_usable(&crlf_acc));
+        assert_eq!(
+            normalize_mc_uuid("550E8400-E29B-41D4-A716-446655440000"),
+            "550e8400e29b41d4a716446655440000"
+        );
+    }
+
+    #[test]
+    fn test_device_code_default_interval_and_clock_freshness() {
+        let parsed: DeviceCodeChallenge = serde_json::from_str(
+            r#"{"device_code":"dev","user_code":"ABCD-1234","verification_uri":"https://www.microsoft.com/link","expires_in":900}"#,
+        )
+        .expect("RFC 8628 interval omission must default to 5");
+        assert_eq!(parsed.interval, 5);
+
+        assert!(is_token_fresh_by_clock(10_000, 10_500));
+        assert!(is_token_fresh_by_clock(10_200, 10_000)); // small skew <= 300s
+        assert!(!is_token_fresh_by_clock(u64::MAX, 10_000)); // far future rejected
+        assert!(!is_token_fresh_by_clock(10_000, 10_000 + 21 * 3600)); // expired rejected
+        assert!(!is_token_fresh_by_clock(0, 10_000));
     }
 }
+
