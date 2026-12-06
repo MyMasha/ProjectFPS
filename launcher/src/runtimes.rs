@@ -5,8 +5,8 @@
 
 use crate::config::{app_storage_dir, LauncherPrefs};
 use crate::updater::{
-    fetch_trusted_redirect_chain, is_trusted_github_api_url, parse_sha256sums, sanitize_repo,
-    sha256_file_hex,
+    fetch_trusted_github_api_get, fetch_trusted_redirect_chain, is_trusted_github_api_url,
+    parse_sha256sums, resolve_https_redirect_location, sanitize_repo, sha256_file_hex, GhApiError,
 };
 use crate::AppEvent;
 use serde::Deserialize;
@@ -48,21 +48,21 @@ pub fn parse_java8_update_number(raw: &str) -> Option<u32> {
     let s = raw.trim().trim_matches('"');
     let low = s.to_ascii_lowercase();
 
-    if let Some(idx) = low.find("1.8.0_") {
+    if let Some(idx) = low.rfind("1.8.0_") {
         let rest = &low[idx + 6..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if let Ok(u) = digits.parse::<u32>() {
             return Some(u);
         }
     }
-    if let Some(idx) = low.find("8.0.") {
+    if let Some(idx) = low.rfind("8.0.") {
         let rest = &low[idx + 4..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if let Ok(u) = digits.parse::<u32>() {
             return Some(u);
         }
     }
-    for (idx, _) in low.match_indices("8u") {
+    for (idx, _) in low.rmatch_indices("8u") {
         let rest = &low[idx + 2..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
@@ -80,17 +80,20 @@ pub fn parse_java8_update_number(raw: &str) -> Option<u32> {
 /// Inspecte une installation Java à partir du chemin `.../bin/javaw.exe` (sans lancer de sous-processus bloquant).
 pub fn probe_java8_executable(java_path: &Path) -> Java8Probe {
     let path_str = java_path.to_string_lossy();
+    let path_low = path_str.to_ascii_lowercase();
     let jre_root = java_path.parent().and_then(|b| b.parent());
 
-    let mut is_64 = !path_str.contains("Program Files (x86)") || path_str.contains("windows-x64");
+    let mut is_64 = !path_low.contains("program files (x86)") || path_low.contains("windows-x64");
     let mut update: Option<u32> = None;
     let mut is_j8 = false;
+    let mut saw_release_java_version = false;
 
     if let Some(root) = jre_root {
         let release_file = root.join("release");
         if let Ok(rel_text) = std::fs::read_to_string(release_file) {
             for line in rel_text.lines() {
                 if let Some(v) = line.strip_prefix("JAVA_VERSION=") {
+                    saw_release_java_version = true;
                     let clean = v.trim().trim_matches('"');
                     if clean.starts_with("1.8") {
                         is_j8 = true;
@@ -104,11 +107,11 @@ pub fn probe_java8_executable(java_path: &Path) -> Java8Probe {
         }
     }
 
-    if update.is_none() {
+    if !saw_release_java_version && update.is_none() {
         if let Some(u) = parse_java8_update_number(&path_str) {
             is_j8 = true;
             update = Some(u);
-        } else if path_str.to_ascii_lowercase().contains("temurin-jre8") {
+        } else if path_low.contains("temurin-jre8") {
             is_j8 = true;
             update = Some(440);
             is_64 = true;
@@ -116,14 +119,21 @@ pub fn probe_java8_executable(java_path: &Path) -> Java8Probe {
     }
 
     let upd = update.unwrap_or(0);
+    let arch_tag = if is_64 { "64-bit" } else { "32-bit" };
     let label = if !java_path.is_file() {
         "Java 8 non détecté".to_owned()
+    } else if is_j8 && !is_64 {
+        if upd > 0 {
+            format!("Java 8u{upd} ({arch_tag} — 64-bit requis)")
+        } else {
+            format!("Java 8 ({arch_tag} — 64-bit requis)")
+        }
     } else if is_j8 && upd >= 250 {
-        format!("Java 8u{upd} récent (64-bit)")
+        format!("Java 8u{upd} récent ({arch_tag})")
     } else if is_j8 && upd > 0 {
         format!("Java 8u{upd} ancien (mise à jour conseillée)")
     } else if is_j8 {
-        "Java 8 (64-bit)".to_owned()
+        format!("Java 8 ({arch_tag})")
     } else {
         "Java personnalisé".to_owned()
     };
@@ -147,40 +157,41 @@ pub fn find_javaw_inside_dir(root: &Path) -> Option<PathBuf> {
     }
     let entries = std::fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
-            let nested = p.join("bin").join("javaw.exe");
-            if nested.is_file() {
-                return Some(nested);
-            }
-            let nested_jre = p.join("jre").join("bin").join("javaw.exe");
-            if nested_jre.is_file() {
-                return Some(nested_jre);
-            }
+        let nested = p.join("bin").join("javaw.exe");
+        if nested.is_file() {
+            return Some(nested);
+        }
+        let nested_jre = p.join("jre").join("bin").join("javaw.exe");
+        if nested_jre.is_file() {
+            return Some(nested_jre);
         }
     }
     None
 }
 
-fn build_http_agents() -> Result<(ureq::Agent, ureq::Agent), String> {
+fn with_appended_ext(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(".");
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn build_no_redirect_agent() -> Result<ureq::Agent, String> {
     let tls = Arc::new(
         native_tls::TlsConnector::new()
             .map_err(|e| format!("Initialisation TLS impossible: {e}"))?,
     );
-    let standard = ureq::AgentBuilder::new()
-        .tls_connector(Arc::clone(&tls))
-        .timeout_connect(Duration::from_secs(12))
-        .timeout_read(Duration::from_secs(120))
-        .timeout_write(Duration::from_secs(12))
-        .build();
-    let no_redirect = ureq::AgentBuilder::new()
+    Ok(ureq::AgentBuilder::new()
         .tls_connector(tls)
         .redirects(0)
         .timeout_connect(Duration::from_secs(12))
         .timeout_read(Duration::from_secs(120))
         .timeout_write(Duration::from_secs(12))
-        .build();
-    Ok((standard, no_redirect))
+        .build())
 }
 
 #[derive(Deserialize)]
@@ -208,9 +219,12 @@ fn fetch_trusted_text_asset(
     let resp = open_trusted_stream(no_redirect_agent, api_url, browser_url)?;
     let mut raw = String::new();
     resp.into_reader()
-        .take(MAX_CHECKSUM_TEXT_BYTES)
+        .take(MAX_CHECKSUM_TEXT_BYTES + 1)
         .read_to_string(&mut raw)
         .map_err(|e| format!("Lecture des empreintes SHA-256 impossible: {e}"))?;
+    if (raw.len() as u64) > MAX_CHECKSUM_TEXT_BYTES {
+        return Err("Fichier d'empreintes SHA-256 refusé : taille supérieure à la limite autorisée.".to_owned());
+    }
     Ok(raw)
 }
 
@@ -228,15 +242,21 @@ fn open_trusted_stream(
                 .set("X-GitHub-Api-Version", "2022-11-28");
             match req.call() {
                 Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => {
-                    if let Some(loc) = r.header("Location") {
-                        return fetch_trusted_redirect_chain(no_redirect_agent, loc);
+                    if let Some(loc) = r
+                        .header("Location")
+                        .and_then(|l| resolve_https_redirect_location(aurl, l))
+                    {
+                        return fetch_trusted_redirect_chain(no_redirect_agent, &loc);
                     }
-                    return Ok(r);
                 }
-                Ok(r) => return Ok(r),
+                Ok(r) if (200..300).contains(&r.status()) => return Ok(r),
+                Ok(_) => {}
                 Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, redirect_resp)) => {
-                    if let Some(loc) = redirect_resp.header("Location") {
-                        return fetch_trusted_redirect_chain(no_redirect_agent, loc);
+                    if let Some(loc) = redirect_resp
+                        .header("Location")
+                        .and_then(|l| resolve_https_redirect_location(aurl, l))
+                    {
+                        return fetch_trusted_redirect_chain(no_redirect_agent, &loc);
                     }
                 }
                 Err(_) => {}
@@ -266,46 +286,59 @@ fn stream_download_to_file(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = dest.with_extension("part");
+    let tmp = with_appended_ext(dest, "part");
     let mut out = File::create(&tmp).map_err(|e| format!("Création fichier temporaire: {e}"))?;
     let mut reader = resp.into_reader();
     let mut buf = [0u8; 65_536];
     let mut downloaded = 0u64;
     let mut last_pct = 0u8;
 
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("Interruption téléchargement: {e}")
-        })?;
-        if n == 0 {
-            break;
-        }
-        downloaded = downloaded.saturating_add(n as u64);
-        if downloaded > MAX_RUNTIME_DOWNLOAD_BYTES {
-            drop(out);
-            let _ = std::fs::remove_file(&tmp);
-            return Err("Téléchargement interrompu : taille maximale autorisée dépassée.".to_owned());
-        }
-        out.write_all(&buf[..n]).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("Écriture disque: {e}")
-        })?;
-        if total > 0 {
-            let pct = ((downloaded * 100) / total).min(99) as u8;
-            if pct >= last_pct + 10 {
-                last_pct = pct;
-                on_progress(pct);
+    let stream_res: Result<(), String> = (|| {
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Interruption téléchargement: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            downloaded = downloaded.saturating_add(n as u64);
+            if downloaded > MAX_RUNTIME_DOWNLOAD_BYTES {
+                return Err("Téléchargement interrompu : taille maximale autorisée dépassée.".to_owned());
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("Écriture disque: {e}"))?;
+            if total > 0 {
+                let pct = ((downloaded * 100) / total).min(99) as u8;
+                if pct >= last_pct + 10 {
+                    last_pct = pct;
+                    on_progress(pct);
+                }
             }
         }
-    }
-    out.flush().map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
     drop(out);
+    if let Err(e) = stream_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if downloaded == 0 || (total > 0 && downloaded != total) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "Téléchargement incomplet ({downloaded} octets reçus sur {total} attendus)."
+        ));
+    }
 
     if dest.exists() {
         let _ = std::fs::remove_file(dest);
     }
-    std::fs::rename(&tmp, dest).map_err(|e| format!("Validation archive téléchargée: {e}"))
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Validation archive téléchargée: {e}")
+    })
 }
 
 fn extract_zip_to_dir(zip_path: &Path, target_dir: &Path) -> Result<(), String> {
@@ -330,28 +363,39 @@ fn extract_zip_to_dir(zip_path: &Path, target_dir: &Path) -> Result<(), String> 
             return Err("Archive zip refusée : entrée décompressée trop volumineuse.".to_owned());
         }
         let Some(safe_rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
+            return Err(format!(
+                "Archive zip refusée : chemin non sécurisé détecté ('{}').",
+                entry.name()
+            ));
         };
         let out_path = target_dir.join(safe_rel);
         if entry.is_dir() {
-            let _ = std::fs::create_dir_all(&out_path);
+            std::fs::create_dir_all(&out_path)
+                .map_err(|e| format!("Création dossier '{}' échouée: {e}", out_path.display()))?;
         } else {
             if let Some(p) = out_path.parent() {
-                let _ = std::fs::create_dir_all(p);
+                std::fs::create_dir_all(p)
+                    .map_err(|e| format!("Création dossier '{}' échouée: {e}", p.display()))?;
             }
             let mut out_f = File::create(&out_path)
                 .map_err(|e| format!("Extraction '{}' échouée: {e}", out_path.display()))?;
             let mut limited = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
-            let written = std::io::copy(&mut limited, &mut out_f)
-                .map_err(|e| format!("Copie '{}' échouée: {e}", out_path.display()))?;
+            let copy_res = std::io::copy(&mut limited, &mut out_f)
+                .and_then(|written| out_f.flush().map(|()| written));
+            drop(out_f);
+            let written = match copy_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err(format!("Copie '{}' échouée: {e}", out_path.display()));
+                }
+            };
             if written > MAX_ZIP_ENTRY_BYTES {
-                drop(out_f);
                 let _ = std::fs::remove_file(&out_path);
                 return Err("Archive zip refusée : limite de décompression par fichier dépassée.".to_owned());
             }
             total_extracted = total_extracted.saturating_add(written);
             if total_extracted > MAX_ZIP_TOTAL_BYTES {
-                drop(out_f);
                 let _ = std::fs::remove_file(&out_path);
                 return Err("Archive zip refusée : limite totale de décompression dépassée.".to_owned());
             }
@@ -361,30 +405,33 @@ fn extract_zip_to_dir(zip_path: &Path, target_dir: &Path) -> Result<(), String> 
 }
 
 /// Télécharge et installe automatiquement la dernière version d'Eclipse Temurin JRE 8 x64 Windows (`8u400+`)
-/// dans `%APPDATA%\MashClient\runtimes\temurin-jre8\`.
+/// dans `%APPDATA%\.PureFPS\runtimes\temurin-jre8\`.
 pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String, String), String> {
     let install_root = managed_temurin_jre8_dir();
     if let Some(existing_javaw) = find_javaw_inside_dir(&install_root) {
         let probe = probe_java8_executable(&existing_javaw);
-        if probe.is_java8 && probe.update_version >= 300 {
+        if probe.is_java8 && probe.is_64bit && probe.update_version >= 300 {
             return Ok((existing_javaw.to_string_lossy().to_string(), probe.label));
         }
     }
 
-    let (standard, no_redirect) = build_http_agents()?;
+    let no_redirect = build_no_redirect_agent()?;
     let _ = proxy.send_event(AppEvent::LogLine(
         "[Java 8] Recherche de la dernière version Eclipse Temurin JRE 8 x64...".to_owned(),
     ));
 
     let api_url = "https://api.github.com/repos/adoptium/temurin8-binaries/releases/latest";
-    let rel: GhReleaseSimple = standard
-        .get(api_url)
-        .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", USER_AGENT)
-        .call()
-        .map_err(|e| format!("Impossible de joindre Adoptium GitHub Releases: {e}"))?
-        .into_json()
-        .map_err(|e| format!("Réponse Adoptium illisible: {e}"))?;
+    let rel: GhReleaseSimple = fetch_trusted_github_api_get(
+        &no_redirect,
+        api_url,
+        "application/vnd.github+json",
+    )
+    .map_err(|e| match e {
+        GhApiError::Status(code) => format!("Impossible de joindre Adoptium GitHub Releases (HTTP {code})."),
+        GhApiError::Other(msg) => format!("Impossible de joindre Adoptium GitHub Releases: {msg}"),
+    })?
+    .into_json()
+    .map_err(|e| format!("Réponse Adoptium illisible: {e}"))?;
 
     let asset = rel
         .assets
@@ -415,16 +462,21 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
     let expected_sha256 = parsed_sha
         .get(&asset.name.to_ascii_lowercase())
         .cloned()
-        .or_else(|| parsed_sha.values().next().cloned())
+        .or_else(|| {
+            if parsed_sha.len() == 1 {
+                parsed_sha.values().next().cloned()
+            } else {
+                None
+            }
+        })
         .filter(|h| h.len() == 64)
         .ok_or_else(|| {
             "Installation Eclipse Temurin JRE 8 refusée : empreinte SHA-256 Adoptium invalide."
                 .to_owned()
         })?;
 
-    let zip_dest = app_storage_dir()
-        .join("runtimes")
-        .join("temurin8-win-x64.zip");
+    let runtimes_dir = app_storage_dir().join("runtimes");
+    let zip_dest = runtimes_dir.join("temurin8-win-x64.zip");
 
     let _ = proxy.send_event(AppEvent::LogLine(format!(
         "[Java 8] Téléchargement de {} ({} Mo)...",
@@ -444,7 +496,10 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
         },
     )?;
 
-    let got_sha = sha256_file_hex(&zip_dest)?;
+    let got_sha = sha256_file_hex(&zip_dest).map_err(|e| {
+        let _ = std::fs::remove_file(&zip_dest);
+        e
+    })?;
     if !got_sha.eq_ignore_ascii_case(&expected_sha256) {
         let _ = std::fs::remove_file(&zip_dest);
         return Err("Intégrité SHA-256 invalide pour l'archive Eclipse Temurin JRE 8.".to_owned());
@@ -453,12 +508,46 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
     let _ = proxy.send_event(AppEvent::LogLine(
         "[Java 8] Extraction du runtime Temurin Java 8 64-bit...".to_owned(),
     ));
-    let _ = std::fs::remove_dir_all(&install_root);
-    extract_zip_to_dir(&zip_dest, &install_root)?;
+    let staging_root = runtimes_dir.join("temurin-jre8-staging");
+    let _ = std::fs::remove_dir_all(&staging_root);
+    let extract_res = extract_zip_to_dir(&zip_dest, &staging_root);
     let _ = std::fs::remove_file(&zip_dest);
+    if let Err(e) = extract_res {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err(e);
+    }
+
+    if find_javaw_inside_dir(&staging_root).is_none() {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err("javaw.exe introuvable après extraction de Temurin JRE 8.".to_owned());
+    }
+
+    let backup_root = runtimes_dir.join("temurin-jre8-backup");
+    let _ = std::fs::remove_dir_all(&backup_root);
+    let had_existing = install_root.exists();
+    if had_existing {
+        if let Err(e) = std::fs::rename(&install_root, &backup_root) {
+            let _ = std::fs::remove_dir_all(&staging_root);
+            return Err(format!(
+                "Impossible de remplacer le dossier Temurin JRE 8 existant : {e}"
+            ));
+        }
+    }
+    if let Err(e) = std::fs::rename(&staging_root, &install_root) {
+        if had_existing {
+            let _ = std::fs::rename(&backup_root, &install_root);
+        }
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err(format!(
+            "Finalisation de l'installation Temurin JRE 8 impossible : {e}"
+        ));
+    }
+    if had_existing {
+        let _ = std::fs::remove_dir_all(&backup_root);
+    }
 
     let javaw = find_javaw_inside_dir(&install_root)
-        .ok_or_else(|| "javaw.exe introuvable après extraction de Temurin JRE 8.".to_owned())?;
+        .ok_or_else(|| "javaw.exe introuvable après installation de Temurin JRE 8.".to_owned())?;
     let probe = probe_java8_executable(&javaw);
     let _ = proxy.send_event(AppEvent::LogLine(format!(
         "[Java 8] {} installé avec succès ({}).",
@@ -526,8 +615,22 @@ fn find_dll_recursively(root: &Path, dll_name: &str) -> Option<PathBuf> {
     }
     let entries = std::fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
+        let Ok(ty) = entry.file_type() else {
+            continue;
+        };
+        if ty.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ty.is_file()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(dll_name)
+        {
+            return Some(p);
+        }
+        if ty.is_dir() {
             if let Some(hit) = find_dll_recursively(&p, dll_name) {
                 return Some(hit);
             }
@@ -542,12 +645,28 @@ fn copy_zink_dlls_from_staging(staging: &Path, cache_dir: &Path) -> Result<(), S
             "Bibliothèque Vulkan '{VULKAN_CORE_DLL}' absente de {VULKAN_ZINK_ASSET_NAME}."
         )
     })?;
-    std::fs::copy(&core_found, cache_dir.join(VULKAN_CORE_DLL))
+    let core_dst = cache_dir.join(VULKAN_CORE_DLL);
+    let core_tmp = with_appended_ext(&core_dst, "part");
+    std::fs::copy(&core_found, &core_tmp)
         .map_err(|e| format!("Installation '{VULKAN_CORE_DLL}' impossible : {e}"))?;
+    let _ = std::fs::remove_file(&core_dst);
+    std::fs::rename(&core_tmp, &core_dst).map_err(|e| {
+        let _ = std::fs::remove_file(&core_tmp);
+        format!("Validation '{VULKAN_CORE_DLL}' impossible : {e}")
+    })?;
 
     for opt_dll in VULKAN_OPTIONAL_COMPANION_DLLS {
         if let Some(found) = find_dll_recursively(staging, opt_dll) {
-            let _ = std::fs::copy(&found, cache_dir.join(opt_dll));
+            let dst = cache_dir.join(opt_dll);
+            let tmp = with_appended_ext(&dst, "part");
+            if std::fs::copy(&found, &tmp).is_ok() {
+                let _ = std::fs::remove_file(&dst);
+                if std::fs::rename(&tmp, &dst).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
     Ok(())
@@ -594,7 +713,7 @@ fn ensure_vulkan_zink_dlls_downloaded(
 
     // 2. Téléchargement depuis la GitHub Release officielle publique du dépôt MashClient (sans aucun jeton)
     let repo = sanitize_repo(&prefs.github_repo)?;
-    let (standard, no_redirect) = build_http_agents()?;
+    let no_redirect = build_no_redirect_agent()?;
 
     let _ = proxy.send_event(AppEvent::LogLine(
         "[Vulkan Bêta] Téléchargement de la couche Vulkan Zink (Mesa3D x64)...".to_owned(),
@@ -607,11 +726,11 @@ fn ensure_vulkan_zink_dlls_downloaded(
     );
     let mut expected_sha256: Option<String> = None;
 
-    let req = standard
-        .get(&latest_api)
-        .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", USER_AGENT);
-    if let Ok(resp) = req.call() {
+    if let Ok(resp) = fetch_trusted_github_api_get(
+        &no_redirect,
+        &latest_api,
+        "application/vnd.github+json",
+    ) {
         if let Ok(rel) = resp.into_json::<GhReleaseSimple>() {
             if let Some(a) = rel
                 .assets
@@ -662,7 +781,10 @@ fn ensure_vulkan_zink_dlls_downloaded(
         )
     })?;
 
-    let got_sha = sha256_file_hex(&zip_dest)?;
+    let got_sha = sha256_file_hex(&zip_dest).map_err(|e| {
+        let _ = std::fs::remove_file(&zip_dest);
+        e
+    })?;
     if !got_sha.eq_ignore_ascii_case(&want_sha) {
         let _ = std::fs::remove_file(&zip_dest);
         return Err(format!(
@@ -672,8 +794,12 @@ fn ensure_vulkan_zink_dlls_downloaded(
 
     let staging = cache_dir.join("staging");
     let _ = std::fs::remove_dir_all(&staging);
-    extract_zip_to_dir(&zip_dest, &staging)?;
+    let extract_res = extract_zip_to_dir(&zip_dest, &staging);
     let _ = std::fs::remove_file(&zip_dest);
+    if let Err(e) = extract_res {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
 
     let copy_res = copy_zink_dlls_from_staging(&staging, &cache_dir);
     let _ = std::fs::remove_dir_all(&staging);
@@ -694,7 +820,7 @@ fn mirror_directory_fast(src: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| format!("Copie du dossier runtime '{}' impossible : {e}", src.display()))
 }
 
-/// Prépare un JRE Java 8 dédié et isolé (`%APPDATA%\MashClient\runtimes\vulkan-jre8\bin\javaw.exe`)
+/// Prépare un JRE Java 8 dédié et isolé (`%APPDATA%\.PureFPS\runtimes\vulkan-jre8\bin\javaw.exe`)
 /// équipé de la redirection DotLocal Windows (`javaw.exe.local`) et des DLL Mesa3D Zink afin que
 /// **seule** l'instance `1.8.9 PureFPS Vulkan` utilise Vulkan sans jamais toucher à l'instance OpenGL normale.
 pub fn prepare_isolated_vulkan_jre(
@@ -749,7 +875,11 @@ pub fn prepare_isolated_vulkan_jre(
             if vk_lib.exists() {
                 let _ = std::fs::remove_dir(&vk_lib);
             }
-            let _ = std::fs::remove_dir_all(&vk_jre_root);
+            if let Err(e) = std::fs::remove_dir_all(&vk_jre_root) {
+                return Err(format!(
+                    "Impossible de réinitialiser le JRE Vulkan isolé (fermez toute instance Minecraft ouverte) : {e}"
+                ));
+            }
         }
         std::fs::create_dir_all(&vk_bin).map_err(|e| e.to_string())?;
 
@@ -798,6 +928,17 @@ pub fn patch_opengl32_dll_references_in_place(buf: &mut [u8]) -> usize {
     count
 }
 
+fn write_bytes_atomically(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = with_appended_ext(dst, "tmp");
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| format!("Écriture temporaire '{}': {e}", tmp.display()))?;
+    let _ = std::fs::remove_file(dst);
+    std::fs::rename(&tmp, dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Remplacement '{}': {e}", dst.display())
+    })
+}
+
 fn deploy_vulkan_zink_to_target_dir(zink_dir: &Path, target_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
     for dll in std::iter::once(&VULKAN_CORE_DLL).chain(VULKAN_OPTIONAL_COMPANION_DLLS.iter()) {
@@ -817,8 +958,14 @@ fn deploy_vulkan_zink_to_target_dir(zink_dir: &Path, target_dir: &Path) -> Resul
             _ => false,
         };
         if need_copy {
-            std::fs::copy(&src_dll, &dst_dll)
+            let tmp_dll = with_appended_ext(&dst_dll, "part");
+            std::fs::copy(&src_dll, &tmp_dll)
                 .map_err(|e| format!("Déploiement Vulkan '{dll}' : {e}"))?;
+            let _ = std::fs::remove_file(&dst_dll);
+            std::fs::rename(&tmp_dll, &dst_dll).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_dll);
+                format!("Validation Vulkan '{dll}' : {e}")
+            })?;
         }
     }
 
@@ -831,17 +978,17 @@ fn deploy_vulkan_zink_to_target_dir(zink_dir: &Path, target_dir: &Path) -> Resul
         _ => false,
     };
     if need_alias {
-        if let Ok(mut bytes) = std::fs::read(&core_dst) {
-            patch_opengl32_dll_references_in_place(&mut bytes);
-            let _ = std::fs::write(&alias_dst, &bytes);
-        }
+        let mut bytes = std::fs::read(&core_dst)
+            .map_err(|e| format!("Lecture '{VULKAN_CORE_DLL}' pour zinkgl32.dll : {e}"))?;
+        patch_opengl32_dll_references_in_place(&mut bytes);
+        write_bytes_atomically(&alias_dst, &bytes)?;
     }
 
     let lwjgl_dst = target_dir.join("lwjgl64.dll");
     if lwjgl_dst.is_file() && alias_dst.is_file() {
         if let Ok(mut lwjgl_bytes) = std::fs::read(&lwjgl_dst) {
             if patch_opengl32_dll_references_in_place(&mut lwjgl_bytes) > 0 {
-                let _ = std::fs::write(&lwjgl_dst, &lwjgl_bytes);
+                write_bytes_atomically(&lwjgl_dst, &lwjgl_bytes)?;
             }
         }
     }
@@ -874,9 +1021,71 @@ mod tests {
         );
         assert_eq!(parse_java8_update_number("OpenJDK8U-jdk8u412-b08"), Some(412));
         assert_eq!(
+            parse_java8_update_number(r"C:\Users\user8u1\runtimes\jdk8u442-b08-jre\bin\javaw.exe"),
+            Some(442)
+        );
+        assert_eq!(
             parse_java8_update_number(r"C:\Minecraft\runtime\jre-legacy\bin\javaw.exe"),
             Some(51)
         );
+    }
+
+    #[test]
+    fn test_probe_java8_distinguishes_32bit_and_java17() {
+        let tmp = std::env::temp_dir().join("mashclient_java_probe_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let j32_root = tmp.join("jre8u312_32");
+        let j32_bin = j32_root.join("bin");
+        std::fs::create_dir_all(&j32_bin).unwrap();
+        let j32_exe = j32_bin.join("javaw.exe");
+        std::fs::write(&j32_exe, b"MZ").unwrap();
+        std::fs::write(
+            j32_root.join("release"),
+            "JAVA_VERSION=\"1.8.0_312\"\nOS_ARCH=\"x86\"\n",
+        )
+        .unwrap();
+        let probe32 = probe_java8_executable(&j32_exe);
+        assert!(probe32.is_java8);
+        assert!(!probe32.is_64bit);
+        assert!(probe32.label.contains("32-bit"));
+
+        let j17_root = tmp.join("temurin-jre8-but-actually-17");
+        let j17_bin = j17_root.join("bin");
+        std::fs::create_dir_all(&j17_bin).unwrap();
+        let j17_exe = j17_bin.join("javaw.exe");
+        std::fs::write(&j17_exe, b"MZ").unwrap();
+        std::fs::write(
+            j17_root.join("release"),
+            "JAVA_VERSION=\"17.0.10\"\nOS_ARCH=\"amd64\"\n",
+        )
+        .unwrap();
+        let probe17 = probe_java8_executable(&j17_exe);
+        assert!(!probe17.is_java8);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_extract_zip_rejects_zip_slip() {
+        let tmp = std::env::temp_dir().join("mashclient_zip_slip_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let zip_path = tmp.join("evil.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("../escape.txt", opts).unwrap();
+            z.write_all(b"pwned").unwrap();
+            z.finish().unwrap();
+        }
+        let target = tmp.join("out");
+        assert!(extract_zip_to_dir(&zip_path, &target).is_err());
+        assert!(!tmp.join("escape.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
