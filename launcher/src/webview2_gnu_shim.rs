@@ -31,13 +31,31 @@ struct WebView2Exports {
     get_ver_opts: Option<FnGetAvailableCoreWebView2BrowserVersionStringWithOptions>,
 }
 
+const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
-    fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
+    fn LoadLibraryExW(
+        lpLibFileName: *const u16,
+        hFile: *mut c_void,
+        dwFlags: u32,
+    ) -> *mut c_void;
+    fn FreeLibrary(hLibModule: *mut c_void) -> i32;
+    fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
 }
 
 static EXPORTS: OnceLock<WebView2Exports> = OnceLock::new();
+
+fn embedded_dll_filename() -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in EMBEDDED_WEBVIEW2_LOADER_DLL {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("WebView2Loader_{hash:016x}.dll")
+}
 
 fn matches_embedded_dll(path: &Path) -> bool {
     let expected_len = EMBEDDED_WEBVIEW2_LOADER_DLL.len() as u64;
@@ -53,19 +71,30 @@ fn matches_embedded_dll(path: &Path) -> bool {
 }
 
 fn ensure_extracted_dll_at(dir: &Path) -> Option<PathBuf> {
+    use std::io::Write;
     std::fs::create_dir_all(dir).ok()?;
-    let dll_path = dir.join("WebView2Loader_x64_0_39_1.dll");
+    let file_name = embedded_dll_filename();
+    let dll_path = dir.join(&file_name);
 
     if !matches_embedded_dll(&dll_path) {
-        let tmp_path = dir.join(format!(
-            "WebView2Loader_x64_0_39_1.{}.tmp",
-            std::process::id()
-        ));
-        if std::fs::write(&tmp_path, EMBEDDED_WEBVIEW2_LOADER_DLL).is_ok() {
+        let tmp_path = dir.join(format!("{file_name}.{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_path);
+        let write_ok = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .and_then(|mut f| {
+                f.write_all(EMBEDDED_WEBVIEW2_LOADER_DLL)?;
+                f.flush()
+            })
+            .is_ok();
+        if write_ok {
             let _ = std::fs::remove_file(&dll_path);
             if std::fs::rename(&tmp_path, &dll_path).is_err() {
                 let _ = std::fs::remove_file(&tmp_path);
             }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
         }
     }
 
@@ -78,6 +107,14 @@ fn ensure_extracted_dll_at(dir: &Path) -> Option<PathBuf> {
 
 fn load_exports() -> &'static WebView2Exports {
     EXPORTS.get_or_init(|| {
+        let empty = || WebView2Exports {
+            compare: None,
+            create_env: None,
+            create_env_opts: None,
+            get_ver: None,
+            get_ver_opts: None,
+        };
+
         let primary_dir = crate::config::app_storage_dir().join("bin");
         let fallback_dir = PathBuf::from(crate::config::resolve_user_local_appdata())
             .join(".PureFPS")
@@ -87,26 +124,27 @@ fn load_exports() -> &'static WebView2Exports {
             .or_else(|| ensure_extracted_dll_at(&fallback_dir));
 
         let Some(path) = dll_path else {
-            return WebView2Exports {
-                compare: None,
-                create_env: None,
-                create_env_opts: None,
-                get_ver: None,
-                get_ver_opts: None,
-            };
+            return empty();
         };
 
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
-            let hmod = LoadLibraryW(wide.as_ptr());
+            let hmod = if path.is_absolute() {
+                let h = LoadLibraryExW(
+                    wide.as_ptr(),
+                    core::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+                if h.is_null() {
+                    LoadLibraryW(wide.as_ptr())
+                } else {
+                    h
+                }
+            } else {
+                LoadLibraryW(wide.as_ptr())
+            };
             if hmod.is_null() {
-                return WebView2Exports {
-                    compare: None,
-                    create_env: None,
-                    create_env_opts: None,
-                    get_ver: None,
-                    get_ver_opts: None,
-                };
+                return empty();
             }
 
             let p_cmp = GetProcAddress(hmod, b"CompareBrowserVersions\0".as_ptr());
@@ -121,6 +159,16 @@ fn load_exports() -> &'static WebView2Exports {
                 hmod,
                 b"GetAvailableCoreWebView2BrowserVersionStringWithOptions\0".as_ptr(),
             );
+
+            if p_cmp.is_null()
+                && p_env.is_null()
+                && p_env_opts.is_null()
+                && p_ver.is_null()
+                && p_ver_opts.is_null()
+            {
+                let _ = FreeLibrary(hmod);
+                return empty();
+            }
 
             WebView2Exports {
                 compare: (!p_cmp.is_null()).then(|| core::mem::transmute(p_cmp)),

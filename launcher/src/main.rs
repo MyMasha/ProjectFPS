@@ -88,14 +88,40 @@ const MAX_IPC_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 fn windows_system_exe(relative: &str) -> PathBuf {
     let root = std::env::var("SystemRoot")
         .or_else(|_| std::env::var("WINDIR"))
-        .unwrap_or_else(|_| r"C:\Windows".to_owned());
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| {
+            !s.is_empty()
+                && !is_unc_or_control_path(s)
+                && Path::new(s).is_absolute()
+                && !Path::new(s)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+        })
+        .unwrap_or_else(|| r"C:\Windows".to_owned());
     Path::new(&root).join(relative)
 }
 
 fn is_unc_or_control_path(raw: &str) -> bool {
-    raw.starts_with(r"\\")
-        || raw.starts_with("//")
-        || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
+    let bytes = raw.as_bytes();
+    let starts_with_two_seps = bytes.len() >= 2
+        && matches!(bytes[0], b'\\' | b'/')
+        && matches!(bytes[1], b'\\' | b'/');
+    starts_with_two_seps || bytes.iter().any(|&b| b < 0x20 || b == 0x7F)
+}
+
+/// Retire le préfixe verbatim Windows `\\?\` uniquement pour un lecteur local (`\\?\C:\...`),
+/// jamais pour `\\?\UNC\...`, afin que `explorer.exe /select,` et `notepad.exe` acceptent le chemin.
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Vérifie qu'un rapport de crash ouvert par IPC appartient strictement au dossier Minecraft actif
@@ -189,20 +215,40 @@ fn validate_game_dir_path(raw: &str) -> Result<String, String> {
     }
     let norm = clean.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
     let is_drive_root = norm.len() == 2 && norm.ends_with(':');
-    let forbidden_prefixes = [
-        r"c:\windows",
-        r"c:\program files",
-        r"c:\program files (x86)",
-        r"c:\programdata",
-        r"c:\users\public",
+    let mut forbidden_win_prefixes: Vec<String> = vec![
+        r"c:\windows".to_owned(),
+        r"c:\program files".to_owned(),
+        r"c:\program files (x86)".to_owned(),
+        r"c:\programdata".to_owned(),
+        r"c:\users\public".to_owned(),
     ];
+    if let Ok(sys_root) = std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")) {
+        let sys_norm = sys_root
+            .trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if !sys_norm.is_empty() {
+            forbidden_win_prefixes.push(sys_norm);
+        }
+    }
+    let unix_norm = clean.trim_end_matches('/');
+    let forbidden_unix_prefixes = [
+        "/etc", "/usr", "/bin", "/sbin", "/system", "/proc", "/sys", "/dev",
+    ];
+    let unix_lower = unix_norm.to_ascii_lowercase();
+    let is_forbidden_unix = unix_norm.is_empty()
+        || forbidden_unix_prefixes
+            .iter()
+            .any(|pre| unix_lower == *pre || unix_lower.starts_with(&format!("{pre}/")));
+
     if is_drive_root
         || norm.is_empty()
         || norm == "\\"
-        || forbidden_prefixes
+        || forbidden_win_prefixes
             .iter()
             .any(|pre| norm == *pre || norm.starts_with(&format!(r"{pre}\")))
-        || matches!(clean, "/" | "/etc" | "/usr" | "/bin" | "/sbin" | "/System")
+        || is_forbidden_unix
     {
         return Err("Dossier système refusé comme répertoire de jeu Minecraft.".to_owned());
     }
@@ -312,8 +358,14 @@ fn win32_window_hwnd_bits(_window: &Window) -> usize {
 #[derive(Debug)]
 pub enum AppEvent {
     IpcRaw(String),
-    DeviceCodeStarted(Result<DeviceCodeChallenge, String>),
-    AuthCompleted(Result<MicrosoftAccount, String>),
+    DeviceCodeStarted {
+        flow_id: u64,
+        result: Result<DeviceCodeChallenge, String>,
+    },
+    AuthCompleted {
+        flow_id: Option<u64>,
+        result: Result<MicrosoftAccount, String>,
+    },
     UpdateChecked {
         manual: bool,
         result: Result<UpdateCheckOutcome, String>,
@@ -535,6 +587,14 @@ fn load_synced_configs(game_dir: &str) -> (PureClientSettings, serde_json::Value
     (settings, modules_json)
 }
 
+struct AtomicFlagGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn merge_module_entry(
     modules_json: &mut serde_json::Value,
     mod_id: &str,
@@ -544,21 +604,27 @@ fn merge_module_entry(
     if !modules_json.is_object() {
         *modules_json = json!({ "client": "MashClient", "version": "1.0.0", "modules": {} });
     }
-    let root_obj = modules_json.as_object_mut().expect("objet racine modules_json");
+    let Some(root_obj) = modules_json.as_object_mut() else {
+        return json!({});
+    };
     if !root_obj.get("modules").is_some_and(serde_json::Value::is_object) {
         root_obj.insert("modules".to_owned(), json!({}));
     }
-    let mods_map = root_obj
+    let Some(mods_map) = root_obj
         .get_mut("modules")
         .and_then(serde_json::Value::as_object_mut)
-        .expect("map modules");
+    else {
+        return json!({});
+    };
     if !mods_map.get(mod_id).is_some_and(serde_json::Value::is_object) {
         mods_map.insert(mod_id.to_owned(), json!({}));
     }
-    let target = mods_map
+    let Some(target) = mods_map
         .get_mut(mod_id)
         .and_then(serde_json::Value::as_object_mut)
-        .expect("objet module");
+    else {
+        return json!({});
+    };
 
     if let Some(inc_obj) = incoming.as_object() {
         for (k, v) in inc_obj {
@@ -597,6 +663,8 @@ struct Controller {
     java_installing: bool,
     os_compat_label: String,
     game_running: bool,
+    launch_in_flight: Arc<AtomicBool>,
+    dialog_open: Arc<AtomicBool>,
     prelaunch_syncing: bool,
     launch_progress: LaunchProgressInfo,
     active_game_pid: Arc<AtomicU32>,
@@ -608,6 +676,7 @@ struct Controller {
     mc_menu_ready: bool,
     handoff_dispatched: bool,
     active_challenge: Option<DeviceCodeChallenge>,
+    auth_flow_id: u64,
     auth_cancel: Arc<AtomicBool>,
     update_view: UiUpdateView,
     pending_update: Option<PendingUpdate>,
@@ -672,6 +741,8 @@ impl Controller {
             java_installing: false,
             os_compat_label,
             game_running: false,
+            launch_in_flight: Arc::new(AtomicBool::new(false)),
+            dialog_open: Arc::new(AtomicBool::new(false)),
             prelaunch_syncing: false,
             launch_progress: LaunchProgressInfo::inactive(),
             active_game_pid: Arc::new(AtomicU32::new(0)),
@@ -683,6 +754,7 @@ impl Controller {
             mc_menu_ready: false,
             handoff_dispatched: false,
             active_challenge: None,
+            auth_flow_id: 0,
             auth_cancel: Arc::new(AtomicBool::new(false)),
             update_view,
             pending_update: None,
@@ -706,7 +778,11 @@ impl Controller {
             }
         }
         let active_dir = self.active_game_dir();
-        let (settings, modules_json) = load_synced_configs(&active_dir);
+        let (mut settings, modules_json) = load_synced_configs(&active_dir);
+        if settings.language != self.prefs.language {
+            settings.language = self.prefs.language.clone();
+            let _ = settings.save_to_game_dir(&active_dir);
+        }
         self.settings = settings;
         self.modules_json = modules_json;
         self.installed_mods = mods_manager::list_installed_mods(&active_dir);
@@ -780,6 +856,18 @@ impl Controller {
         });
     }
 
+    fn push_webview_event(webview: &wry::WebView, msg: &serde_json::Value) {
+        if let Ok(serialized) = serde_json::to_string(msg) {
+            let safe = serialized
+                .replace('\u{2028}', r"\u2028")
+                .replace('\u{2029}', r"\u2029")
+                .replace("</", r"<\/");
+            let _ = webview.evaluate_script(&format!(
+                "if(window.__purePush)window.__purePush({safe});"
+            ));
+        }
+    }
+
     fn push_full_state(&self, webview: &wry::WebView) {
         if self.hidden_in_tray {
             return;
@@ -816,9 +904,7 @@ impl Controller {
             "kind": "state",
             "data": snap
         });
-        if let Ok(serialized) = serde_json::to_string(&msg) {
-            let _ = webview.evaluate_script(&format!("window.__purePush({serialized});"));
-        }
+        Self::push_webview_event(webview, &msg);
     }
 
     fn push_launch_progress(&self, webview: &wry::WebView) {
@@ -829,9 +915,7 @@ impl Controller {
             "kind": "launch_progress",
             "progress": &self.launch_progress
         });
-        if let Ok(serialized) = serde_json::to_string(&msg) {
-            let _ = webview.evaluate_script(&format!("window.__purePush({serialized});"));
-        }
+        Self::push_webview_event(webview, &msg);
     }
 
     fn push_crash(webview: &wry::WebView, report: &CrashReportInfo) {
@@ -839,9 +923,7 @@ impl Controller {
             "kind": "crash",
             "report": report
         });
-        if let Ok(serialized) = serde_json::to_string(&msg) {
-            let _ = webview.evaluate_script(&format!("window.__purePush({serialized});"));
-        }
+        Self::push_webview_event(webview, &msg);
     }
 
     fn push_toast(webview: &wry::WebView, message: &str, is_error: bool) {
@@ -850,9 +932,7 @@ impl Controller {
             "message": message,
             "is_error": is_error
         });
-        if let Ok(serialized) = serde_json::to_string(&msg) {
-            let _ = webview.evaluate_script(&format!("window.__purePush({serialized});"));
-        }
+        Self::push_webview_event(webview, &msg);
     }
 
     /// Regroupe les lignes de log avant l'envoi vers WebView2 (max 1 appel JS / 90 ms)
@@ -897,9 +977,7 @@ impl Controller {
             "kind": "log",
             "line": line
         });
-        if let Ok(serialized) = serde_json::to_string(&msg) {
-            let _ = webview.evaluate_script(&format!("window.__purePush({serialized});"));
-        }
+        Self::push_webview_event(webview, &msg);
     }
 
     fn push_plunge_command(webview: &wry::WebView, action: &str) {
@@ -907,9 +985,7 @@ impl Controller {
             "kind": "plunge",
             "action": action
         });
-        if let Ok(serialized) = serde_json::to_string(&msg) {
-            let _ = webview.evaluate_script(&format!("window.__purePush({serialized});"));
-        }
+        Self::push_webview_event(webview, &msg);
     }
 
     fn set_webview_suspended(webview: &wry::WebView, suspended: bool) {
@@ -969,6 +1045,7 @@ impl Controller {
         window: &Window,
         webview: &wry::WebView,
         tray: &SystemTray,
+        in_game: bool,
     ) {
         self.curtain_id = self.curtain_id.wrapping_add(1);
         self.curtain_active = false;
@@ -981,7 +1058,7 @@ impl Controller {
         Self::set_webview_suspended(webview, true);
         window.set_always_on_top(false);
         win32_hide_window_to_tray(window);
-        tray.set_game_running_mode(true);
+        tray.set_game_running_mode(in_game);
     }
 
     /// Masque MashClient directement dans la zone de notification en bas à droite (System Tray)
@@ -995,7 +1072,7 @@ impl Controller {
         if !self.curtain_active {
             return;
         }
-        self.suspend_to_system_tray(window, webview, tray);
+        self.suspend_to_system_tray(window, webview, tray, true);
     }
 
     fn restore_normal_window(
@@ -1085,6 +1162,8 @@ fn begin_singularity_launch_now(
         LaunchMode::DirectMicrosoft => {
             let is_fr = ctrl.prefs.language == "fr";
             let Some(acc) = ctrl.account.clone() else {
+                ctrl.launch_progress = LaunchProgressInfo::inactive();
+                ctrl.push_launch_progress(webview);
                 Controller::push_toast(
                     webview,
                     if is_fr {
@@ -1096,10 +1175,19 @@ fn begin_singularity_launch_now(
                 );
                 return;
             };
+            if ctrl
+                .launch_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let in_flight_guard = AtomicFlagGuard(Arc::clone(&ctrl.launch_in_flight));
             ctrl.enter_singularity_curtain(window, webview);
             let prefs_clone = ctrl.prefs.clone();
             let p = proxy.clone();
             std::thread::spawn(move || {
+                let _guard = in_flight_guard;
                 let _ = p.send_event(AppEvent::LaunchProgress(LaunchProgressInfo {
                     active: true,
                     percent: 3,
@@ -1173,6 +1261,8 @@ fn begin_singularity_launch_now(
         LaunchMode::DirectOffline => {
             let is_fr = ctrl.prefs.language == "fr";
             if !ctrl.offline_unlocked {
+                ctrl.launch_progress = LaunchProgressInfo::inactive();
+                ctrl.push_launch_progress(webview);
                 Controller::push_toast(
                     webview,
                     if is_fr {
@@ -1184,12 +1274,21 @@ fn begin_singularity_launch_now(
                 );
                 return;
             }
+            if ctrl
+                .launch_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let in_flight_guard = AtomicFlagGuard(Arc::clone(&ctrl.launch_in_flight));
             ctrl.enter_singularity_curtain(window, webview);
             let prefs_clone = ctrl.prefs.clone();
             let uname = prefs_clone.offline_username.clone();
             let uuid = offline_uuid_hex(&uname);
             let p = proxy.clone();
             std::thread::spawn(move || {
+                let _guard = in_flight_guard;
                 if let Err(e) = run_direct_jvm_blocking(
                     prefs_clone,
                     uname,
@@ -1216,7 +1315,11 @@ fn try_trigger_game_launch(
     tray: &SystemTray,
     proxy: &EventLoopProxy<AppEvent>,
 ) {
-    if ctrl.game_running || ctrl.curtain_active || ctrl.prelaunch_syncing {
+    if ctrl.game_running
+        || ctrl.curtain_active
+        || ctrl.prelaunch_syncing
+        || ctrl.launch_in_flight.load(Ordering::Acquire)
+    {
         let msg = if ctrl.prefs.language == "fr" {
             "Lancement déjà en cours."
         } else {
@@ -1301,7 +1404,9 @@ fn apply_hud_positions_map(
     if !modules_json.is_object() {
         *modules_json = json!({ "client": "MashClient", "version": "1.0.0", "modules": {} });
     }
-    let root_obj = modules_json.as_object_mut().expect("objet racine modules_json");
+    let Some(root_obj) = modules_json.as_object_mut() else {
+        return;
+    };
     if !root_obj.get("modules").is_some_and(serde_json::Value::is_object) {
         root_obj.insert("modules".to_owned(), json!({}));
     }
@@ -1313,6 +1418,9 @@ fn apply_hud_positions_map(
     };
 
     for (mod_id, [x, y]) in positions {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
         if !mods_map.get(mod_id).is_some_and(serde_json::Value::is_object) {
             mods_map.insert(mod_id.clone(), json!({}));
         }
@@ -1320,8 +1428,10 @@ fn apply_hud_positions_map(
             .get_mut(mod_id)
             .and_then(serde_json::Value::as_object_mut)
         {
-            let rx = (*x * 10.0).round() / 10.0;
-            let ry = (*y * 10.0).round() / 10.0;
+            let cx = x.clamp(-10_000.0, 10_000.0);
+            let cy = y.clamp(-10_000.0, 10_000.0);
+            let rx = (cx * 10.0).round() / 10.0;
+            let ry = (cy * 10.0).round() / 10.0;
             m.insert("x".to_owned(), json!(rx));
             m.insert("y".to_owned(), json!(ry));
         }
@@ -1358,13 +1468,13 @@ fn handle_ipc(
         }
         IpcCommand::Minimize => {
             if ctrl.game_running {
-                ctrl.suspend_to_system_tray(window, webview, tray);
-            } else {
+                ctrl.suspend_to_system_tray(window, webview, tray, true);
+            } else if !ctrl.curtain_active {
                 window.set_minimized(true);
             }
         }
         IpcCommand::MinimizeToTray => {
-            ctrl.suspend_to_system_tray(window, webview, tray);
+            ctrl.suspend_to_system_tray(window, webview, tray, ctrl.game_running);
         }
         IpcCommand::ToggleMaximize => {
             if !ctrl.curtain_active {
@@ -1372,11 +1482,24 @@ fn handle_ipc(
             }
         }
         IpcCommand::Close => {
-            ctrl.auth_cancel.store(true, Ordering::Relaxed);
+            ctrl.auth_cancel.store(true, Ordering::Release);
             return true;
         }
         IpcCommand::SetInstanceFlavor { flavor } => {
             if ctrl.prefs.instance_flavor != flavor {
+                if ctrl.game_running
+                    || ctrl.prelaunch_syncing
+                    || ctrl.launch_in_flight.load(Ordering::Acquire)
+                {
+                    let msg = if ctrl.prefs.language == "fr" {
+                        "Impossible de changer d'instance pendant un lancement ou une session active."
+                    } else {
+                        "Cannot switch instance while a launch or game session is active."
+                    };
+                    Controller::push_toast(webview, msg, true);
+                    ctrl.push_full_state(webview);
+                    return false;
+                }
                 ctrl.prefs.instance_flavor = flavor;
                 let _ = save_launcher_prefs(&ctrl.prefs);
                 ctrl.reload_active_instance_state();
@@ -1429,6 +1552,7 @@ fn handle_ipc(
             if let Some(found) = load_custom_profiles().into_iter().find(|p| p.id == id) {
                 ctrl.settings = found.settings;
                 ctrl.settings.active_profile = PureProfile::Custom;
+                ctrl.settings.language = ctrl.prefs.language.clone();
                 ctrl.modules_json = found.modules;
                 ctrl.active_custom_profile_id = Some(found.id);
                 let active_dir = ctrl.active_game_dir();
@@ -1454,6 +1578,14 @@ fn handle_ipc(
             }
         }
         IpcCommand::ExportProfileJson { id } => {
+            if ctrl
+                .dialog_open
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return false;
+            }
+            let dlg_guard = AtomicFlagGuard(Arc::clone(&ctrl.dialog_open));
             let (prof_name, prof_settings, prof_modules) = if let Some(target_id) = id {
                 if let Some(p) = load_custom_profiles().into_iter().find(|x| x.id == target_id) {
                     (p.name, p.settings, p.modules)
@@ -1481,19 +1613,29 @@ fn handle_ipc(
                     ctrl.modules_json.clone(),
                 )
             };
-            let suggested_file = format!(
-                "{}.json",
-                prof_name
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            let clean_stem: String = prof_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                         c
                     } else {
                         '_'
-                    })
-                    .collect::<String>()
+                    }
+                })
+                .take(80)
+                .collect();
+            let clean_stem = clean_stem.trim_matches('_');
+            let suggested_file = format!(
+                "{}.json",
+                if clean_stem.is_empty() {
+                    "MashClient_Profil"
+                } else {
+                    clean_stem
+                }
             );
             let p = proxy.clone();
             std::thread::spawn(move || {
+                let _guard = dlg_guard;
                 if let Some(dest) = dialog::pick_save_json_dialog(&suggested_file) {
                     match export_profile_bundle_to_path(&dest, &prof_name, &prof_settings, &prof_modules) {
                         Ok(()) => {
@@ -1513,8 +1655,17 @@ fn handle_ipc(
             });
         }
         IpcCommand::ImportProfileJson => {
+            if ctrl
+                .dialog_open
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return false;
+            }
+            let dlg_guard = AtomicFlagGuard(Arc::clone(&ctrl.dialog_open));
             let p = proxy.clone();
             std::thread::spawn(move || {
+                let _guard = dlg_guard;
                 if let Some(src) = dialog::pick_open_json_dialog() {
                     let res = import_profile_bundle_from_path(&src);
                     let _ = p.send_event(AppEvent::ProfileImported(res));
@@ -1541,6 +1692,9 @@ fn handle_ipc(
             entry,
             setting_key,
         } => {
+            if mod_id.trim().is_empty() || mod_id.len() > 128 {
+                return false;
+            }
             let merged = merge_module_entry(&mut ctrl.modules_json, &mod_id, &entry, false);
             apply_module_entry_to_pure_settings(&mod_id, &merged, &mut ctrl.settings);
             if let (Some(sk), Some(en)) = (setting_key.as_deref(), merged.get("enabled")) {
@@ -1555,6 +1709,9 @@ fn handle_ipc(
             default_entry,
             setting_key,
         } => {
+            if mod_id.trim().is_empty() || mod_id.len() > 128 {
+                return false;
+            }
             let merged = merge_module_entry(&mut ctrl.modules_json, &mod_id, &default_entry, true);
             apply_module_entry_to_pure_settings(&mod_id, &merged, &mut ctrl.settings);
             if let (Some(sk), Some(en)) = (setting_key.as_deref(), merged.get("enabled")) {
@@ -1583,9 +1740,18 @@ fn handle_ipc(
             ctrl.push_full_state(webview);
         }
         IpcCommand::ImportModsDialog => {
+            if ctrl
+                .dialog_open
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return false;
+            }
+            let dlg_guard = AtomicFlagGuard(Arc::clone(&ctrl.dialog_open));
             let active_dir = ctrl.active_game_dir();
             let p = proxy.clone();
             std::thread::spawn(move || {
+                let _guard = dlg_guard;
                 let picked = dialog::pick_jar_files_dialog();
                 if !picked.is_empty() {
                     let res = mods_manager::import_mod_jars(&active_dir, &picked);
@@ -1625,11 +1791,12 @@ fn handle_ipc(
         }
         IpcCommand::OpenCrashReport { path } => {
             if let Some(safe_path) = is_safe_crash_report_path(&path, &ctrl.active_game_dir()) {
+                let launch_path = strip_windows_verbatim_prefix(&safe_path);
                 let notepad = windows_system_exe(r"System32\notepad.exe");
-                if Command::new(&notepad).arg(&safe_path).spawn().is_err() {
+                if Command::new(&notepad).arg(&launch_path).spawn().is_err() {
                     let explorer = windows_system_exe("explorer.exe");
                     let _ = Command::new(&explorer)
-                        .arg(format!("/select,{}", safe_path.display()))
+                        .arg(format!("/select,{}", launch_path.display()))
                         .spawn();
                 }
             } else {
@@ -1728,12 +1895,24 @@ fn handle_ipc(
                 Controller::push_toast(webview, msg, true);
                 return false;
             }
-            let clean = name.trim();
-            if !clean.is_empty() {
-                ctrl.prefs.offline_username = clean.chars().take(16).collect();
-                let _ = save_launcher_prefs(&ctrl.prefs);
-                ctrl.push_full_state(webview);
+            let clean: String = name
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(16)
+                .collect();
+            if clean.is_empty() {
+                let msg = if ctrl.prefs.language == "fr" {
+                    "Pseudo hors-ligne invalide (lettres, chiffres et '_' uniquement)."
+                } else {
+                    "Invalid offline username (letters, digits, and '_' only)."
+                };
+                Controller::push_toast(webview, msg, true);
+                return false;
             }
+            ctrl.prefs.offline_username = clean;
+            let _ = save_launcher_prefs(&ctrl.prefs);
+            ctrl.push_full_state(webview);
         }
         IpcCommand::SetJavaPath { path } => match validate_java_executable_path(&path) {
             Ok(valid_java) => {
@@ -1761,18 +1940,33 @@ fn handle_ipc(
                 let _ = p.send_event(AppEvent::TemurinInstalled(res));
             });
         }
-        IpcCommand::SetGameDir { path } => match validate_game_dir_path(&path) {
-            Ok(valid_dir) => {
-                ctrl.prefs.game_dir = valid_dir.clone();
-                let p = Path::new(&valid_dir);
-                ctrl.prefs.libraries_dir = p.join("libraries").to_string_lossy().to_string();
-                ctrl.prefs.assets_dir = p.join("assets").to_string_lossy().to_string();
-                ctrl.reload_active_instance_state();
-                let _ = save_launcher_prefs(&ctrl.prefs);
+        IpcCommand::SetGameDir { path } => {
+            if ctrl.game_running
+                || ctrl.prelaunch_syncing
+                || ctrl.launch_in_flight.load(Ordering::Acquire)
+            {
+                let msg = if ctrl.prefs.language == "fr" {
+                    "Impossible de modifier le dossier de jeu pendant un lancement ou une session active."
+                } else {
+                    "Cannot change game directory while a launch or game session is active."
+                };
+                Controller::push_toast(webview, msg, true);
                 ctrl.push_full_state(webview);
+                return false;
             }
-            Err(e) => Controller::push_toast(webview, &e, true),
-        },
+            match validate_game_dir_path(&path) {
+                Ok(valid_dir) => {
+                    ctrl.prefs.game_dir = valid_dir.clone();
+                    let p = Path::new(&valid_dir);
+                    ctrl.prefs.libraries_dir = p.join("libraries").to_string_lossy().to_string();
+                    ctrl.prefs.assets_dir = p.join("assets").to_string_lossy().to_string();
+                    ctrl.reload_active_instance_state();
+                    let _ = save_launcher_prefs(&ctrl.prefs);
+                    ctrl.push_full_state(webview);
+                }
+                Err(e) => Controller::push_toast(webview, &e, true),
+            }
+        }
         IpcCommand::SetLaunchMode { mode } => {
             if mode == LaunchMode::DirectOffline && !ctrl.offline_unlocked {
                 let msg = if ctrl.prefs.language == "fr" {
@@ -1873,7 +2067,9 @@ fn handle_ipc(
             ctrl.push_full_state(webview);
         }
         IpcCommand::StartMsLogin => {
-            ctrl.auth_cancel.store(true, Ordering::Relaxed);
+            ctrl.auth_cancel.store(true, Ordering::Release);
+            ctrl.auth_flow_id = ctrl.auth_flow_id.wrapping_add(1);
+            let flow_id = ctrl.auth_flow_id;
             ctrl.auth_cancel = Arc::new(AtomicBool::new(false));
             let p = proxy.clone();
             Controller::push_toast(
@@ -1882,12 +2078,13 @@ fn handle_ipc(
                 false,
             );
             std::thread::spawn(move || {
-                let res = start_device_code_flow();
-                let _ = p.send_event(AppEvent::DeviceCodeStarted(res));
+                let result = start_device_code_flow();
+                let _ = p.send_event(AppEvent::DeviceCodeStarted { flow_id, result });
             });
         }
         IpcCommand::CancelMsLogin => {
-            ctrl.auth_cancel.store(true, Ordering::Relaxed);
+            ctrl.auth_cancel.store(true, Ordering::Release);
+            ctrl.auth_flow_id = ctrl.auth_flow_id.wrapping_add(1);
             ctrl.active_challenge = None;
             ctrl.push_full_state(webview);
         }
@@ -1911,8 +2108,11 @@ fn handle_ipc(
                     false,
                 );
                 std::thread::spawn(move || {
-                    let res = refresh_microsoft_session(&existing);
-                    let _ = p.send_event(AppEvent::AuthCompleted(res));
+                    let result = refresh_microsoft_session(&existing);
+                    let _ = p.send_event(AppEvent::AuthCompleted {
+                        flow_id: None,
+                        result,
+                    });
                 });
             }
         }
@@ -2103,10 +2303,10 @@ fn main() -> wry::Result<()> {
     let ui_watchdog = UiHangWatchdog::start(proxy.clone());
     ui_watchdog.set_op("Initialisation du System Tray et de la fenêtre");
 
-    let tray = SystemTray::new(proxy.clone());
+    let mut tray = SystemTray::new(proxy.clone());
     let win_icon = Icon::from_rgba(WINDOW_ICON_64_RGBA.to_vec(), 64, 64).ok();
 
-    let window = WindowBuilder::new()
+    let window = match WindowBuilder::new()
         .with_title("MashClient")
         .with_window_icon(win_icon)
         .with_decorations(false)
@@ -2114,7 +2314,18 @@ fn main() -> wry::Result<()> {
         .with_inner_size(Size::Logical(LogicalSize::new(1240.0, 780.0)))
         .with_min_inner_size(Size::Logical(LogicalSize::new(1024.0, 680.0)))
         .build(&event_loop)
-        .expect("Création fenêtre MashClient");
+    {
+        Ok(w) => w,
+        Err(e) => {
+            ui_watchdog.stop();
+            tray.shutdown();
+            win_compat::show_native_error_box(
+                "MashClient — Erreur fenêtre",
+                &format!("Impossible de créer la fenêtre principale de MashClient : {e}"),
+            );
+            return Ok(());
+        }
+    };
 
     win_compat::apply_window_win10_11_styling(win32_window_hwnd_bits(&window), false);
 
@@ -2138,6 +2349,7 @@ fn main() -> wry::Result<()> {
                 Ok(wv) => wv,
                 Err(second_err) => {
                     ui_watchdog.stop();
+                    tray.shutdown();
                     let wv2_present = win_compat::is_webview2_runtime_installed();
                     let os_name = win_compat::detect_windows_version().display_name;
                     let msg = if !wv2_present {
@@ -2174,9 +2386,9 @@ fn main() -> wry::Result<()> {
         let p_tick = proxy.clone();
         let stop_tick = Arc::clone(&tick_stop);
         std::thread::spawn(move || {
-            while !stop_tick.load(Ordering::Relaxed) {
+            while !stop_tick.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(250));
-                if stop_tick.load(Ordering::Relaxed) {
+                if stop_tick.load(Ordering::Acquire) {
                     break;
                 }
                 if p_tick.send_event(AppEvent::UiTick).is_err() {
@@ -2188,19 +2400,24 @@ fn main() -> wry::Result<()> {
 
     event_loop.run(move |event, _, control_flow| {
         // Maintient `tray`, `single_instance` et `ui_watchdog` en vie pendant toute l'exécution de l'application
-        let _keep_tray_alive = &tray;
-        let _keep_single_instance = &single_instance;
         ui_watchdog.heartbeat();
         *control_flow = ControlFlow::Wait;
 
         match event {
+            Event::LoopDestroyed => {
+                tick_stop.store(true, Ordering::Release);
+                ui_watchdog.stop();
+                ctrl.auth_cancel.store(true, Ordering::Release);
+                tray.shutdown();
+                single_instance.release();
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                tick_stop.store(true, Ordering::Relaxed);
+                tick_stop.store(true, Ordering::Release);
                 ui_watchdog.stop();
-                ctrl.auth_cancel.store(true, Ordering::Relaxed);
+                ctrl.auth_cancel.store(true, Ordering::Release);
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
@@ -2227,7 +2444,7 @@ fn main() -> wry::Result<()> {
                             &mut single_instance,
                             &proxy,
                         ) {
-                            tick_stop.store(true, Ordering::Relaxed);
+                            tick_stop.store(true, Ordering::Release);
                             ui_watchdog.stop();
                             *control_flow = ControlFlow::Exit;
                         }
@@ -2241,7 +2458,12 @@ fn main() -> wry::Result<()> {
                         installed_mod_version(&active_dir).map(format_semver);
                     ctrl.installed_mods = mods_manager::list_installed_mods(&active_dir);
                     ctrl.push_full_state(&webview);
-                    begin_singularity_launch_now(&mut ctrl, &window, &webview, &tray, &proxy);
+                    if !ctrl.game_running
+                        && !ctrl.curtain_active
+                        && !ctrl.launch_in_flight.load(Ordering::Acquire)
+                    {
+                        begin_singularity_launch_now(&mut ctrl, &window, &webview, &tray, &proxy);
+                    }
                 }
                 AppEvent::TemurinInstalled(res) => {
                     ctrl.java_installing = false;
@@ -2283,6 +2505,7 @@ fn main() -> wry::Result<()> {
                     Ok(imported) => {
                         ctrl.settings = imported.settings;
                         ctrl.settings.active_profile = PureProfile::Custom;
+                        ctrl.settings.language = ctrl.prefs.language.clone();
                         ctrl.modules_json = imported.modules;
                         ctrl.active_custom_profile_id = Some(imported.id);
                         ctrl.refresh_custom_profiles_cache();
@@ -2300,47 +2523,62 @@ fn main() -> wry::Result<()> {
                         Controller::push_toast(&webview, &e, true);
                     }
                 },
-                AppEvent::DeviceCodeStarted(res) => match res {
-                    Ok(challenge) => {
-                        copy_to_windows_clipboard(&challenge.user_code);
-                        open_verification_browser(&challenge.verification_uri);
-                        ctrl.active_challenge = Some(challenge.clone());
-                        ctrl.push_full_state(&webview);
+                AppEvent::DeviceCodeStarted { flow_id, result } => {
+                    if flow_id != ctrl.auth_flow_id || ctrl.auth_cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match result {
+                        Ok(challenge) => {
+                            copy_to_windows_clipboard(&challenge.user_code);
+                            open_verification_browser(&challenge.verification_uri);
+                            ctrl.active_challenge = Some(challenge.clone());
+                            ctrl.push_full_state(&webview);
 
-                        let cancel = Arc::clone(&ctrl.auth_cancel);
-                        let p = proxy.clone();
-                        std::thread::spawn(move || {
-                            let poll_res = poll_device_code_until_complete(&challenge, &cancel);
-                            let _ = p.send_event(AppEvent::AuthCompleted(poll_res));
-                        });
-                    }
-                    Err(e) => {
-                        Controller::push_toast(&webview, &e, true);
-                    }
-                },
-                AppEvent::AuthCompleted(res) => match res {
-                    Ok(acc) => {
-                        let _ = save_microsoft_account(&acc);
-                        let uname = acc.username.clone();
-                        ctrl.refresh_accounts_cache();
-                        ctrl.active_challenge = None;
-                        ctrl.prefs.launch_mode = LaunchMode::DirectMicrosoft;
-                        let _ = save_launcher_prefs(&ctrl.prefs);
-                        ctrl.push_full_state(&webview);
-                        Controller::push_toast(
-                            &webview,
-                            &format!("Connecté à Microsoft : {uname}"),
-                            false,
-                        );
-                    }
-                    Err(e) => {
-                        ctrl.active_challenge = None;
-                        ctrl.push_full_state(&webview);
-                        if !e.contains("annulée") {
+                            let cancel = Arc::clone(&ctrl.auth_cancel);
+                            let p = proxy.clone();
+                            std::thread::spawn(move || {
+                                let poll_res = poll_device_code_until_complete(&challenge, &cancel);
+                                let _ = p.send_event(AppEvent::AuthCompleted {
+                                    flow_id: Some(flow_id),
+                                    result: poll_res,
+                                });
+                            });
+                        }
+                        Err(e) => {
                             Controller::push_toast(&webview, &e, true);
                         }
                     }
-                },
+                }
+                AppEvent::AuthCompleted { flow_id, result } => {
+                    if flow_id.is_some_and(|id| id != ctrl.auth_flow_id) {
+                        return;
+                    }
+                    match result {
+                        Ok(acc) => {
+                            let _ = save_microsoft_account(&acc);
+                            let uname = acc.username.clone();
+                            ctrl.refresh_accounts_cache();
+                            ctrl.active_challenge = None;
+                            ctrl.prefs.launch_mode = LaunchMode::DirectMicrosoft;
+                            let _ = save_launcher_prefs(&ctrl.prefs);
+                            ctrl.push_full_state(&webview);
+                            Controller::push_toast(
+                                &webview,
+                                &format!("Connecté à Microsoft : {uname}"),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            if flow_id.is_some() {
+                                ctrl.active_challenge = None;
+                                ctrl.push_full_state(&webview);
+                            }
+                            if !e.contains("annulée") {
+                                Controller::push_toast(&webview, &e, true);
+                            }
+                        }
+                    }
+                }
                 AppEvent::UpdateChecked { manual, result } => {
                     match result {
                         Ok(UpdateCheckOutcome::UpToDate {
@@ -2356,9 +2594,9 @@ fn main() -> wry::Result<()> {
                             ctrl.update_view.download_percent = 0;
                             ctrl.update_view.message =
                                 format!("MashClient est à jour (v{latest_version}).");
-                            Controller::push_log(
+                            ctrl.append_or_buffer_log(
                                 &webview,
-                                &format!(
+                                format!(
                                     "[Auto-Updater] À jour sur GitHub Releases (v{latest_version})."
                                 ),
                             );
@@ -2380,9 +2618,9 @@ fn main() -> wry::Result<()> {
                             ctrl.update_view.message = format!(
                                 "Aucune GitHub Release publiée sur {repo} pour l'instant."
                             );
-                            Controller::push_log(
+                            ctrl.append_or_buffer_log(
                                 &webview,
-                                &format!(
+                                format!(
                                     "[Auto-Updater] Dépôt {repo} joint (aucune Release publiée pour l'instant)."
                                 ),
                             );
@@ -2422,9 +2660,9 @@ fn main() -> wry::Result<()> {
                         Err(err_msg) => {
                             ctrl.update_view.status = "error".to_owned();
                             ctrl.update_view.message = err_msg.clone();
-                            Controller::push_log(
+                            ctrl.append_or_buffer_log(
                                 &webview,
-                                &format!("[Auto-Updater] Erreur : {err_msg}"),
+                                format!("[Auto-Updater] Erreur : {err_msg}"),
                             );
                             if manual {
                                 Controller::push_toast(&webview, &err_msg, true);
@@ -2449,9 +2687,9 @@ fn main() -> wry::Result<()> {
                                 installed_mod_version(&active_dir).map(format_semver);
                             ctrl.installed_mods = mods_manager::list_installed_mods(&active_dir);
                             if let Some(ref jar_name) = outcome.jar_installed {
-                                Controller::push_log(
+                                ctrl.append_or_buffer_log(
                                     &webview,
-                                    &format!(
+                                    format!(
                                         "[Auto-Updater] Archive {jar_name} déployée dans mods/."
                                     ),
                                 );
@@ -2491,9 +2729,9 @@ fn main() -> wry::Result<()> {
                         Err(err_msg) => {
                             ctrl.update_view.status = "error".to_owned();
                             ctrl.update_view.message = err_msg.clone();
-                            Controller::push_log(
+                            ctrl.append_or_buffer_log(
                                 &webview,
-                                &format!("[Auto-Updater] Échec installation : {err_msg}"),
+                                format!("[Auto-Updater] Échec installation : {err_msg}"),
                             );
                             Controller::push_toast(&webview, &err_msg, true);
                         }
@@ -2641,9 +2879,9 @@ fn main() -> wry::Result<()> {
                     ctrl.restore_normal_window(&window, &webview, &tray);
                 }
                 AppEvent::TrayQuit => {
-                    tick_stop.store(true, Ordering::Relaxed);
+                    tick_stop.store(true, Ordering::Release);
                     ui_watchdog.stop();
-                    ctrl.auth_cancel.store(true, Ordering::Relaxed);
+                    ctrl.auth_cancel.store(true, Ordering::Release);
                     *control_flow = ControlFlow::Exit;
                 }
                 AppEvent::LogLine(line) => {
@@ -2656,4 +2894,85 @@ fn main() -> wry::Result<()> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_unc_or_control_path_rejects_mixed_slashes_and_controls() {
+        assert!(is_unc_or_control_path(r"\\server\share"));
+        assert!(is_unc_or_control_path("//server/share"));
+        assert!(is_unc_or_control_path(r"\/server\share"));
+        assert!(is_unc_or_control_path(r"/\server\share"));
+        assert!(is_unc_or_control_path("C:\\test\nfoo"));
+        assert!(is_unc_or_control_path("C:\\test\x7f"));
+        assert!(!is_unc_or_control_path(r"C:\Users\Player\.PureFPS"));
+        assert!(!is_unc_or_control_path("/home/player/.PureFPS"));
+    }
+
+    #[test]
+    fn test_strip_windows_verbatim_prefix_only_strips_local_drives() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\Test\crash.txt")),
+            PathBuf::from(r"C:\Users\Test\crash.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\crash.txt")),
+            PathBuf::from(r"\\?\UNC\server\share\crash.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/tmp/crash.txt")),
+            PathBuf::from("/tmp/crash.txt")
+        );
+    }
+
+    #[test]
+    fn test_validate_game_dir_path_blocks_system_subtrees() {
+        assert!(validate_game_dir_path("/etc/passwd").is_err());
+        assert!(validate_game_dir_path("/usr/local/bin").is_err());
+        assert!(validate_game_dir_path(r"\/server\share").is_err());
+        assert!(validate_game_dir_path("/tmp/ok/../escape").is_err());
+        assert!(validate_game_dir_path("/tmp/mashclient_test_dir").is_ok());
+    }
+
+    #[test]
+    fn test_apply_hud_positions_map_clamps_and_skips_non_finite() {
+        let mut root = json!("not-an-object");
+        let mut positions = std::collections::BTreeMap::new();
+        positions.insert("fps".to_owned(), [12.34, 56.78]);
+        positions.insert("overflow".to_owned(), [1e38_f32, -1e38_f32]);
+        positions.insert("nan".to_owned(), [f32::NAN, 10.0]);
+        positions.insert("inf".to_owned(), [f32::INFINITY, 10.0]);
+
+        apply_hud_positions_map(&mut root, &positions);
+
+        let mods = root.get("modules").and_then(|v| v.as_object()).unwrap();
+        assert!(mods.get("nan").is_none());
+        assert!(mods.get("inf").is_none());
+        let ov = mods.get("overflow").and_then(|v| v.as_object()).unwrap();
+        assert_eq!(ov.get("x").and_then(|v| v.as_f64()), Some(10_000.0));
+        assert_eq!(ov.get("y").and_then(|v| v.as_f64()), Some(-10_000.0));
+        let fps = mods.get("fps").and_then(|v| v.as_object()).unwrap();
+        assert!((fps.get("x").and_then(|v| v.as_f64()).unwrap() - 12.3).abs() < 0.01);
+        assert!((fps.get("y").and_then(|v| v.as_f64()).unwrap() - 56.8).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_merge_module_entry_handles_corrupt_root_without_panic() {
+        let mut root = json!(12345);
+        let merged = merge_module_entry(&mut root, "cps", &json!({"enabled": true}), false);
+        assert_eq!(merged.get("enabled").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn test_atomic_flag_guard_resets_on_drop() {
+        let flag = Arc::new(AtomicBool::new(true));
+        {
+            let _guard = AtomicFlagGuard(Arc::clone(&flag));
+            assert!(flag.load(Ordering::Acquire));
+        }
+        assert!(!flag.load(Ordering::Acquire));
+    }
 }
