@@ -2716,7 +2716,8 @@ mod tests {
         assert!(validate_game_dir_path("/usr/local/bin").is_err());
         assert!(validate_game_dir_path(r"\/server\share").is_err());
         assert!(validate_game_dir_path("/tmp/ok/../escape").is_err());
-        assert!(validate_game_dir_path("/tmp/mashclient_test_dir").is_ok());
+        let valid_dir = std::env::temp_dir().join("mashclient_test_dir");
+        assert!(validate_game_dir_path(&valid_dir.to_string_lossy()).is_ok());
     }
 
     #[test]
