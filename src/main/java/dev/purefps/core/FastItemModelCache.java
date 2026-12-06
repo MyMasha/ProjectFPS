@@ -177,7 +177,7 @@ public final class FastItemModelCache {
         boolean hasTint = false;
         TEMP_ANIM_MASKS[0] = 0L;
         TEMP_ANIM_MASKS[1] = 0L;
-        EnumFacing[] facings = EnumCaches.FACINGS;
+        EnumFacing[] facings = WorldLookupCaches.FACINGS;
         for (int i = 0; i < facings.length; i++) {
             int r = inspectQuads(model.getFaceQuads(facings[i]));
             if (r < 0) return null;
@@ -205,7 +205,7 @@ public final class FastItemModelCache {
     private static boolean compileModelIntoArena(IBakedModel model, int color, CachedVboSlices entry) {
         WorldRenderer wr = Tessellator.getInstance().getWorldRenderer();
         wr.begin(GL11.GL_QUADS, DefaultVertexFormats.ITEM);
-        EnumFacing[] facings = EnumCaches.FACINGS;
+        EnumFacing[] facings = WorldLookupCaches.FACINGS;
         for (int i = 0; i < facings.length; i++) {
             renderQuadList(wr, model.getFaceQuads(facings[i]), color);
         }
@@ -412,19 +412,7 @@ public final class FastItemModelCache {
         arenaUsedVerts = 0;
         arenaCapacityVerts = 0;
         arenaShadow = null;
-        if (arenaVaoId > 0) {
-            try {
-                GL30.glDeleteVertexArrays(arenaVaoId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            arenaVaoId = -1;
-        }
-        if (arenaVboId > 0) {
-            try {
-                OpenGlHelper.glDeleteBuffers(arenaVboId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            arenaVboId = -1;
-        }
+        arenaVaoId = GlStateCache.deleteVaoSafe(arenaVaoId);
+        arenaVboId = GlStateCache.deleteBufferSafe(arenaVboId);
     }
 }

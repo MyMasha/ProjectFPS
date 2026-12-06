@@ -1,7 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.RenderItemContext;
+import dev.purefps.core.RenderContexts;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.entity.RenderEntityItem;
 import net.minecraft.entity.item.EntityItem;
@@ -38,8 +38,8 @@ public class MixinRenderEntityItem {
     private void purefps$captureItemDistance(EntityItem entity, double x, double y, double z, float entityYaw, float partialTicks, CallbackInfo ci) {
         double distSq = x * x + y * y + z * z;
         this.purefps$currentDistSq = distSq;
-        this.purefps$prevSkipGlint = RenderItemContext.skipGlintForCurrentItem;
-        RenderItemContext.skipGlintForCurrentItem = distSq >= 256.0D;
+        this.purefps$prevSkipGlint = RenderContexts.skipGlintForCurrentItem;
+        RenderContexts.skipGlintForCurrentItem = distSq >= 256.0D;
         this.purefps$pushedUhcScale = false;
         if (PureFPSConfig.enabled && dev.purefps.module.MashFlags.uhcGoldScale && entity != null) {
             ItemStack st = entity.getEntityItem();
@@ -70,7 +70,7 @@ public class MixinRenderEntityItem {
             GlStateManager.popMatrix();
             this.purefps$pushedUhcScale = false;
         }
-        RenderItemContext.skipGlintForCurrentItem = this.purefps$prevSkipGlint;
+        RenderContexts.skipGlintForCurrentItem = this.purefps$prevSkipGlint;
     }
 
     @Redirect(

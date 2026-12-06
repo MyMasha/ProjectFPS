@@ -1,7 +1,8 @@
 package dev.purefps.config;
 
+import dev.purefps.core.GlStateCache;
 import dev.purefps.core.GpuUploadBudget;
-import dev.purefps.core.LightmapStateCache;
+import dev.purefps.core.PureFPSIo;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.settings.GameSettings;
@@ -9,11 +10,8 @@ import org.lwjgl.opengl.Display;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
@@ -524,7 +522,7 @@ public final class PureFPSConfig {
         frameMultiDrawsAccumulator = 0;
         frameChunksBatchedAccumulator = 0;
 
-        LightmapStateCache.invalidate();
+        GlStateCache.invalidateLightmap();
         GpuUploadBudget.resetFrame();
     }
 
@@ -613,34 +611,7 @@ public final class PureFPSConfig {
             props.setProperty("lastServerIp", lastServerIp != null ? lastServerIp : "");
             props.setProperty("lastServerName", lastServerName != null ? lastServerName : "");
 
-            File tmpFile = new File(parentDir, configFile.getName() + ".tmp");
-            if (!writeProps(props, tmpFile)) {
-                writeProps(props, configFile);
-                return;
-            }
-            try {
-                try {
-                    Files.move(tmpFile.toPath(), configFile.toPath(),
-                            StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (IOException atomicUnsupported) {
-                    Files.move(tmpFile.toPath(), configFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                }
-            } catch (IOException moveFailed) {
-                writeProps(props, configFile);
-                if (tmpFile.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    tmpFile.delete();
-                }
-            }
-        }
-    }
-
-    private static boolean writeProps(Properties props, File target) {
-        try (FileOutputStream out = new FileOutputStream(target)) {
-            props.store(out, "MashClient 1.0.0 Configuration");
-            return true;
-        } catch (IOException e) {
-            return false;
+            PureFPSIo.writeAtomic(configFile, out -> props.store(out, "MashClient 1.0.0 Configuration"), true);
         }
     }
 

@@ -62,7 +62,7 @@ public final class FastItemFrameRenderer {
             this.model = m;
             WorldRenderer wr = Tessellator.getInstance().getWorldRenderer();
             wr.begin(GL11.GL_QUADS, DefaultVertexFormats.ITEM);
-            EnumFacing[] facings = EnumCaches.FACINGS;
+            EnumFacing[] facings = WorldLookupCaches.FACINGS;
             for (int i = 0; i < facings.length; i++) {
                 appendBrightnessQuads(wr, m.getFaceQuads(facings[i]), 1.0F, 1.0F, 1.0F, 1.0F);
             }
@@ -118,20 +118,8 @@ public final class FastItemFrameRenderer {
         }
 
         void release() {
-            if (this.vaoId > 0) {
-                try {
-                    GL30.glDeleteVertexArrays(this.vaoId);
-                } catch (Exception | LinkageError ignored) {
-                }
-                this.vaoId = -1;
-            }
-            if (this.vboId > 0) {
-                try {
-                    OpenGlHelper.glDeleteBuffers(this.vboId);
-                } catch (Exception | LinkageError ignored) {
-                }
-                this.vboId = -1;
-            }
+            this.vaoId = GlStateCache.deleteVaoSafe(this.vaoId);
+            this.vboId = GlStateCache.deleteBufferSafe(this.vboId);
             this.vertCount = 0;
             this.model = null;
         }
@@ -277,7 +265,7 @@ public final class FastItemFrameRenderer {
         float tintedG = green * brightness;
         float tintedB = blue * brightness;
 
-        EnumFacing[] facings = EnumCaches.FACINGS;
+        EnumFacing[] facings = WorldLookupCaches.FACINGS;
         for (int i = 0; i < facings.length; i++) {
             appendBrightnessQuads(wr, bakedModel.getFaceQuads(facings[i]), brightness, tintedR, tintedG, tintedB);
         }

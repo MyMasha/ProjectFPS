@@ -1,12 +1,12 @@
 package dev.purefps.mixin;
 
-import dev.purefps.core.CompiledChunkAnimAccess;
+import dev.purefps.core.MixinBridges;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 
 @Mixin(CompiledChunk.class)
-public class MixinCompiledChunk implements CompiledChunkAnimAccess {
+public class MixinCompiledChunk implements MixinBridges.CompiledChunkAnimAccess {
 
     @Unique
     private long purefps$animMask0 = 0L;

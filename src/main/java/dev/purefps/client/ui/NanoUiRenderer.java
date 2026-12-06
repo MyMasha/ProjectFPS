@@ -1,6 +1,7 @@
 package dev.purefps.client.ui;
 
 import dev.purefps.client.GlUiBatchRenderer;
+import dev.purefps.core.GlStateCache;
 import dev.purefps.core.QuadIndexBuffer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.ScaledResolution;
@@ -496,17 +497,6 @@ public final class NanoUiRenderer {
         batchActive = false;
     }
 
-    private static int compileShader(int type, String src) {
-        int id = GL20.glCreateShader(type);
-        GL20.glShaderSource(id, src);
-        GL20.glCompileShader(id);
-        if (GL20.glGetShaderi(id, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
-            GL20.glDeleteShader(id);
-            return 0;
-        }
-        return id;
-    }
-
     private static boolean ensureShader() {
         if (shaderState != 0) {
             return shaderState == 1;
@@ -519,29 +509,9 @@ public final class NanoUiRenderer {
             }
             hasGL30 = caps.OpenGL30;
             hasGL32 = caps.OpenGL32;
-            int vs = compileShader(GL20.GL_VERTEX_SHADER, VERTEX_SHADER_SRC);
-            if (vs == 0) {
-                shaderState = -1;
-                return false;
-            }
-            int fs = compileShader(GL20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
-            if (fs == 0) {
-                GL20.glDeleteShader(vs);
-                shaderState = -1;
-                return false;
-            }
-
-            int prog = GL20.glCreateProgram();
-            GL20.glAttachShader(prog, vs);
-            GL20.glAttachShader(prog, fs);
             // Seul aPos est fixé sur 0 ; le pilote attribue librement les autres sans collision gl_Color !
-            GL20.glBindAttribLocation(prog, 0, "aPos");
-            GL20.glLinkProgram(prog);
-            GL20.glDeleteShader(vs);
-            GL20.glDeleteShader(fs);
-
-            if (GL20.glGetProgrami(prog, GL20.GL_LINK_STATUS) == GL11.GL_FALSE) {
-                GL20.glDeleteProgram(prog);
+            int prog = GlStateCache.linkProgram(VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC, null, 0, "aPos");
+            if (prog == 0) {
                 shaderState = -1;
                 return false;
             }
@@ -555,7 +525,7 @@ public final class NanoUiRenderer {
 
             if (attrPos < 0 || attrLocalHalf < 0 || attrParams < 0
                     || attrFillTop < 0 || attrFillBot < 0 || attrBorderCol < 0) {
-                GL20.glDeleteProgram(prog);
+                GlStateCache.deleteProgramSafe(prog);
                 shaderState = -1;
                 return false;
             }

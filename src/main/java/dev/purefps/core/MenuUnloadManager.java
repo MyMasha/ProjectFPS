@@ -1,7 +1,6 @@
 package dev.purefps.core;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.gui.GuiHudEditor;
 import dev.purefps.gui.GuiMashClientMenu;
 import dev.purefps.module.MashHudRenderer;
 import net.minecraft.client.Minecraft;
@@ -26,7 +25,7 @@ public final class MenuUnloadManager {
             return false;
         }
         GuiScreen screen = mc.currentScreen;
-        if (screen == null || screen instanceof GuiChat || screen instanceof GuiHudEditor) {
+        if (screen == null || screen instanceof GuiChat) {
             return false;
         }
         if (screen instanceof GuiMashClientMenu) {
@@ -49,9 +48,7 @@ public final class MenuUnloadManager {
         SmartChunkUpdateScheduler.clear();
         IslandCoreCuller.clearCurrentThread();
         OcclusionCuller.setActiveCamera(null);
-        RenderItemContext.currentLivingEntity = null;
-        RenderItemContext.currentLivingDistSq = -1.0D;
-        RenderItemContext.currentLivingIsSelf = false;
+        RenderContexts.clearLivingRefs();
         RealPingEstimator.reset();
         PureFPSConfig.unloadedIslandCoresTotal = 0;
         PureFPSConfig.throttledStaticUpdatesTotal = 0;

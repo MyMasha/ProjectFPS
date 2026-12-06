@@ -10,8 +10,6 @@ import org.lwjgl.opengl.Display;
 import org.lwjgl.opengl.GL11;
 
 import java.io.File;
-import java.io.FileOutputStream;
-import java.nio.charset.StandardCharsets;
 
 /**
  * Orchestrateur de la transition Plein Écran Sans Bordure MashClient 4.0 -> Minecraft 1.8.9 :
@@ -52,28 +50,11 @@ public final class SeamlessLaunchTransition {
         emergenceStartMs = -1L;
     }
 
-    private static void deleteQuietly(File file) {
-        if (file.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            file.delete();
-        }
-    }
-
     private static void writeConfigFile(File mcDataDir, String fileName, String content) {
         if (mcDataDir == null) {
             return;
         }
-        try {
-            File cfgDir = new File(mcDataDir, "config");
-            if (!cfgDir.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                cfgDir.mkdirs();
-            }
-            try (FileOutputStream fos = new FileOutputStream(new File(cfgDir, fileName))) {
-                fos.write(content.getBytes(StandardCharsets.UTF_8));
-            }
-        } catch (Exception | LinkageError ignored) {
-        }
+        PureFPSIo.writeAtomicUtf8(new File(new File(mcDataDir, "config"), fileName), content, true);
     }
 
     public static boolean evaluateHandoffActivation(boolean jvmPropSet, File mcDataDir, long nowMs) {
@@ -83,15 +64,14 @@ public final class SeamlessLaunchTransition {
             File cfgDir = new File(mcDataDir, "config");
             File handoff = new File(cfgDir, HANDOFF_FILE_NAME);
             if (handoff.isFile()) {
-                if (nowMs - handoff.lastModified() <= HANDOFF_EXPIRY_MS) {
+                if (PureFPSIo.isFreshBridgeFile(handoff, nowMs, Long.MAX_VALUE / 4L, HANDOFF_EXPIRY_MS, 0L)) {
                     handoffFresh = true;
                 } else {
-                    //noinspection ResultOfMethodCallIgnored
-                    handoff.delete();
+                    PureFPSIo.deleteQuietly(handoff);
                 }
             }
-            deleteQuietly(new File(cfgDir, DISPLAY_READY_FILE_NAME));
-            deleteQuietly(new File(cfgDir, READY_FILE_NAME));
+            PureFPSIo.deleteQuietly(new File(cfgDir, DISPLAY_READY_FILE_NAME));
+            PureFPSIo.deleteQuietly(new File(cfgDir, READY_FILE_NAME));
         }
         active = jvmPropSet || handoffFresh;
         return active;
@@ -246,10 +226,7 @@ public final class SeamlessLaunchTransition {
     private static void signalLauncherReady(File mcDataDir) {
         writeConfigFile(mcDataDir, READY_FILE_NAME, "READY\n");
         if (mcDataDir != null) {
-            try {
-                deleteQuietly(new File(new File(mcDataDir, "config"), HANDOFF_FILE_NAME));
-            } catch (Exception | LinkageError ignored) {
-            }
+            PureFPSIo.deleteQuietly(new File(new File(mcDataDir, "config"), HANDOFF_FILE_NAME));
         }
         System.out.println(READY_STDOUT_SIGNAL);
         System.out.flush();

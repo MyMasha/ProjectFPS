@@ -36,7 +36,7 @@ public class MixinLayerCape {
         if (!PureFPSConfig.enabled || (!PureFPSConfig.fastPlayerRendering && !dev.purefps.module.MashFlags.capeCullEnabled) || player == null) {
             return;
         }
-        double distSq = dev.purefps.core.RenderItemContext.getViewerDistSqForLayer(player);
+        double distSq = dev.purefps.core.RenderContexts.getViewerDistSqForLayer(player);
         if (distSq >= 0.0D) {
             double maxDistSq = dev.purefps.module.MashFlags.capeCullEnabled
                     ? dev.purefps.module.MashFlags.capeMaxDistSq

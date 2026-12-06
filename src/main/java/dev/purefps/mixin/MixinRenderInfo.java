@@ -1,13 +1,13 @@
 package dev.purefps.mixin;
 
-import dev.purefps.core.RenderInfoAccess;
+import dev.purefps.core.MixinBridges;
 import net.minecraft.client.renderer.chunk.RenderChunk;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 
 @Mixin(targets = "net.minecraft.client.renderer.RenderGlobal$ContainerLocalRenderInformation")
-public class MixinRenderInfo implements RenderInfoAccess {
+public class MixinRenderInfo implements MixinBridges.RenderInfoAccess {
 
     @Shadow
     @Final

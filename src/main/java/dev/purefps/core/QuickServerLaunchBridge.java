@@ -68,13 +68,11 @@ public final class QuickServerLaunchBridge {
             return null;
         }
 
-        long age = nowMs - file.lastModified();
         TargetServer parsed = null;
-        if (age >= -MAX_FUTURE_SKEW_MS && age <= EXPIRY_MS && file.length() <= MAX_BRIDGE_FILE_BYTES) {
+        if (PureFPSIo.isFreshBridgeFile(file, nowMs, MAX_FUTURE_SKEW_MS, EXPIRY_MS, MAX_BRIDGE_FILE_BYTES)) {
             parsed = readTargetServer(file);
         }
-        //noinspection ResultOfMethodCallIgnored
-        file.delete();
+        PureFPSIo.deleteQuietly(file);
         return parsed;
     }
 

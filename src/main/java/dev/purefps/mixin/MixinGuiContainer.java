@@ -2,7 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.config.PureFPSProfile;
-import dev.purefps.core.RenderItemContext;
+import dev.purefps.core.RenderContexts;
 import net.minecraft.client.gui.inventory.GuiContainer;
 import net.minecraft.inventory.Slot;
 import org.spongepowered.asm.mixin.Mixin;
@@ -30,17 +30,17 @@ public class MixinGuiContainer {
 
     @Inject(method = "drawSlot", at = @At("HEAD"))
     private void purefps$beforeDrawSlot(Slot slotIn, CallbackInfo ci) {
-        this.purefps$prevSkipGlint = RenderItemContext.skipGlintForCurrentItem;
+        this.purefps$prevSkipGlint = RenderContexts.skipGlintForCurrentItem;
         if (PureFPSConfig.enabled
                 && PureFPSConfig.menuWorldUnload
                 && PureFPSConfig.activeProfile == PureFPSProfile.FPS
                 && slotIn != this.theSlot) {
-            RenderItemContext.skipGlintForCurrentItem = true;
+            RenderContexts.skipGlintForCurrentItem = true;
         }
     }
 
     @Inject(method = "drawSlot", at = @At("RETURN"))
     private void purefps$afterDrawSlot(Slot slotIn, CallbackInfo ci) {
-        RenderItemContext.skipGlintForCurrentItem = this.purefps$prevSkipGlint;
+        RenderContexts.skipGlintForCurrentItem = this.purefps$prevSkipGlint;
     }
 }

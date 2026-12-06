@@ -38,7 +38,7 @@ public class MixinLayerArrow {
         if (PureFPSConfig.activeProfile == PureFPSProfile.QUALITY) {
             return;
         }
-        double distSq = dev.purefps.core.RenderItemContext.getViewerDistSqForLayer(entity);
+        double distSq = dev.purefps.core.RenderContexts.getViewerDistSqForLayer(entity);
         if (distSq >= 0.0D) {
             double maxSq = (PureFPSConfig.activeProfile == PureFPSProfile.FPS) ? 256.0D : 784.0D;
             if (distSq > maxSq) {

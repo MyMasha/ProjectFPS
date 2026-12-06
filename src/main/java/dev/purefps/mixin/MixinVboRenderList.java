@@ -65,7 +65,7 @@ public abstract class MixinVboRenderList extends MixinChunkRenderContainer {
                 if (vb == null) {
                     continue;
                 }
-                dev.purefps.core.FastVertexBuffer fvb = (dev.purefps.core.FastVertexBuffer) vb;
+                dev.purefps.core.MixinBridges.FastVertexBuffer fvb = (dev.purefps.core.MixinBridges.FastVertexBuffer) vb;
                 int vCount = fvb.purefps$getVertexCount();
                 if (vCount <= 0 || fvb.purefps$getGlBufferId() < 0) {
                     continue;
@@ -114,7 +114,7 @@ public abstract class MixinVboRenderList extends MixinChunkRenderContainer {
 
         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         GlStateManager.resetColor();
-        dev.purefps.core.LightmapStateCache.invalidate();
+        dev.purefps.core.GlStateCache.invalidateLightmap();
         chunks.clear();
     }
 }

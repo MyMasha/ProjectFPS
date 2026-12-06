@@ -2,7 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.config.PureFPSProfile;
-import dev.purefps.core.RenderItemContext;
+import dev.purefps.core.RenderContexts;
 import net.minecraft.client.renderer.entity.layers.LayerHeldItem;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.init.Items;
@@ -55,15 +55,15 @@ public class MixinLayerHeldItem {
             float scale,
             CallbackInfo ci
     ) {
-        this.purefps$prevSkipGlint = RenderItemContext.skipGlintForCurrentItem;
+        this.purefps$prevSkipGlint = RenderContexts.skipGlintForCurrentItem;
         if (!PureFPSConfig.enabled || !PureFPSConfig.limitDistantGlint || entity == null) {
             return;
         }
-        double distSq = RenderItemContext.getViewerDistSqForLayer(entity);
+        double distSq = RenderContexts.getViewerDistSqForLayer(entity);
         if (distSq >= 0.0D) {
             double cutoffSq = (PureFPSConfig.activeProfile == PureFPSProfile.FPS) ? 324.0D : 784.0D;
             if (distSq > cutoffSq) {
-                RenderItemContext.skipGlintForCurrentItem = true;
+                RenderContexts.skipGlintForCurrentItem = true;
             }
         }
     }
@@ -80,6 +80,6 @@ public class MixinLayerHeldItem {
             float scale,
             CallbackInfo ci
     ) {
-        RenderItemContext.skipGlintForCurrentItem = this.purefps$prevSkipGlint;
+        RenderContexts.skipGlintForCurrentItem = this.purefps$prevSkipGlint;
     }
 }

@@ -1,11 +1,11 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.EnumCaches;
+import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.core.FastItemFrameRenderer;
 import dev.purefps.core.IslandCoreCuller;
 import dev.purefps.core.SmartAnimations;
-import dev.purefps.core.StandardModelContext;
+import dev.purefps.core.RenderContexts;
 import net.minecraft.block.Block;
 import net.minecraft.client.renderer.BlockModelRenderer;
 import net.minecraft.client.renderer.block.model.BakedQuad;
@@ -54,7 +54,7 @@ public abstract class MixinBlockModelRenderer {
     )
     private BitSet purefps$stdPooledBitSet(int nbits) {
         if (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache) {
-            return StandardModelContext.getBoundsFlags();
+            return RenderContexts.getBoundsFlags();
         }
         return new BitSet(nbits);
     }
@@ -65,7 +65,7 @@ public abstract class MixinBlockModelRenderer {
     )
     private EnumFacing[] purefps$stdCachedFacings() {
         return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache)
-                ? EnumCaches.FACINGS
+                ? WorldLookupCaches.FACINGS
                 : EnumFacing.values();
     }
 
@@ -78,7 +78,7 @@ public abstract class MixinBlockModelRenderer {
     )
     private BlockPos purefps$stdPooledOffset(BlockPos base, EnumFacing facing) {
         return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache)
-                ? StandardModelContext.offsetStandardPos(base, facing)
+                ? RenderContexts.offsetStandardPos(base, facing)
                 : base.offset(facing);
     }
 
@@ -125,7 +125,7 @@ public abstract class MixinBlockModelRenderer {
     )
     private BlockPos purefps$stdQuadsPooledOffset(BlockPos base, EnumFacing facing) {
         return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache)
-                ? StandardModelContext.offsetStandardPos(base, facing)
+                ? RenderContexts.offsetStandardPos(base, facing)
                 : base.offset(facing);
     }
 
@@ -135,7 +135,7 @@ public abstract class MixinBlockModelRenderer {
     )
     private EnumFacing[] purefps$aoCachedFacings() {
         return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache)
-                ? EnumCaches.FACINGS
+                ? WorldLookupCaches.FACINGS
                 : EnumFacing.values();
     }
 
@@ -148,7 +148,7 @@ public abstract class MixinBlockModelRenderer {
     )
     private BlockPos purefps$aoPooledOffset(BlockPos base, EnumFacing facing) {
         return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocSmoothLighting)
-                ? StandardModelContext.offsetAoPos(base, facing)
+                ? RenderContexts.offsetAoPos(base, facing)
                 : base.offset(facing);
     }
 
@@ -158,7 +158,7 @@ public abstract class MixinBlockModelRenderer {
     )
     private BitSet purefps$aoPooledBitSet(int nbits) {
         if (PureFPSConfig.enabled && PureFPSConfig.zeroAllocSmoothLighting) {
-            return StandardModelContext.getAoBoundsFlags();
+            return RenderContexts.getAoBoundsFlags();
         }
         return new BitSet(nbits);
     }

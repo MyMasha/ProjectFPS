@@ -295,14 +295,14 @@ public final class ChunkRegionManager {
      */
     public static void drainPendingEmptyLayerChecks() {
         RenderChunk rc;
-        EnumWorldBlockLayer[] layers = EnumCaches.BLOCK_LAYERS;
+        EnumWorldBlockLayer[] layers = WorldLookupCaches.BLOCK_LAYERS;
         while ((rc = PENDING_EMPTY_LAYER_CHUNKS.poll()) != null) {
             CompiledChunk compiled = rc.getCompiledChunk();
             for (int i = 0; i < 3; i++) {
                 if (compiled == null || compiled == CompiledChunk.DUMMY || compiled.isLayerEmpty(layers[i])) {
                     VertexBuffer vb = rc.getVertexBufferByLayer(i);
                     if (vb != null) {
-                        FastVertexBuffer fvb = (FastVertexBuffer) vb;
+                        MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
                         if (fvb.purefps$getArena() != null) {
                             fvb.purefps$releaseArenaSlot();
                             fvb.purefps$setVertexCount(0);
@@ -1046,7 +1046,7 @@ public final class ChunkRegionManager {
      * - Tier-2 (glMultiDrawArrays) : 6 sommets/quad (triangles).
      * - Libération différée de 3 frames sur l'ancien créneau + copie GPU via staging VBO.
      */
-    public static void uploadChunkLayerToArena(FastVertexBuffer fvb, RenderChunk rc, ByteBuffer srcBytes) {
+    public static void uploadChunkLayerToArena(MixinBridges.FastVertexBuffer fvb, RenderChunk rc, ByteBuffer srcBytes) {
         if (fvb == null) {
             return;
         }
@@ -1220,7 +1220,7 @@ public final class ChunkRegionManager {
                 if (vb == null) {
                     continue;
                 }
-                FastVertexBuffer fvb = (FastVertexBuffer) vb;
+                MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
                 int vCount = fvb.purefps$getVertexCount();
                 if (vCount <= 0) {
                     continue;
@@ -1428,7 +1428,7 @@ public final class ChunkRegionManager {
                 if (vb == null) {
                     continue;
                 }
-                FastVertexBuffer fvb = (FastVertexBuffer) vb;
+                MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
                 if (useMultiDraw && fvb.purefps$getArena() != null && fvb.purefps$getArena().vboId >= 0) {
                     continue;
                 }
@@ -1558,21 +1558,11 @@ public final class ChunkRegionManager {
             }
             ARENAS.clear();
         }
-        uploadStagingVboId = deleteBufferSafe(uploadStagingVboId);
+        uploadStagingVboId = GlStateCache.deleteBufferSafe(uploadStagingVboId);
         if (indirectRingVboId > 0) {
-            indirectRingVboId = deleteBufferSafe(indirectRingVboId);
+            indirectRingVboId = GlStateCache.deleteBufferSafe(indirectRingVboId);
             indirectMappedScratch = null;
             indirectRingWriteCmd = 0;
         }
-    }
-
-    private static int deleteBufferSafe(int bufferId) {
-        if (bufferId > 0) {
-            try {
-                OpenGlHelper.glDeleteBuffers(bufferId);
-            } catch (Exception | LinkageError ignored) {
-            }
-        }
-        return -1;
     }
 }

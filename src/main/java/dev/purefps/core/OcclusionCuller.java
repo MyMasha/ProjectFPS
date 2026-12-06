@@ -97,7 +97,7 @@ public final class OcclusionCuller {
                     return false;
                 }
                 char raw = this.cachedData[((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15)];
-                return raw != 0 && OpaqueBlockLut.isOpaqueFullCube(raw);
+                return raw != 0 && WorldLookupCaches.isOpaqueFullCube(raw);
             }
             this.rayPos.set(bx, by, bz);
             if (!this.world.isBlockLoaded(this.rayPos, false)) {
@@ -372,9 +372,9 @@ public final class OcclusionCuller {
         if (cam == null) {
             return true;
         }
-        if (cam instanceof FastFrustumAccess) {
+        if (cam instanceof MixinBridges.FastFrustumAccess) {
             double r = Math.max(0.5, scale * 0.5);
-            return ((FastFrustumAccess) cam).purefps$isSphereOrBoxInFrustum(x - r, y - r, z - r, x + r, y + r, z + r);
+            return ((MixinBridges.FastFrustumAccess) cam).purefps$isSphereOrBoxInFrustum(x - r, y - r, z - r, x + r, y + r, z + r);
         }
         return true;
     }

@@ -3,8 +3,6 @@ package dev.purefps.core;
 import org.lwjgl.opengl.Display;
 
 import java.io.File;
-import java.io.FileOutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -199,39 +197,11 @@ public final class ClientHangWatchdog {
     }
 
     private static void writeDumpAtomically(File target, String content) {
-        if (target == null || content == null) {
-            return;
-        }
-        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
-        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
-        try {
-            writeBytes(tmp, bytes);
-            if (target.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                target.delete();
-            }
-            if (!tmp.renameTo(target)) {
-                writeBytes(target, bytes);
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    private static void writeBytes(File file, byte[] bytes) throws Exception {
-        try (FileOutputStream fos = new FileOutputStream(file)) {
-            fos.write(bytes);
-            fos.flush();
-        }
+        PureFPSIo.writeAtomicUtf8(target, content, true);
     }
 
     private static void clearDumpFileQuietly() {
-        File target = dumpFile;
-        if (target != null && target.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            target.delete();
-        }
+        PureFPSIo.deleteQuietly(dumpFile);
     }
 
     private static final class WatchdogLoop implements Runnable {

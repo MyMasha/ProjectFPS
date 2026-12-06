@@ -1,7 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.FastFrustumAccess;
+import dev.purefps.core.MixinBridges;
 import dev.purefps.core.FastNametagRenderer;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.renderer.culling.ICamera;
@@ -48,8 +48,8 @@ public abstract class MixinRender<T extends Entity> {
         }
         AxisAlignedBB bb = livingEntity.getEntityBoundingBox();
         if (bb.hasNaN() || bb.getAverageEdgeLength() == 0.0D) {
-            if (PureFPSConfig.enabled && camera instanceof FastFrustumAccess) {
-                return ((FastFrustumAccess) camera).purefps$isSphereOrBoxInFrustum(
+            if (PureFPSConfig.enabled && camera instanceof MixinBridges.FastFrustumAccess) {
+                return ((MixinBridges.FastFrustumAccess) camera).purefps$isSphereOrBoxInFrustum(
                         livingEntity.posX - 2.0D, livingEntity.posY - 2.0D, livingEntity.posZ - 2.0D,
                         livingEntity.posX + 2.0D, livingEntity.posY + 2.0D, livingEntity.posZ + 2.0D
                 );

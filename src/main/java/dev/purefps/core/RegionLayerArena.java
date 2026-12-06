@@ -197,18 +197,8 @@ public final class RegionLayerArena {
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             } catch (Exception | LinkageError ignored2) {
             }
-            deleteVaoSafe();
+            vaoId = GlStateCache.deleteVaoSafe(vaoId);
             vaoFailed = true;
-        }
-    }
-
-    private void deleteVaoSafe() {
-        if (vaoId > 0) {
-            try {
-                GL30.glDeleteVertexArrays(vaoId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            vaoId = -1;
         }
     }
 
@@ -244,12 +234,9 @@ public final class RegionLayerArena {
     }
 
     public void destroy() {
-        deleteVaoSafe();
+        vaoId = GlStateCache.deleteVaoSafe(vaoId);
         vaoFailed = false;
-        if (vboId >= 0) {
-            OpenGlHelper.glDeleteBuffers(vboId);
-            vboId = -1;
-        }
+        vboId = GlStateCache.deleteBufferSafe(vboId);
         capacityVertices = 0;
         batchSize = 0;
         emptySinceMs = 0L;

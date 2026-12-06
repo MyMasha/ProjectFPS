@@ -298,27 +298,27 @@ public class PureFPSCoreTest {
         BlockPos origin = new BlockPos(100, 64, -200);
         BlockPos[] generated = new BlockPos[16];
         for (int i = 0; i < 16; i++) {
-            EnumFacing f = EnumCaches.FACINGS[i % 6];
-            generated[i] = BlockPosPool.offset(origin, f);
+            EnumFacing f = WorldLookupCaches.FACINGS[i % 6];
+            generated[i] = WorldLookupCaches.offset(origin, f);
         }
         for (int i = 0; i < 16; i++) {
-            EnumFacing f = EnumCaches.FACINGS[i % 6];
+            EnumFacing f = WorldLookupCaches.FACINGS[i % 6];
             assertEquals(100 + f.getFrontOffsetX(), generated[i].getX());
             assertEquals(64 + f.getFrontOffsetY(), generated[i].getY());
             assertEquals(-200 + f.getFrontOffsetZ(), generated[i].getZ());
         }
 
-        BlockPos direct = BlockPosPool.acquire(-42, 70, 999);
+        BlockPos direct = WorldLookupCaches.acquirePos(-42, 70, 999);
         assertEquals(-42, direct.getX());
         assertEquals(70, direct.getY());
         assertEquals(999, direct.getZ());
 
-        LightmapStateCache.invalidate();
-        assertFalse(LightmapStateCache.checkAndUpdate(240.0f, 240.0f));
-        assertTrue(LightmapStateCache.checkAndUpdate(240.0f, 240.0f));
-        assertFalse(LightmapStateCache.checkAndUpdate(120.0f, 240.0f));
-        LightmapStateCache.invalidate();
-        assertFalse(LightmapStateCache.checkAndUpdate(120.0f, 240.0f));
+        GlStateCache.invalidateLightmap();
+        assertFalse(GlStateCache.checkAndUpdateLightmap(240.0f, 240.0f));
+        assertTrue(GlStateCache.checkAndUpdateLightmap(240.0f, 240.0f));
+        assertFalse(GlStateCache.checkAndUpdateLightmap(120.0f, 240.0f));
+        GlStateCache.invalidateLightmap();
+        assertFalse(GlStateCache.checkAndUpdateLightmap(120.0f, 240.0f));
     }
 
     @Test
@@ -1340,6 +1340,25 @@ public class PureFPSCoreTest {
                 new org.spongepowered.asm.lib.ClassReader(clsIn).accept(cn, 0);
             } finally {
                 clsIn.close();
+            }
+
+            if (cn.interfaces != null) {
+                for (Object ifaceObj : cn.interfaces) {
+                    String ifaceInternal = String.valueOf(ifaceObj);
+                    if (ifaceInternal.startsWith("dev/purefps/")) {
+                        java.io.InputStream ifaceIn = PureFPSCoreTest.class.getResourceAsStream("/" + ifaceInternal + ".class");
+                        assertNotNull("Implemented Mixin duck interface missing: " + ifaceInternal, ifaceIn);
+                        org.spongepowered.asm.lib.tree.ClassNode ifaceNode = new org.spongepowered.asm.lib.tree.ClassNode();
+                        try {
+                            new org.spongepowered.asm.lib.ClassReader(ifaceIn).accept(ifaceNode, 0);
+                        } finally {
+                            ifaceIn.close();
+                        }
+                        assertTrue("Duck interface must be public interface: " + ifaceInternal,
+                                (ifaceNode.access & org.spongepowered.asm.lib.Opcodes.ACC_PUBLIC) != 0
+                                        && (ifaceNode.access & org.spongepowered.asm.lib.Opcodes.ACC_INTERFACE) != 0);
+                    }
+                }
             }
 
             if (cn.methods == null) {
@@ -2487,6 +2506,114 @@ public class PureFPSCoreTest {
         assertEquals(108, vChest);
         int vPlayer = EntityModelBatcher.emitQuadsAndSimulateFlushForTest(72, false);
         assertEquals(432, vPlayer);
+    }
+
+    @Test
+    public void testPureFPSIoAtomicWriteBoundedReadAndBridgeFreshness() throws Exception {
+        File dir = new File(System.getProperty("java.io.tmpdir"), "purefps_io_test_" + System.nanoTime());
+        File target = new File(new File(dir, "nested"), "sample.cfg");
+        try {
+            assertTrue(PureFPSIo.writeAtomicUtf8(target, "line1=ok\n"));
+            assertTrue(target.isFile());
+            String read1 = new String(java.nio.file.Files.readAllBytes(target.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals("line1=ok\n", read1);
+
+            // Remplacement atomique
+            assertTrue(PureFPSIo.writeAtomicUtf8(target, "line1=updated\n"));
+            String read2 = new String(java.nio.file.Files.readAllBytes(target.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals("line1=updated\n", read2);
+
+            // Aucun fichier .tmp orphelin
+            File[] siblings = target.getParentFile().listFiles();
+            assertNotNull(siblings);
+            assertEquals(1, siblings.length);
+
+            // Lecture bornée OK et rejet fail-closed si dépassement
+            byte[] okBytes = PureFPSIo.readAllBytesBounded(new java.io.ByteArrayInputStream("hello".getBytes(java.nio.charset.StandardCharsets.UTF_8)), 5);
+            assertEquals("hello", new String(okBytes, java.nio.charset.StandardCharsets.UTF_8));
+            boolean threw = false;
+            try {
+                PureFPSIo.readAllBytesBounded(new java.io.ByteArrayInputStream("hello!".getBytes(java.nio.charset.StandardCharsets.UTF_8)), 5);
+            } catch (java.io.IOException expected) {
+                threw = true;
+            }
+            assertTrue("readAllBytesBounded must fail closed when stream exceeds maxBytes", threw);
+
+            // Fraîcheur de fichier pont Launcher <-> Mod
+            long mtime = target.lastModified();
+            assertTrue(PureFPSIo.isFreshBridgeFile(target, mtime + 5_000L, 5_000L, 60_000L, 4096L));
+            assertFalse(PureFPSIo.isFreshBridgeFile(target, mtime + 90_000L, 5_000L, 60_000L, 4096L));
+            assertFalse(PureFPSIo.isFreshBridgeFile(target, mtime - 10_000L, 5_000L, 60_000L, 4096L));
+            assertFalse(PureFPSIo.isFreshBridgeFile(target, mtime + 1_000L, 5_000L, 60_000L, 4L));
+
+            PureFPSIo.deleteQuietly(target);
+            assertFalse(target.exists());
+        } finally {
+            PureFPSIo.deleteQuietly(target);
+            PureFPSIo.deleteQuietly(target.getParentFile());
+            PureFPSIo.deleteQuietly(dir);
+        }
+    }
+
+    @Test
+    public void testGlStateCacheMergedLightmapAndSafeDeletes() {
+        GlStateCache.invalidateAll();
+        GlStateCache.boundArrayBuffer = 42;
+        GlStateCache.boundFramebuffer = 7;
+        assertFalse(GlStateCache.checkAndUpdateLightmap(180.0F, 240.0F));
+        assertTrue(GlStateCache.checkAndUpdateLightmap(180.0F, 240.0F));
+
+        GlStateCache.onBufferDeleted(42);
+        assertEquals(-1, GlStateCache.boundArrayBuffer);
+
+        GlStateCache.invalidateAll();
+        assertEquals(-1, GlStateCache.boundFramebuffer);
+        assertFalse("invalidateAll must reset lightmap state", GlStateCache.checkAndUpdateLightmap(180.0F, 240.0F));
+
+        // Destructions no-op sur identifiants invalides (sans contexte GL actif)
+        assertEquals(-1, GlStateCache.deleteBufferSafe(-1));
+        assertEquals(-1, GlStateCache.deleteBufferSafe(0));
+        assertEquals(-1, GlStateCache.deleteVaoSafe(-1));
+        assertEquals(-1, GlStateCache.deleteVaoSafe(0));
+        assertEquals(0, GlStateCache.deleteProgramSafe(0));
+    }
+
+    @Test
+    public void testRenderContextsAndWorldLookupCaches() {
+        assertEquals(6, WorldLookupCaches.FACINGS.length);
+        assertEquals(4, WorldLookupCaches.BLOCK_LAYERS.length);
+        assertFalse(WorldLookupCaches.isOpaqueCube((char) 0));
+        assertFalse(WorldLookupCaches.isOpaqueFullCube((char) 0));
+
+        BlockPos base = new BlockPos(10, 20, 30);
+        BlockPos stdOff = RenderContexts.offsetStandardPos(base, EnumFacing.UP);
+        assertEquals(10, stdOff.getX());
+        assertEquals(21, stdOff.getY());
+        assertEquals(30, stdOff.getZ());
+
+        BlockPos aoOff = RenderContexts.offsetAoPos(base, EnumFacing.EAST);
+        assertEquals(11, aoOff.getX());
+        assertEquals(20, aoOff.getY());
+        assertEquals(30, aoOff.getZ());
+
+        assertEquals(RenderContexts.AO_RING_SIZE, RenderContexts.getAoFaceRing().length);
+        assertTrue(RenderContexts.getBoundsFlags().isEmpty());
+        assertTrue(RenderContexts.getAoBoundsFlags().isEmpty());
+
+        RenderContexts.clearLivingRefs();
+        assertNull(RenderContexts.currentLivingEntity);
+        assertEquals(-1.0D, RenderContexts.getViewerDistSqForLayer(null), 1e-6);
+    }
+
+    @Test
+    public void testMixinBridgesAllDuckInterfacesPublic() {
+        Class<?>[] bridges = MixinBridges.class.getDeclaredClasses();
+        assertEquals("Expected all 9 Mixin duck interfaces consolidated in MixinBridges", 9, bridges.length);
+        for (Class<?> iface : bridges) {
+            assertTrue("Expected interface: " + iface.getName(), iface.isInterface());
+            assertTrue("Expected public modifier: " + iface.getName(), java.lang.reflect.Modifier.isPublic(iface.getModifiers()));
+            assertTrue("Expected at least one bridge method: " + iface.getName(), iface.getDeclaredMethods().length > 0);
+        }
     }
 }
 
