@@ -155,13 +155,14 @@ public abstract class MixinChunkRenderDispatcher {
             uploadedAny = true;
             uploadsCount++;
 
-            if (effectiveDeadline != 0L) {
-                if (PureFPSConfig.enabled && uploadsCount >= maxUploads) {
-                    break;
-                }
-                if (effectiveDeadline - System.nanoTime() < 0L) {
-                    break;
-                }
+            if (effectiveDeadline == 0L) {
+                break;
+            }
+            if (PureFPSConfig.enabled && uploadsCount >= maxUploads) {
+                break;
+            }
+            if (effectiveDeadline - System.nanoTime() < 0L) {
+                break;
             }
         }
         return uploadedAny;

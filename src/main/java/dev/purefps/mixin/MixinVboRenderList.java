@@ -51,9 +51,9 @@ public abstract class MixinVboRenderList extends MixinChunkRenderContainer {
                     ? dev.purefps.core.QuadIndexBuffer.ensureIndexBufferReady(dev.purefps.core.QuadIndexBuffer.MAX_USHORT_VERTICES)
                     : -1;
             int boundEbo = -1;
-            if (indexSupported && ushortEbo >= 0) {
+            if (indexSupported && ushortEbo > 0) {
                 boundEbo = ushortEbo;
-                 org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, boundEbo);
+                org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, boundEbo);
             }
             boolean trackAnims = PureFPSConfig.enabled && PureFPSConfig.smartAnimations;
             for (int i = 0; i < size; i++) {
@@ -65,8 +65,9 @@ public abstract class MixinVboRenderList extends MixinChunkRenderContainer {
                 if (vb == null) {
                     continue;
                 }
-                int vCount = ((dev.purefps.core.FastVertexBuffer) vb).purefps$getVertexCount();
-                if (vCount <= 0) {
+                dev.purefps.core.FastVertexBuffer fvb = (dev.purefps.core.FastVertexBuffer) vb;
+                int vCount = fvb.purefps$getVertexCount();
+                if (vCount <= 0 || fvb.purefps$getGlBufferId() < 0) {
                     continue;
                 }
                 BlockPos pos = rc.getPosition();
@@ -81,28 +82,32 @@ public abstract class MixinVboRenderList extends MixinChunkRenderContainer {
                 }
                 vb.bindBuffer();
                 ChunkRegionManager.setupBlockArrayPointers();
-                if (((dev.purefps.core.FastVertexBuffer) vb).purefps$isTriangleBuffer()) {
+                if (fvb.purefps$isTriangleBuffer()) {
                     GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, vCount);
                 } else if (indexSupported && (vCount & 3) == 0) {
                     int neededEbo = vCount <= dev.purefps.core.QuadIndexBuffer.MAX_USHORT_VERTICES
                             ? ushortEbo
                             : dev.purefps.core.QuadIndexBuffer.ensureIndexBufferReady(vCount);
-                    if (neededEbo != boundEbo) {
-                        boundEbo = neededEbo;
-                        org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, boundEbo);
+                    if (neededEbo > 0) {
+                        if (neededEbo != boundEbo) {
+                            boundEbo = neededEbo;
+                            org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, boundEbo);
+                        }
+                        GL11.glDrawElements(
+                                GL11.GL_TRIANGLES,
+                                dev.purefps.core.QuadIndexBuffer.quadVertexCountToIndexCount(vCount),
+                                dev.purefps.core.QuadIndexBuffer.resolveIndexType(vCount),
+                                0L
+                        );
+                    } else {
+                        vb.drawArrays(GL11.GL_QUADS);
                     }
-                    GL11.glDrawElements(
-                            GL11.GL_TRIANGLES,
-                            dev.purefps.core.QuadIndexBuffer.quadVertexCountToIndexCount(vCount),
-                            dev.purefps.core.QuadIndexBuffer.resolveIndexType(vCount),
-                            0L
-                    );
                 } else {
                     vb.drawArrays(GL11.GL_QUADS);
                 }
                 GlStateManager.popMatrix();
             }
-            if (boundEbo >= 0) {
+            if (boundEbo > 0) {
                 org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
             }
         }

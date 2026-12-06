@@ -38,6 +38,14 @@ public abstract class MixinTextureMap extends AbstractTexture {
         int n = list.size();
         boolean isBlocksAtlas = "textures".equals(this.basePath);
 
+        if (n == 0) {
+            if (isBlocksAtlas) {
+                PureFPSConfig.totalAnimationsCount = 0;
+                PureFPSConfig.skippedAnimationsLastTick = 0;
+            }
+            return;
+        }
+
         if (isBlocksAtlas) {
             PureFPSConfig.totalAnimationsCount = n;
             PureFPSConfig.skippedAnimationsLastTick = 0;

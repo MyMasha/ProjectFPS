@@ -115,8 +115,63 @@ public abstract class MixinModelRenderer {
                 EntityModelBatcher.onPopMatrix();
                 return;
             }
-            // Si un cube custom moddé apparaît pendant un batch, vide le batch proprement et rend en Vanilla
+            // Si un cube custom moddé apparaît pendant un batch, vide le batch, suspend la capture CPU
+            // le temps d'exécuter les transformations OpenGL réelles de la Display List, puis rend les enfants dans le batch
             EntityModelBatcher.flush();
+            boolean prevCapturing = EntityModelBatcher.capturing;
+            EntityModelBatcher.capturing = false;
+            try {
+                if (!this.compiled) {
+                    this.compileDisplayList(scale);
+                }
+                GlStateManager.pushMatrix();
+                if (this.offsetX != 0.0F || this.offsetY != 0.0F || this.offsetZ != 0.0F) {
+                    GlStateManager.translate(this.offsetX, this.offsetY, this.offsetZ);
+                }
+                if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
+                    GlStateManager.translate(this.rotationPointX * scale, this.rotationPointY * scale, this.rotationPointZ * scale);
+                }
+                if (this.rotateAngleZ != 0.0F) {
+                    GlStateManager.rotate(this.rotateAngleZ * 57.295776F, 0.0F, 0.0F, 1.0F);
+                }
+                if (this.rotateAngleY != 0.0F) {
+                    GlStateManager.rotate(this.rotateAngleY * 57.295776F, 0.0F, 1.0F, 0.0F);
+                }
+                if (this.rotateAngleX != 0.0F) {
+                    GlStateManager.rotate(this.rotateAngleX * 57.295776F, 1.0F, 0.0F, 0.0F);
+                }
+                GlStateManager.callList(this.displayList);
+                GlStateManager.popMatrix();
+            } finally {
+                EntityModelBatcher.capturing = prevCapturing;
+            }
+            if (hasChildren) {
+                EntityModelBatcher.onPushMatrix();
+                if (this.offsetX != 0.0F || this.offsetY != 0.0F || this.offsetZ != 0.0F) {
+                    EntityModelBatcher.onTranslate(this.offsetX, this.offsetY, this.offsetZ);
+                }
+                if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
+                    EntityModelBatcher.onTranslate(
+                            this.rotationPointX * scale,
+                            this.rotationPointY * scale,
+                            this.rotationPointZ * scale
+                    );
+                }
+                if (this.rotateAngleZ != 0.0F) {
+                    EntityModelBatcher.rotateRadiansZ(this.rotateAngleZ);
+                }
+                if (this.rotateAngleY != 0.0F) {
+                    EntityModelBatcher.rotateRadiansY(this.rotateAngleY);
+                }
+                if (this.rotateAngleX != 0.0F) {
+                    EntityModelBatcher.rotateRadiansX(this.rotateAngleX);
+                }
+                for (int i = 0, sz = this.childModels.size(); i < sz; ++i) {
+                    this.childModels.get(i).render(scale);
+                }
+                EntityModelBatcher.onPopMatrix();
+            }
+            return;
         }
 
         boolean useImmediateVbo = PureFPSConfig.enabled

@@ -60,10 +60,10 @@ public class MixinScreenShotHelper {
             int viewW = fboMode ? buffer.framebufferWidth : width;
             int viewH = fboMode ? buffer.framebufferHeight : height;
 
-            int totalPixels = texW * texH;
-            if (totalPixels <= 0) {
+            if (texW <= 0 || texH <= 0 || (long) texW * (long) texH > Integer.MAX_VALUE) {
                 return;
             }
+            int totalPixels = texW * texH;
             if (pixelBuffer == null || pixelBuffer.capacity() < totalPixels) {
                 pixelBuffer = BufferUtils.createIntBuffer(totalPixels);
             }

@@ -104,6 +104,9 @@ public abstract class MixinGuiNewChat extends Gui {
         }
     }
 
+    @Unique
+    private boolean purefps$chatBatchActive = false;
+
     @Redirect(
             method = "drawChat",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;scale(FFF)V", ordinal = 0)
@@ -112,6 +115,7 @@ public abstract class MixinGuiNewChat extends Gui {
         net.minecraft.client.renderer.GlStateManager.scale(x, y, z);
         if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) {
             dev.purefps.core.FastFontBatcher.beginOuterBatch();
+            this.purefps$chatBatchActive = true;
         }
     }
 
@@ -120,7 +124,7 @@ public abstract class MixinGuiNewChat extends Gui {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;translate(FFF)V", ordinal = 1)
     )
     private void purefps$flushChatTextBeforeScrollbar(float x, float y, float z) {
-        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) {
+        if (this.purefps$chatBatchActive) {
             net.minecraft.client.renderer.GlStateManager.enableBlend();
             net.minecraft.client.renderer.GlStateManager.enableTexture2D();
             dev.purefps.core.FastFontBatcher.flushIfPending();
@@ -132,8 +136,9 @@ public abstract class MixinGuiNewChat extends Gui {
             method = "drawChat",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;popMatrix()V", ordinal = 0)
     )
-    private void purefps$endChatTextBatch( ) {
-        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) {
+    private void purefps$endChatTextBatch() {
+        if (this.purefps$chatBatchActive) {
+            this.purefps$chatBatchActive = false;
             net.minecraft.client.renderer.GlStateManager.enableBlend();
             net.minecraft.client.renderer.GlStateManager.enableTexture2D();
             dev.purefps.core.FastFontBatcher.endOuterBatch();
@@ -147,7 +152,7 @@ public abstract class MixinGuiNewChat extends Gui {
             return chatComponent;
         }
         String unformatted = chatComponent.getUnformattedText();
-        if (unformatted == null || unformatted.startsWith("[")) {
+        if (unformatted == null || !purefps$stripLeadingTimestamp(unformatted).equals(unformatted)) {
             return chatComponent;
         }
         LocalTime t = LocalTime.now();

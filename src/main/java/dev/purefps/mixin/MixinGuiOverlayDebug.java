@@ -40,8 +40,21 @@ public class MixinGuiOverlayDebug {
         }
     }
 
+    @Inject(
+            method = "renderDebugInfo",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;popMatrix()V")
+    )
+    private void purefps$endF3BatchBeforeLagometer(ScaledResolution scaledResolutionIn, CallbackInfo ci) {
+        if (this.purefps$f3BatchActive) {
+            this.purefps$f3BatchActive = false;
+            GlStateManager.enableBlend();
+            GlStateManager.enableTexture2D();
+            FastFontBatcher.endOuterBatch();
+        }
+    }
+
     @Inject(method = "renderDebugInfo", at = @At("RETURN"))
-    private void purefps$endF3Batch(ScaledResolution scaledResolutionIn, CallbackInfo ci) {
+    private void purefps$endF3BatchFallback(ScaledResolution scaledResolutionIn, CallbackInfo ci) {
         if (this.purefps$f3BatchActive) {
             this.purefps$f3BatchActive = false;
             GlStateManager.enableBlend();
