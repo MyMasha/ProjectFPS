@@ -15,7 +15,9 @@ use crate::config::app_storage_dir;
 use crate::win_compat::{collect_system_hardware_info, SystemHardwareInfo};
 use crate::AppEvent;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -29,6 +31,8 @@ const MAX_TIMELINE_ITEMS: usize = 240;
 const MAX_RECENT_STEPS: usize = 5;
 const MAX_CONSOLE_RING: usize = 160;
 const UI_HANG_THRESHOLD_MS: u64 = 6_000;
+
+static DIAG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LaunchProgressInfo {
@@ -125,6 +129,13 @@ pub struct DiagnosticTimeline {
     inner: Mutex<TimelineInner>,
 }
 
+fn push_bounded<T>(buf: &mut VecDeque<T>, max_len: usize, item: T) {
+    if buf.len() >= max_len {
+        buf.pop_front();
+    }
+    buf.push_back(item);
+}
+
 fn format_elapsed_tag(elapsed: Duration) -> String {
     let total_ms = elapsed.as_millis();
     let secs = total_ms / 1000;
@@ -133,8 +144,6 @@ fn format_elapsed_tag(elapsed: Duration) -> String {
     let rem_secs = secs % 60;
     format!("+{mins:02}:{rem_secs:02}.{tenths}")
 }
-
-static DIAG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn epoch_secs_now() -> u64 {
     SystemTime::now()
@@ -145,6 +154,14 @@ fn epoch_secs_now() -> u64 {
 
 fn monotonic_elapsed_ms(origin: Instant) -> u64 {
     u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn format_stage_fallback(stage_title: String, detail: &str, forge_phase: Option<String>) -> String {
+    match forge_phase {
+        Some(fp) => format!("{stage_title} → {fp}"),
+        None if !detail.is_empty() => format!("{stage_title} → {detail}"),
+        None => stage_title,
+    }
 }
 
 impl DiagnosticTimeline {
@@ -207,24 +224,22 @@ impl DiagnosticTimeline {
             let now = Instant::now();
             g.last_activity_at = now;
             let time = format_elapsed_tag(now.saturating_duration_since(g.started_at));
-            if g.entries.len() >= MAX_TIMELINE_ITEMS {
-                g.entries.pop_front();
-            }
-            g.entries.push_back(DiagnosticItem {
-                time: time.clone(),
-                level: level.to_owned(),
-                stage: stage.to_owned(),
-                message: msg.clone(),
-            });
             if level != "debug" {
                 let short = format!("[{stage}] {msg}");
                 if g.recent_steps.back().map(String::as_str) != Some(short.as_str()) {
-                    if g.recent_steps.len() >= MAX_RECENT_STEPS {
-                        g.recent_steps.pop_front();
-                    }
-                    g.recent_steps.push_back(short);
+                    push_bounded(&mut g.recent_steps, MAX_RECENT_STEPS, short);
                 }
             }
+            push_bounded(
+                &mut g.entries,
+                MAX_TIMELINE_ITEMS,
+                DiagnosticItem {
+                    time,
+                    level: level.to_owned(),
+                    stage: stage.to_owned(),
+                    message: msg,
+                },
+            );
         }
     }
 
@@ -326,42 +341,38 @@ impl DiagnosticTimeline {
             return None;
         }
 
+        let milestone = classify_forge_log_milestone(trimmed);
         if let Ok(mut g) = self.inner.lock() {
             g.last_activity_at = Instant::now();
             g.last_log_line = Some(trimmed.chars().take(220).collect());
-            if g.console_ring.len() >= MAX_CONSOLE_RING {
-                g.console_ring.pop_front();
-            }
-            g.console_ring.push_back(trimmed.to_owned());
-        }
-
-        if let Some((pct, stage, label)) = classify_forge_log_milestone(trimmed) {
-            if let Ok(mut g) = self.inner.lock() {
+            push_bounded(&mut g.console_ring, MAX_CONSOLE_RING, trimmed.to_owned());
+            if let Some((_, _, ref label)) = milestone {
                 g.last_forge_phase = Some(label.clone());
             }
-            let level = if stage == "ERROR" {
-                "error"
-            } else if stage == "WATCHDOG" {
-                "hang"
-            } else if pct == 100 {
-                "ok"
-            } else {
-                "info"
+        }
+
+        if let Some((pct, stage, label)) = milestone {
+            let level = match stage {
+                "ERROR" => "error",
+                "WATCHDOG" => "hang",
+                _ if pct == 100 => "ok",
+                _ => "info",
             };
-            self.record(level, stage, label.clone());
             if pct > 0 {
+                self.record(level, stage, label.clone());
                 return Some((pct, stage.to_owned(), label));
             }
+            self.record(level, stage, label);
         }
         None
     }
 
     pub fn environment_lines(&self) -> Vec<String> {
         let mods_list = crate::mods_manager::list_installed_mods(&self.game_dir.to_string_lossy());
-        let active_mods: Vec<String> = mods_list
+        let active_mods: Vec<&str> = mods_list
             .iter()
             .filter(|m| m.enabled)
-            .map(|m| m.file_name.clone())
+            .map(|m| m.file_name.as_str())
             .collect();
         let probe = crate::runtimes::probe_java8_executable(&self.java_path);
 
@@ -452,50 +463,47 @@ impl DiagnosticTimeline {
             }
         }
 
-        // 3. Repli logs FML / console
-        let console_lines: Vec<String> = self
-            .inner
-            .lock()
-            .map(|g| g.console_ring.iter().cloned().collect())
-            .unwrap_or_default();
+        // 3. Repli logs FML / console + snapshot unique de la chronologie
         let fml_tail = read_fml_log_tail(&self.game_dir, 45);
-        if pinpoint.is_none() {
-            let (stage_title, detail, forge_phase) = self.current_stage_summary();
-            pinpoint = Some(match forge_phase {
-                Some(fp) => format!("{stage_title} → {fp}"),
-                None if !detail.is_empty() => format!("{stage_title} → {detail}"),
-                None => stage_title,
-            });
-        }
-
-        let env_lines = self.environment_lines();
-        let mut steps: Vec<DiagnosticItem> = self
+        let (console_lines, mut steps, elapsed, fallback_stage) = self
             .inner
             .lock()
-            .map(|g| g.entries.iter().cloned().collect())
-            .unwrap_or_default();
+            .map(|g| {
+                let stage = format_stage_fallback(
+                    g.stage_title.clone(),
+                    &g.detail,
+                    g.last_forge_phase.clone(),
+                );
+                (
+                    g.console_ring.iter().cloned().collect::<Vec<_>>(),
+                    g.entries.iter().cloned().collect::<Vec<_>>(),
+                    g.started_at.elapsed(),
+                    stage,
+                )
+            })
+            .unwrap_or_else(|_| (Vec::new(), Vec::new(), Duration::ZERO, "Inconnu".to_owned()));
 
-        // Ajoute un résumé diagnostique précis en fin de liste
-        let loc_display = pinpoint
-            .clone()
-            .unwrap_or_else(|| "Étape non identifiée".to_owned());
+        let loc_display = pinpoint.unwrap_or(fallback_stage);
+        let env_lines = self.environment_lines();
+
         steps.push(DiagnosticItem {
-            time: format_elapsed_tag(
-                self.inner
-                    .lock()
-                    .map(|g| g.started_at.elapsed())
-                    .unwrap_or_default(),
-            ),
+            time: format_elapsed_tag(elapsed),
             level: "hang".to_owned(),
             stage: "DIAGNOSTIC".to_owned(),
             message: format!("Emplacement précis du blocage : {loc_display}"),
         });
 
-        let mut search_corpus = stack_lines.join("\n");
-        search_corpus.push('\n');
-        search_corpus.push_str(&console_lines.join("\n"));
-        search_corpus.push('\n');
+        let corpus_cap = stack_lines.iter().map(|s| s.len() + 1).sum::<usize>()
+            + console_lines.iter().map(|s| s.len() + 1).sum::<usize>()
+            + fml_tail.len()
+            + 2;
+        let mut search_corpus = String::with_capacity(corpus_cap);
+        for line in stack_lines.iter().chain(console_lines.iter()) {
+            search_corpus.push_str(line);
+            search_corpus.push('\n');
+        }
         search_corpus.push_str(&fml_tail);
+
         let suspected_mod_file = crate::mods_manager::identify_suspected_crash_mod(
             &self.game_dir.to_string_lossy(),
             &search_corpus,
@@ -560,11 +568,7 @@ impl DiagnosticTimeline {
         if report.crash_location.is_none() {
             report.crash_location = extract_crash_location_from_text(&report.details).or_else(|| {
                 let (st, det, fp) = self.current_stage_summary();
-                Some(match fp {
-                    Some(f) => format!("{st} → {f}"),
-                    None if !det.is_empty() => format!("{st} → {det}"),
-                    None => st,
-                })
+                Some(format_stage_fallback(st, &det, fp))
             });
         }
         let mut steps: Vec<DiagnosticItem> = self
@@ -588,65 +592,46 @@ impl DiagnosticTimeline {
 
 /// Détecte les jalons importants de Forge 1.8.9 / LWJGL / OpenGL / Audio / Watchdog.
 pub fn classify_forge_log_milestone(line: &str) -> Option<(u8, &'static str, String)> {
-    if line.contains("[PureClient-Ready] MENU_ACTIVE") {
-        return Some((100, "READY", "Menu principal MashClient prêt".to_owned()));
-    }
-    if line.contains("[PureClient-Ready] DISPLAY_CREATED") {
-        return Some((
-            88,
-            "LWJGL",
-            "Fenêtre OpenGL/LWJGL créée — chargement des textures et mods".to_owned(),
-        ));
-    }
+    const EXACT_MILESTONES: &[(&str, u8, &str, &str)] = &[
+        ("[PureClient-Ready] MENU_ACTIVE", 100, "READY", "Menu principal MashClient prêt"),
+        ("[PureClient-Ready] DISPLAY_CREATED", 88, "LWJGL", "Fenêtre OpenGL/LWJGL créée — chargement des textures et mods"),
+        ("Loading tweak class name", 83, "FORGE", "Chargement de FMLTweaker (Forge 1.8.9)"),
+        ("Forge Mod Loader version", 84, "FORGE", "Initialisation de Forge Mod Loader 1.8.9"),
+        ("Reloading ResourceManager:", 90, "ASSETS", "Chargement des packs de ressources et textures..."),
+        ("Starting up SoundSystem", 92, "AUDIO", "Initialisation du moteur audio OpenAL..."),
+        ("OpenAL initialized", 93, "AUDIO", "OpenAL initialisé avec succès"),
+        ("Applying holder lookups", 94, "FORGE", "Initialisation des mods Forge (PreInit/Init)"),
+        ("Forge Mod Loader has successfully loaded", 98, "FORGE", "Tous les mods Forge 1.8.9 sont chargés"),
+    ];
+
     if let Some(idx) = line.find("[MashClient-Watchdog]") {
         return Some((0, "WATCHDOG", line[idx..].chars().take(200).collect()));
     }
-    if line.contains("Loading tweak class name") {
-        return Some((83, "FORGE", "Chargement de FMLTweaker (Forge 1.8.9)".to_owned()));
-    }
-    if line.contains("Forge Mod Loader version") {
-        return Some((84, "FORGE", "Initialisation de Forge Mod Loader 1.8.9".to_owned()));
+    for &(needle, pct, stage, label) in EXACT_MILESTONES {
+        if line.contains(needle) {
+            return Some((pct, stage, label.to_owned()));
+        }
     }
     if line.contains("Searching ") && line.contains("mods") {
         return Some((85, "FORGE", "Analyse du dossier mods/".to_owned()));
     }
-    if line.contains("LWJGL Version:") {
-        let clean = line
-            .split("LWJGL Version:")
-            .nth(1)
-            .map(str::trim)
-            .unwrap_or("2.9.4");
-        return Some((87, "LWJGL", format!("LWJGL initialisé (version {clean})")));
-    }
-    if line.contains("Reloading ResourceManager:") {
-        return Some((
-            90,
-            "ASSETS",
-            "Chargement des packs de ressources et textures...".to_owned(),
-        ));
-    }
-    if line.contains("Starting up SoundSystem") {
-        return Some((92, "AUDIO", "Initialisation du moteur audio OpenAL...".to_owned()));
-    }
-    if line.contains("OpenAL initialized") {
-        return Some((93, "AUDIO", "OpenAL initialisé avec succès".to_owned()));
-    }
-    if line.contains("Applying holder lookups") {
-        return Some((94, "FORGE", "Initialisation des mods Forge (PreInit/Init)".to_owned()));
+    if let Some((_, ver)) = line.split_once("LWJGL Version:") {
+        let clean = ver.trim();
+        let ver_str = if clean.is_empty() { "2.9.4" } else { clean };
+        return Some((87, "LWJGL", format!("LWJGL initialisé (version {ver_str})")));
     }
     if line.contains("Created:") && line.contains("textures-atlas") {
         return Some((96, "GPU", "Atlas de textures GPU compilé".to_owned()));
     }
-    if line.contains("Forge Mod Loader has successfully loaded") {
-        return Some((98, "FORGE", "Tous les mods Forge 1.8.9 sont chargés".to_owned()));
-    }
-    if line.contains("Exception")
-        || line.contains("MixinApplyError")
-        || line.contains("InvalidInjectionException")
-        || line.contains("Pixel format not accelerated")
-        || line.contains("OutOfMemoryError")
-        || line.contains("A fatal error has been detected")
-    {
+    const ERROR_MARKERS: &[&str] = &[
+        "Exception",
+        "MixinApplyError",
+        "InvalidInjectionException",
+        "Pixel format not accelerated",
+        "OutOfMemoryError",
+        "A fatal error has been detected",
+    ];
+    if ERROR_MARKERS.iter().any(|m| line.contains(m)) {
         return Some((0, "ERROR", line.chars().take(200).collect()));
     }
     None
@@ -681,7 +666,7 @@ pub fn parse_in_mod_hang_dump(text: &str) -> ParsedHangDump {
 }
 
 pub fn extract_stack_lines_from_text(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(32);
     let mut take_next_native_frame = false;
     for line in text.lines() {
         let t = line.trim();
@@ -695,9 +680,9 @@ pub fn extract_stack_lines_from_text(text: &str) -> Vec<String> {
                 continue;
             }
         }
-        if t.starts_with("# Problematic frame:") {
+        if let Some(rest) = t.strip_prefix("# Problematic frame:") {
             out.push(line.to_owned());
-            if t.trim_start_matches("# Problematic frame:").trim().is_empty() {
+            if rest.trim().is_empty() {
                 take_next_native_frame = true;
             }
             if out.len() >= 80 {
@@ -746,10 +731,12 @@ pub fn extract_crash_location_from_text(text: &str) -> Option<String> {
         {
             first_exc = Some(t.chars().take(140).collect());
         }
-        if first_frame.is_none() && t.starts_with("at ") {
-            let frame = t.trim_start_matches("at ").trim();
-            if !frame.starts_with("java.") && !frame.starts_with("sun.") {
-                first_frame = Some(frame.chars().take(140).collect());
+        if first_frame.is_none() {
+            if let Some(frame) = t.strip_prefix("at ") {
+                let f = frame.trim();
+                if !f.starts_with("java.") && !f.starts_with("sun.") {
+                    first_frame = Some(f.chars().take(140).collect());
+                }
             }
         }
     }
@@ -772,43 +759,39 @@ fn extract_pinpoint_from_stack(lines: &[String]) -> Option<String> {
         if in_client && t.starts_with('"') {
             break;
         }
-        if in_client && t.starts_with("at ") {
-            let frame = t.trim_start_matches("at ").trim();
-            if !frame.starts_with("java.lang.Object.wait")
-                && !frame.starts_with("sun.misc.Unsafe.park")
-            {
-                return Some(format!("Client thread → {frame}"));
+        if in_client {
+            if let Some(frame) = t.strip_prefix("at ") {
+                let f = frame.trim();
+                if !f.starts_with("java.lang.Object.wait") && !f.starts_with("sun.misc.Unsafe.park")
+                {
+                    return Some(format!("Client thread → {f}"));
+                }
             }
         }
     }
     lines
         .iter()
-        .map(|l| l.trim())
-        .find(|l| l.starts_with("at "))
-        .map(|f| f.trim_start_matches("at ").to_owned())
+        .find_map(|l| l.trim().strip_prefix("at "))
+        .map(ToOwned::to_owned)
 }
 
 fn try_capture_external_jstack(java_path: &Path, pid: u32) -> Option<Vec<String>> {
     let bin_dir = java_path.parent()?;
-    let candidates: Vec<(PathBuf, Vec<String>)> = vec![
-        (bin_dir.join("jstack.exe"), vec!["-l".to_owned(), pid.to_string()]),
-        (
-            bin_dir.join("jcmd.exe"),
-            vec![pid.to_string(), "Thread.print".to_owned()],
-        ),
-        (bin_dir.join("jstack"), vec!["-l".to_owned(), pid.to_string()]),
-        (
-            bin_dir.join("jcmd"),
-            vec![pid.to_string(), "Thread.print".to_owned()],
-        ),
+    let pid_str = pid.to_string();
+    let candidates: [(&str, [&str; 2]); 4] = [
+        ("jstack.exe", ["-l", &pid_str]),
+        ("jcmd.exe", [&pid_str, "Thread.print"]),
+        ("jstack", ["-l", &pid_str]),
+        ("jcmd", [&pid_str, "Thread.print"]),
     ];
 
-    for (tool, args) in candidates {
+    for (tool_name, args) in candidates {
+        let tool = bin_dir.join(tool_name);
         if !tool.is_file() {
             continue;
         }
         let mut cmd = Command::new(&tool);
-        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -842,21 +825,20 @@ fn try_capture_external_jstack(java_path: &Path, pid: u32) -> Option<Vec<String>
             }
         };
         let captured = reader_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-        if !finished {
+        if !finished || captured.is_empty() {
             continue;
         }
-        if !captured.is_empty() {
-            let raw = String::from_utf8_lossy(&captured);
-            let lines: Vec<String> = raw.lines().take(120).map(ToOwned::to_owned).collect();
-            if !lines.is_empty() {
-                return Some(lines);
-            }
+        let raw = String::from_utf8_lossy(&captured);
+        let lines: Vec<String> = raw.lines().take(120).map(ToOwned::to_owned).collect();
+        if !lines.is_empty() {
+            return Some(lines);
         }
     }
     None
 }
 
 fn read_fml_log_tail(game_dir: &Path, max_lines: usize) -> String {
+    const MAX_BYTES: u64 = 20_480;
     for rel in ["fml-client-latest.log", "latest.log"] {
         let p = game_dir.join("logs").join(rel);
         let Ok(mut f) = File::open(&p) else {
@@ -865,13 +847,12 @@ fn read_fml_log_tail(game_dir: &Path, max_lines: usize) -> String {
         let Ok(len) = f.metadata().map(|m| m.len()) else {
             continue;
         };
-        let max_bytes = 20_480u64;
-        let seeked = len > max_bytes;
+        let seeked = len > MAX_BYTES;
         if seeked {
-            let _ = f.seek(SeekFrom::Start(len - max_bytes));
+            let _ = f.seek(SeekFrom::Start(len - MAX_BYTES));
         }
-        let mut buf = Vec::new();
-        if f.take(max_bytes + 4096).read_to_end(&mut buf).is_ok() {
+        let mut buf = Vec::with_capacity(len.min(MAX_BYTES + 4096) as usize);
+        if f.take(MAX_BYTES + 4096).read_to_end(&mut buf).is_ok() {
             let text_cow = String::from_utf8_lossy(&buf);
             let text = if seeked {
                 match text_cow.find('\n') {
@@ -882,13 +863,33 @@ fn read_fml_log_tail(game_dir: &Path, max_lines: usize) -> String {
                 text_cow.as_ref()
             };
             let lines: Vec<&str> = text.lines().collect();
-            let start = lines.len().saturating_sub(max_lines);
             if !lines.is_empty() {
+                let start = lines.len().saturating_sub(max_lines);
                 return lines[start..].join("\n");
             }
         }
     }
     String::new()
+}
+
+/// Recherche insensible à la casse (ASCII pur) sans allocation.
+/// L'aiguille `needle_lower_ascii` doit être en minuscules ASCII pures.
+fn find_ascii_ignore_case(haystack: &str, needle_lower_ascii: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower_ascii.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    let limit = h.len().checked_sub(n.len())?;
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    for i in 0..=limit {
+        let b = h[i];
+        if (b == first || b == first_upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Anonymise automatiquement un rapport de diagnostic avant affichage, sauvegarde ou copie :
@@ -947,20 +948,20 @@ fn sanitize_crash_report(report: &mut CrashReportInfo) {
     }
 }
 
-fn sanitize_diagnostic_line(line: &str) -> String {
-    let mut s = redact_user_paths(line);
-    s = redact_prefixed_secret(&s, "--accessToken ");
-    s = redact_prefixed_secret(&s, "--accessToken=");
-    s = redact_prefixed_secret(&s, "Bearer ");
+fn sanitize_diagnostic_line(line: &str) -> Cow<'_, str> {
+    let mut s = Cow::Borrowed(line);
+    redact_user_paths(&mut s);
+    for prefix in ["--accesstoken ", "--accesstoken=", "bearer "] {
+        redact_prefixed_secret(&mut s, prefix);
+    }
     for pat in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
-        s = redact_token_prefix(&s, pat);
+        redact_token_prefix(&mut s, pat);
     }
     s
 }
 
 fn detect_path_quote_delim(s: &str, marker_pos: usize) -> Option<char> {
-    let prefix = &s[..marker_pos];
-    let mut chars = prefix.chars().rev();
+    let mut chars = s[..marker_pos].chars().rev();
     for _ in 0..6 {
         let c = chars.next()?;
         if c == '"' || c == '\'' {
@@ -975,49 +976,28 @@ fn detect_path_quote_delim(s: &str, marker_pos: usize) -> Option<char> {
 
 fn find_user_segment_end(rest: &str, quote_delim: Option<char>) -> usize {
     if let Some(q) = quote_delim {
-        return rest
-            .find(|c: char| matches!(c, '\\' | '/' | '\t' | '\r' | '\n') || c == q)
-            .unwrap_or(rest.len());
+        return rest.find(['\\', '/', '\t', '\r', '\n', q]).unwrap_or(rest.len());
     }
     let basic_end = rest
-        .find(|c: char| matches!(c, '\\' | '/' | ' ' | '"' | '\'' | ')' | ']' | ',' | ';' | '\t'))
+        .find(['\\', '/', ' ', '"', '\'', ')', ']', ',', ';', '\t'])
         .unwrap_or(rest.len());
     if rest.as_bytes().get(basic_end) == Some(&b' ') {
-        if let Some(sep_pos) = rest.find(|c: char| matches!(c, '\\' | '/')) {
+        if let Some(sep_pos) = rest.find(['\\', '/']) {
             let candidate = &rest[..sep_pos];
-            if !candidate.is_empty()
-                && candidate.len() <= 64
-                && !candidate.chars().any(|c| {
-                    matches!(
-                        c,
-                        ':' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '=' | '\t' | '\r' | '\n'
-                    )
-                })
-            {
+            let has_bad = candidate.bytes().any(|b| {
+                matches!(b, b':' | b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b',' | b';' | b'=' | b'\t' | b'\r' | b'\n')
+            });
+            if !candidate.is_empty() && candidate.len() <= 64 && !has_bad {
                 let after_sep = rest[sep_pos + 1..].trim_start_matches('\\');
                 const PROFILE_SUBDIRS: &[&str] = &[
-                    "appdata",
-                    ".purefps",
-                    ".minecraft",
-                    "desktop",
-                    "documents",
-                    "downloads",
-                    "onedrive",
-                    "temp",
-                    ".local",
-                    ".config",
-                    ".cache",
+                    "appdata", ".purefps", ".minecraft", "desktop", "documents",
+                    "downloads", "onedrive", "temp", ".local", ".config", ".cache",
                 ];
                 let next_comp = after_sep
-                    .split(|c: char| {
-                        matches!(c, '\\' | '/' | ' ' | '"' | '\'' | ')' | ']' | ',' | ';')
-                    })
+                    .split(['\\', '/', ' ', '"', '\'', ')', ']', ',', ';'])
                     .next()
                     .unwrap_or("");
-                if PROFILE_SUBDIRS
-                    .iter()
-                    .any(|d| next_comp.eq_ignore_ascii_case(d))
-                {
+                if PROFILE_SUBDIRS.iter().any(|d| next_comp.eq_ignore_ascii_case(d)) {
                     return sep_pos;
                 }
             }
@@ -1026,14 +1006,11 @@ fn find_user_segment_end(rest: &str, quote_delim: Option<char>) -> usize {
     basic_end
 }
 
-fn redact_user_paths(input: &str) -> String {
-    let mut s = input.to_owned();
-    for marker in [r":\\Users\\", r":\Users\", ":/Users/", "/home/", "/Users/"] {
+fn redact_user_paths(s: &mut Cow<'_, str>) {
+    for marker in [r":\\users\\", r":\users\", ":/users/", "/home/", "/users/"] {
         let mut cursor = 0usize;
-        let marker_low = marker.to_ascii_lowercase();
         while cursor < s.len() {
-            let lower_slice = s[cursor..].to_ascii_lowercase();
-            let Some(rel) = lower_slice.find(&marker_low) else {
+            let Some(rel) = find_ascii_ignore_case(&s[cursor..], marker) else {
                 break;
             };
             let marker_pos = cursor + rel;
@@ -1041,10 +1018,10 @@ fn redact_user_paths(input: &str) -> String {
             if start_user >= s.len() {
                 break;
             }
-            let quote_delim = detect_path_quote_delim(&s, marker_pos);
+            let quote_delim = detect_path_quote_delim(s, marker_pos);
             let end_user = start_user + find_user_segment_end(&s[start_user..], quote_delim);
             if end_user > start_user && &s[start_user..end_user] != "<USER>" {
-                s.replace_range(start_user..end_user, "<USER>");
+                s.to_mut().replace_range(start_user..end_user, "<USER>");
                 cursor = start_user + "<USER>".len();
             } else if end_user > start_user {
                 cursor = end_user;
@@ -1053,35 +1030,27 @@ fn redact_user_paths(input: &str) -> String {
             }
         }
     }
-    s
 }
 
-fn redact_prefixed_secret(input: &str, prefix: &str) -> String {
-    let mut s = input.to_owned();
-    let prefix_low = prefix.to_ascii_lowercase();
+fn redact_prefixed_secret(s: &mut Cow<'_, str>, prefix_lower: &str) {
     let mut cursor = 0usize;
     while cursor < s.len() {
-        let lower_slice = s[cursor..].to_ascii_lowercase();
-        let Some(rel) = lower_slice.find(&prefix_low) else {
+        let Some(rel) = find_ascii_ignore_case(&s[cursor..], prefix_lower) else {
             break;
         };
-        let mut start_tok = cursor + rel + prefix.len();
-        while let Some(ch) = s[start_tok..].chars().next() {
-            if ch == ' ' || ch == '\t' {
-                start_tok += ch.len_utf8();
-            } else {
-                break;
-            }
+        let mut start_tok = cursor + rel + prefix_lower.len();
+        while matches!(s.as_bytes().get(start_tok), Some(b' ' | b'\t')) {
+            start_tok += 1;
         }
         if start_tok >= s.len() {
             break;
         }
-        let quote_char = match s[start_tok..].chars().next() {
-            Some('"') => {
+        let quote_char = match s.as_bytes().get(start_tok) {
+            Some(b'"') => {
                 start_tok += 1;
                 Some('"')
             }
-            Some('\'') => {
+            Some(b'\'') => {
                 start_tok += 1;
                 Some('\'')
             }
@@ -1097,26 +1066,22 @@ fn redact_prefixed_secret(input: &str, prefix: &str) -> String {
         let end_tok = if let Some(q) = quote_char {
             s[start_tok..]
                 .find(|c: char| c == q || c.is_control())
-                .map(|off| start_tok + off)
-                .unwrap_or(s.len())
+                .map_or(s.len(), |off| start_tok + off)
         } else {
             s[start_tok..]
                 .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'))
-                .map(|off| start_tok + off)
-                .unwrap_or(s.len())
+                .map_or(s.len(), |off| start_tok + off)
         };
         if end_tok > start_tok {
-            s.replace_range(start_tok..end_tok, "[REDACTED]");
+            s.to_mut().replace_range(start_tok..end_tok, "[REDACTED]");
             cursor = start_tok + "[REDACTED]".len();
         } else {
             cursor = start_tok + s[start_tok..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    s
 }
 
-fn redact_token_prefix(input: &str, prefix: &str) -> String {
-    let mut s = input.to_owned();
+fn redact_token_prefix(s: &mut Cow<'_, str>, prefix: &str) {
     let mut cursor = 0usize;
     while cursor < s.len() {
         let Some(rel) = s[cursor..].find(prefix) else {
@@ -1125,16 +1090,24 @@ fn redact_token_prefix(input: &str, prefix: &str) -> String {
         let start = cursor + rel;
         let end = s[start..]
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map(|off| start + off)
-            .unwrap_or(s.len());
+            .map_or(s.len(), |off| start + off);
         if end > start + prefix.len() {
-            s.replace_range(start..end, "[REDACTED_TOKEN]");
+            s.to_mut().replace_range(start..end, "[REDACTED_TOKEN]");
             cursor = start + "[REDACTED_TOKEN]".len();
         } else {
             cursor = start + prefix.len();
         }
     }
-    s
+}
+
+fn append_lines_section(out: &mut String, title: &str, lines: &[String], prefix: &str) {
+    let _ = writeln!(out, "{title}");
+    for line in lines {
+        out.push_str(prefix);
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push('\n');
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1150,52 +1123,52 @@ fn format_diagnostic_report_text(
 ) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("=================================================================\n");
-    out.push_str(&format!("  {header}\n"));
+    let _ = writeln!(out, "  {header}");
     out.push_str("=================================================================\n");
-    out.push_str(&format!("Résumé       : {summary}\n"));
+    let _ = writeln!(out, "Résumé       : {summary}");
     if let Some(loc) = location {
-        out.push_str(&format!("Emplacement  : {loc}\n"));
+        let _ = writeln!(out, "Emplacement  : {loc}");
     }
     out.push('\n');
 
-    out.push_str("--- 1. ENVIRONNEMENT WINDOWS 10/11 & MATÉRIEL ---\n");
-    for line in env_lines {
-        out.push_str("  • ");
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.push('\n');
+    append_lines_section(
+        &mut out,
+        "--- 1. ENVIRONNEMENT WINDOWS 10/11 & MATÉRIEL ---",
+        env_lines,
+        "  • ",
+    );
 
     out.push_str("--- 2. CHRONOLOGIE DÉTAILLÉE ÉTAPE PAR ÉTAPE ---\n");
     for (idx, item) in steps.iter().enumerate() {
-        out.push_str(&format!(
-            "  {:03}. [{}] [{}] [{}] {}\n",
+        let _ = writeln!(
+            out,
+            "  {:03}. [{}] [{}] [{}] {}",
             idx + 1,
             item.time,
             item.level.to_ascii_uppercase(),
             item.stage,
             item.message
-        ));
+        );
     }
     out.push('\n');
 
     if !stack_lines.is_empty() {
-        out.push_str("--- 3. PILE D'APPELS EXACTE (THREAD DUMP JVM) ---\n");
-        for line in stack_lines {
-            out.push_str(line);
-            out.push('\n');
-        }
-        out.push('\n');
+        append_lines_section(
+            &mut out,
+            "--- 3. PILE D'APPELS EXACTE (THREAD DUMP JVM) ---",
+            stack_lines,
+            "",
+        );
     }
 
     if !console_lines.is_empty() {
-        out.push_str("--- 4. DERNIÈRES LIGNES CONSOLE MINECRAFT ---\n");
         let start = console_lines.len().saturating_sub(60);
-        for line in &console_lines[start..] {
-            out.push_str(line);
-            out.push('\n');
-        }
-        out.push('\n');
+        append_lines_section(
+            &mut out,
+            "--- 4. DERNIÈRES LIGNES CONSOLE MINECRAFT ---",
+            &console_lines[start..],
+            "",
+        );
     }
 
     if !fml_tail.trim().is_empty() {
@@ -1262,7 +1235,7 @@ pub fn save_diagnostic_report_file(dir: &Path, prefix: &str, content: &str) -> O
         }
     }
     write_diag_file_atomic(&path, &clean).ok()?;
-    Some(path.to_string_lossy().to_string())
+    Some(path.to_string_lossy().into_owned())
 }
 
 /// Watchdog surveillant en continu la réactivité du thread UI Win32 de `MashClient.exe`.
@@ -1304,8 +1277,7 @@ impl UiHangWatchdog {
                     break;
                 }
                 let last = hb_watch.load(Ordering::Acquire);
-                let now = monotonic_elapsed_ms(started_at);
-                let silent_ms = now.saturating_sub(last);
+                let silent_ms = monotonic_elapsed_ms(started_at).saturating_sub(last);
                 if silent_ms >= UI_HANG_THRESHOLD_MS {
                     if !reported_for_stall {
                         reported_for_stall = true;
@@ -1317,11 +1289,8 @@ impl UiHangWatchdog {
                             .lock()
                             .map(|g| g.iter().cloned().collect())
                             .unwrap_or_default();
-                        let report = build_launcher_ui_hang_report(
-                            &op_name,
-                            silent_ms / 1000,
-                            steps,
-                        );
+                        let report =
+                            build_launcher_ui_hang_report(&op_name, silent_ms / 1000, steps);
                         persist_pending_ui_hang_report(&report);
                         let _ = proxy.send_event(AppEvent::LauncherHangRecovered(report));
                     }
@@ -1352,15 +1321,16 @@ impl UiHangWatchdog {
             *g = op_str.clone();
         }
         if let Ok(mut bc) = self.breadcrumbs.lock() {
-            if bc.len() >= 80 {
-                bc.pop_front();
-            }
-            bc.push_back(DiagnosticItem {
-                time: format_elapsed_tag(self.started_at.elapsed()),
-                level: "info".to_owned(),
-                stage: "LAUNCHER_UI".to_owned(),
-                message: op_str,
-            });
+            push_bounded(
+                &mut bc,
+                80,
+                DiagnosticItem {
+                    time: format_elapsed_tag(self.started_at.elapsed()),
+                    level: "info".to_owned(),
+                    stage: "LAUNCHER_UI".to_owned(),
+                    message: op_str,
+                },
+            );
         }
     }
 
@@ -1516,7 +1486,8 @@ Memory: Used 912 MB / Max 3072 MB
         assert!(loc.contains("com.example.mod.MyMod.init(MyMod.java:42)"));
 
         let native_rep = "# A fatal error has been detected\n# Problematic frame:\n# C  [nvoglv64.dll+0x12345]\n";
-        let nloc = extract_crash_location_from_text(native_rep).expect("doit trouver le frame natif");
+        let nloc =
+            extract_crash_location_from_text(native_rep).expect("doit trouver le frame natif");
         assert!(nloc.contains("nvoglv64.dll"));
     }
 
@@ -1635,10 +1606,13 @@ Memory: Used 912 MB / Max 3072 MB
         sanitize_crash_report(&mut rep);
         assert!(!rep.summary.contains("SecretName"));
         assert!(!rep.details.contains("super_secret_xyz"));
-        assert!(!rep.crash_location.as_deref().unwrap_or("").contains("secretuser"));
+        assert!(!rep
+            .crash_location
+            .as_deref()
+            .unwrap_or("")
+            .contains("secretuser"));
         assert!(!rep.environment_lines[0].contains("SecretName"));
         assert!(!rep.diagnostic_steps[0].message.contains("SecretName"));
         assert!(!rep.thread_stack_lines[0].contains("leak123"));
     }
 }
-

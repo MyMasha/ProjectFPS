@@ -1,14 +1,43 @@
 //! Configuration unifiée MashClient 4.5 (`purefps.properties` + `launcher.json` + `accounts.json` + `custom_profiles.json`).
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 static ACCOUNT_STORE_LOCK: Mutex<()> = Mutex::new(());
 static CUSTOM_PROFILES_LOCK: Mutex<()> = Mutex::new(());
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const MAX_MIGRATION_COPY_DEPTH: usize = 16;
+const MAX_IMPORT_PROFILE_BYTES: u64 = 1024 * 1024;
+
+fn lock_unpoisoned(m: &Mutex<()>) -> MutexGuard<'_, ()> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn parse_json_i32(value: &serde_json::Value) -> Option<i32> {
+    if let Some(n) = value.as_i64() {
+        Some(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+    } else if let Some(n) = value.as_u64() {
+        Some(n.min(i32::MAX as u64) as i32)
+    } else {
+        value.as_f64().filter(|f| f.is_finite()).map(|f| {
+            f.round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,11 +59,15 @@ impl PureProfile {
     }
 
     pub fn from_id(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "fps" => Self::Fps,
-            "balanced" => Self::Balanced,
-            "quality" => Self::Quality,
-            _ => Self::Custom,
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("fps") {
+            Self::Fps
+        } else if t.eq_ignore_ascii_case("balanced") {
+            Self::Balanced
+        } else if t.eq_ignore_ascii_case("quality") {
+            Self::Quality
+        } else {
+            Self::Custom
         }
     }
 }
@@ -100,9 +133,9 @@ pub fn sanitize_server_address(raw: &str) -> Option<String> {
     if clean.is_empty()
         || clean.len() > 255
         || clean.starts_with('-')
-        || clean.contains('/')
-        || clean.contains('\\')
-        || clean.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || clean
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\'))
     {
         return None;
     }
@@ -127,14 +160,11 @@ pub fn sanitize_server_address(raw: &str) -> Option<String> {
 }
 
 pub fn sanitize_server_name(raw: &str, fallback: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(64)
-        .collect();
+    let trimmed = raw.trim_matches(|c: char| c.is_control() || c.is_whitespace());
+    let mut clean = String::with_capacity(trimmed.len().min(64));
+    for c in trimmed.chars().filter(|c| !c.is_control()).take(64) {
+        clean.push(c);
+    }
     if clean.is_empty() {
         fallback.to_owned()
     } else {
@@ -167,7 +197,12 @@ pub fn default_language() -> String {
 }
 
 pub fn normalize_language(raw: &str) -> String {
-    if raw.trim().eq_ignore_ascii_case("fr") || raw.trim().to_ascii_lowercase().starts_with("fr") {
+    if raw
+        .trim()
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"fr"))
+    {
         "fr".to_owned()
     } else {
         "en".to_owned()
@@ -218,8 +253,7 @@ pub fn detect_java8_path(appdata: &str, local_appdata: &str) -> String {
 
     // 2. JAVA_HOME if set on the machine
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let jh = PathBuf::from(java_home);
-        if let Some(javaw) = crate::runtimes::find_javaw_inside_dir(&jh) {
+        if let Some(javaw) = crate::runtimes::find_javaw_inside_dir(Path::new(&java_home)) {
             candidates.push(javaw);
         }
     }
@@ -234,7 +268,10 @@ pub fn detect_java8_path(appdata: &str, local_appdata: &str) -> String {
         PathBuf::from(r"C:\Program Files\Amazon Corretto"),
         PathBuf::from(r"C:\Program Files\Microsoft"),
         Path::new(appdata).join("PrismLauncher").join("java"),
-        Path::new(local_appdata).join("Programs").join("PrismLauncher").join("java"),
+        Path::new(local_appdata)
+            .join("Programs")
+            .join("PrismLauncher")
+            .join("java"),
     ];
     for root in &search_roots {
         let Ok(entries) = std::fs::read_dir(root) else {
@@ -242,7 +279,10 @@ pub fn detect_java8_path(appdata: &str, local_appdata: &str) -> String {
         };
         for entry in entries.flatten() {
             let folder_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if folder_name.contains("8") || folder_name.contains("1.8") || folder_name.contains("legacy") {
+            if folder_name.contains('8')
+                || folder_name.contains("1.8")
+                || folder_name.contains("legacy")
+            {
                 if let Some(javaw) = crate::runtimes::find_javaw_inside_dir(&entry.path()) {
                     candidates.push(javaw);
                 }
@@ -274,7 +314,7 @@ pub fn detect_java8_path(appdata: &str, local_appdata: &str) -> String {
         if !probe.is_java8 {
             continue;
         }
-        let mut score: i64 = 10_000;
+        let mut score: i64 = 10_000 + i64::from(probe.update_version) * 10;
         if probe.is_64bit {
             score += 5_000;
         }
@@ -282,7 +322,6 @@ pub fn detect_java8_path(appdata: &str, local_appdata: &str) -> String {
             // Legacy Java 8 (< 8u161) lacks modern TLS 1.2 default & DigiCert Global Root G2
             score -= 3_000;
         }
-        score += i64::from(probe.update_version) * 10;
         let low = cand.to_string_lossy().to_ascii_lowercase();
         if low.contains(".purefps") {
             score += 300;
@@ -294,59 +333,49 @@ pub fn detect_java8_path(appdata: &str, local_appdata: &str) -> String {
         }
     }
 
-    best.map(|(_, p)| p.to_string_lossy().to_string())
+    best.map(|(_, p)| p.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
 pub fn detect_minecraft_189_dirs(appdata: &str, _local_appdata: &str) -> (String, String, String) {
     let purefps_root = Path::new(appdata).join(".PureFPS");
-    let game_dir = purefps_root.to_string_lossy().to_string();
-    let libs_dir = purefps_root.join("libraries").to_string_lossy().to_string();
-    let assets_dir = purefps_root.join("assets").to_string_lossy().to_string();
+    let game_dir = purefps_root.to_string_lossy().into_owned();
+    let libs_dir = purefps_root.join("libraries").to_string_lossy().into_owned();
+    let assets_dir = purefps_root.join("assets").to_string_lossy().into_owned();
     (game_dir, libs_dir, assets_dir)
 }
 
 pub fn resolve_user_appdata() -> String {
-    if let Ok(v) = std::env::var("APPDATA") {
-        if !v.trim().is_empty() {
-            return v;
-        }
+    if let Some(v) = non_empty_env("APPDATA") {
+        return v;
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.trim().is_empty() {
-            return Path::new(&profile)
-                .join("AppData")
-                .join("Roaming")
-                .to_string_lossy()
-                .to_string();
-        }
+    if let Some(profile) = non_empty_env("USERPROFILE") {
+        return Path::new(&profile)
+            .join("AppData")
+            .join("Roaming")
+            .to_string_lossy()
+            .into_owned();
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return Path::new(&home)
-                .join(".local")
-                .join("share")
-                .to_string_lossy()
-                .to_string();
-        }
+    if let Some(home) = non_empty_env("HOME") {
+        return Path::new(&home)
+            .join(".local")
+            .join("share")
+            .to_string_lossy()
+            .into_owned();
     }
     ".".to_owned()
 }
 
 pub fn resolve_user_local_appdata() -> String {
-    if let Ok(v) = std::env::var("LOCALAPPDATA") {
-        if !v.trim().is_empty() {
-            return v;
-        }
+    if let Some(v) = non_empty_env("LOCALAPPDATA") {
+        return v;
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.trim().is_empty() {
-            return Path::new(&profile)
-                .join("AppData")
-                .join("Local")
-                .to_string_lossy()
-                .to_string();
-        }
+    if let Some(profile) = non_empty_env("USERPROFILE") {
+        return Path::new(&profile)
+            .join("AppData")
+            .join("Local")
+            .to_string_lossy()
+            .into_owned();
     }
     resolve_user_appdata()
 }
@@ -357,7 +386,8 @@ impl Default for LauncherPrefs {
         let local_appdata = resolve_user_local_appdata();
 
         let java_path = detect_java8_path(&appdata, &local_appdata);
-        let (game_dir, libraries_dir, assets_dir) = detect_minecraft_189_dirs(&appdata, &local_appdata);
+        let (game_dir, libraries_dir, assets_dir) =
+            detect_minecraft_189_dirs(&appdata, &local_appdata);
 
         Self {
             ram_mb: 3072,
@@ -403,9 +433,8 @@ impl std::fmt::Debug for MicrosoftAccount {
 /// vérifié est présent dans le magasin local (requis avant d'autoriser le mode hors-ligne).
 pub fn has_verified_minecraft_account(store: &AccountStore) -> bool {
     store.accounts.iter().any(|acc| {
-        let uuid_clean: String = acc.uuid.chars().filter(|c| c.is_ascii_hexdigit()).collect();
         !acc.username.trim().is_empty()
-            && uuid_clean.len() == 32
+            && acc.uuid.bytes().filter(u8::is_ascii_hexdigit).count() == 32
             && (!acc.refresh_token.trim().is_empty() || !acc.access_token.trim().is_empty())
     })
 }
@@ -466,6 +495,73 @@ pub struct ExportedProfileBundle {
     pub name: String,
     pub settings: PureClientSettings,
     pub modules: serde_json::Value,
+}
+
+/// Table unique des 52 réglages synchronisés entre JSON UI (`set_field`), bornes (`sanitize_bounds`)
+/// et fichier Java `purefps.properties` (`load_from_game_dir` / `save_to_game_dir`).
+macro_rules! for_each_pure_setting {
+    ($cb:ident) => {
+        $cb! {
+            ui_bools: [
+                (custom_main_menu, "customMainMenu"),
+                (black_hole_menu_sound, "blackHoleMenuSound"),
+                (tnt_timer, "tntTimer"),
+                (borderless_fullscreen, "borderlessFullscreen"),
+                (borderless_dwm_safe, "borderlessDwmSafe"),
+                (smooth_client_font, "smoothClientFont"),
+                (hud_enabled, "hudEnabled"),
+                (hud_fps_cps, "hudFpsCps"),
+                (hud_ping, "hudPing"),
+                (hud_sprint_status, "hudSprintStatus"),
+                (hud_keystrokes, "hudKeystrokes"),
+                (hud_armor, "hudArmor"),
+                (toggle_sprint, "toggleSprint"),
+                (sprint_toggled_active, "sprintToggledActive"),
+                (zoom_enabled, "zoomEnabled"),
+                (zoom_smooth_camera, "zoomSmoothCamera"),
+                (fullbright, "fullbright"),
+                (low_fire, "lowFire"),
+                (no_hurt_cam, "noHurtCam"),
+                (static_fov, "staticFov"),
+                (transparent_chat, "transparentChat"),
+            ],
+            engine_bools: [
+                (enabled, "enabled"),
+                (disable_gl_error_checks, "disableGlErrorChecks"),
+                (hardware_region_vao, "hardwareRegionVao"),
+                (region_multi_draw, "regionMultiDraw"),
+                (lazy_terrain_setup, "lazyTerrainSetup"),
+                (limit_distant_glint, "limitDistantGlint"),
+                (fast_item_render, "fastItemRender"),
+                (fast_baked_item_models, "fastBakedItemModels"),
+                (skip_void_fog_loop, "skipVoidFogLoop"),
+                (fast_fbo_blit, "fastFboBlit"),
+                (fast_frustum_pvertex, "fastFrustumPVertex"),
+                (async_skin_upload_pacing, "asyncSkinUploadPacing"),
+                (fast_scoreboard, "fastScoreboard"),
+                (fast_nametags, "fastNametags"),
+                (fast_armor_stands, "fastArmorStands"),
+                (fast_item_frames, "fastItemFrames"),
+                (fast_player_rendering, "fastPlayerRendering"),
+                (fast_sign_text, "fastSignText"),
+                (multi_threaded_chunk_build, "multiThreadedChunkBuild"),
+                (entity_occlusion_culling, "entityOcclusionCulling"),
+                (smart_animations, "smartAnimations"),
+                (skip_client_skylight_updates, "skipClientSkylightUpdates"),
+                (unfocused_fps_limiter, "unfocusedFpsLimiter"),
+                (island_core_culling, "islandCoreCulling"),
+                (smart_chunk_updates, "smartChunkUpdates"),
+                (menu_world_unload, "menuWorldUnload"),
+            ],
+            engine_ints: [
+                (max_item_frame_distance, "maxItemFrameDistance", 16, 160),
+                (max_entity_render_distance, "maxEntityRenderDistance", 16, 160),
+                (max_tile_entity_render_distance, "maxTileEntityRenderDistance", 16, 160),
+                (max_particles_per_layer, "maxParticlesPerLayer", 100, 4000),
+                (unfocused_fps_limit, "unfocusedFpsLimit", 5, 60),
+            ],
+        }
+    };
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,6 +700,90 @@ impl Default for PureClientSettings {
     }
 }
 
+macro_rules! impl_pure_settings_generated {
+    (
+        ui_bools: [$(($ub_field:ident, $ub_prop:literal)),* $(,)?],
+        engine_bools: [$(($eb_field:ident, $eb_prop:literal)),* $(,)?],
+        engine_ints: [$(($ei_field:ident, $ei_prop:literal, $ei_min:expr, $ei_max:expr)),* $(,)?],
+    ) => {
+        impl PureClientSettings {
+            pub fn sanitize_bounds(&mut self) {
+                $(self.$ei_field = self.$ei_field.clamp($ei_min, $ei_max);)*
+                self.language = normalize_language(&self.language);
+            }
+
+            pub fn set_field(&mut self, key: &str, value: &serde_json::Value) -> bool {
+                match key {
+                    "language" => {
+                        let Some(s) = value.as_str() else { return false; };
+                        self.language = normalize_language(s);
+                        true
+                    }
+                    $(
+                        stringify!($ub_field) => {
+                            let Some(b) = value.as_bool() else { return false; };
+                            self.$ub_field = b;
+                            true
+                        }
+                    )*
+                    $(
+                        stringify!($eb_field) => {
+                            let Some(b) = value.as_bool() else { return false; };
+                            self.$eb_field = b;
+                            self.active_profile = PureProfile::Custom;
+                            true
+                        }
+                    )*
+                    $(
+                        stringify!($ei_field) => {
+                            let Some(n) = parse_json_i32(value) else { return false; };
+                            self.$ei_field = n.clamp($ei_min, $ei_max);
+                            self.active_profile = PureProfile::Custom;
+                            true
+                        }
+                    )*
+                    _ => false,
+                }
+            }
+
+            fn apply_properties_map(&mut self, map: &BTreeMap<String, String>) {
+                if let Some(prof) = map.get("activeProfile") {
+                    self.active_profile = PureProfile::from_id(prof);
+                }
+                if let Some(lang) = map.get("language") {
+                    self.language = normalize_language(lang);
+                }
+                $(
+                    if let Some(v) = map.get($ub_prop) {
+                        self.$ub_field = v.eq_ignore_ascii_case("true");
+                    }
+                )*
+                $(
+                    if let Some(v) = map.get($eb_prop) {
+                        self.$eb_field = v.eq_ignore_ascii_case("true");
+                    }
+                )*
+                $(
+                    if let Some(n) = map.get($ei_prop).and_then(|v| v.parse::<i32>().ok()) {
+                        self.$ei_field = n;
+                    }
+                )*
+            }
+
+            fn populate_properties_map<'a>(&'a self, map: &mut BTreeMap<&'a str, Cow<'a, str>>) {
+                let b_str = |b: bool| Cow::Borrowed(if b { "true" } else { "false" });
+                map.insert("activeProfile", Cow::Borrowed(self.active_profile.id()));
+                map.insert("language", Cow::Owned(normalize_language(&self.language)));
+                $(map.insert($ub_prop, b_str(self.$ub_field));)*
+                $(map.insert($eb_prop, b_str(self.$eb_field));)*
+                $(map.insert($ei_prop, Cow::Owned(self.$ei_field.to_string()));)*
+            }
+        }
+    };
+}
+
+for_each_pure_setting!(impl_pure_settings_generated);
+
 impl PureClientSettings {
     pub fn apply_profile(&mut self, profile: PureProfile) {
         if profile == PureProfile::Custom {
@@ -625,177 +805,29 @@ impl PureClientSettings {
         self.fast_armor_stands = true;
         self.fast_item_frames = true;
         self.multi_threaded_chunk_build = true;
+        self.unfocused_fps_limit = 30;
 
-        match profile {
-            PureProfile::Fps => {
-                self.smart_animations = true;
-                self.limit_distant_glint = true;
-                self.entity_occlusion_culling = true;
-                self.fast_nametags = true;
-                self.max_item_frame_distance = 36;
-                self.fast_player_rendering = true;
-                self.fast_sign_text = true;
-                self.max_entity_render_distance = 48;
-                self.max_tile_entity_render_distance = 32;
-                self.max_particles_per_layer = 250;
-                self.skip_client_skylight_updates = true;
-                self.unfocused_fps_limit = 30;
-                self.island_core_culling = true;
-                self.smart_chunk_updates = true;
-                self.menu_world_unload = true;
-            }
-            PureProfile::Balanced => {
-                self.smart_animations = true;
-                self.limit_distant_glint = true;
-                self.entity_occlusion_culling = true;
-                self.fast_nametags = true;
-                self.max_item_frame_distance = 48;
-                self.fast_player_rendering = true;
-                self.fast_sign_text = true;
-                self.max_entity_render_distance = 64;
-                self.max_tile_entity_render_distance = 48;
-                self.max_particles_per_layer = 1000;
-                self.skip_client_skylight_updates = false;
-                self.unfocused_fps_limit = 30;
-                self.island_core_culling = true;
-                self.smart_chunk_updates = true;
-                self.menu_world_unload = true;
-            }
-            PureProfile::Quality => {
-                self.smart_animations = false;
-                self.limit_distant_glint = false;
-                self.entity_occlusion_culling = false;
-                self.fast_nametags = false;
-                self.max_item_frame_distance = 96;
-                self.fast_player_rendering = false;
-                self.fast_sign_text = false;
-                self.max_entity_render_distance = 128;
-                self.max_tile_entity_render_distance = 128;
-                self.max_particles_per_layer = 4000;
-                self.skip_client_skylight_updates = false;
-                self.unfocused_fps_limit = 30;
-                self.island_core_culling = false;
-                self.smart_chunk_updates = false;
-                self.menu_world_unload = false;
-            }
-            PureProfile::Custom => {}
-        }
-        self.active_profile = profile;
-    }
-
-    pub fn sanitize_bounds(&mut self) {
-        self.max_item_frame_distance = self.max_item_frame_distance.clamp(16, 160);
-        self.max_entity_render_distance = self.max_entity_render_distance.clamp(16, 160);
-        self.max_tile_entity_render_distance = self.max_tile_entity_render_distance.clamp(16, 160);
-        self.max_particles_per_layer = self.max_particles_per_layer.clamp(100, 4000);
-        self.unfocused_fps_limit = self.unfocused_fps_limit.clamp(5, 60);
-        self.language = normalize_language(&self.language);
-    }
-
-    pub fn set_field(&mut self, key: &str, value: &serde_json::Value) -> bool {
-        let parse_i32 = || -> Option<i32> {
-            if let Some(n) = value.as_i64() {
-                Some(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
-            } else if let Some(n) = value.as_u64() {
-                Some(n.min(i32::MAX as u64) as i32)
-            } else {
-                value.as_f64().filter(|f| f.is_finite()).map(|f| {
-                    f.round()
-                        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
-                })
-            }
+        let (opt, skip_skylight, item_dist, ent_dist, tile_dist, particles) = match profile {
+            PureProfile::Fps => (true, true, 36, 48, 32, 250),
+            PureProfile::Balanced => (true, false, 48, 64, 48, 1000),
+            PureProfile::Quality => (false, false, 96, 128, 128, 4000),
+            PureProfile::Custom => unreachable!(),
         };
-        let mut engine_edited = false;
-
-        match key {
-            "enabled" => {
-                let Some(b) = value.as_bool() else { return false; };
-                self.enabled = b;
-                engine_edited = true;
-            }
-            "custom_main_menu" => { let Some(b) = value.as_bool() else { return false; }; self.custom_main_menu = b; }
-            "black_hole_menu_sound" => { let Some(b) = value.as_bool() else { return false; }; self.black_hole_menu_sound = b; }
-            "tnt_timer" => { let Some(b) = value.as_bool() else { return false; }; self.tnt_timer = b; }
-            "borderless_fullscreen" => { let Some(b) = value.as_bool() else { return false; }; self.borderless_fullscreen = b; }
-            "borderless_dwm_safe" => { let Some(b) = value.as_bool() else { return false; }; self.borderless_dwm_safe = b; }
-            "smooth_client_font" => { let Some(b) = value.as_bool() else { return false; }; self.smooth_client_font = b; }
-            "hud_enabled" => { let Some(b) = value.as_bool() else { return false; }; self.hud_enabled = b; }
-            "hud_fps_cps" => { let Some(b) = value.as_bool() else { return false; }; self.hud_fps_cps = b; }
-            "hud_ping" => { let Some(b) = value.as_bool() else { return false; }; self.hud_ping = b; }
-            "hud_sprint_status" => { let Some(b) = value.as_bool() else { return false; }; self.hud_sprint_status = b; }
-            "hud_keystrokes" => { let Some(b) = value.as_bool() else { return false; }; self.hud_keystrokes = b; }
-            "hud_armor" => { let Some(b) = value.as_bool() else { return false; }; self.hud_armor = b; }
-            "toggle_sprint" => { let Some(b) = value.as_bool() else { return false; }; self.toggle_sprint = b; }
-            "sprint_toggled_active" => { let Some(b) = value.as_bool() else { return false; }; self.sprint_toggled_active = b; }
-            "zoom_enabled" => { let Some(b) = value.as_bool() else { return false; }; self.zoom_enabled = b; }
-            "zoom_smooth_camera" => { let Some(b) = value.as_bool() else { return false; }; self.zoom_smooth_camera = b; }
-            "fullbright" => { let Some(b) = value.as_bool() else { return false; }; self.fullbright = b; }
-            "low_fire" => { let Some(b) = value.as_bool() else { return false; }; self.low_fire = b; }
-            "no_hurt_cam" => { let Some(b) = value.as_bool() else { return false; }; self.no_hurt_cam = b; }
-            "static_fov" => { let Some(b) = value.as_bool() else { return false; }; self.static_fov = b; }
-            "transparent_chat" => { let Some(b) = value.as_bool() else { return false; }; self.transparent_chat = b; }
-
-            "disable_gl_error_checks" => { let Some(b) = value.as_bool() else { return false; }; self.disable_gl_error_checks = b; engine_edited = true; }
-            "hardware_region_vao" => { let Some(b) = value.as_bool() else { return false; }; self.hardware_region_vao = b; engine_edited = true; }
-            "region_multi_draw" => { let Some(b) = value.as_bool() else { return false; }; self.region_multi_draw = b; engine_edited = true; }
-            "lazy_terrain_setup" => { let Some(b) = value.as_bool() else { return false; }; self.lazy_terrain_setup = b; engine_edited = true; }
-            "limit_distant_glint" => { let Some(b) = value.as_bool() else { return false; }; self.limit_distant_glint = b; engine_edited = true; }
-            "fast_item_render" => { let Some(b) = value.as_bool() else { return false; }; self.fast_item_render = b; engine_edited = true; }
-            "fast_baked_item_models" => { let Some(b) = value.as_bool() else { return false; }; self.fast_baked_item_models = b; engine_edited = true; }
-            "skip_void_fog_loop" => { let Some(b) = value.as_bool() else { return false; }; self.skip_void_fog_loop = b; engine_edited = true; }
-            "fast_fbo_blit" => { let Some(b) = value.as_bool() else { return false; }; self.fast_fbo_blit = b; engine_edited = true; }
-            "fast_frustum_pvertex" => { let Some(b) = value.as_bool() else { return false; }; self.fast_frustum_pvertex = b; engine_edited = true; }
-            "async_skin_upload_pacing" => { let Some(b) = value.as_bool() else { return false; }; self.async_skin_upload_pacing = b; engine_edited = true; }
-            "fast_scoreboard" => { let Some(b) = value.as_bool() else { return false; }; self.fast_scoreboard = b; engine_edited = true; }
-            "fast_nametags" => { let Some(b) = value.as_bool() else { return false; }; self.fast_nametags = b; engine_edited = true; }
-            "fast_armor_stands" => { let Some(b) = value.as_bool() else { return false; }; self.fast_armor_stands = b; engine_edited = true; }
-            "fast_item_frames" => { let Some(b) = value.as_bool() else { return false; }; self.fast_item_frames = b; engine_edited = true; }
-            "fast_player_rendering" => { let Some(b) = value.as_bool() else { return false; }; self.fast_player_rendering = b; engine_edited = true; }
-            "fast_sign_text" => { let Some(b) = value.as_bool() else { return false; }; self.fast_sign_text = b; engine_edited = true; }
-            "multi_threaded_chunk_build" => { let Some(b) = value.as_bool() else { return false; }; self.multi_threaded_chunk_build = b; engine_edited = true; }
-            "entity_occlusion_culling" => { let Some(b) = value.as_bool() else { return false; }; self.entity_occlusion_culling = b; engine_edited = true; }
-            "smart_animations" => { let Some(b) = value.as_bool() else { return false; }; self.smart_animations = b; engine_edited = true; }
-            "skip_client_skylight_updates" => { let Some(b) = value.as_bool() else { return false; }; self.skip_client_skylight_updates = b; engine_edited = true; }
-            "unfocused_fps_limiter" => { let Some(b) = value.as_bool() else { return false; }; self.unfocused_fps_limiter = b; engine_edited = true; }
-            "island_core_culling" => { let Some(b) = value.as_bool() else { return false; }; self.island_core_culling = b; engine_edited = true; }
-            "smart_chunk_updates" => { let Some(b) = value.as_bool() else { return false; }; self.smart_chunk_updates = b; engine_edited = true; }
-            "menu_world_unload" => { let Some(b) = value.as_bool() else { return false; }; self.menu_world_unload = b; engine_edited = true; }
-            "max_item_frame_distance" => {
-                let Some(n) = parse_i32() else { return false; };
-                self.max_item_frame_distance = n.clamp(16, 160);
-                engine_edited = true;
-            }
-            "max_entity_render_distance" => {
-                let Some(n) = parse_i32() else { return false; };
-                self.max_entity_render_distance = n.clamp(16, 160);
-                engine_edited = true;
-            }
-            "max_tile_entity_render_distance" => {
-                let Some(n) = parse_i32() else { return false; };
-                self.max_tile_entity_render_distance = n.clamp(16, 160);
-                engine_edited = true;
-            }
-            "max_particles_per_layer" => {
-                let Some(n) = parse_i32() else { return false; };
-                self.max_particles_per_layer = n.clamp(100, 4000);
-                engine_edited = true;
-            }
-            "unfocused_fps_limit" => {
-                let Some(n) = parse_i32() else { return false; };
-                self.unfocused_fps_limit = n.clamp(5, 60);
-                engine_edited = true;
-            }
-            "language" => {
-                let Some(s) = value.as_str() else { return false; };
-                self.language = normalize_language(s);
-            }
-            _ => return false,
-        }
-
-        if engine_edited {
-            self.active_profile = PureProfile::Custom;
-        }
-        true
+        self.smart_animations = opt;
+        self.limit_distant_glint = opt;
+        self.entity_occlusion_culling = opt;
+        self.fast_nametags = opt;
+        self.fast_player_rendering = opt;
+        self.fast_sign_text = opt;
+        self.island_core_culling = opt;
+        self.smart_chunk_updates = opt;
+        self.menu_world_unload = opt;
+        self.skip_client_skylight_updates = skip_skylight;
+        self.max_item_frame_distance = item_dist;
+        self.max_entity_render_distance = ent_dist;
+        self.max_tile_entity_render_distance = tile_dist;
+        self.max_particles_per_layer = particles;
+        self.active_profile = profile;
     }
 
     pub fn load_from_game_dir(game_dir: &str) -> Self {
@@ -816,77 +848,7 @@ impl PureClientSettings {
             }
         }
 
-        let b = |m: &BTreeMap<String, String>, key: &str, def: bool| -> bool {
-            m.get(key)
-                .map(|v| v.eq_ignore_ascii_case("true"))
-                .unwrap_or(def)
-        };
-        let i = |m: &BTreeMap<String, String>, key: &str, def: i32| -> i32 {
-            m.get(key).and_then(|v| v.parse::<i32>().ok()).unwrap_or(def)
-        };
-
-        if let Some(prof) = map.get("activeProfile") {
-            s.active_profile = PureProfile::from_id(prof);
-        }
-        if let Some(lang) = map.get("language") {
-            s.language = normalize_language(lang);
-        }
-        s.enabled = b(&map, "enabled", s.enabled);
-        s.custom_main_menu = b(&map, "customMainMenu", s.custom_main_menu);
-        s.black_hole_menu_sound = b(&map, "blackHoleMenuSound", s.black_hole_menu_sound);
-        s.tnt_timer = b(&map, "tntTimer", s.tnt_timer);
-        s.borderless_fullscreen = b(&map, "borderlessFullscreen", s.borderless_fullscreen);
-        s.borderless_dwm_safe = b(&map, "borderlessDwmSafe", s.borderless_dwm_safe);
-        s.smooth_client_font = b(&map, "smoothClientFont", s.smooth_client_font);
-        s.hud_enabled = b(&map, "hudEnabled", s.hud_enabled);
-        s.hud_fps_cps = b(&map, "hudFpsCps", s.hud_fps_cps);
-        s.hud_ping = b(&map, "hudPing", s.hud_ping);
-        s.hud_sprint_status = b(&map, "hudSprintStatus", s.hud_sprint_status);
-        s.hud_keystrokes = b(&map, "hudKeystrokes", s.hud_keystrokes);
-        s.hud_armor = b(&map, "hudArmor", s.hud_armor);
-        s.toggle_sprint = b(&map, "toggleSprint", s.toggle_sprint);
-        s.sprint_toggled_active = b(&map, "sprintToggledActive", s.sprint_toggled_active);
-        s.zoom_enabled = b(&map, "zoomEnabled", s.zoom_enabled);
-        s.zoom_smooth_camera = b(&map, "zoomSmoothCamera", s.zoom_smooth_camera);
-        s.fullbright = b(&map, "fullbright", s.fullbright);
-        s.low_fire = b(&map, "lowFire", s.low_fire);
-        s.no_hurt_cam = b(&map, "noHurtCam", s.no_hurt_cam);
-        s.static_fov = b(&map, "staticFov", s.static_fov);
-        s.transparent_chat = b(&map, "transparentChat", s.transparent_chat);
-
-        s.disable_gl_error_checks = b(&map, "disableGlErrorChecks", s.disable_gl_error_checks);
-        s.hardware_region_vao = b(&map, "hardwareRegionVao", s.hardware_region_vao);
-        s.region_multi_draw = b(&map, "regionMultiDraw", s.region_multi_draw);
-        s.lazy_terrain_setup = b(&map, "lazyTerrainSetup", s.lazy_terrain_setup);
-        s.limit_distant_glint = b(&map, "limitDistantGlint", s.limit_distant_glint);
-        s.fast_item_render = b(&map, "fastItemRender", s.fast_item_render);
-        s.fast_baked_item_models = b(&map, "fastBakedItemModels", s.fast_baked_item_models);
-        s.skip_void_fog_loop = b(&map, "skipVoidFogLoop", s.skip_void_fog_loop);
-        s.fast_fbo_blit = b(&map, "fastFboBlit", s.fast_fbo_blit);
-        s.fast_frustum_pvertex = b(&map, "fastFrustumPVertex", s.fast_frustum_pvertex);
-        s.async_skin_upload_pacing = b(&map, "asyncSkinUploadPacing", s.async_skin_upload_pacing);
-        s.fast_scoreboard = b(&map, "fastScoreboard", s.fast_scoreboard);
-        s.fast_nametags = b(&map, "fastNametags", s.fast_nametags);
-        s.fast_armor_stands = b(&map, "fastArmorStands", s.fast_armor_stands);
-        s.fast_item_frames = b(&map, "fastItemFrames", s.fast_item_frames);
-        s.max_item_frame_distance = i(&map, "maxItemFrameDistance", s.max_item_frame_distance);
-        s.fast_player_rendering = b(&map, "fastPlayerRendering", s.fast_player_rendering);
-        s.fast_sign_text = b(&map, "fastSignText", s.fast_sign_text);
-        s.multi_threaded_chunk_build = b(&map, "multiThreadedChunkBuild", s.multi_threaded_chunk_build);
-        s.entity_occlusion_culling = b(&map, "entityOcclusionCulling", s.entity_occlusion_culling);
-        s.smart_animations = b(&map, "smartAnimations", s.smart_animations);
-        s.max_entity_render_distance = i(&map, "maxEntityRenderDistance", s.max_entity_render_distance);
-        s.max_tile_entity_render_distance =
-            i(&map, "maxTileEntityRenderDistance", s.max_tile_entity_render_distance);
-        s.max_particles_per_layer = i(&map, "maxParticlesPerLayer", s.max_particles_per_layer);
-        s.skip_client_skylight_updates =
-            b(&map, "skipClientSkylightUpdates", s.skip_client_skylight_updates);
-        s.unfocused_fps_limiter = b(&map, "unfocusedFpsLimiter", s.unfocused_fps_limiter);
-        s.unfocused_fps_limit = i(&map, "unfocusedFpsLimit", s.unfocused_fps_limit);
-        s.island_core_culling = b(&map, "islandCoreCulling", s.island_core_culling);
-        s.smart_chunk_updates = b(&map, "smartChunkUpdates", s.smart_chunk_updates);
-        s.menu_world_unload = b(&map, "menuWorldUnload", s.menu_world_unload);
-
+        s.apply_properties_map(&map);
         s.sanitize_bounds();
         s.extra_props = map;
         s
@@ -894,91 +856,32 @@ impl PureClientSettings {
 
     pub fn save_to_game_dir(&self, game_dir: &str) -> Result<(), String> {
         let config_dir = Path::new(game_dir).join("config");
-        std::fs::create_dir_all(&config_dir).map_err(|e| format!("Création dossier config: {e}"))?;
+        std::fs::create_dir_all(&config_dir)
+            .map_err(|e| format!("Création dossier config: {e}"))?;
         let path = config_dir.join("purefps.properties");
 
-        let mut map = self.extra_props.clone();
-        map.insert("activeProfile".into(), self.active_profile.id().into());
-        map.insert("language".into(), normalize_language(&self.language));
-        map.insert("enabled".into(), self.enabled.to_string());
-        map.insert("customMainMenu".into(), self.custom_main_menu.to_string());
-        map.insert(
-            "blackHoleMenuSound".into(),
-            self.black_hole_menu_sound.to_string(),
-        );
-        map.insert("tntTimer".into(), self.tnt_timer.to_string());
-        map.insert("borderlessFullscreen".into(), self.borderless_fullscreen.to_string());
-        map.insert("borderlessDwmSafe".into(), self.borderless_dwm_safe.to_string());
-        map.insert("smoothClientFont".into(), self.smooth_client_font.to_string());
-        map.insert("hudEnabled".into(), self.hud_enabled.to_string());
-        map.insert("hudFpsCps".into(), self.hud_fps_cps.to_string());
-        map.insert("hudPing".into(), self.hud_ping.to_string());
-        map.insert("hudSprintStatus".into(), self.hud_sprint_status.to_string());
-        map.insert("hudKeystrokes".into(), self.hud_keystrokes.to_string());
-        map.insert("hudArmor".into(), self.hud_armor.to_string());
-        map.insert("toggleSprint".into(), self.toggle_sprint.to_string());
-        map.insert("sprintToggledActive".into(), self.sprint_toggled_active.to_string());
-        map.insert("zoomEnabled".into(), self.zoom_enabled.to_string());
-        map.insert("zoomSmoothCamera".into(), self.zoom_smooth_camera.to_string());
-        map.insert("fullbright".into(), self.fullbright.to_string());
-        map.insert("lowFire".into(), self.low_fire.to_string());
-        map.insert("noHurtCam".into(), self.no_hurt_cam.to_string());
-        map.insert("staticFov".into(), self.static_fov.to_string());
-        map.insert("transparentChat".into(), self.transparent_chat.to_string());
+        let mut map: BTreeMap<&str, Cow<'_, str>> = self
+            .extra_props
+            .iter()
+            .map(|(k, v)| (k.as_str(), Cow::Borrowed(v.as_str())))
+            .collect();
+        self.populate_properties_map(&mut map);
 
-        map.insert("disableGlErrorChecks".into(), self.disable_gl_error_checks.to_string());
-        map.insert("hardwareRegionVao".into(), self.hardware_region_vao.to_string());
-        map.insert("regionMultiDraw".into(), self.region_multi_draw.to_string());
-        map.insert("lazyTerrainSetup".into(), self.lazy_terrain_setup.to_string());
-        map.insert("limitDistantGlint".into(), self.limit_distant_glint.to_string());
-        map.insert("fastItemRender".into(), self.fast_item_render.to_string());
-        map.insert("fastBakedItemModels".into(), self.fast_baked_item_models.to_string());
-        map.insert("skipVoidFogLoop".into(), self.skip_void_fog_loop.to_string());
-        map.insert("fastFboBlit".into(), self.fast_fbo_blit.to_string());
-        map.insert("fastFrustumPVertex".into(), self.fast_frustum_pvertex.to_string());
-        map.insert("asyncSkinUploadPacing".into(), self.async_skin_upload_pacing.to_string());
-        map.insert("fastScoreboard".into(), self.fast_scoreboard.to_string());
-        map.insert("fastNametags".into(), self.fast_nametags.to_string());
-        map.insert("fastArmorStands".into(), self.fast_armor_stands.to_string());
-        map.insert("fastItemFrames".into(), self.fast_item_frames.to_string());
-        map.insert("maxItemFrameDistance".into(), self.max_item_frame_distance.to_string());
-        map.insert("fastPlayerRendering".into(), self.fast_player_rendering.to_string());
-        map.insert("fastSignText".into(), self.fast_sign_text.to_string());
-        map.insert("multiThreadedChunkBuild".into(), self.multi_threaded_chunk_build.to_string());
-        map.insert("entityOcclusionCulling".into(), self.entity_occlusion_culling.to_string());
-        map.insert("smartAnimations".into(), self.smart_animations.to_string());
-        map.insert("maxEntityRenderDistance".into(), self.max_entity_render_distance.to_string());
-        map.insert(
-            "maxTileEntityRenderDistance".into(),
-            self.max_tile_entity_render_distance.to_string(),
-        );
-        map.insert("maxParticlesPerLayer".into(), self.max_particles_per_layer.to_string());
-        map.insert(
-            "skipClientSkylightUpdates".into(),
-            self.skip_client_skylight_updates.to_string(),
-        );
-        map.insert("unfocusedFpsLimiter".into(), self.unfocused_fps_limiter.to_string());
-        map.insert("unfocusedFpsLimit".into(), self.unfocused_fps_limit.to_string());
-        map.insert("islandCoreCulling".into(), self.island_core_culling.to_string());
-        map.insert("smartChunkUpdates".into(), self.smart_chunk_updates.to_string());
-        map.insert("menuWorldUnload".into(), self.menu_world_unload.to_string());
-
-        let mut out = String::from("# MashClient 1.0.0 Configuration\n");
+        let mut out = String::with_capacity(map.len() * 32 + 40);
+        out.push_str("# MashClient 1.0.0 Configuration\n");
         for (k, v) in &map {
-            let clean_k: String = k
-                .chars()
-                .filter(|c| !c.is_control() && !matches!(c, '=' | ':' | '#' | '!' | '\r' | '\n'))
-                .collect();
-            if clean_k.is_empty() {
+            let is_valid_key_char =
+                |c: char| !c.is_control() && !matches!(c, '=' | ':' | '#' | '!' | '\r' | '\n');
+            if !k.chars().any(is_valid_key_char) {
                 continue;
             }
-            let clean_v: String = v
-                .chars()
-                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
-                .collect();
-            out.push_str(&clean_k);
+            for c in k.chars().filter(|&c| is_valid_key_char(c)) {
+                out.push(c);
+            }
             out.push('=');
-            out.push_str(&clean_v);
+            for c in v.chars().filter(|&c| !matches!(c, '\r' | '\n' | '\0')) {
+                out.push(c);
+            }
             out.push('\n');
         }
         write_file_atomic(&path, &out, false)
@@ -999,82 +902,82 @@ impl PureClientSettings {
             return;
         };
 
-        let mut updated_lines: Vec<String> = Vec::new();
-        let mut saw_vbo = false;
-        let mut saw_vsync = false;
-        let mut saw_max_fps = false;
-        let mut saw_fullscreen = false;
+        let mut updated_lines: Vec<&str> = Vec::with_capacity(existing.lines().count() + 4);
+        let mut saw = [false; 4]; // [useVbo, enableVsync, maxFps, fullscreen]
         let mut changed = false;
 
-        for line in existing.lines() {
-            if line.starts_with("useVbo:") {
-                saw_vbo = true;
-                if line.trim() != "useVbo:true" {
-                    updated_lines.push("useVbo:true".to_owned());
-                    changed = true;
-                } else {
-                    updated_lines.push(line.to_owned());
+        let fixed_rules: [(usize, &str, &str, bool); 3] = [
+            (0, "useVbo:", "useVbo:true", true),
+            (1, "enableVsync:", "enableVsync:false", true),
+            (3, "fullscreen:", "fullscreen:false", self.borderless_fullscreen),
+        ];
+
+        'lines: for line in existing.lines() {
+            for &(idx, prefix, expected, active) in &fixed_rules {
+                if active && line.starts_with(prefix) {
+                    saw[idx] = true;
+                    if line.trim() != expected {
+                        updated_lines.push(expected);
+                        changed = true;
+                    } else {
+                        updated_lines.push(line);
+                    }
+                    continue 'lines;
                 }
-            } else if line.starts_with("enableVsync:") {
-                saw_vsync = true;
-                if line.trim() != "enableVsync:false" {
-                    updated_lines.push("enableVsync:false".to_owned());
+            }
+            if let Some(raw_fps) = line.strip_prefix("maxFps:") {
+                saw[2] = true;
+                if raw_fps.trim().parse::<i32>().unwrap_or(120) <= 240 {
+                    updated_lines.push("maxFps:260");
                     changed = true;
                 } else {
-                    updated_lines.push(line.to_owned());
-                }
-            } else if let Some(raw_fps) = line.strip_prefix("maxFps:") {
-                saw_max_fps = true;
-                let parsed = raw_fps.trim().parse::<i32>().unwrap_or(120);
-                if parsed <= 240 {
-                    updated_lines.push("maxFps:260".to_owned());
-                    changed = true;
-                } else {
-                    updated_lines.push(line.to_owned());
-                }
-            } else if self.borderless_fullscreen && line.starts_with("fullscreen:") {
-                saw_fullscreen = true;
-                if line.trim() != "fullscreen:false" {
-                    updated_lines.push("fullscreen:false".to_owned());
-                    changed = true;
-                } else {
-                    updated_lines.push(line.to_owned());
+                    updated_lines.push(line);
                 }
             } else {
-                updated_lines.push(line.to_owned());
+                updated_lines.push(line);
             }
         }
 
-        if !saw_vbo {
-            updated_lines.push("useVbo:true".to_owned());
-            changed = true;
-        }
-        if !saw_vsync {
-            updated_lines.push("enableVsync:false".to_owned());
-            changed = true;
-        }
-        if !saw_max_fps {
-            updated_lines.push("maxFps:260".to_owned());
-            changed = true;
-        }
-        if self.borderless_fullscreen && !saw_fullscreen {
-            updated_lines.push("fullscreen:false".to_owned());
-            changed = true;
+        for (missing, entry) in [
+            (!saw[0], "useVbo:true"),
+            (!saw[1], "enableVsync:false"),
+            (!saw[2], "maxFps:260"),
+            (self.borderless_fullscreen && !saw[3], "fullscreen:false"),
+        ] {
+            if missing {
+                updated_lines.push(entry);
+                changed = true;
+            }
         }
 
         if changed {
-            let content = updated_lines.join("\n") + "\n";
+            let mut content = String::with_capacity(existing.len() + 64);
+            for line in updated_lines {
+                content.push_str(line);
+                content.push('\n');
+            }
             let _ = write_file_atomic(&options_path, &content, false);
         }
     }
 }
 
 pub fn empty_modules_json() -> serde_json::Value {
-    serde_json::json!({
-        "client": "MashClient",
-        "version": "1.0.0",
-        "modules": {}
-    })
+    serde_json::json!({ "client": "MashClient", "version": "1.0.0", "modules": {} })
+}
+
+fn normalize_modules_root(
+    root: &mut serde_json::Value,
+) -> Option<&mut serde_json::Map<String, serde_json::Value>> {
+    if !root.is_object() {
+        *root = empty_modules_json();
+    }
+    let obj = root.as_object_mut()?;
+    obj.insert("client".to_owned(), serde_json::Value::String("MashClient".to_owned()));
+    obj.insert("version".to_owned(), serde_json::Value::String("1.0.0".to_owned()));
+    if !obj.get("modules").is_some_and(serde_json::Value::is_object) {
+        obj.insert("modules".to_owned(), serde_json::json!({}));
+    }
+    obj.get_mut("modules").and_then(serde_json::Value::as_object_mut)
 }
 
 pub fn load_modules_json(game_dir: &str) -> serde_json::Value {
@@ -1084,32 +987,15 @@ pub fn load_modules_json(game_dir: &str) -> serde_json::Value {
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .filter(|v| v.is_object())
         .unwrap_or_else(empty_modules_json);
-
-    if let Some(obj) = root.as_object_mut() {
-        obj.insert("client".to_owned(), serde_json::Value::String("MashClient".to_owned()));
-        obj.insert("version".to_owned(), serde_json::Value::String("1.0.0".to_owned()));
-        if !obj.get("modules").is_some_and(serde_json::Value::is_object) {
-            obj.insert("modules".to_owned(), serde_json::json!({}));
-        }
-    }
+    let _ = normalize_modules_root(&mut root);
     root
 }
 
 pub fn save_modules_json(game_dir: &str, data: &serde_json::Value) -> Result<(), String> {
     let config_dir = Path::new(game_dir).join("config");
     std::fs::create_dir_all(&config_dir).map_err(|e| format!("Création dossier config: {e}"))?;
-    let mut normalized = if data.is_object() {
-        data.clone()
-    } else {
-        empty_modules_json()
-    };
-    if let Some(obj) = normalized.as_object_mut() {
-        obj.insert("client".to_owned(), serde_json::Value::String("MashClient".to_owned()));
-        obj.insert("version".to_owned(), serde_json::Value::String("1.0.0".to_owned()));
-        if !obj.get("modules").is_some_and(serde_json::Value::is_object) {
-            obj.insert("modules".to_owned(), serde_json::json!({}));
-        }
-    }
+    let mut normalized = if data.is_object() { data.clone() } else { empty_modules_json() };
+    let _ = normalize_modules_root(&mut normalized);
     let json = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("Sérialisation mashclient_modules.json: {e}"))?;
     write_file_atomic(&config_dir.join("mashclient_modules.json"), &json, false)
@@ -1137,8 +1023,7 @@ fn set_mod_enabled_in_map(
     mod_id: &str,
     enabled: bool,
 ) {
-    let m = ensure_mod_obj(mods_map, mod_id);
-    m.insert("enabled".to_owned(), serde_json::Value::Bool(enabled));
+    ensure_mod_obj(mods_map, mod_id).insert("enabled".to_owned(), serde_json::Value::Bool(enabled));
 }
 
 fn set_mod_setting_in_map(
@@ -1156,291 +1041,124 @@ fn set_mod_setting_in_map(
     }
 }
 
-/// Synchronise les réglages `PureClientSettings` (`purefps.properties`) vers l'arbre JSON des modules (`mashclient_modules.json`).
-pub fn sync_pure_settings_to_modules_json(
-    settings: &PureClientSettings,
-    root: &mut serde_json::Value,
-) {
-    if !root.is_object() {
-        *root = empty_modules_json();
-    }
-    let Some(root_obj) = root.as_object_mut() else {
-        return;
+/// Source unique de vérité pour la synchronisation bidirectionnelle `PureClientSettings` <-> `mashclient_modules.json`.
+macro_rules! define_module_bidirectional_sync {
+    (
+        ui_toggles: [$(($ui_id:literal => $ui_field:ident)),* $(,)?],
+        engine_toggles: [$(($eng_id:literal => $eng_field:ident $(+ $eng_extra:ident)?)),* $(,)?],
+        int_settings: [$(($si_id:literal, $si_key:literal => $si_field:ident, $si_min:expr, $si_max:expr)),* $(,)?],
+        bool_settings: [$(($sb_id:literal, $sb_key:literal => $sb_field:ident, engine: $sb_eng:literal)),* $(,)?],
+    ) => {
+        /// Synchronise les réglages `PureClientSettings` (`purefps.properties`) vers l'arbre JSON des modules (`mashclient_modules.json`).
+        pub fn sync_pure_settings_to_modules_json(
+            settings: &PureClientSettings,
+            root: &mut serde_json::Value,
+        ) {
+            let Some(mods) = normalize_modules_root(root) else {
+                return;
+            };
+            $(set_mod_enabled_in_map(mods, $eng_id, settings.$eng_field);)*
+            $(set_mod_enabled_in_map(mods, $ui_id, settings.$ui_field);)*
+            $(set_mod_setting_in_map(mods, $si_id, $si_key, serde_json::json!(settings.$si_field));)*
+            $(set_mod_setting_in_map(mods, $sb_id, $sb_key, serde_json::json!(settings.$sb_field));)*
+        }
+
+        /// Répercute la modification d'un module (`mashclient_modules.json`) vers `PureClientSettings` (`purefps.properties`).
+        pub fn apply_module_entry_to_pure_settings(
+            mod_id: &str,
+            entry: &serde_json::Value,
+            settings: &mut PureClientSettings,
+        ) {
+            let mut engine_edited = false;
+            if let Some(en) = entry.get("enabled").and_then(serde_json::Value::as_bool) {
+                match mod_id {
+                    $($ui_id => settings.$ui_field = en,)*
+                    $($eng_id => {
+                        settings.$eng_field = en;
+                        $(settings.$eng_extra = en;)?
+                        engine_edited = true;
+                    })*
+                    _ => {}
+                }
+            }
+            if let Some(cfg) = entry.get("settings").and_then(serde_json::Value::as_object) {
+                $(
+                    if mod_id == $si_id {
+                        if let Some(n) = cfg.get($si_key).and_then(parse_json_i32) {
+                            settings.$si_field = n.clamp($si_min, $si_max);
+                            engine_edited = true;
+                        }
+                    }
+                )*
+                $(
+                    if mod_id == $sb_id {
+                        if let Some(b) = cfg.get($sb_key).and_then(serde_json::Value::as_bool) {
+                            settings.$sb_field = b;
+                            if $sb_eng {
+                                engine_edited = true;
+                            }
+                        }
+                    }
+                )*
+            }
+            if engine_edited {
+                settings.active_profile = PureProfile::Custom;
+            }
+        }
     };
-    root_obj.insert("client".to_owned(), serde_json::Value::String("MashClient".to_owned()));
-    root_obj.insert("version".to_owned(), serde_json::Value::String("1.0.0".to_owned()));
-    if !root_obj.get("modules").is_some_and(serde_json::Value::is_object) {
-        root_obj.insert("modules".to_owned(), serde_json::json!({}));
-    }
-    let Some(mods) = root_obj.get_mut("modules").and_then(serde_json::Value::as_object_mut) else {
-        return;
-    };
-
-    set_mod_enabled_in_map(mods, "eng_region_multidraw", settings.region_multi_draw);
-    set_mod_enabled_in_map(mods, "eng_island_core_cull", settings.island_core_culling);
-    set_mod_enabled_in_map(mods, "eng_smart_chunk_updates", settings.smart_chunk_updates);
-    set_mod_enabled_in_map(mods, "eng_menu_world_unload", settings.menu_world_unload);
-    set_mod_enabled_in_map(mods, "eng_lazy_terrain_bfs", settings.lazy_terrain_setup);
-    set_mod_enabled_in_map(mods, "eng_frustum_pvertex", settings.fast_frustum_pvertex);
-    set_mod_enabled_in_map(mods, "eng_fbo_blit_gl30", settings.fast_fbo_blit);
-    set_mod_enabled_in_map(mods, "eng_no_gl_error", settings.disable_gl_error_checks);
-    set_mod_enabled_in_map(mods, "eng_smart_animations", settings.smart_animations);
-    set_mod_enabled_in_map(mods, "eng_entity_culling", settings.entity_occlusion_culling);
-    set_mod_enabled_in_map(mods, "eng_item_frame_opt", settings.fast_item_frames);
-    set_mod_enabled_in_map(mods, "eng_player_opt", settings.fast_player_rendering);
-    set_mod_enabled_in_map(mods, "eng_baked_items", settings.fast_baked_item_models);
-    set_mod_enabled_in_map(mods, "eng_fast_scoreboard_gpu", settings.fast_scoreboard);
-    set_mod_enabled_in_map(mods, "eng_armor_stand_opt", settings.fast_armor_stands);
-    set_mod_enabled_in_map(mods, "eng_chunk_threads", settings.multi_threaded_chunk_build);
-    set_mod_enabled_in_map(mods, "eng_skin_pacing", settings.async_skin_upload_pacing);
-    set_mod_enabled_in_map(mods, "eng_distant_glint", settings.limit_distant_glint);
-    set_mod_enabled_in_map(mods, "eng_void_fog_skip", settings.skip_void_fog_loop);
-    set_mod_enabled_in_map(mods, "eng_unfocused_saver", settings.unfocused_fps_limiter);
-
-    set_mod_enabled_in_map(mods, "pvp_toggle_sprint", settings.toggle_sprint);
-    set_mod_enabled_in_map(mods, "pvp_zoom", settings.zoom_enabled);
-    set_mod_enabled_in_map(mods, "pvp_low_fire", settings.low_fire);
-    set_mod_enabled_in_map(mods, "pvp_no_hurtcam", settings.no_hurt_cam);
-    set_mod_enabled_in_map(mods, "vis_fullbright", settings.fullbright);
-    set_mod_enabled_in_map(mods, "vis_tnt_timer", settings.tnt_timer);
-    set_mod_enabled_in_map(mods, "vis_gui_font_hd", settings.smooth_client_font);
-    set_mod_enabled_in_map(mods, "wld_borderless", settings.borderless_fullscreen);
-    set_mod_enabled_in_map(mods, "wld_custom_main_menu", settings.custom_main_menu);
-    set_mod_enabled_in_map(mods, "hud_fps", settings.hud_fps_cps);
-    set_mod_enabled_in_map(mods, "hud_ping", settings.hud_ping);
-    set_mod_enabled_in_map(mods, "hud_keystrokes", settings.hud_keystrokes);
-    set_mod_enabled_in_map(mods, "hud_armor", settings.hud_armor);
-
-    set_mod_setting_in_map(
-        mods,
-        "eng_entity_culling",
-        "max_dist",
-        serde_json::json!(settings.max_entity_render_distance),
-    );
-    set_mod_setting_in_map(
-        mods,
-        "eng_entity_culling",
-        "occlusion",
-        serde_json::json!(settings.entity_occlusion_culling),
-    );
-    set_mod_setting_in_map(
-        mods,
-        "eng_item_frame_opt",
-        "max_dist",
-        serde_json::json!(settings.max_item_frame_distance),
-    );
-    set_mod_setting_in_map(
-        mods,
-        "eng_tile_culling",
-        "max_dist",
-        serde_json::json!(settings.max_tile_entity_render_distance),
-    );
-    set_mod_setting_in_map(
-        mods,
-        "eng_particle_engine",
-        "max_particles",
-        serde_json::json!(settings.max_particles_per_layer),
-    );
-    set_mod_setting_in_map(
-        mods,
-        "eng_unfocused_saver",
-        "fps_cap",
-        serde_json::json!(settings.unfocused_fps_limit),
-    );
-    set_mod_setting_in_map(
-        mods,
-        "wld_borderless",
-        "dwm_safe_plus1",
-        serde_json::json!(settings.borderless_dwm_safe),
-    );
-    set_mod_setting_in_map(
-        mods,
-        "wld_custom_main_menu",
-        "black_hole_sound",
-        serde_json::json!(settings.black_hole_menu_sound),
-    );
-    set_mod_setting_in_map(
-        mods,
-        "pvp_zoom",
-        "cinematic_cam",
-        serde_json::json!(settings.zoom_smooth_camera),
-    );
 }
 
-/// Répercute la modification d'un module (`mashclient_modules.json`) vers `PureClientSettings` (`purefps.properties`).
-pub fn apply_module_entry_to_pure_settings(
-    mod_id: &str,
-    entry: &serde_json::Value,
-    settings: &mut PureClientSettings,
-) {
-    let mut engine_edited = false;
-    if let Some(en) = entry.get("enabled").and_then(serde_json::Value::as_bool) {
-        match mod_id {
-            "hud_fps" => settings.hud_fps_cps = en,
-            "hud_ping" => settings.hud_ping = en,
-            "hud_keystrokes" => settings.hud_keystrokes = en,
-            "hud_armor" => settings.hud_armor = en,
-            "pvp_toggle_sprint" => settings.toggle_sprint = en,
-            "pvp_zoom" => settings.zoom_enabled = en,
-            "pvp_low_fire" => settings.low_fire = en,
-            "pvp_no_hurtcam" => settings.no_hurt_cam = en,
-            "vis_fullbright" => settings.fullbright = en,
-            "vis_tnt_timer" => settings.tnt_timer = en,
-            "vis_gui_font_hd" => settings.smooth_client_font = en,
-            "wld_borderless" => settings.borderless_fullscreen = en,
-            "wld_custom_main_menu" => settings.custom_main_menu = en,
-            "eng_region_multidraw" => {
-                settings.region_multi_draw = en;
-                settings.hardware_region_vao = en;
-                engine_edited = true;
-            }
-            "eng_island_core_cull" => {
-                settings.island_core_culling = en;
-                engine_edited = true;
-            }
-            "eng_smart_chunk_updates" => {
-                settings.smart_chunk_updates = en;
-                engine_edited = true;
-            }
-            "eng_menu_world_unload" => {
-                settings.menu_world_unload = en;
-                engine_edited = true;
-            }
-            "eng_lazy_terrain_bfs" => {
-                settings.lazy_terrain_setup = en;
-                engine_edited = true;
-            }
-            "eng_frustum_pvertex" => {
-                settings.fast_frustum_pvertex = en;
-                engine_edited = true;
-            }
-            "eng_fbo_blit_gl30" => {
-                settings.fast_fbo_blit = en;
-                engine_edited = true;
-            }
-            "eng_no_gl_error" => {
-                settings.disable_gl_error_checks = en;
-                engine_edited = true;
-            }
-            "eng_smart_animations" => {
-                settings.smart_animations = en;
-                engine_edited = true;
-            }
-            "eng_entity_culling" => {
-                settings.entity_occlusion_culling = en;
-                engine_edited = true;
-            }
-            "eng_item_frame_opt" => {
-                settings.fast_item_frames = en;
-                engine_edited = true;
-            }
-            "eng_player_opt" => {
-                settings.fast_player_rendering = en;
-                engine_edited = true;
-            }
-            "eng_baked_items" => {
-                settings.fast_baked_item_models = en;
-                settings.fast_item_render = en;
-                engine_edited = true;
-            }
-            "eng_fast_scoreboard_gpu" => {
-                settings.fast_scoreboard = en;
-                engine_edited = true;
-            }
-            "eng_armor_stand_opt" => {
-                settings.fast_armor_stands = en;
-                engine_edited = true;
-            }
-            "eng_chunk_threads" => {
-                settings.multi_threaded_chunk_build = en;
-                engine_edited = true;
-            }
-            "eng_skin_pacing" => {
-                settings.async_skin_upload_pacing = en;
-                engine_edited = true;
-            }
-            "eng_distant_glint" => {
-                settings.limit_distant_glint = en;
-                engine_edited = true;
-            }
-            "eng_void_fog_skip" => {
-                settings.skip_void_fog_loop = en;
-                engine_edited = true;
-            }
-            "eng_unfocused_saver" => {
-                settings.unfocused_fps_limiter = en;
-                engine_edited = true;
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(cfg) = entry.get("settings").and_then(serde_json::Value::as_object) {
-        let num_i32 = |k: &str| -> Option<i32> {
-            cfg.get(k)
-                .and_then(serde_json::Value::as_f64)
-                .map(|v| v.round() as i32)
-        };
-        match mod_id {
-            "eng_entity_culling" => {
-                if let Some(d) = num_i32("max_dist") {
-                    settings.max_entity_render_distance = d.clamp(16, 160);
-                    engine_edited = true;
-                }
-                if let Some(occ) = cfg.get("occlusion").and_then(serde_json::Value::as_bool) {
-                    settings.entity_occlusion_culling = occ;
-                    engine_edited = true;
-                }
-            }
-            "eng_item_frame_opt" => {
-                if let Some(d) = num_i32("max_dist") {
-                    settings.max_item_frame_distance = d.clamp(16, 160);
-                    engine_edited = true;
-                }
-            }
-            "eng_tile_culling" => {
-                if let Some(d) = num_i32("max_dist") {
-                    settings.max_tile_entity_render_distance = d.clamp(16, 160);
-                    engine_edited = true;
-                }
-            }
-            "eng_particle_engine" => {
-                if let Some(p) = num_i32("max_particles") {
-                    settings.max_particles_per_layer = p.clamp(100, 4000);
-                    engine_edited = true;
-                }
-            }
-            "eng_unfocused_saver" => {
-                if let Some(fps) = num_i32("fps_cap") {
-                    settings.unfocused_fps_limit = fps.clamp(5, 60);
-                    engine_edited = true;
-                }
-            }
-            "wld_borderless" => {
-                if let Some(dwm_safe) = cfg
-                    .get("dwm_safe_plus1")
-                    .and_then(serde_json::Value::as_bool)
-                {
-                    settings.borderless_dwm_safe = dwm_safe;
-                }
-            }
-            "wld_custom_main_menu" => {
-                if let Some(bh) = cfg.get("black_hole_sound").and_then(serde_json::Value::as_bool) {
-                    settings.black_hole_menu_sound = bh;
-                }
-            }
-            "pvp_zoom" => {
-                if let Some(cam) = cfg.get("cinematic_cam").and_then(serde_json::Value::as_bool) {
-                    settings.zoom_smooth_camera = cam;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if engine_edited {
-        settings.active_profile = PureProfile::Custom;
-    }
+define_module_bidirectional_sync! {
+    ui_toggles: [
+        ("pvp_toggle_sprint" => toggle_sprint),
+        ("pvp_zoom" => zoom_enabled),
+        ("pvp_low_fire" => low_fire),
+        ("pvp_no_hurtcam" => no_hurt_cam),
+        ("vis_fullbright" => fullbright),
+        ("vis_tnt_timer" => tnt_timer),
+        ("vis_gui_font_hd" => smooth_client_font),
+        ("wld_borderless" => borderless_fullscreen),
+        ("wld_custom_main_menu" => custom_main_menu),
+        ("hud_fps" => hud_fps_cps),
+        ("hud_ping" => hud_ping),
+        ("hud_keystrokes" => hud_keystrokes),
+        ("hud_armor" => hud_armor),
+    ],
+    engine_toggles: [
+        ("eng_region_multidraw" => region_multi_draw + hardware_region_vao),
+        ("eng_island_core_cull" => island_core_culling),
+        ("eng_smart_chunk_updates" => smart_chunk_updates),
+        ("eng_menu_world_unload" => menu_world_unload),
+        ("eng_lazy_terrain_bfs" => lazy_terrain_setup),
+        ("eng_frustum_pvertex" => fast_frustum_pvertex),
+        ("eng_fbo_blit_gl30" => fast_fbo_blit),
+        ("eng_no_gl_error" => disable_gl_error_checks),
+        ("eng_smart_animations" => smart_animations),
+        ("eng_entity_culling" => entity_occlusion_culling),
+        ("eng_item_frame_opt" => fast_item_frames),
+        ("eng_player_opt" => fast_player_rendering),
+        ("eng_baked_items" => fast_baked_item_models + fast_item_render),
+        ("eng_fast_scoreboard_gpu" => fast_scoreboard),
+        ("eng_armor_stand_opt" => fast_armor_stands),
+        ("eng_chunk_threads" => multi_threaded_chunk_build),
+        ("eng_skin_pacing" => async_skin_upload_pacing),
+        ("eng_distant_glint" => limit_distant_glint),
+        ("eng_void_fog_skip" => skip_void_fog_loop),
+        ("eng_unfocused_saver" => unfocused_fps_limiter),
+    ],
+    int_settings: [
+        ("eng_entity_culling", "max_dist" => max_entity_render_distance, 16, 160),
+        ("eng_item_frame_opt", "max_dist" => max_item_frame_distance, 16, 160),
+        ("eng_tile_culling", "max_dist" => max_tile_entity_render_distance, 16, 160),
+        ("eng_particle_engine", "max_particles" => max_particles_per_layer, 100, 4000),
+        ("eng_unfocused_saver", "fps_cap" => unfocused_fps_limit, 5, 60),
+    ],
+    bool_settings: [
+        ("eng_entity_culling", "occlusion" => entity_occlusion_culling, engine: true),
+        ("wld_borderless", "dwm_safe_plus1" => borderless_dwm_safe, engine: false),
+        ("wld_custom_main_menu", "black_hole_sound" => black_hole_menu_sound, engine: false),
+        ("pvp_zoom", "cinematic_cam" => zoom_smooth_camera, engine: false),
+    ],
 }
 
 /// Sauvegarde `purefps.properties` PUIS `mashclient_modules.json` afin que l'horodatage de
@@ -1463,44 +1181,40 @@ pub fn app_storage_dir() -> PathBuf {
         let _ = std::fs::remove_file(purefps_dir.join("updater_token.txt"));
         for legacy_name in ["MashClient", "PureClient"] {
             let legacy_dir = Path::new(&base).join(legacy_name);
-            if legacy_dir.is_dir() {
-                let _ = std::fs::remove_file(legacy_dir.join("updater_token.txt"));
-                for fname in [
-                    "launcher.json",
-                    "accounts.json",
-                    "account.json",
-                    "custom_profiles.json",
-                    "ms_client_id.txt",
-                ] {
-                    let src = legacy_dir.join(fname);
-                    let dst = purefps_dir.join(fname);
-                    let src_is_regular = std::fs::symlink_metadata(&src)
-                        .map(|m| m.file_type().is_file())
-                        .unwrap_or(false);
-                    if src_is_regular && !dst.exists() {
-                        if matches!(fname, "accounts.json" | "account.json") {
-                            if let Ok(raw) = std::fs::read_to_string(&src) {
-                                if write_restricted_file(&dst, &raw).is_ok() {
-                                    // Supprime les anciennes copies en clair après migration sécurisée
-                                    let _ = std::fs::remove_file(&src);
-                                }
+            if !legacy_dir.is_dir() {
+                continue;
+            }
+            let _ = std::fs::remove_file(legacy_dir.join("updater_token.txt"));
+            for fname in [
+                "launcher.json",
+                "accounts.json",
+                "account.json",
+                "custom_profiles.json",
+                "ms_client_id.txt",
+            ] {
+                let src = legacy_dir.join(fname);
+                let dst = purefps_dir.join(fname);
+                if is_regular_file(&src) && !dst.exists() {
+                    if matches!(fname, "accounts.json" | "account.json") {
+                        if let Ok(raw) = std::fs::read_to_string(&src) {
+                            if write_restricted_file(&dst, &raw).is_ok() {
+                                // Supprime les anciennes copies en clair après migration sécurisée
+                                let _ = std::fs::remove_file(&src);
                             }
-                        } else {
-                            let _ = std::fs::copy(&src, &dst);
                         }
+                    } else {
+                        let _ = std::fs::copy(&src, &dst);
                     }
                 }
-                let src_runtimes = legacy_dir.join("runtimes");
-                if src_runtimes.is_dir() {
-                    copy_dir_recursive_if_missing(&src_runtimes, &purefps_dir.join("runtimes"), 0);
-                }
+            }
+            let src_runtimes = legacy_dir.join("runtimes");
+            if src_runtimes.is_dir() {
+                copy_dir_recursive_if_missing(&src_runtimes, &purefps_dir.join("runtimes"), 0);
             }
         }
     });
     purefps_dir
 }
-
-const MAX_MIGRATION_COPY_DEPTH: usize = 16;
 
 fn copy_dir_recursive_if_missing(src: &Path, dst: &Path, depth: usize) {
     if depth >= MAX_MIGRATION_COPY_DEPTH {
@@ -1531,9 +1245,9 @@ fn migrate_legacy_game_dir_contents(src_game_dir: &Path, dst_game_dir: &Path, co
     if !src_game_dir.is_dir() || src_game_dir == dst_game_dir {
         return;
     }
-    let _ = std::fs::create_dir_all(dst_game_dir.join("config"));
-    let _ = std::fs::create_dir_all(dst_game_dir.join("mods"));
-    let _ = std::fs::create_dir_all(dst_game_dir.join("resourcepacks"));
+    for sub in ["config", "mods", "resourcepacks"] {
+        let _ = std::fs::create_dir_all(dst_game_dir.join(sub));
+    }
 
     for rel in [
         "config/purefps.properties",
@@ -1543,10 +1257,7 @@ fn migrate_legacy_game_dir_contents(src_game_dir: &Path, dst_game_dir: &Path, co
     ] {
         let s = src_game_dir.join(rel);
         let d = dst_game_dir.join(rel);
-        let src_is_regular = std::fs::symlink_metadata(&s)
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false);
-        if src_is_regular && !d.exists() {
+        if is_regular_file(&s) && !d.exists() {
             let _ = std::fs::copy(&s, &d);
         }
     }
@@ -1561,16 +1272,12 @@ fn migrate_legacy_game_dir_contents(src_game_dir: &Path, dst_game_dir: &Path, co
         if let Ok(entries) = std::fs::read_dir(src_game_dir.join("mods")) {
             let dst_mods = dst_game_dir.join("mods");
             for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if !ft.is_file() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
                     continue;
                 }
-                let p = entry.path();
                 let dst_p = dst_mods.join(entry.file_name());
                 if !dst_p.exists() {
-                    let _ = std::fs::copy(&p, &dst_p);
+                    let _ = std::fs::copy(entry.path(), &dst_p);
                 }
             }
         }
@@ -1596,11 +1303,9 @@ pub fn load_launcher_prefs() -> LauncherPrefs {
 
     let appdata = resolve_user_appdata();
     let local_appdata = resolve_user_local_appdata();
-
     let (std_game, std_libs, std_assets) = detect_minecraft_189_dirs(&appdata, &local_appdata);
-    let low_game = prefs.game_dir.to_ascii_lowercase();
     let needs_purefps_migration = prefs.game_dir.trim().is_empty()
-        || !low_game.contains(".purefps");
+        || !prefs.game_dir.to_ascii_lowercase().contains(".purefps");
     if needs_purefps_migration {
         let old_game_path = PathBuf::from(&prefs.game_dir);
         migrate_legacy_game_dir_contents(&old_game_path, Path::new(&std_game), true);
@@ -1618,9 +1323,9 @@ pub fn load_launcher_prefs() -> LauncherPrefs {
     }
 
     let game_path = Path::new(&prefs.game_dir);
-    let _ = std::fs::create_dir_all(game_path.join("config"));
-    let _ = std::fs::create_dir_all(game_path.join("mods"));
-    let _ = std::fs::create_dir_all(game_path.join("resourcepacks"));
+    for sub in ["config", "mods", "resourcepacks"] {
+        let _ = std::fs::create_dir_all(game_path.join(sub));
+    }
 
     // Seed options.txt, servers.dat, and resourcepacks from %APPDATA%\.minecraft if not yet present in .PureFPS
     // (never copy vanilla .minecraft/mods to avoid pulling incompatible modern Minecraft mods into 1.8.9)
@@ -1666,7 +1371,6 @@ pub fn save_launcher_prefs(prefs: &LauncherPrefs) -> Result<(), String> {
 #[cfg(windows)]
 mod token_crypto {
     use core::ffi::c_void;
-    use std::fmt::Write as _;
     use std::ptr::{null, null_mut};
 
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
@@ -1708,22 +1412,24 @@ mod token_crypto {
     }
 
     fn hex_encode(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(bytes.len() * 2);
         for &b in bytes {
-            let _ = write!(&mut out, "{b:02x}");
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
         }
         out
     }
 
     fn hex_decode(s: &str) -> Option<Vec<u8>> {
         let bytes = s.as_bytes();
-        if bytes.len() % 2 != 0 {
+        if !bytes.len().is_multiple_of(2) {
             return None;
         }
         let mut out = Vec::with_capacity(bytes.len() / 2);
-        for chunk in bytes.chunks_exact(2) {
-            let hi = (chunk[0] as char).to_digit(16)?;
-            let lo = (chunk[1] as char).to_digit(16)?;
+        for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
+            let hi = (hi_b as char).to_digit(16)?;
+            let lo = (lo_b as char).to_digit(16)?;
             out.push(((hi << 4) | lo) as u8);
         }
         Some(out)
@@ -1770,13 +1476,13 @@ mod token_crypto {
         if ok == 0 || out_blob.pbData.is_null() {
             return Err("Chiffrement Windows DPAPI impossible pour les jetons OAuth2.".to_owned());
         }
-        let cipher = unsafe {
+        let cipher_hex = unsafe {
             let slice = core::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-            let vec = slice.to_vec();
+            let encoded = hex_encode(slice);
             let _ = LocalFree(out_blob.pbData as *mut c_void);
-            vec
+            encoded
         };
-        Ok(format!("{DPAPI_PREFIX}{}", hex_encode(&cipher)))
+        Ok(format!("{DPAPI_PREFIX}{cipher_hex}"))
     }
 
     pub fn unprotect(stored: &str) -> Option<String> {
@@ -1821,14 +1527,13 @@ mod token_crypto {
         if out_blob.pbData.is_null() {
             return None;
         }
-        let plain = unsafe {
+        unsafe {
             let slice = core::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
             let res = String::from_utf8(slice.to_vec()).ok();
             zeroize_slice(slice);
             let _ = LocalFree(out_blob.pbData as *mut c_void);
             res
-        };
-        plain
+        }
     }
 
     pub fn is_protected(stored: &str) -> bool {
@@ -1858,7 +1563,10 @@ mod token_crypto {
 fn write_file_atomic(path: &Path, content: &str, restricted: bool) -> Result<(), String> {
     use std::io::Write;
     let _ = restricted;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let base_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1988,34 +1696,25 @@ fn load_account_store_in_dir_unlocked(dir: &Path) -> AccountStore {
 
     let mut had_unprotect_failure = false;
     for acc in &mut store.accounts {
-        if !token_crypto::is_protected(&acc.access_token)
-            || !token_crypto::is_protected(&acc.refresh_token)
-        {
-            needs_resave = true;
-        }
-        match token_crypto::unprotect(&acc.access_token) {
-            Some(plain) => acc.access_token = plain,
-            None => {
-                had_unprotect_failure = true;
-                acc.access_token.clear();
+        for tok in [&mut acc.access_token, &mut acc.refresh_token] {
+            if !token_crypto::is_protected(tok) {
+                needs_resave = true;
             }
-        }
-        match token_crypto::unprotect(&acc.refresh_token) {
-            Some(plain) => acc.refresh_token = plain,
-            None => {
-                had_unprotect_failure = true;
-                acc.refresh_token.clear();
+            match token_crypto::unprotect(tok) {
+                Some(plain) => *tok = plain,
+                None => {
+                    had_unprotect_failure = true;
+                    tok.clear();
+                }
             }
         }
     }
 
     if !store.accounts.is_empty() {
-        let valid_active = store.active_uuid.as_ref().is_some_and(|act| {
-            store
-                .accounts
-                .iter()
-                .any(|a| uuids_equal(&a.uuid, act))
-        });
+        let valid_active = store
+            .active_uuid
+            .as_ref()
+            .is_some_and(|act| store.accounts.iter().any(|a| uuids_equal(&a.uuid, act)));
         if !valid_active {
             store.active_uuid = Some(store.accounts[0].uuid.clone());
         }
@@ -2046,18 +1745,8 @@ fn save_account_store_in_dir_unlocked(dir: &Path, store: &AccountStore) -> Resul
 }
 
 pub fn load_account_store_in_dir(dir: &Path) -> AccountStore {
-    let _guard = ACCOUNT_STORE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_unpoisoned(&ACCOUNT_STORE_LOCK);
     load_account_store_in_dir_unlocked(dir)
-}
-
-#[allow(dead_code)]
-pub fn save_account_store_in_dir(dir: &Path, store: &AccountStore) -> Result<(), String> {
-    let _guard = ACCOUNT_STORE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    save_account_store_in_dir_unlocked(dir, store)
 }
 
 pub fn load_account_store() -> AccountStore {
@@ -2080,21 +1769,19 @@ pub fn public_account_views(store: &AccountStore) -> Vec<PublicAccountView> {
 pub fn load_microsoft_account() -> Option<MicrosoftAccount> {
     let store = load_account_store();
     if let Some(ref act) = store.active_uuid {
-        if let Some(found) = store
+        if let Some(pos) = store
             .accounts
             .iter()
-            .find(|a| uuids_equal(&a.uuid, act))
+            .position(|a| uuids_equal(&a.uuid, act))
         {
-            return Some(found.clone());
+            return Some(store.accounts.into_iter().nth(pos).unwrap());
         }
     }
     store.accounts.into_iter().next()
 }
 
 pub fn upsert_microsoft_account_in_dir(dir: &Path, acc: &MicrosoftAccount) -> Result<(), String> {
-    let _guard = ACCOUNT_STORE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_unpoisoned(&ACCOUNT_STORE_LOCK);
     let mut store = load_account_store_in_dir_unlocked(dir);
     if let Some(existing) = store
         .accounts
@@ -2114,9 +1801,7 @@ pub fn save_microsoft_account(acc: &MicrosoftAccount) -> Result<(), String> {
 }
 
 pub fn switch_microsoft_account_in_dir(dir: &Path, uuid: &str) -> Result<MicrosoftAccount, String> {
-    let _guard = ACCOUNT_STORE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_unpoisoned(&ACCOUNT_STORE_LOCK);
     let mut store = load_account_store_in_dir_unlocked(dir);
     let found = store
         .accounts
@@ -2137,9 +1822,7 @@ pub fn remove_microsoft_account_in_dir(
     dir: &Path,
     uuid: &str,
 ) -> Result<Option<MicrosoftAccount>, String> {
-    let _guard = ACCOUNT_STORE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_unpoisoned(&ACCOUNT_STORE_LOCK);
     let mut store = load_account_store_in_dir_unlocked(dir);
     store.accounts.retain(|a| !uuids_equal(&a.uuid, uuid));
     if store
@@ -2150,11 +1833,12 @@ pub fn remove_microsoft_account_in_dir(
         store.active_uuid = store.accounts.first().map(|a| a.uuid.clone());
     }
     save_account_store_in_dir_unlocked(dir, &store)?;
-    let next_active = store
-        .active_uuid
-        .as_ref()
-        .and_then(|act| store.accounts.iter().find(|a| uuids_equal(&a.uuid, act)))
-        .cloned();
+    let next_active = store.active_uuid.as_deref().and_then(|act| {
+        store
+            .accounts
+            .into_iter()
+            .find(|a| uuids_equal(&a.uuid, act))
+    });
     Ok(next_active)
 }
 
@@ -2176,11 +1860,11 @@ pub fn clear_microsoft_account() {
 // ---------------------------------------------------------------------------
 
 fn slugify_profile_id(name: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(name.len().min(32));
     for ch in name.trim().chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
-        } else if (ch == ' ' || ch == '-' || ch == '_') && !out.ends_with('_') && !out.is_empty() {
+        } else if matches!(ch, ' ' | '-' | '_') && !out.ends_with('_') && !out.is_empty() {
             out.push('_');
         }
     }
@@ -2206,18 +1890,8 @@ fn save_custom_profiles_in_dir_unlocked(dir: &Path, list: &[CustomProfile]) -> R
 }
 
 pub fn load_custom_profiles_in_dir(dir: &Path) -> Vec<CustomProfile> {
-    let _guard = CUSTOM_PROFILES_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_unpoisoned(&CUSTOM_PROFILES_LOCK);
     load_custom_profiles_in_dir_unlocked(dir)
-}
-
-#[allow(dead_code)]
-pub fn save_custom_profiles_in_dir(dir: &Path, list: &[CustomProfile]) -> Result<(), String> {
-    let _guard = CUSTOM_PROFILES_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    save_custom_profiles_in_dir_unlocked(dir, list)
 }
 
 pub fn load_custom_profiles() -> Vec<CustomProfile> {
@@ -2234,9 +1908,7 @@ pub fn save_custom_profile_entry_in_dir(
     if clean_name.is_empty() {
         return Err("Veuillez saisir un nom de profil.".to_owned());
     }
-    let _guard = CUSTOM_PROFILES_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_unpoisoned(&CUSTOM_PROFILES_LOCK);
     let mut list = load_custom_profiles_in_dir_unlocked(dir);
     let mut saved_settings = settings.clone();
     saved_settings.sanitize_bounds();
@@ -2289,9 +1961,7 @@ pub fn save_custom_profile_entry(
 
 pub fn delete_custom_profile_entry(id: &str) -> Result<(), String> {
     let dir = app_storage_dir();
-    let _guard = CUSTOM_PROFILES_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_unpoisoned(&CUSTOM_PROFILES_LOCK);
     let mut list = load_custom_profiles_in_dir_unlocked(&dir);
     list.retain(|p| p.id != id);
     save_custom_profiles_in_dir_unlocked(&dir, &list)
@@ -2303,13 +1973,14 @@ pub fn export_profile_bundle_to_path(
     settings: &PureClientSettings,
     modules: &serde_json::Value,
 ) -> Result<(), String> {
+    let trimmed_name = name.trim();
     let bundle = ExportedProfileBundle {
         client: "MashClient".to_owned(),
         version: "1.0.0".to_owned(),
-        name: if name.trim().is_empty() {
+        name: if trimmed_name.is_empty() {
             "Profil MashClient".to_owned()
         } else {
-            name.trim().to_owned()
+            trimmed_name.to_owned()
         },
         settings: settings.clone(),
         modules: if modules.is_object() {
@@ -2327,8 +1998,6 @@ pub fn export_profile_bundle_to_path(
         .map_err(|e| format!("Écriture du profil impossible: {e}"))
 }
 
-const MAX_IMPORT_PROFILE_BYTES: u64 = 1024 * 1024;
-
 pub fn import_profile_bundle_from_path_in_dir(
     storage_dir: &Path,
     path: &Path,
@@ -2345,7 +2014,7 @@ pub fn import_profile_bundle_from_path_in_dir(
     if meta.len() > MAX_IMPORT_PROFILE_BYTES {
         return Err("Fichier profil trop volumineux (limite maximale : 1 Mo).".to_owned());
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_IMPORT_PROFILE_BYTES as usize));
     file.take(MAX_IMPORT_PROFILE_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Impossible de lire le fichier profil : {e}"))?;
@@ -2357,12 +2026,10 @@ pub fn import_profile_bundle_from_path_in_dir(
     let mut bundle: ExportedProfileBundle = serde_json::from_str(&raw)
         .map_err(|e| format!("Format JSON de profil MashClient invalide : {e}"))?;
     bundle.settings.sanitize_bounds();
-    let fallback_name = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Profil importé".to_owned());
     let name = if bundle.name.trim().is_empty() {
-        fallback_name
+        path.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Profil importé".to_owned())
     } else {
         bundle.name
     };
@@ -2374,29 +2041,24 @@ pub fn import_profile_bundle_from_path(path: &Path) -> Result<CustomProfile, Str
 }
 
 /// Résout le Client ID Microsoft OAuth2 (Device Code Flow) sans clé en dur dans le dépôt public :
-/// 1. Fichier local optionnel `%APPDATA%\MashClient\ms_client_id.txt`
+/// 1. Fichier local optionnel `%APPDATA%\.PureFPS\ms_client_id.txt`
 /// 2. Variable d'environnement `MASHCLIENT_MS_CLIENT_ID`
-/// 3. Secret injecté à la compilation (`MASHCLIENT_MS_CLIENT_ID` via GitHub Actions ou `launcher/.ms_client_id` ignoré par Git)
+/// 3. Secret injecté à la compilation (`MASHCLIENT_EMBEDDED_MS_CLIENT_ID` via GitHub Actions ou `launcher/.ms_client_id`)
 pub fn effective_ms_client_id() -> Option<String> {
-    if let Ok(custom) = std::fs::read_to_string(app_storage_dir().join("ms_client_id.txt")) {
-        let t = custom.trim();
-        if !t.is_empty() {
-            return Some(t.to_owned());
-        }
-    }
-    if let Ok(env_id) = std::env::var("MASHCLIENT_MS_CLIENT_ID") {
-        let t = env_id.trim();
-        if !t.is_empty() {
-            return Some(t.to_owned());
-        }
-    }
-    if let Some(embedded) = option_env!("MASHCLIENT_EMBEDDED_MS_CLIENT_ID") {
-        let t = embedded.trim();
-        if !t.is_empty() {
-            return Some(t.to_owned());
-        }
-    }
-    None
+    let trimmed_opt = |s: String| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    };
+    std::fs::read_to_string(app_storage_dir().join("ms_client_id.txt"))
+        .ok()
+        .and_then(trimmed_opt)
+        .or_else(|| std::env::var("MASHCLIENT_MS_CLIENT_ID").ok().and_then(trimmed_opt))
+        .or_else(|| {
+            option_env!("MASHCLIENT_EMBEDDED_MS_CLIENT_ID")
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(ToOwned::to_owned)
+        })
 }
 
 /// Écrit ou nettoie le fichier pont `config/.purefps_quick_server` consommé par `GuiPureMainMenu`.
@@ -2405,8 +2067,9 @@ pub fn write_or_clear_quick_server_file(game_dir: &str, server: Option<&QuickSer
     let _ = std::fs::create_dir_all(&cfg_dir);
     let qs_path = cfg_dir.join(".purefps_quick_server");
     if let Some((addr, name)) = server.and_then(|s| {
-        sanitize_server_address(&s.address)
-            .map(|clean_addr| (clean_addr.clone(), sanitize_server_name(&s.name, &clean_addr)))
+        let clean_addr = sanitize_server_address(&s.address)?;
+        let clean_name = sanitize_server_name(&s.name, &clean_addr);
+        Some((clean_addr, clean_name))
     }) {
         let payload = format!("{addr}\n{name}\n");
         let _ = write_file_atomic(&qs_path, &payload, false);
@@ -2424,12 +2087,9 @@ pub fn prepare_seamless_launch_files(game_dir: &str) {
 
     let _ = std::fs::remove_file(cfg_dir.join(".purefps_display_ready"));
     let _ = std::fs::remove_file(cfg_dir.join(".purefps_menu_ready"));
+    let _ = write_file_atomic(&cfg_dir.join(".purefps_handoff"), "SINGULARITY_HANDOFF\n", false);
 
-    let handoff_file = cfg_dir.join(".purefps_handoff");
-    let _ = write_file_atomic(&handoff_file, "SINGULARITY_HANDOFF\n", false);
-
-    let splash_path = cfg_dir.join("splash.properties");
-    let splash_black = "\
+    const SPLASH_BLACK: &str = "\
 # MashClient 4.5.1 — NVIDIA Threaded GL (No SharedDrawable)\n\
 enabled=false\n\
 background=0x000000\n\
@@ -2438,7 +2098,7 @@ barBackground=0x000000\n\
 barBorder=0x000000\n\
 bar=0x000000\n\
 rotate=false\n";
-    let _ = write_file_atomic(&splash_path, splash_black, false);
+    let _ = write_file_atomic(&cfg_dir.join("splash.properties"), SPLASH_BLACK, false);
 }
 
 #[cfg(test)]
@@ -2496,7 +2156,8 @@ mod tests {
             address: "mc.hypixel.net".into(),
         };
         write_or_clear_quick_server_file(&tmp.to_string_lossy(), Some(&srv));
-        let qs = std::fs::read_to_string(tmp.join("config").join(".purefps_quick_server")).unwrap();
+        let qs =
+            std::fs::read_to_string(tmp.join("config").join(".purefps_quick_server")).unwrap();
         assert_eq!(qs, "mc.hypixel.net\nHypixel\n");
         write_or_clear_quick_server_file(&tmp.to_string_lossy(), None);
         assert!(!tmp.join("config").join(".purefps_quick_server").exists());
@@ -2529,8 +2190,14 @@ mod tests {
         save_all_client_configs(&dir_str, &cfg, &mods).unwrap();
         let reloaded_mods = load_modules_json(&dir_str);
         assert_eq!(reloaded_mods["version"], "1.0.0");
-        assert_eq!(reloaded_mods["modules"]["eng_item_frame_opt"]["enabled"], false);
-        assert_eq!(reloaded_mods["modules"]["eng_item_frame_opt"]["settings"]["max_dist"], 72);
+        assert_eq!(
+            reloaded_mods["modules"]["eng_item_frame_opt"]["enabled"],
+            false
+        );
+        assert_eq!(
+            reloaded_mods["modules"]["eng_item_frame_opt"]["settings"]["max_dist"],
+            72
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2612,7 +2279,8 @@ mod tests {
         assert_eq!(saved.settings.active_profile, PureProfile::Custom);
 
         let exported_file = tmp.join("exported_bedwars.json");
-        export_profile_bundle_to_path(&exported_file, "Tournoi PvP", &saved.settings, &saved.modules).unwrap();
+        export_profile_bundle_to_path(&exported_file, "Tournoi PvP", &saved.settings, &saved.modules)
+            .unwrap();
 
         let imported = import_profile_bundle_from_path_in_dir(&tmp, &exported_file).unwrap();
         assert_eq!(imported.name, "Tournoi PvP");
@@ -2639,7 +2307,10 @@ mod tests {
         // Float values from JS sliders and huge i64 values must clamp safely without wrapping to 0
         assert!(cfg.set_field("max_entity_render_distance", &serde_json::json!(96.0)));
         assert_eq!(cfg.max_entity_render_distance, 96);
-        assert!(cfg.set_field("max_particles_per_layer", &serde_json::json!(4_294_967_296i64)));
+        assert!(cfg.set_field(
+            "max_particles_per_layer",
+            &serde_json::json!(4_294_967_296i64)
+        ));
         assert_eq!(cfg.max_particles_per_layer, 4000);
         assert!(cfg.set_field("unfocused_fps_limit", &serde_json::json!(-999i64)));
         assert_eq!(cfg.unfocused_fps_limit, 5);
@@ -2694,10 +2365,14 @@ mod tests {
         }
 
         // Switching and removing with hyphenated UUID must match normalized stored UUID
-        assert!(switch_microsoft_account_in_dir(&tmp, "550e8400-e29b-41d4-a716-446655440000").is_ok());
-        assert!(remove_microsoft_account_in_dir(&tmp, "550e8400-e29b-41d4-a716-446655440000")
-            .unwrap()
-            .is_none());
+        assert!(
+            switch_microsoft_account_in_dir(&tmp, "550e8400-e29b-41d4-a716-446655440000").is_ok()
+        );
+        assert!(
+            remove_microsoft_account_in_dir(&tmp, "550e8400-e29b-41d4-a716-446655440000")
+                .unwrap()
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2720,5 +2395,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
-
-
