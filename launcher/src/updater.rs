@@ -120,8 +120,11 @@ struct GhAsset {
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     let mut s = raw.trim();
     for suffix in [".jar", ".exe", ".zip"] {
-        if let Some(stripped) = s.strip_suffix(suffix) {
-            s = stripped;
+        if s.len() >= suffix.len() {
+            let split = s.len() - suffix.len();
+            if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
+                s = &s[..split];
+            }
         }
     }
     let lower = s.to_ascii_lowercase();
@@ -146,19 +149,22 @@ pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
         }
     }
 
-    // Recherche le premier motif numérique X.Y(.Z) dans la chaîne nettoyée
-    let token = s
-        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .find(|part| part.contains('.') && part.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
-
-    let mut nums = token.split('.');
-    let major = nums.next()?.parse::<u32>().ok()?;
-    let minor = nums.next()?.parse::<u32>().ok()?;
-    let patch = match nums.next() {
-        Some(p) if !p.is_empty() => p.parse::<u32>().ok()?,
-        _ => 0,
-    };
-    Some((major, minor, patch))
+    // Recherche le premier motif numérique valide X.Y(.Z) dans la chaîne nettoyée
+    s.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find_map(|part| {
+            let trimmed = part.trim_matches('.');
+            if !trimmed.contains('.') || trimmed.contains("..") {
+                return None;
+            }
+            let mut nums = trimmed.split('.');
+            let major = nums.next()?.parse::<u32>().ok()?;
+            let minor = nums.next()?.parse::<u32>().ok()?;
+            let patch = match nums.next() {
+                Some(p) => p.parse::<u32>().ok()?,
+                None => 0,
+            };
+            Some((major, minor, patch))
+        })
 }
 
 pub fn format_semver(v: (u32, u32, u32)) -> String {
@@ -198,6 +204,12 @@ pub fn installed_mod_version(game_dir: &str) -> Option<(u32, u32, u32)> {
             continue;
         };
         for entry in entries.flatten() {
+            if !entry
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() > 64)
+            {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             if let Some(ver) = extract_purefps_jar_semver(&name) {
                 if is_legacy_pre_v1_mod_version(ver, launcher_ver) {
@@ -479,12 +491,76 @@ pub fn parse_sha256sums(raw: &str) -> std::collections::BTreeMap<String, String>
         let mut parts = t.split_whitespace();
         let Some(hash) = parts.next() else { continue };
         let Some(fname) = parts.next() else { continue };
-        let clean_name = fname.trim_start_matches('*');
+        let clean_name = fname.trim_start_matches('*').trim_start_matches("./");
         if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !clean_name.is_empty() {
             map.insert(clean_name.to_ascii_lowercase(), hash.to_ascii_lowercase());
         }
     }
     map
+}
+
+pub(crate) fn resolve_https_redirect_location(current_url: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') {
+        return None;
+    }
+    if loc.starts_with('/') && !loc.starts_with("//") {
+        let host = extract_valid_https_host(current_url)?;
+        Some(format!("https://{host}{loc}"))
+    } else {
+        Some(loc.to_owned())
+    }
+}
+
+pub(crate) enum GhApiError {
+    Status(u16),
+    Other(String),
+}
+
+pub(crate) fn fetch_trusted_github_api_get(
+    no_redirect_agent: &ureq::Agent,
+    initial_url: &str,
+    accept: &str,
+) -> Result<ureq::Response, GhApiError> {
+    let mut current = initial_url.to_owned();
+    for _ in 0..=5 {
+        if !is_trusted_github_api_url(&current) {
+            return Err(GhApiError::Other(format!(
+                "URL API GitHub refusée (domaine ou protocole non fiable) : {current}"
+            )));
+        }
+        match apply_gh_headers(no_redirect_agent.get(&current), accept).call() {
+            Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
+                let Some(loc) = resp
+                    .header("Location")
+                    .and_then(|l| resolve_https_redirect_location(&current, l))
+                else {
+                    return Err(GhApiError::Other(
+                        "Redirection API GitHub sans en-tête Location valide.".to_owned(),
+                    ));
+                };
+                current = loc;
+            }
+            Ok(resp) if (200..300).contains(&resp.status()) => return Ok(resp),
+            Ok(resp) => return Err(GhApiError::Status(resp.status())),
+            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, redirect_resp)) => {
+                let Some(loc) = redirect_resp
+                    .header("Location")
+                    .and_then(|l| resolve_https_redirect_location(&current, l))
+                else {
+                    return Err(GhApiError::Other(
+                        "Redirection API GitHub sans en-tête Location valide.".to_owned(),
+                    ));
+                };
+                current = loc;
+            }
+            Err(ureq::Error::Status(code, _)) => return Err(GhApiError::Status(code)),
+            Err(e) => return Err(GhApiError::Other(e.to_string())),
+        }
+    }
+    Err(GhApiError::Other(
+        "Trop de redirections HTTPS sur l'API GitHub.".to_owned(),
+    ))
 }
 
 fn build_agents() -> Result<(ureq::Agent, ureq::Agent), String> {
@@ -566,43 +642,45 @@ pub fn check_for_updates(
     game_dir: &str,
 ) -> Result<UpdateCheckOutcome, String> {
     let repo = sanitize_repo(raw_repo)?;
-    let (agent, _) = build_agents()?;
+    let (_, no_redirect) = build_agents()?;
 
     let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let req = apply_gh_headers(
-        agent.get(&latest_url),
+    let rel: GhRelease = match fetch_trusted_github_api_get(
+        &no_redirect,
+        &latest_url,
         "application/vnd.github+json",
-    );
-
-    let rel: GhRelease = match req.call() {
+    ) {
         Ok(resp) => resp
             .into_json::<GhRelease>()
             .map_err(|e| format!("Réponse GitHub Release illisible: {e}"))?,
-        Err(ureq::Error::Status(404, _)) => {
+        Err(GhApiError::Status(404)) => {
             let repo_url = format!("https://api.github.com/repos/{repo}");
-            let repo_check = apply_gh_headers(
-                agent.get(&repo_url),
+            let repo_check = fetch_trusted_github_api_get(
+                &no_redirect,
+                &repo_url,
                 "application/vnd.github+json",
-            )
-            .call();
+            );
             return match repo_check {
                 Ok(_) => Ok(UpdateCheckOutcome::NoReleaseYet { repo }),
-                Err(ureq::Error::Status(401 | 403, _)) => Err(
+                Err(GhApiError::Status(401 | 403)) => Err(
                     "Accès à l'API publique GitHub refusé ou limité (HTTP 401/403).".to_owned(),
                 ),
-                Err(ureq::Error::Status(404, _)) => {
+                Err(GhApiError::Status(404)) => {
                     Err(format!("Dépôt GitHub '{repo}' introuvable ou inaccessible."))
                 }
-                Err(e) => Err(format!("Impossible de vérifier le dépôt GitHub: {e}")),
+                Err(GhApiError::Status(code)) => {
+                    Err(format!("Erreur GitHub API HTTP {code} lors de la vérification du dépôt."))
+                }
+                Err(GhApiError::Other(e)) => Err(format!("Impossible de vérifier le dépôt GitHub: {e}")),
             };
         }
-        Err(ureq::Error::Status(403, _)) => {
+        Err(GhApiError::Status(403)) => {
             return Err("Quota API publique GitHub temporairement atteint (HTTP 403). Réessayez plus tard.".to_owned());
         }
-        Err(ureq::Error::Status(code, _)) => {
+        Err(GhApiError::Status(code)) => {
             return Err(format!("Erreur GitHub API HTTP {code}."));
         }
-        Err(e) => return Err(format!("Connexion à GitHub impossible: {e}")),
+        Err(GhApiError::Other(e)) => return Err(format!("Connexion à GitHub impossible: {e}")),
     };
 
     let rel_ver = parse_semver(&rel.tag_name)
@@ -689,7 +767,7 @@ pub fn fetch_trusted_redirect_chain(
     initial_url: &str,
 ) -> Result<ureq::Response, String> {
     let mut current = initial_url.to_owned();
-    for _ in 0..5 {
+    for _ in 0..=5 {
         if !is_trusted_download_url(&current) {
             return Err(format!("URL de téléchargement refusée (domaine ou protocole non fiable) : {current}"));
         }
@@ -701,15 +779,23 @@ pub fn fetch_trusted_redirect_chain(
             Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
                 let loc = resp
                     .header("Location")
-                    .ok_or_else(|| "Redirection HTTPS sans en-tête Location.".to_owned())?;
-                current = loc.to_owned();
+                    .and_then(|l| resolve_https_redirect_location(&current, l))
+                    .ok_or_else(|| "Redirection HTTPS sans en-tête Location valide.".to_owned())?;
+                current = loc;
             }
-            Ok(resp) => return Ok(resp),
+            Ok(resp) if (200..300).contains(&resp.status()) => return Ok(resp),
+            Ok(resp) => {
+                return Err(format!(
+                    "Statut HTTP inattendu {} lors du téléchargement.",
+                    resp.status()
+                ));
+            }
             Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, redirect_resp)) => {
                 let loc = redirect_resp
                     .header("Location")
-                    .ok_or_else(|| "Redirection HTTPS sans en-tête Location.".to_owned())?;
-                current = loc.to_owned();
+                    .and_then(|l| resolve_https_redirect_location(&current, l))
+                    .ok_or_else(|| "Redirection HTTPS sans en-tête Location valide.".to_owned())?;
+                current = loc;
             }
             Err(e) => return Err(format!("Téléchargement échoué: {e}")),
         }
@@ -729,23 +815,24 @@ fn open_github_asset_stream(
         );
 
         match api_req.call() {
-            Ok(resp) => {
-                if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
-                    if let Some(loc) = resp.header("Location") {
-                        // Valide strictement chaque redirection HTTPS
-                        return fetch_trusted_redirect_chain(no_redirect_agent, loc);
-                    }
+            Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
+                if let Some(loc) = resp
+                    .header("Location")
+                    .and_then(|l| resolve_https_redirect_location(&asset.api_url, l))
+                {
+                    // Valide strictement chaque redirection HTTPS
+                    return fetch_trusted_redirect_chain(no_redirect_agent, &loc);
                 }
-                return Ok(resp);
             }
-            Err(ureq::Error::Status(code @ (301 | 302 | 303 | 307 | 308), redirect_resp)) => {
-                if let Some(loc) = redirect_resp.header("Location") {
-                    return fetch_trusted_redirect_chain(no_redirect_agent, loc);
+            Ok(resp) if (200..300).contains(&resp.status()) => return Ok(resp),
+            Ok(_) => {}
+            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, redirect_resp)) => {
+                if let Some(loc) = redirect_resp
+                    .header("Location")
+                    .and_then(|l| resolve_https_redirect_location(&asset.api_url, l))
+                {
+                    return fetch_trusted_redirect_chain(no_redirect_agent, &loc);
                 }
-                return Err(format!(
-                    "Redirection GitHub HTTP {code} sans en-tête Location pour '{}'.",
-                    asset.name
-                ));
             }
             Err(_) => {}
         }
@@ -768,9 +855,12 @@ fn fetch_release_checksums(
     let resp = open_github_asset_stream(standard_agent, no_redirect_agent, asset)?;
     let mut raw = String::new();
     resp.into_reader()
-        .take(MAX_CHECKSUMS_BYTES)
+        .take(MAX_CHECKSUMS_BYTES + 1)
         .read_to_string(&mut raw)
         .map_err(|e| format!("Lecture SHA256SUMS.txt impossible: {e}"))?;
+    if (raw.len() as u64) > MAX_CHECKSUMS_BYTES {
+        return Err("Fichier SHA256SUMS.txt refusé : taille supérieure à la limite autorisée.".to_owned());
+    }
     Ok(parse_sha256sums(&raw))
 }
 
@@ -791,6 +881,14 @@ fn stream_asset_to_part_file(
         return Err(format!("Archive '{}' dépasse la taille maximale autorisée.", asset.name));
     }
     let resp = open_github_asset_stream(standard_agent, no_redirect_agent, asset)?;
+    if let Some(cl) = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if cl > MAX_UPDATE_ASSET_BYTES {
+            return Err(format!("Archive '{}' dépasse la taille maximale autorisée.", asset.name));
+        }
+    }
     let mut reader = resp.into_reader();
     let mut out = File::create(part_path)
         .map_err(|e| format!("Création fichier temporaire {}: {e}", part_path.display()))?;
@@ -801,40 +899,46 @@ fn stream_asset_to_part_file(
     let mut written: u64 = 0;
     let mut last_pct: u8 = 255;
 
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("Lecture réseau interrompue ({}): {e}", asset.name))?;
-        if n == 0 {
-            break;
-        }
-        written = written.saturating_add(n as u64);
-        if written > MAX_UPDATE_ASSET_BYTES {
-            drop(out);
-            let _ = std::fs::remove_file(part_path);
-            return Err(format!("Téléchargement '{}' interrompu : taille maximale dépassée.", asset.name));
-        }
-        if header_probe.len() < expected_magic.len() {
-            let need = expected_magic.len() - header_probe.len();
-            header_probe.extend_from_slice(&buf[..n.min(need)]);
-        }
-        hasher.update(&buf[..n]);
-        out.write_all(&buf[..n])
-            .map_err(|e| format!("Écriture disque ({}): {e}", asset.name))?;
+    let stream_res: Result<(), String> = (|| {
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Lecture réseau interrompue ({}): {e}", asset.name))?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > MAX_UPDATE_ASSET_BYTES {
+                return Err(format!("Téléchargement '{}' interrompu : taille maximale dépassée.", asset.name));
+            }
+            if header_probe.len() < expected_magic.len() {
+                let need = expected_magic.len() - header_probe.len();
+                header_probe.extend_from_slice(&buf[..n.min(need)]);
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("Écriture disque ({}): {e}", asset.name))?;
 
-        let denom = total_plan_bytes.max(written + base_done).max(1);
-        let pct = (((base_done + written) * 100) / denom).min(99) as u8;
-        if pct != last_pct {
-            last_pct = pct;
-            let _ = proxy.send_event(AppEvent::UpdateProgress {
-                percent: pct,
-                message: format!("Téléchargement de {} ({pct}%)...", asset.name),
-            });
+            let denom = total_plan_bytes.max(written + base_done).max(1);
+            let pct = (((base_done + written) * 100) / denom).min(99) as u8;
+            if pct != last_pct {
+                last_pct = pct;
+                let _ = proxy.send_event(AppEvent::UpdateProgress {
+                    percent: pct,
+                    message: format!("Téléchargement de {} ({pct}%)...", asset.name),
+                });
+            }
         }
-    }
-    out.flush()
-        .map_err(|e| format!("Validation écriture {}: {e}", asset.name))?;
+        out.flush()
+            .map_err(|e| format!("Validation écriture {}: {e}", asset.name))?;
+        Ok(())
+    })();
+
     drop(out);
+    if let Err(e) = stream_res {
+        let _ = std::fs::remove_file(part_path);
+        return Err(e);
+    }
 
     let size_mismatch = asset.size > 0 && written != asset.size;
     if written < min_bytes || size_mismatch || header_probe.as_slice() != expected_magic {
@@ -913,8 +1017,10 @@ pub fn download_and_install_update(
         completed_bytes += dl_bytes;
 
         let _ = std::fs::remove_file(&final_cache_path);
-        std::fs::rename(&part_path, &final_cache_path)
-            .map_err(|e| format!("Validation archive {canonical_name}: {e}"))?;
+        if let Err(e) = std::fs::rename(&part_path, &final_cache_path) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("Validation archive {canonical_name}: {e}"));
+        }
 
         // Purge les anciennes versions dans le cache `updates/`
         if let Ok(entries) = std::fs::read_dir(&updates_dir) {
@@ -929,11 +1035,24 @@ pub fn download_and_install_update(
             }
         }
 
-        // Déploie directement dans `<game_dir>/mods/` si le dossier d'instance est accessible
+        // Déploie atomiquement dans `<game_dir>/mods/` si le dossier d'instance est accessible
         let mods_dir = Path::new(game_dir).join("mods");
         if std::fs::create_dir_all(&mods_dir).is_ok() {
             let target_mod = mods_dir.join(&canonical_name);
-            if std::fs::copy(&final_cache_path, &target_mod).is_ok() {
+            let tmp_mod = mods_dir.join(format!("{canonical_name}.part"));
+            let deployed = if std::fs::copy(&final_cache_path, &tmp_mod).is_ok() {
+                let _ = std::fs::remove_file(&target_mod);
+                if std::fs::rename(&tmp_mod, &target_mod).is_ok() {
+                    true
+                } else {
+                    let _ = std::fs::remove_file(&tmp_mod);
+                    false
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp_mod);
+                false
+            };
+            if deployed {
                 if let Ok(entries) = std::fs::read_dir(&mods_dir) {
                     for entry in entries.flatten() {
                         let fname = entry.file_name().to_string_lossy().to_string();
@@ -982,6 +1101,16 @@ pub fn download_and_install_update(
             total_bytes,
             proxy,
         )?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&new_exe) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&new_exe, perms);
+            }
+        }
 
         let _ = std::fs::remove_file(&old_exe);
         std::fs::rename(&current_exe, &old_exe).map_err(|e| {
@@ -1051,12 +1180,39 @@ mod tests {
         assert_eq!(parse_semver("v3.5.0"), Some((3, 5, 0)));
         assert_eq!(parse_semver("3.6.2"), Some((3, 6, 2)));
         assert_eq!(parse_semver("purefps-4.0.0.jar"), Some((4, 0, 0)));
+        assert_eq!(parse_semver("PUREFPS-1.0.3.JAR"), Some((1, 0, 3)));
         assert_eq!(parse_semver("PureClient v4.0"), Some((4, 0, 0)));
+        assert_eq!(parse_semver("build 1. v2.0.3"), Some((2, 0, 3)));
+        assert_eq!(parse_semver("1.0..3"), None);
+        assert_eq!(parse_semver("é😀a"), None);
         assert_eq!(
             extract_purefps_jar_semver("purefps-4.0.0.jar"),
             Some((4, 0, 0))
         );
         assert_eq!(extract_purefps_jar_semver("purefps-4.0.0-sources.jar"), None);
+    }
+
+    #[test]
+    fn test_resolve_https_redirect_location() {
+        assert_eq!(
+            resolve_https_redirect_location(
+                "https://github.com/MyMasha/ProjectFPS/releases/latest",
+                "/MyMasha/ProjectFPS/releases/tag/v1.0.3"
+            ),
+            Some("https://github.com/MyMasha/ProjectFPS/releases/tag/v1.0.3".to_owned())
+        );
+        assert_eq!(
+            resolve_https_redirect_location(
+                "https://github.com/a",
+                "//evil.example/payload.exe"
+            ),
+            Some("//evil.example/payload.exe".to_owned())
+        );
+        assert!(!is_trusted_download_url("//evil.example/payload.exe"));
+        assert_eq!(
+            resolve_https_redirect_location("https://github.com/a", "https://evil.example\\foo"),
+            None
+        );
     }
 
     #[test]

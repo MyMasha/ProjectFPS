@@ -203,9 +203,21 @@ pub fn sync_pureclient_jar(game_dir: &str) -> Result<String, String> {
 
     if let Some((_, _, jar_name, src_path)) = best_jar {
         let target_jar = mods_dir.join(&jar_name);
-        if src_path != target_jar {
-            std::fs::copy(&src_path, &target_jar)
-                .map_err(|e| format!("Copie de {jar_name}: {e}"))?;
+        let same_file = src_path == target_jar
+            || (target_jar.exists()
+                && std::fs::canonicalize(&src_path).ok()
+                    == std::fs::canonicalize(&target_jar).ok());
+        if !same_file {
+            let tmp_jar = mods_dir.join(format!("{jar_name}.part"));
+            std::fs::copy(&src_path, &tmp_jar).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_jar);
+                format!("Copie de {jar_name}: {e}")
+            })?;
+            let _ = std::fs::remove_file(&target_jar);
+            std::fs::rename(&tmp_jar, &target_jar).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_jar);
+                format!("Validation de {jar_name}: {e}")
+            })?;
         }
         if let Ok(entries) = std::fs::read_dir(&mods_dir) {
             for entry in entries.flatten() {
@@ -465,26 +477,42 @@ fn open_trusted_mc_download(agent: &ureq::Agent, url: &str) -> Result<ureq::Resp
         }
         match agent
             .get(&current)
-            .set("User-Agent", "MashClient/1.0.1")
+            .set("User-Agent", &format!("MashClient/{LAUNCHER_VERSION}"))
             .call()
         {
             Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
                 let loc = resp
                     .header("Location")
-                    .ok_or_else(|| format!("Redirect missing Location header for {current}"))?;
-                current = loc.to_owned();
+                    .and_then(|l| crate::updater::resolve_https_redirect_location(&current, l))
+                    .ok_or_else(|| format!("Redirect missing valid Location header for {current}"))?;
+                current = loc;
             }
-            Ok(resp) => return Ok(resp),
+            Ok(resp) if (200..300).contains(&resp.status()) => return Ok(resp),
+            Ok(resp) => {
+                return Err(format!(
+                    "Unexpected HTTP status {} while downloading {current}",
+                    resp.status()
+                ));
+            }
             Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, redirect_resp)) => {
                 let loc = redirect_resp
                     .header("Location")
-                    .ok_or_else(|| format!("Redirect missing Location header for {current}"))?;
-                current = loc.to_owned();
+                    .and_then(|l| crate::updater::resolve_https_redirect_location(&current, l))
+                    .ok_or_else(|| format!("Redirect missing valid Location header for {current}"))?;
+                current = loc;
             }
             Err(e) => return Err(format!("Download failed for {current}: {e}")),
         }
     }
     Err(format!("Too many HTTPS redirects while downloading {url}"))
+}
+
+fn unique_part_path(dst: &Path) -> PathBuf {
+    static PART_SEQ: AtomicU32 = AtomicU32::new(1);
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = dst.as_os_str().to_os_string();
+    os.push(format!(".part.{}.{seq}", std::process::id()));
+    PathBuf::from(os)
 }
 
 fn download_file_to_path(
@@ -505,15 +533,19 @@ fn download_file_to_path(
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = dst.with_extension("part");
+    let tmp = unique_part_path(dst);
     let mut reader = resp.into_reader().take(MAX_LIBRARY_DOWNLOAD_BYTES + 1);
     let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
-    let written = std::io::copy(&mut reader, &mut out).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })?;
-    out.flush().map_err(|e| e.to_string())?;
+    let copy_res = std::io::copy(&mut reader, &mut out)
+        .and_then(|written| out.flush().map(|()| written));
     drop(out);
+    let written = match copy_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    };
 
     if written > MAX_LIBRARY_DOWNLOAD_BYTES {
         let _ = std::fs::remove_file(&tmp);
@@ -540,7 +572,10 @@ fn download_file_to_path(
         }
     }
     if !expected_sha1s.is_empty() {
-        let got_sha1 = sha1_file_hex(&tmp)?;
+        let got_sha1 = sha1_file_hex(&tmp).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e
+        })?;
         if !expected_sha1s
             .iter()
             .any(|want| got_sha1.eq_ignore_ascii_case(want))
@@ -554,7 +589,10 @@ fn download_file_to_path(
     }
 
     let _ = std::fs::remove_file(dst);
-    std::fs::rename(&tmp, dst).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     Ok(())
 }
 
@@ -705,6 +743,8 @@ pub fn ensure_standalone_189_files(
                 if std::fs::copy(&local_candidate, &dst).is_ok() {
                     copied_locally = true;
                     break;
+                } else {
+                    let _ = std::fs::remove_file(&dst);
                 }
             }
         }
@@ -719,6 +759,8 @@ pub fn ensure_standalone_189_files(
                 }
                 if std::fs::copy(&vanilla_jar, &dst).is_ok() {
                     copied_locally = true;
+                } else {
+                    let _ = std::fs::remove_file(&dst);
                 }
             }
         }
@@ -736,12 +778,9 @@ pub fn ensure_standalone_189_files(
         }
 
         // 2. Direct HTTPS download from official Mojang/Forge/Maven Central/MultiMC mirrors only
-        let agent = match &http_agent {
-            Some(a) => a,
-            None => {
-                http_agent = Some(build_download_agent()?);
-                http_agent.as_ref().unwrap()
-            }
+        let agent = match http_agent {
+            Some(ref a) => a,
+            None => http_agent.insert(build_download_agent()?),
         };
 
         let rel_url = rel.replace('\\', "/");
@@ -839,16 +878,15 @@ pub fn ensure_standalone_189_files(
                 }
                 if std::fs::copy(&local_idx, &index_dst).is_ok() {
                     break;
+                } else {
+                    let _ = std::fs::remove_file(&index_dst);
                 }
             }
         }
         if !index_dst.is_file() {
-            let agent = match &http_agent {
-                Some(a) => a,
-                None => {
-                    http_agent = Some(build_download_agent()?);
-                    http_agent.as_ref().unwrap()
-                }
+            let agent = match http_agent {
+                Some(ref a) => a,
+                None => http_agent.insert(build_download_agent()?),
             };
             let _ = proxy.send_event(AppEvent::LogLine(
                 "[MashClient] Downloading asset index 1.8.json...".to_owned(),
@@ -861,20 +899,24 @@ pub fn ensure_standalone_189_files(
                 "Récupération depuis piston-meta.mojang.com...",
                 true,
             );
-            if download_file_to_path(
+            if let Err(err1) = download_file_to_path(
                 agent,
                 "https://piston-meta.mojang.com/v1/packages/f6ad102bcaa53b1a58358f16e376d548d44933ec/1.8.json",
                 &index_dst,
                 &[EXPECTED_ASSET_INDEX_18_SHA1],
-            )
-            .is_err()
-            {
-                let _ = download_file_to_path(
+            ) {
+                if let Err(err2) = download_file_to_path(
                     agent,
                     "https://launchermeta.mojang.com/v1/packages/f6ad102bcaa53b1a58358f16e376d548d44933ec/1.8.json",
                     &index_dst,
                     &[EXPECTED_ASSET_INDEX_18_SHA1],
-                );
+                ) {
+                    let msg = format!(
+                        "Impossible de télécharger l'index d'assets 1.8.json ({err1} | {err2})"
+                    );
+                    timeline.record("warn", "ASSETS", msg.clone());
+                    let _ = proxy.send_event(AppEvent::LogLine(format!("[MashClient] {msg}")));
+                }
             }
         }
     }
@@ -920,9 +962,16 @@ pub fn ensure_standalone_189_files(
                     if !seen.insert(hash_low.clone()) {
                         continue;
                     }
+                    let expected_size = entry.get("size").and_then(serde_json::Value::as_u64);
                     let sub = &hash_low[..2];
                     let obj_path = dst_objects.join(sub).join(&hash_low);
-                    if !obj_path.is_file() {
+                    let cached_ok = obj_path.metadata().is_ok_and(|m| {
+                        m.is_file() && expected_size.is_none_or(|sz| m.len() == sz)
+                    });
+                    if !cached_ok {
+                        if obj_path.exists() {
+                            let _ = std::fs::remove_file(&obj_path);
+                        }
                         // Try local caches first (avec vérification SHA-1)
                         let mut copied = false;
                         for asset_cache in &local_asset_caches {
@@ -937,6 +986,8 @@ pub fn ensure_standalone_189_files(
                                 if std::fs::copy(&cand, &obj_path).is_ok() {
                                     copied = true;
                                     break;
+                                } else {
+                                    let _ = std::fs::remove_file(&obj_path);
                                 }
                             }
                         }
@@ -966,10 +1017,12 @@ pub fn ensure_standalone_189_files(
                     )));
                     let queue = Arc::new(Mutex::new(VecDeque::from(missing_hashes)));
                     let done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let failed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                     let mut handles = Vec::new();
                     for _ in 0..8 {
                         let q = Arc::clone(&queue);
                         let done = Arc::clone(&done_count);
+                        let failed = Arc::clone(&failed_count);
                         let objs_root = dst_objects.clone();
                         let p_log = proxy.clone();
                         let tl_worker = Arc::clone(timeline);
@@ -986,7 +1039,9 @@ pub fn ensure_standalone_189_files(
                                 let sub = &hash[..2];
                                 let target = objs_root.join(sub).join(&hash);
                                 let url = format!("https://resources.download.minecraft.net/{sub}/{hash}");
-                                let _ = download_file_to_path(&worker_agent, &url, &target, &[hash.as_str()]);
+                                if download_file_to_path(&worker_agent, &url, &target, &[hash.as_str()]).is_err() {
+                                    failed.fetch_add(1, Ordering::Relaxed);
+                                }
                                 let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
                                 let asset_pct = (46 + ((cur * 22) / total_missing)).min(68) as u8;
                                 if cur % 6 == 0 || cur == total_missing {
@@ -1010,11 +1065,25 @@ pub fn ensure_standalone_189_files(
                     for h in handles {
                         let _ = h.join();
                     }
-                    timeline.record(
-                        "ok",
-                        "ASSETS",
-                        format!("{total_missing} assets Minecraft 1.8.9 téléchargés"),
-                    );
+                    let total_done = done_count.load(Ordering::Relaxed);
+                    let total_failed = failed_count.load(Ordering::Relaxed)
+                        + total_missing.saturating_sub(total_done);
+                    if total_failed > 0 {
+                        timeline.record(
+                            "warn",
+                            "ASSETS",
+                            format!(
+                                "{} assets téléchargés ({total_failed} échec(s) sur {total_missing})",
+                                total_missing.saturating_sub(total_failed)
+                            ),
+                        );
+                    } else {
+                        timeline.record(
+                            "ok",
+                            "ASSETS",
+                            format!("{total_missing} assets Minecraft 1.8.9 téléchargés"),
+                        );
+                    }
                 } else {
                     timeline.record("ok", "ASSETS", "Tous les assets Minecraft 1.8.9 sont déjà présents");
                 }
@@ -1041,6 +1110,7 @@ pub fn extract_natives_if_needed_for_flavor(
     libraries_dir: &str,
     is_vulkan: bool,
 ) -> Result<PathBuf, String> {
+    const MAX_NATIVE_ZIP_ENTRIES: usize = 512;
     let folder_name = if is_vulkan {
         "natives-1.8.9-vulkan"
     } else {
@@ -1059,7 +1129,13 @@ pub fn extract_natives_if_needed_for_flavor(
         }
     }
 
-    if natives_dir.join("lwjgl64.dll").is_file() && natives_dir.join("OpenAL64.dll").is_file() {
+    let has_non_empty = |fname: &str| {
+        natives_dir
+            .join(fname)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 1024)
+    };
+    if has_non_empty("lwjgl64.dll") && has_non_empty("OpenAL64.dll") {
         return Ok(natives_dir);
     }
 
@@ -1072,6 +1148,12 @@ pub fn extract_natives_if_needed_for_flavor(
         let file =
             File::open(&jar_path).map_err(|e| format!("Ouverture {}: {e}", jar_path.display()))?;
         let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Zip invalide: {e}"))?;
+        if archive.len() > MAX_NATIVE_ZIP_ENTRIES {
+            return Err(format!(
+                "Archive native refusée (nombre excessif d'entrées) : {}",
+                jar_path.display()
+            ));
+        }
         for idx in 0..archive.len() {
             let entry = archive.by_index(idx).map_err(|e| e.to_string())?;
             if entry
@@ -1081,46 +1163,66 @@ pub fn extract_natives_if_needed_for_flavor(
                 continue;
             }
             let name = entry.name().to_owned();
-            if entry.is_dir() || name.starts_with("META-INF") {
+            if entry.is_dir() || name.to_ascii_uppercase().starts_with("META-INF") {
                 continue;
             }
-            if !name.to_ascii_lowercase().ends_with(".dll") {
+            let Some(safe_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                return Err(format!("Chemin non sécurisé dans archive native : {name}"));
+            };
+            let Some(file_name) = safe_path.file_name() else {
+                continue;
+            };
+            let fname_low = file_name.to_string_lossy().to_ascii_lowercase();
+            if !fname_low.ends_with(".dll") {
                 continue;
             }
             if matches!(
-                name.as_str(),
-                "lwjgl.dll" | "OpenAL32.dll" | "jinput-dx8.dll" | "jinput-raw.dll"
+                fname_low.as_str(),
+                "lwjgl.dll" | "openal32.dll" | "jinput-dx8.dll" | "jinput-raw.dll"
             ) {
                 continue;
             }
             if entry.size() > MAX_NATIVE_DLL_BYTES {
                 return Err(format!("DLL native trop volumineuse dans l'archive : {name}"));
             }
-            let Some(safe_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                continue;
-            };
-            let Some(file_name) = safe_path.file_name() else {
-                continue;
-            };
             let dst_path = natives_dir.join(file_name);
-            let mut out = File::create(&dst_path).map_err(|e| e.to_string())?;
+            let tmp_path = unique_part_path(&dst_path);
+            let mut out = File::create(&tmp_path).map_err(|e| e.to_string())?;
             let mut limited = entry.take(MAX_NATIVE_DLL_BYTES + 1);
-            let written = std::io::copy(&mut limited, &mut out).map_err(|e| e.to_string())?;
+            let copy_res = std::io::copy(&mut limited, &mut out)
+                .and_then(|written| out.flush().map(|()| written));
+            drop(out);
+            let written = match copy_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e.to_string());
+                }
+            };
             if written > MAX_NATIVE_DLL_BYTES {
-                drop(out);
-                let _ = std::fs::remove_file(&dst_path);
+                let _ = std::fs::remove_file(&tmp_path);
                 return Err(format!("Décompression native interrompue (limite dépassée) : {name}"));
             }
+            let _ = std::fs::remove_file(&dst_path);
+            std::fs::rename(&tmp_path, &dst_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
         }
     }
 
-    if !natives_dir.join("lwjgl64.dll").is_file() {
+    if !has_non_empty("lwjgl64.dll") {
         return Err("Impossible d'extraire lwjgl64.dll depuis libraries/.".to_owned());
     }
     Ok(natives_dir)
 }
 
 pub fn build_classpath(libraries_dir: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    const CP_SEP: &str = ";";
+    #[cfg(not(windows))]
+    const CP_SEP: &str = ":";
+
     let mut paths: Vec<String> = Vec::with_capacity(REQUIRED_LIBRARIES_189_FORGE.len());
     for (rel, _) in REQUIRED_LIBRARIES_189_FORGE {
         let rel_os = rel.replace('\\', std::path::MAIN_SEPARATOR_STR);
@@ -1130,7 +1232,7 @@ pub fn build_classpath(libraries_dir: &str) -> Result<String, String> {
         }
         paths.push(full.to_string_lossy().to_string());
     }
-    Ok(paths.join(";"))
+    Ok(paths.join(CP_SEP))
 }
 
 
@@ -1465,21 +1567,28 @@ fn read_file_tail_lossy(path: &Path, max_bytes: u64) -> Option<String> {
         let _ = f.seek(SeekFrom::Start(len - max_bytes));
     }
     let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
-    f.read_to_end(&mut buf).ok()?;
+    f.take(max_bytes).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn read_file_head_lossy(path: &Path, max_bytes: usize) -> Option<String> {
-    let mut f = File::open(path).ok()?;
-    let mut buf = vec![0u8; max_bytes];
-    let n = f.read(&mut buf).ok()?;
-    buf.truncate(n);
+    let f = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn extract_crash_summary_from_report(text: &str) -> String {
+    let mut expect_next_problematic_frame = false;
     for line in text.lines() {
         let t = line.trim();
+        if expect_next_problematic_frame {
+            expect_next_problematic_frame = false;
+            let cleaned = t.trim_start_matches('#').trim();
+            if !cleaned.is_empty() {
+                return format!("Crash natif JVM ({cleaned})");
+            }
+        }
         if let Some(desc) = t.strip_prefix("Description:") {
             let d = desc.trim();
             if !d.is_empty() {
@@ -1491,6 +1600,7 @@ fn extract_crash_summary_from_report(text: &str) -> String {
             if !f.is_empty() {
                 return format!("Crash natif JVM ({f})");
             }
+            expect_next_problematic_frame = true;
         }
     }
     for line in text.lines() {
@@ -1746,12 +1856,35 @@ slots = 4\n\
 cf_level = 0\n"
 }
 
+fn unescape_java_property_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    ':' | '=' | '\\' | '#' | '!' => out.push(next),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn read_configured_audio_output_device(game_dir: &Path) -> Option<String> {
     let props_path = game_dir.join("config").join("purefps.properties");
     let text = std::fs::read_to_string(props_path).ok()?;
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("audioOutputDevice=") {
-            let unescaped = rest.trim().replace("\\:", ":").replace("\\=", "=");
+            let unescaped = unescape_java_property_value(rest.trim());
             if !unescaped.is_empty() {
                 return Some(unescaped);
             }
@@ -1763,7 +1896,7 @@ fn read_configured_audio_output_device(game_dir: &Path) -> Option<String> {
 fn ensure_low_latency_alsoft_ini(game_dir: &Path) -> Option<PathBuf> {
     let mut content = build_low_latency_alsoft_ini().to_owned();
     if let Some(dev) = read_configured_audio_output_device(game_dir) {
-        let clean = dev.replace(['\r', '\n'], "");
+        let clean = dev.replace(['\r', '\n', '\0'], "");
         if !clean.is_empty() {
             content.push_str(&format!("device = {clean}\n"));
         }
@@ -2031,26 +2164,25 @@ fn run_direct_jvm_inner(
     let alsoft_ini = ensure_low_latency_alsoft_ini(game_dir_path);
     let (win_w, win_h) = compute_launch_window_dimensions(game_dir_path, screen_w, screen_h);
     let flavor_tag = if is_vulkan { "Vulkan Beta" } else { "OpenGL" };
+    let ram_mb = prefs.ram_mb.clamp(1024, 65536);
     timeline.record(
         "info",
         "JVM",
         format!(
-            "Lancement javaw.exe [{flavor_tag}] ({} Mo, {}x{}, joueur: {username})",
-            prefs.ram_mb, win_w, win_h
+            "Lancement javaw.exe [{flavor_tag}] ({ram_mb} Mo, {win_w}x{win_h}, joueur: {username})"
         ),
     );
     let _ = proxy.send_event(AppEvent::LogLine(format!(
-        "[MashClient] Starting Minecraft 1.8.9 [{}] ({} MB, {}x{}, {})...",
-        flavor_tag, prefs.ram_mb, screen_w, screen_h, username
+        "[MashClient] Starting Minecraft 1.8.9 [{flavor_tag}] ({ram_mb} MB, {win_w}x{win_h}, {username})..."
     )));
 
-    let min_mem_mb = prefs.ram_mb.min(4096);
+    let min_mem_mb = ram_mb.min(4096);
     let cpu_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
     let conc_gc_threads = (cpu_threads / 4).clamp(1, 4);
     let parallel_gc_threads = (cpu_threads / 2).clamp(2, 8);
-    let region_size_mb = if prefs.ram_mb > 4096 { 16 } else { 8 };
+    let region_size_mb = if ram_mb > 4096 { 16 } else { 8 };
 
     let mut cmd = Command::new(&effective_java);
     cmd.current_dir(&active_game_dir)
@@ -2092,7 +2224,7 @@ fn run_direct_jvm_inner(
         cmd.env("ALSOFT_CONF", ini_path);
     }
     cmd.arg(format!("-Xms{}M", min_mem_mb))
-        .arg(format!("-Xmx{}M", prefs.ram_mb))
+        .arg(format!("-Xmx{}M", ram_mb))
         .arg("-XX:+IgnoreUnrecognizedVMOptions")
         .arg("-XX:+UnlockExperimentalVMOptions")
         .arg("-XX:+UseG1GC")
@@ -2132,17 +2264,25 @@ fn run_direct_jvm_inner(
             cmd.arg(format!("-Dpurefps.vulkanDllPath={}", vk_dll.display()));
         }
     }
+    fn wipe_and_remove_token_file(path: &Path) {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_file() {
+                let len = (meta.len() as usize).clamp(64, 16 * 1024);
+                let zeros = vec![0u8; len];
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                    let _ = f.write_all(&zeros);
+                    let _ = f.sync_data();
+                }
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
     struct EphemeralTokenGuard(Option<PathBuf>);
     impl Drop for EphemeralTokenGuard {
         fn drop(&mut self) {
             if let Some(ref path) = self.0 {
-                if path.exists() {
-                    if let Ok(meta) = std::fs::metadata(path) {
-                        let zeros = vec![0u8; (meta.len() as usize).clamp(64, 16 * 1024)];
-                        let _ = std::fs::write(path, zeros);
-                    }
-                    let _ = std::fs::remove_file(path);
-                }
+                wipe_and_remove_token_file(path);
             }
         }
     }
@@ -2172,16 +2312,43 @@ fn run_direct_jvm_inner(
         let storage_dir = app_storage_dir();
         std::fs::create_dir_all(&storage_dir)
             .map_err(|e| format!("Création dossier session sécurisée impossible : {e}"))?;
+        // Purge tout ancien fichier éphémère orphelin (> 2 min) laissé par un arrêt brutal précédent
+        if let Ok(entries) = std::fs::read_dir(&storage_dir) {
+            let now = SystemTime::now();
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(".session_token_") && name.ends_with(".tmp") {
+                    let is_stale = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mt| now.duration_since(mt).ok())
+                        .is_some_and(|age| age > Duration::from_secs(120));
+                    if is_stale {
+                        wipe_and_remove_token_file(&entry.path());
+                    }
+                }
+            }
+        }
         static TOKEN_SEQ: AtomicU32 = AtomicU32::new(1);
         let nanos = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = RandomState::new().build_hasher();
+            h.write_u128(nanos);
+            h.write_u32(seq);
+            h.write_u32(std::process::id());
+            h.finish()
+        };
         let token_path = storage_dir.join(format!(
             ".session_token_{}_{:016x}_{}.tmp",
             std::process::id(),
-            nanos as u64,
+            nonce,
             seq
         ));
         let mut opts = std::fs::OpenOptions::new();
@@ -2194,17 +2361,16 @@ fn run_direct_jvm_inner(
         let mut f = opts.open(&token_path).map_err(|e| {
             format!("Impossible de créer le pont de session éphémère sécurisé : {e}")
         })?;
-        f.write_all(access_token.as_bytes()).map_err(|e| {
-            let _ = std::fs::remove_file(&token_path);
+        // Arme la garde immédiatement après création exclusive ; ferme `f` avant tout retour d'erreur (verrou Windows)
+        _ephemeral_token_guard = EphemeralTokenGuard(Some(token_path.clone()));
+        let write_res = f
+            .write_all(access_token.as_bytes())
+            .and_then(|()| f.flush());
+        drop(f);
+        write_res.map_err(|e| {
             format!("Impossible d'écrire le jeton de session éphémère : {e}")
         })?;
-        f.flush().map_err(|e| {
-            let _ = std::fs::remove_file(&token_path);
-            format!("Impossible de valider le jeton de session éphémère : {e}")
-        })?;
-        drop(f);
         cmd.env("MASHCLIENT_SESSION_TOKEN_FILE", &token_path);
-        _ephemeral_token_guard = EphemeralTokenGuard(Some(token_path));
         "__MASHCLIENT_EPHEMERAL__".to_owned()
     } else if access_token == "0" {
         "0".to_owned()
@@ -2292,8 +2458,20 @@ fn run_direct_jvm_inner(
 
     let _ = proxy.send_event(AppEvent::GameRunning(true));
 
+    struct StopFlagsGuard(Arc<AtomicBool>, Arc<AtomicBool>);
+    impl Drop for StopFlagsGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            self.1.store(true, Ordering::Relaxed);
+        }
+    }
+
     let stop_watcher = Arc::new(AtomicBool::new(false));
     let stop_hang_watchdog = Arc::new(AtomicBool::new(false));
+    let _stop_flags_guard = StopFlagsGuard(
+        Arc::clone(&stop_watcher),
+        Arc::clone(&stop_hang_watchdog),
+    );
     let menu_ready_flag = Arc::new(AtomicBool::new(false));
 
     spawn_display_ready_watcher(
@@ -2378,7 +2556,7 @@ fn run_direct_jvm_inner(
         })
     });
 
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let wait_res = child.wait().map_err(|e| e.to_string());
     stop_watcher.store(true, Ordering::Relaxed);
     stop_hang_watchdog.store(true, Ordering::Relaxed);
     if let Some(h) = out_handle {
@@ -2387,6 +2565,7 @@ fn run_direct_jvm_inner(
     if let Some(h) = err_handle {
         let _ = h.join();
     }
+    let status = wait_res?;
 
     let exit_code = status.code().or(if status.success() { Some(0) } else { Some(-1) });
     if !status.success() {
@@ -2611,4 +2790,43 @@ mod tests {
             assert!(is_trusted_mc_download_url(u), "Untrusted URL generated: {u}");
         }
     }
+
+    #[test]
+    fn test_extract_crash_summary_handles_multiline_hs_err_frame() {
+        let report = "\
+# A fatal error has been detected by the Java Runtime Environment:
+#
+#  EXCEPTION_ACCESS_VIOLATION (0xc0000005) at pc=0x00007ff9
+#
+# Problematic frame:
+# C  [nvoglv64.dll+0x123456]
+";
+        let summary = extract_crash_summary_from_report(report);
+        assert!(summary.contains("nvoglv64.dll+0x123456"), "got: {summary}");
+    }
+
+    #[test]
+    fn test_unescape_java_property_value_single_pass() {
+        // Double-backslash before ':' must yield literal "\:", not collapse into ":".
+        assert_eq!(
+            unescape_java_property_value("Speakers \\\\: (USB\\: 1\\=2 \\#3\\!)"),
+            "Speakers \\: (USB: 1=2 #3!)"
+        );
+        // Unrecognized escapes preserve the backslash safely.
+        assert_eq!(
+            unescape_java_property_value("C:\\\\Audio\\Device"),
+            "C:\\Audio\\Device"
+        );
+    }
+
+    #[test]
+    fn test_read_file_head_and_tail_bounded() {
+        let tmp = std::env::temp_dir().join("mashclient_head_tail_test.txt");
+        let payload = "0123456789abcdefghijklmnopqrstuvwxyz";
+        std::fs::write(&tmp, payload).unwrap();
+        assert_eq!(read_file_head_lossy(&tmp, 10).unwrap(), "0123456789");
+        assert_eq!(read_file_tail_lossy(&tmp, 6).unwrap(), "uvwxyz");
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
+

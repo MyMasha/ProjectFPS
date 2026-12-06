@@ -216,6 +216,15 @@
     animation: mashBarShimmer 1.6s linear infinite;
   }
 
+  .launch-bar-fill.stalled {
+    background: linear-gradient(90deg, #d97706 0%, #f59e0b 55%, #fde68a 100%);
+    box-shadow: 0 0 12px rgba(245, 158, 11, 0.55);
+  }
+
+  .launch-bar-fill.stalled::after {
+    animation-duration: 3.2s;
+  }
+
   @keyframes mashBarShimmer {
     0% { transform: translateX(-100%); }
     100% { transform: translateX(100%); }
@@ -2336,7 +2345,7 @@
           <img id="brand-logo-img" alt="MashClient" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAWeklEQVR42u1deXxN1/Z/HcQQIUSERgw11FiKj7G0VdrSaishVGNKTE9rCEIV5aGm9vWhWlpapYYqEiETkYgkIk2IKYKIDIIUyZ1vcofcs35r7bNvXkT8HkLcxP7j+xHnnnvOPXd991rftfba+/5D4e/+D4FnF+JLEAQQX4IggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAggIAgwNNG3r4iPMfxfAlYj7PzBAEqh8Gthq6CqIFwRLgg3BAvI1pwvMyPufBzavD3WIkhCFDBDE+Gs+PGbILoghiEGIfwy/N3/zrP32MN4keONewYvSafM4i/pwm/hh2/piBABTA8jV5XRHeEFxlWsd9zr/LgqERV2MRM9ZHpeZqouTptzEKDNnaxkQH/pmP0Gp1D59J7OCm8+LVc+bUrFREqk6uvzt14PxrJzOgh3pc0R/00ur9WFeaf2wSGy7vBmH4QTFmHwJwdAebrkTLwbzpGr9E5dC69h95L12BkkL1DP36P6pUlNFQG41Osdkb0whHrpwgcEao6PCVHd2K5ueDCVjBlBIP5xjEo/PsEFN76CxGPf8eB+WYsIpojlh1jr9E5eC69h95L16Br0TXp2nQPdi/5nlUqOgkqsvGto55EnJciYNhO1aHJ12nk0iimkV34dzwzqvlGFBiv+IP+9AZzXvQSzfXgmbdS90zKSt4x7iqB/qZj9BqdQ+fSe2SyxLNr0TXp2nQPuhcPDS2s3kAQoPyN78CEmr/7lxSzKY4XpGyXDU+jOOc4GNP8QRW3Qn8Bjbxt3ptxkz5ofaR3B9eI5q5OsS5OjolOjrWSCPQ3HaPX6Bw6l95D76Vr0LXomnRtugfdi+5J9+Zi0aGikqAiGv95rsz7knon0aY/+R8LuWvm5tGVGy7/KeUcnpu3d8mAhI96NwsnA1erZn+til0NNcKIsCCkErDw19R0Lr2H3kvXoGvRNVmYwHvQveiedG+WQdBnkT/T84IAT37kOzIxFjB0kzp86m0SbNZRT0IO3bgWjfZXr/auEfY1aqaiQXXcuPCQoPfo6Bp0LbomXZvuYfUGdG/6DPRZuEB0rGie4HFW2B4YZXT7fZnxMWUjgUYijuJ0wcWd0oUdY9NH9m8Z7lDTIQWNl/8IRr8f8umadG26B92LaQO8N30G+iycBH0rWjgoa+r1AlfCVXmO7MBHQV1EPa6UnfnfTog6iFoIe0Q1/t4XilfcSiMIP05iqyu63LU06mTjy+pdh8ItZPWgU22aOkfbVa2Ry106PGZIdG26B92L7mnNJhgJyBPI4aAL/6yVjwDFDG/HjV2fl1E7cfZ/gBiJmIiYgfgChdJCxCKOBYg5eHwaYjxiOK+69UZ0QDTj13QoRpAq/P8d8b1LUYVnF5z/Bb/4GGZ87cl1pm1fvhlHMfsxj/r7egO6F92T7i2TIJqFA1kTMGHYoqKkiI/ihqtxI7VHDET8Ex96FbrAXYrAT6KUQWOSVWGTrqnDp91WR85WaY59odXELNBrY7/K18YuQnyl18Ys0GmOzVNrjvrlqiNm3MAcO00VOj4J3xuB19iFadZ3OJqsZdlP8foz8Phu9dHZtwwXd0Lh7USw5J4B/bnNhdvnv3XCybH2aS7goJxgxOzhNJFA9gRyqkjCkGUHcoroXBFCwcOO/he5K38NMQoNs0axf3g0Mv+mJnq+QX9qrVRwcTsY04PAnB0J5pxYOZe+ncCMxnArQT6WE8dGsfn6UTBdOwzGjCDM1fexNCv/7E8SfplmzLsLdAnf6PPPbTaZssLAojgPoEsH0GciAZIg8ddPM91c6p4qZ+MXkYA8AYUDpglIhGJ2QCkirxP0qgih4GEJUJWXQmnkr1IEjkhUR87KR4OxciozkPYqGimTGeke0HE0oKS5ApIqBSx5Z8Fy51RR9Y3l21bgqLLknWHnlnYtQ0aI5D2w9UW78nH79w0HpAlIGLLsAJ+BCEzFIl4xdLP11PBRCNAYMQQfcJMy2Dtbn/hvVjZlhtdn/m/oMpjxKXbSqDdc3IEjfiPoT62RcLRbdAmrC/GaFjwmGdMPgKRMKeUa6XB861Rl7VoOiqdofAYShpQdUIrI9ACGAqoYsrKxnBrWsGUv8CghoD5/sNUYs9P0J79j7u+BjM9BnoIVU06vB9QChRhC7igOfJqM4eQous9AhD/G/KOqQ1NyUPBJkurSXQT6O35DftfWDa89IbX/0NkBpYhUJ2DFIvwuqGxMcwd8AsnVlr3Ao4hAYnQrxGg01H4MAVrj1cAH9wAISZuGIyUK8s/8COrImQY0/mX0KAF4zRWIKXRtlkX4Dw1AEVlAdXkyPEGXstM06cN2Z3Dk5duA8YtCARWLqGJI4Yt5gRPLzXwWsTvPmipNGvgCz+XbISbgqA1DAZhvuhZeJNAeiATqy0z8oXCkQopWcWDkWSTBDrzmYsR0xBL0Asd18SsKybUSwSjGRq0fmlqndq00GzI+A1UMqWzM5g6oMHVhK9BUMs8IbLZCWJbGC3ue7w4n1YueINd4df99RVupJNCkMv1QkLwFMEU0o3i6jd7gDGUWyoOjk1FRF5D6lzRpbPQXXNplmTey46nq1e11djZGACob09wBTSBRlkMhjvoJeFNJE1sNA2WtBNpxTdCbCj3KEJ8z+qT15sI7J++fCZQSDihNJMGXf+5nFFArJe2JZZb8MxskWVz+16tokjaYfQa9ktGwnqPFsZYD1KhRE6pWsychZgsEsFBaSLOIFLLoszMxKIcBqg5WqXRzASXasIjlH+IDb1JHzMw2XP5DkpQXHtgTWO4kyU0YrFsnEoXiuXtIpDu72fLNpK46j74vQ+8OrtC6iTO85FwHMCSQC4ZqT5kMNItIU8nUT0DhiqqDvDA0yFazgcfdj0dhoSVV7zCm79FEL8hlqZz60v/UA5bc00VdO/cjDoWYs1s8pYAl/WDtZ91g5rD24PlWc+jbsRG0a1YfGrnUgbqOtaCmvZUM9uVNAvWkwa2PUFNJUTZA5WG5oulYaQlQChFqIlpjWPDGERCsPb5EZcoMY4YurThEBqeqIMV7U/YRefSXQgA6Rxu/AvIi/CBznw+c/NkdDix7G9ZP7Q5zhneAkW+3gLdec4MOzetD4wZ1wcmxNmCKBqgZyosMxtdfdY1UUE0ACUA9hmymUE4HXWxRCD7pDl0iQlskwmRl0NgIXfxyLSn/kkSg/9OEiiF1DysMUQgoLa2kbKDgwjbmWil70MYtg7wjfpDlPx5ObfKAoOX9YcOMHjBv5KswakBL6N+lMXRq6QJNX6oLznVqQy1OhqpIhickIi1tmjrHsXQQdQ1lRpjG6vD5l/Oq4HPPVENICSK0z/P3mKYM9o5GoaenWC+pLhbl9xZlMvvCDJd2MVd/TxjAc2iuIP/0D4wABed/hfzzmwHFIuhPfgea40uRDLMZGZI2e0DIiv7wk29PWODVEca+1wre7dYYOr/SAF52dYL6TkgGBxSR1WvKZHh8ukHCUHT2dtQSDT0bZQPauKVGfO4f8Pmb22ImUN49+1YiTMccOQZzfL0pI4RVBq3zA2ziCPPokl6C5g1uh8+RrgdOBkXEXDb69YnfsWoikYARIel70CV8A5rYxZAbPgvJ4AOnkQyhKwfA5lk9YdHoToBZBAzq0QS6tm4ILRrVgwb1HKH248sopF7tXa/oLmw3WzOcggtbJUXgJ0F8Au3FZ7olrFj6aM8KSf4enyuDxx1FY2pp1NMUL31pzCuUcP+mrMMQvGKAbsP0Hizu/7XxY0jbPQZuhU4D1bH5oD2xHGhegkIDA3oFXfxK0MR8BbmHfSFrnzcjQ9iqAfDL7F7wr7GdYMIHreGDnk2he9uXoFXjetDQ2REca5Upo5De7uKWbsw8JBURF8WtJmrOLQwDk/hM6nPPLAHu09bdCr+c8cqgMaGyWAwtNf4TARaNfi0HFb807I3mMM29Haye2AV2fNkHIr8bCOd/84RrARNw5M8EdfRCJMTX6A1WM4+A+TjzGGokyp1D0yFz7zhGhkOr3oEtfr1h6bjXYPLgNvBR72bQs/1LLL10rS+nlw+ZUUj4+S4Zrh603J29BFJVMIlXBV1tqVnEVho9aZaxKRJhtDLEJ7Ig+VdTyYqiJe8cLPHpfhONYqGRSiO2W5uG8H6PpsytLxzVETb6yt4hfsNHkLrLC24GTcFw4ce8AMZi0CEptCeWgRZDhOroF3A7dCpk7BkLSZvc4dDqd+C3Ob3ha+/OMOWjNjCkj1xraNvUmaWXTg+WXlp6tX/plC75d9Nd4vXOSSIhNYucxmdczLun6tsCEWxtlQ8Roa0icMQ6fdJ6PRWIiqeLu1cOv4Nx2kjCjQQcCbn6dWujyneCji1coF9nNxjRrwX4Dm0P307qCjvn94GIf78HZ38dChk46m+hwZWRc0ATvYBKzwya6PmgjJgNfwdPgau7R2M2MQQ9wwDYOrc3LPfpDJ9/3Bao8NSnoyu0e1lOL+vV+W96WSKjML7fs2ms7szPxiJxi8Sl7EZ3YrmkPjKtQBk0Ol0RMIwmvmYievJ+yRefFhFssfWbJpteQRL8imrfzDQBJ0HiLl8lxmfN3fPx9lANDUGjk4pAjdB1YyrGXPmH6NInYpwn8fcTeofApf0gbv1guPj7J5AdMB5uh01D4/uBOmoehod56BXmQN7hGXDz4CRIQw9y8qePmWYgMqwY3xmmDmkLw95sDm90asRqDU0a3p1eVq9eU7NozGvxhkt/SJI6lXVAUV+D6vBnd3D0n1cc9LqoDB57HVPiGygMz6AG+h2flbRBZ94w+0J5E8FW1/tRtjBUFTrxMhVTmCZAIlzyn6HA0Xfj/2nOYEqeRBzNFTRwcoTmjZygc6sGMKBrY/i0f0uY5YneYXJXph3Cv3kXTv08BK6gsW8EToQ7YVNBgRpCGTEL8sJ9MUR8Dtf3j4fLO0ZCwsaPMJvoz8iwEskwHTUIVSGp8ETeh7wQEi/n+EbPTKpXsNlOzHDUEb5qNPQ2fB5fxHwyumL/iEQkRKbyoFe6Yr9nDIaFdbxB9hX+7OW2AtlWF4BQbOyq2D/cX5/4rYXyaVLT14J8c1u41Tv9IAs9yC2Te6aRSe6a3Da5b3Ljr7/qijG+GRN+i8d0go0zekDAv96C6LWD4ByGCwoFNwInwK2QzxgpiAg56BWy9o6FlG3DIf7HwRCy4m3mGVZO6ALTPdpR6JGWeXfOUSd+b2ITWEhaY1oAqEInZOGzzOE9gt0QHoilef5DD6IXSEYiZNC/+P9ARpB97m9zoVi1PDIGW17+1YSmUmlKlUYS1QfU8asL0AVH8NU+D9m6Zc8EnD2GClL3JCRbutVj9QAqElHlcLanrB1+/+J1NtrjfxgMF7Z6QjoSIjvAB24emMiQHeANV//wgvNbhsLx79+HoK/7wa75fQozAqcaKeYXFa7Sg5AAE4kAc7nxW7H29n3u7/ONKrajB0hQHPBKUxz49IoiwDMWj23A18bw8xyfdFiw9SVgXtRUQc0VVByiZot9SwYk8CVfZenjY6GCij+1rUIS43mH5i5sYskdRd/kD9sw7fDj9O6w56s3IOLbdyERw0DKNk9IQ+Nn7hnDPEL6n6Pg8vYRlIJKrCmm+NxFdgSg8FOgUTdyF98H0YO31H2CoHUSO9Dw8UiANOYN9o/ATMFjDydNP+4Nqj0pb2DL6/6p16A7zadTexVb/5dzHKjOTu1Xj2sRSPFQYRWSVAN4pYkzdGvbEN7r3gRGvSNrB6o7bPHrhWLyLTj2n4FMJCb/Noy8gaQ//cNdvQvWySvMMowYyk7gs3zPJ4VI9Pnw1rcFiI1o8FAUvecwQ7imDBpzXXFg5KW8gKFh+NpKhDvXBg5PwhvY+ipgYr8fNVjS1Ko8xfqnRA2YfP2f9AS6fOVQwYWkCwrJZq5ymvkmqn9KCUk7UN1h3efdYCeKyeStI8zm7CP3zF2QB9DGLZHQi+UgCRIxzofhiP8TsQ2xhbXA+XscwLTwOBldGTwuRxU2UYm6QYFkyELPEIPPv573SHbiS+4ea+3A1nf/oCaKftRiTd018qYPcWwFMLVi83WAT7Ll+x4hSUWh1phmUvl4IHqHae7t9Ff9/1lQsn2dprQpdMldz5PVaNy/cXRnk5tHoLv3uoL/XsVjWcoQn1uqQ/9Uq49MN6DmMRPUETMMytDxt/HZTyJRNlP/JdcR9bl3fK5SE6CYF3CjRRa02IIWXbD1+VmHgBZj0KKMKuW4MOQuIVmrFri51C1YPr5rpj55q+Ue46dso6lgE47mPGb8EJ87qrBJKtXhz/RkaHXkLJMm6otCbcxCC3kJ3V8r5cktPpdBZWx6Dc/XKAJHnsPv4Df8Libz4lFDqy4oqzeoCHsA0XxBL2o8pWVXbCMIDAW0HIuWZfFFoeW+NIwqkkP6Nr+aE71KX7xsTdVLw5W9gMY14ei+hineBRR4qcrgsTeQxGp1xEyTJmaBpItfwQzNprYvbgdD6l42Z8CWyNFmVal72HS3Ln45qMOn6TgJtnANQUKygTVVLAsJKsqmEM4sIzg4KpEWYFr3/6GFmbRAkxZqlicJMDQYB3ZvmnEzdk1+yYkr6gMoSPmdOoJNymDvHOby0fWrQsfnqsOn5iMxLLoTy0CftA5DxG+sx4H1Qd6Q9zmQ11AmsHWVpswQvknV16A6NEWNOiKBi0kvrgnqlTUcVKSdwFrQ0mvqsWO7grCNIcp/ebidvAgkJTNsoba0WUvqWzBc2smMhiQopFiujvA1qo/ONmuiv5TQ3aN7/5b1LxBRqFhEXVJsufutBNYcSwtfrbuQkCcgT0G6gPQCikYqGNES9Pd4k0mZsoOKtB1cdXlTKI81T3ODiK6tGx5P2uJ1jVLSIsMjEaiXgRpg0UNhbJ+rxc+oxOyFYr5GfWRavjpyplETNadQE72Ax/xVPAT8zPSCIfVPFgJo1NOUOFs3icfYnoUUBiJ8DZgZ0J5EtOZwGa8otuc9Bo/sBSrizmBPbYsYrwEtwy/u8s4yXNknsZXNeWeY+9afWmNShX+eivF+JxpoId8AYyab+vX3WIufd5tiv+cBVPRRqAdOoiFTMDXMoGX1SJBcfBbaK0GPGYNBG/OVSRu72EwLZdBjmJA4+SgecylzQB10DK/7C2I234yj3TNDANvaJCqB7WtAO5Wgi8/DfH0nL9g05cvmqvOupzpcsTfnpd3X+dJ6T14MmsGrgSuQKOsQm/G5dqCh97AFsog8/6G78TiJP5owWsRF4GC+2MSND4oXK3UIsPFt4tbiZ3mDG/uuWbwSW9Q/z2O1HSeIA38P5fWN+FY7bbi468a3zaHrvsn/fZ0f78AJ5cKvYVeWTEBsFPn4Nop8/hF0TWkEeZEbtWoxT1KzGOz5cTt+fuVOA5/VrWJL2V7vuRJ4LD9sITaLFptFi+3ixXbx4gcjxA9GiJ+MET8ZI340SvxolPjZOPGzcQLihyMFBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEBAEEbAH/B0Ytn9MbOKriAAAAAElFTkSuQmCC">
         </div>
         <span class="brand-wordmark">MASHCLIENT</span>
-        <span class="brand-ver">1.0.0</span>
+        <span class="brand-ver" id="brand-ver-badge">1.0.3</span>
       </div>
 
       <nav class="top-nav" aria-label="Main navigation">
@@ -2871,6 +2880,9 @@
 
       osc.connect(gain);
       gain.connect(ac.destination);
+      osc.onended = () => {
+        try { osc.disconnect(); gain.disconnect(); } catch (_) {}
+      };
       osc.start(t);
       osc.stop(t + 0.026);
     }
@@ -2889,6 +2901,9 @@
 
       osc.connect(gain);
       gain.connect(ac.destination);
+      osc.onended = () => {
+        try { osc.disconnect(); gain.disconnect(); } catch (_) {}
+      };
       osc.start(t);
       osc.stop(t + 0.042);
     }
@@ -2928,6 +2943,9 @@
 
       osc.connect(gain);
       gain.connect(ac.destination);
+      osc.onended = () => {
+        try { osc.disconnect(); gain.disconnect(); } catch (_) {}
+      };
       osc.start(t);
       osc.stop(t + 0.064);
     }
@@ -3117,7 +3135,7 @@
       noiseSrc.stop(t + dur + 0.05);
 
       let stopped = false;
-      activePlungeStop = function() {
+      const stopFn = function() {
         if (stopped) return;
         stopped = true;
         try {
@@ -3126,9 +3144,18 @@
           master.gain.setValueAtTime(Math.max(0.0001, master.gain.value), now);
           master.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
           setTimeout(() => {
-            try { sub.stop(); padA.stop(); padB.stop(); noiseSrc.stop(); master.disconnect(); } catch (_) {}
+            try { sub.stop(); padA.stop(); padB.stop(); noiseSrc.stop(); } catch (_) {}
+            try { master.disconnect(); } catch (_) {}
           }, 70);
         } catch (_) {}
+      };
+      activePlungeStop = stopFn;
+      sub.onended = () => {
+        if (activePlungeStop === stopFn) {
+          activePlungeStop = null;
+        }
+        stopped = true;
+        try { master.disconnect(); } catch (_) {}
       };
     }
 
@@ -3242,7 +3269,8 @@
 
   let lastHoveredElem = null;
   document.addEventListener("mouseover", (e) => {
-    const el = e.target.closest("button, .setting-row");
+    const targetEl = e.target instanceof Element ? e.target : null;
+    const el = targetEl ? targetEl.closest("button, .setting-row") : null;
     if (el && el !== lastHoveredElem) {
       lastHoveredElem = el;
       MashSfx.hover();
@@ -3714,6 +3742,8 @@
   let plungeStartMs = 0;
   let plungeProgress = 0.0;
   let darknessSignaled = false;
+  let blackoutShown = false;
+  let demoPreviewTimer = null;
   const PLUNGE_DURATION_MS = 2050.0;
 
   let mouseTargetX = 0.0;
@@ -3813,19 +3843,25 @@
     }
   }
 
-  document.getElementById("titlebar").addEventListener("mousedown", (e) => {
-    if (e.button === 0 && !e.target.closest("button") && !e.target.closest("nav")) {
-      sendIpc({ cmd: "drag_window" });
-    }
-  });
-  document.getElementById("titlebar").addEventListener("dblclick", (e) => {
-    if (!e.target.closest("button") && !e.target.closest("nav")) {
-      sendIpc({ cmd: "toggle_maximize" });
-    }
-  });
+  const titlebarEl = document.getElementById("titlebar");
+  if (titlebarEl) {
+    titlebarEl.addEventListener("mousedown", (e) => {
+      const targetEl = e.target instanceof Element ? e.target : null;
+      if (e.button === 0 && (!targetEl || (!targetEl.closest("button") && !targetEl.closest("nav")))) {
+        sendIpc({ cmd: "drag_window" });
+      }
+    });
+    titlebarEl.addEventListener("dblclick", (e) => {
+      const targetEl = e.target instanceof Element ? e.target : null;
+      if (!targetEl || (!targetEl.closest("button") && !targetEl.closest("nav"))) {
+        sendIpc({ cmd: "toggle_maximize" });
+      }
+    });
+  }
 
   window.addEventListener("click", (e) => {
-    if (quickServersPopoverOpen && !e.target.closest("#qs-anchor")) {
+    const targetEl = e.target instanceof Element ? e.target : null;
+    if (quickServersPopoverOpen && (!targetEl || !targetEl.closest("#qs-anchor"))) {
       closeQuickServersPopover();
     }
   });
@@ -3842,14 +3878,16 @@
       return;
     }
     if (plungeActive || activeCrashReport) return;
+    const targetEl = e.target instanceof Element ? e.target : null;
+    if (!targetEl) return;
     if (
-      e.target.closest("#module-settings-modal") ||
-      e.target.closest("#account-modal") ||
-      e.target.closest("#save-profile-modal")
+      targetEl.closest("#module-settings-modal") ||
+      targetEl.closest("#account-modal") ||
+      targetEl.closest("#save-profile-modal")
     ) {
       return;
     }
-    const card = e.target.closest("[data-mod-id]");
+    const card = targetEl.closest("[data-mod-id]");
     if (card && card.dataset.modId) {
       openModuleSettingsModal(
         card.dataset.modId,
@@ -3867,7 +3905,8 @@
       applyCapturedKeybind(-100 + e.button);
       return;
     }
-    if (e.button === 0 && !e.target.closest(".ms-key-btn.listening")) {
+    const targetEl = e.target instanceof Element ? e.target : null;
+    if (e.button === 0 && (!targetEl || !targetEl.closest(".ms-key-btn.listening"))) {
       listeningKeyTarget = null;
       renderModuleSettingsModal();
     }
@@ -4328,6 +4367,11 @@
     plungeStartMs = performance.now();
     plungeProgress = 0.0;
     darknessSignaled = false;
+    blackoutShown = false;
+    if (demoPreviewTimer !== null) {
+      clearTimeout(demoPreviewTimer);
+      demoPreviewTimer = null;
+    }
     accountModalManualOpen = false;
     hudStudioOpen = false;
     hudDragState = null;
@@ -4335,11 +4379,10 @@
     quickServersPopoverOpen = false;
     listeningKeyTarget = null;
     activeModModalId = null;
-    document.getElementById("account-modal").classList.remove("open");
-    document.getElementById("hud-studio-modal").classList.remove("open");
-    document.getElementById("save-profile-modal").classList.remove("open");
-    document.getElementById("module-settings-modal").classList.remove("open");
-    document.getElementById("quick-servers-popover").classList.remove("open");
+    ["account-modal", "hud-studio-modal", "save-profile-modal", "module-settings-modal", "quick-servers-popover"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.classList.remove("open");
+    });
     document.body.classList.add("plunging");
     syncMenuAmbient();
     MashSfx.playPlunge();
@@ -4354,9 +4397,16 @@
     plungeActive = false;
     plungeProgress = 0.0;
     darknessSignaled = false;
+    blackoutShown = false;
+    if (demoPreviewTimer !== null) {
+      clearTimeout(demoPreviewTimer);
+      demoPreviewTimer = null;
+    }
     document.body.classList.remove("plunging");
-    document.getElementById("horizon-blackout").classList.remove("active");
-    document.getElementById("mc-menu-preview").classList.remove("visible");
+    const blackoutEl = document.getElementById("horizon-blackout");
+    if (blackoutEl) blackoutEl.classList.remove("active");
+    const previewEl = document.getElementById("mc-menu-preview");
+    if (previewEl) previewEl.classList.remove("visible");
     syncMenuAmbient();
   }
 
@@ -4408,19 +4458,19 @@
     const saved = entry && entry.settings && entry.settings[sid];
 
     if (modId === "eng_entity_culling" && sid === "max_dist" && saved === undefined) {
-      return state.settings.max_entity_render_distance || defVal;
+      return state.settings.max_entity_render_distance != null ? state.settings.max_entity_render_distance : defVal;
     }
     if (modId === "eng_item_frame_opt" && sid === "max_dist" && saved === undefined) {
-      return state.settings.max_item_frame_distance || defVal;
+      return state.settings.max_item_frame_distance != null ? state.settings.max_item_frame_distance : defVal;
     }
     if (modId === "eng_tile_culling" && sid === "max_dist" && saved === undefined) {
-      return state.settings.max_tile_entity_render_distance || defVal;
+      return state.settings.max_tile_entity_render_distance != null ? state.settings.max_tile_entity_render_distance : defVal;
     }
     if (modId === "eng_particle_engine" && sid === "max_particles" && saved === undefined) {
-      return state.settings.max_particles_per_layer || defVal;
+      return state.settings.max_particles_per_layer != null ? state.settings.max_particles_per_layer : defVal;
     }
     if (modId === "eng_unfocused_saver" && sid === "fps_cap" && saved === undefined) {
-      return state.settings.unfocused_fps_limit || defVal;
+      return state.settings.unfocused_fps_limit != null ? state.settings.unfocused_fps_limit : defVal;
     }
     if (modId === "wld_custom_main_menu" && sid === "black_hole_sound" && saved === undefined) {
       return state.settings.black_hole_menu_sound !== false;
@@ -4628,9 +4678,10 @@
   }
 
   function hexAndAlphaPctToArgb(hex, alphaPct) {
-    const clean = String(hex || "#ffffff").replace("#", "");
-    const rgb = parseInt(clean.length === 6 ? clean : "ffffff", 16) & 0x00FFFFFF;
-    const pct = Math.max(0, Math.min(100, Number(alphaPct)));
+    const clean = String(hex || "#ffffff").trim().replace(/^#/, "");
+    const rgb = parseInt(/^[0-9a-fA-F]{6}$/.test(clean) ? clean : "ffffff", 16) & 0x00FFFFFF;
+    const rawPct = Number(alphaPct);
+    const pct = Math.max(0, Math.min(100, Number.isFinite(rawPct) ? rawPct : 100));
     const a = Math.round((pct / 100) * 255) & 0xFF;
     return ((a << 24) | rgb) | 0;
   }
@@ -4687,8 +4738,11 @@
     const step = Number(sDef[7]);
     const suffix = settingSuffix(sDef[8]);
     let v = Number(rawVal);
-    if (Number.isNaN(v)) v = Number(sDef[4]);
-    v = Math.max(min, Math.min(max, min + Math.round((v - min) / step) * step));
+    if (!Number.isFinite(v)) v = Number(sDef[4]);
+    const snapped = (Number.isFinite(step) && step > 0)
+      ? (min + Math.round((v - min) / step) * step)
+      : v;
+    v = Math.max(min, Math.min(max, snapped));
     v = Number(v.toFixed(4));
     const lbl = document.getElementById("ms-val-" + sid);
     if (lbl) {
@@ -4979,7 +5033,7 @@
       const steps = (p && Array.isArray(p.recent_steps)) ? p.recent_steps : [];
       if (steps.length > 0) {
         recentEl.style.display = "flex";
-        recentEl.innerHTML = steps.slice(-5).map((line) => `<div>${escapeHtml(line)}</div>`).join("");
+        recentEl.innerHTML = steps.slice(-5).map((line) => `<div class="launch-recent-line">${escapeHtml(line)}</div>`).join("");
       } else {
         recentEl.style.display = "none";
         recentEl.innerHTML = "";
@@ -5005,6 +5059,7 @@
   function abortLaunchOverlay() {
     MashSfx.click();
     resetPlungeSequence();
+    sendIpc({ cmd: "abort_launch_curtain" });
   }
 
   function requestHangDiagnostic() {
@@ -5053,7 +5108,8 @@
     activeCrashTab = "all";
     MashSfx.toggle(false);
     renderCrashModalContent();
-    document.getElementById("crash-modal").classList.add("open");
+    const modal = document.getElementById("crash-modal");
+    if (modal) modal.classList.add("open");
   }
 
   function renderCrashModalContent() {
@@ -5066,6 +5122,7 @@
     const stackLines = Array.isArray(report.thread_stack_lines) ? report.thread_stack_lines : [];
     const envLines = Array.isArray(report.environment_lines) ? report.environment_lines : [];
     const isHang = !!report.is_not_responding;
+    box.classList.toggle("hang-mode", isHang);
 
     const codeBadge = isHang
       ? `<span class="updater-badge err">Not Responding</span>`
@@ -5077,7 +5134,7 @@
       ? `
         <div class="crash-pinpoint-box">
           <div class="crash-pinpoint-label">${t("Exact Crash / Freeze Location", "Emplacement précis du crash / blocage")}</div>
-          <div class="crash-pinpoint-val">${escapeHtml(report.crash_location)}</div>
+          <div class="crash-pinpoint-value">${escapeHtml(report.crash_location)}</div>
         </div>
       `
       : "";
@@ -5095,20 +5152,23 @@
 
     const renderStepsSection = () => {
       if (steps.length === 0) {
-        return `<div class="diag-section"><div class="diag-section-title">${t("Chronological Trace", "Historique chronologique")}</div><div style="font-size:11.5px;color:var(--text-muted);">${t("No timeline entries recorded.", "Aucune étape enregistrée.")}</div></div>`;
+        return `<div class="diag-section"><div class="diag-section-head">${t("Chronological Trace", "Historique chronologique")}</div><div style="padding:10px 11px;font-size:11.5px;color:var(--text-muted);">${t("No timeline entries recorded.", "Aucune étape enregistrée.")}</div></div>`;
       }
       const rows = steps.map((item, idx) => {
         const lvlRaw = String((item && item.level) || "info").toLowerCase();
-        const lvlCls = lvlRaw === "error" ? "lvl-error" : (lvlRaw === "warn" ? "lvl-warn" : "lvl-info");
+        const lvlBadge = (lvlRaw === "error" || lvlRaw === "hang" || lvlRaw === "warn" || lvlRaw === "ok") ? lvlRaw : "info";
+        const lvlCls = lvlBadge === "error"
+          ? "lvl-error"
+          : (lvlBadge === "hang" ? "lvl-hang" : (lvlBadge === "warn" ? "lvl-warn" : "lvl-info"));
         const timeStr = (item && item.time) ? item.time : `#${idx + 1}`;
         const stageStr = (item && item.stage) ? item.stage : "LOG";
         const msgStr = (item && item.message) ? item.message : "";
-        return `<div class="diag-step-row ${lvlCls}"><span class="diag-step-time">${escapeHtml(timeStr)}</span><span class="diag-step-stage">${escapeHtml(stageStr)}</span><span class="diag-step-msg">${escapeHtml(msgStr)}</span></div>`;
+        return `<div class="diag-step-row ${lvlCls}"><span class="diag-time">${escapeHtml(timeStr)}</span><span class="diag-lvl ${lvlBadge}">${escapeHtml(lvlBadge)}</span><span class="diag-stage">${escapeHtml(stageStr)}</span><span class="diag-msg">${escapeHtml(msgStr)}</span></div>`;
       }).join("");
       return `
         <div class="diag-section">
-          <div class="diag-section-title">${t("Detailed Execution Timeline", "Liste chronologique détaillée")} (${steps.length})</div>
-          <div class="diag-steps-list">${rows}</div>
+          <div class="diag-section-head">${t("Detailed Execution Timeline", "Liste chronologique détaillée")} (${steps.length})</div>
+          <div class="diag-step-list">${rows}</div>
         </div>
       `;
     };
@@ -5124,7 +5184,7 @@
       }).join("\n");
       return `
         <div class="diag-section">
-          <div class="diag-section-title">${t("Client Thread Stack Trace (Exact Freeze Point)", "Pile d'appels du thread bloqué (point exact)")} (${stackLines.length})</div>
+          <div class="diag-section-head">${t("Client Thread Stack Trace (Exact Freeze Point)", "Pile d'appels du thread bloqué (point exact)")} (${stackLines.length})</div>
           <pre class="crash-log-box" style="max-height:none;">${linesHtml}</pre>
         </div>
       `;
@@ -5135,7 +5195,7 @@
       const rows = envLines.map((line) => `<div class="diag-env-row">${escapeHtml(line)}</div>`).join("");
       return `
         <div class="diag-section">
-          <div class="diag-section-title">${t("Windows / Hardware / Runtime Environment", "Environnement Windows / Matériel / Runtime")}</div>
+          <div class="diag-section-head">${t("Windows / Hardware / Runtime Environment", "Environnement Windows / Matériel / Runtime")}</div>
           <div class="diag-env-list">${rows}</div>
         </div>
       `;
@@ -5145,7 +5205,7 @@
       if (!report.details) return "";
       return `
         <div class="diag-section">
-          <div class="diag-section-title">${t("Detailed Raw Log", "Journal technique complet")}</div>
+          <div class="diag-section-head">${t("Detailed Raw Log", "Journal technique complet")}</div>
           <pre class="crash-log-box" style="max-height:none;">${escapeHtml(report.details)}</pre>
         </div>
       `;
@@ -5155,22 +5215,22 @@
     if (activeCrashTab === "steps") {
       bodyHtml = renderStepsSection();
     } else if (activeCrashTab === "stack") {
-      bodyHtml = renderStackSection() || `<div class="diag-section"><div style="font-size:11.5px;color:var(--text-muted);">${t("No Java thread stack captured for this event.", "Aucune pile d'appels Java capturée pour cet événement.")}</div></div>`;
+      bodyHtml = renderStackSection() || `<div class="diag-section"><div style="padding:10px 11px;font-size:11.5px;color:var(--text-muted);">${t("No Java thread stack captured for this event.", "Aucune pile d'appels Java capturée pour cet événement.")}</div></div>`;
     } else if (activeCrashTab === "env") {
-      bodyHtml = renderEnvSection() || `<div class="diag-section"><div style="font-size:11.5px;color:var(--text-muted);">${t("No environment details available.", "Aucune donnée système disponible.")}</div></div>`;
+      bodyHtml = renderEnvSection() || `<div class="diag-section"><div style="padding:10px 11px;font-size:11.5px;color:var(--text-muted);">${t("No environment details available.", "Aucune donnée système disponible.")}</div></div>`;
     } else if (activeCrashTab === "log") {
-      bodyHtml = renderRawSection() || `<div class="diag-section"><div style="font-size:11.5px;color:var(--text-muted);">${t("No raw console log available.", "Aucun journal brut disponible.")}</div></div>`;
+      bodyHtml = renderRawSection() || `<div class="diag-section"><div style="padding:10px 11px;font-size:11.5px;color:var(--text-muted);">${t("No raw console log available.", "Aucun journal brut disponible.")}</div></div>`;
     } else {
       bodyHtml = renderStackSection() + renderStepsSection() + renderEnvSection() + renderRawSection();
     }
 
     const tabsHtml = `
       <div class="crash-tabs">
-        <button type="button" class="crash-tab ${activeCrashTab === "all" ? "active" : ""}" onclick="setCrashTab('all')">${t("Full List", "Liste complète")}</button>
-        <button type="button" class="crash-tab ${activeCrashTab === "steps" ? "active" : ""}" onclick="setCrashTab('steps')">${t("Steps", "Étapes")} (${steps.length})</button>
-        <button type="button" class="crash-tab ${activeCrashTab === "stack" ? "active" : ""}" onclick="setCrashTab('stack')">${t("Call Stack", "Pile d'appels")} (${stackLines.length})</button>
-        <button type="button" class="crash-tab ${activeCrashTab === "env" ? "active" : ""}" onclick="setCrashTab('env')">${t("System", "Système")} (${envLines.length})</button>
-        <button type="button" class="crash-tab ${activeCrashTab === "log" ? "active" : ""}" onclick="setCrashTab('log')">${t("Raw Log", "Journal")}</button>
+        <button type="button" class="crash-tab-btn ${activeCrashTab === "all" ? "active" : ""}" onclick="setCrashTab('all')">${t("Full List", "Liste complète")}</button>
+        <button type="button" class="crash-tab-btn ${activeCrashTab === "steps" ? "active" : ""}" onclick="setCrashTab('steps')">${t("Steps", "Étapes")} (${steps.length})</button>
+        <button type="button" class="crash-tab-btn ${activeCrashTab === "stack" ? "active" : ""}" onclick="setCrashTab('stack')">${t("Call Stack", "Pile d'appels")} (${stackLines.length})</button>
+        <button type="button" class="crash-tab-btn ${activeCrashTab === "env" ? "active" : ""}" onclick="setCrashTab('env')">${t("System", "Système")} (${envLines.length})</button>
+        <button type="button" class="crash-tab-btn ${activeCrashTab === "log" ? "active" : ""}" onclick="setCrashTab('log')">${t("Raw Log", "Journal")}</button>
       </div>
     `;
 
@@ -5216,7 +5276,8 @@
   function closeCrashModal() {
     MashSfx.click();
     activeCrashReport = null;
-    document.getElementById("crash-modal").classList.remove("open");
+    const modal = document.getElementById("crash-modal");
+    if (modal) modal.classList.remove("open");
   }
 
   function copyCrashDetails() {
@@ -5454,8 +5515,14 @@
     }
     const name = ((nameInp && nameInp.value) || "").trim() || addr;
     MashSfx.click();
-    if (nameInp) nameInp.value = "";
-    if (addrInp) addrInp.value = "";
+    if (nameInp) {
+      nameInp.value = "";
+      nameInp.blur();
+    }
+    if (addrInp) {
+      addrInp.value = "";
+      addrInp.blur();
+    }
     if (!hasNativeIpc()) {
       const entry = { id: "srv_" + Date.now(), name, address: addr };
       state.prefs.custom_servers = (state.prefs.custom_servers || []).concat([entry]);
@@ -5485,7 +5552,12 @@
   function renderQuickServersPopover() {
     const pop = document.getElementById("quick-servers-popover");
     if (!pop) return;
-    if (document.activeElement && (document.activeElement.id === "inp-qs-name" || document.activeElement.id === "inp-qs-addr")) {
+    const activeEl = document.activeElement;
+    if (
+      activeEl &&
+      (activeEl.id === "inp-qs-name" || activeEl.id === "inp-qs-addr") &&
+      String(activeEl.value || "").length > 0
+    ) {
       return;
     }
 
@@ -5502,8 +5574,10 @@
       </div>
     `;
 
+    const selAddrLower = sel && sel.address ? String(sel.address).toLowerCase() : "";
     const renderSrvRow = (srv, isCustom) => {
-      const active = !!(sel && (sel.id === srv.id || sel.address.toLowerCase() === srv.address.toLowerCase()));
+      const srvAddrLower = srv && srv.address ? String(srv.address).toLowerCase() : "";
+      const active = !!(sel && (sel.id === srv.id || (selAddrLower && srvAddrLower && selAddrLower === srvAddrLower)));
       const delBtn = isCustom
         ? `<button type="button" class="btn-outline" style="height:23px;padding:0 6px;font-size:11px;" title="${t("Delete", "Supprimer")}" onclick="removeCustomServer(event, '${escapeJsStr(srv.id)}')">&times;</button>`
         : "";
@@ -5597,34 +5671,42 @@
     }
 
     const upd = state.update || {};
+    const brandVerEl = document.getElementById("brand-ver-badge");
+    if (brandVerEl && upd.current_version) {
+      brandVerEl.textContent = String(upd.current_version);
+    }
     const updPill = document.getElementById("btn-update-pill");
     const updLbl = document.getElementById("top-update-label");
     const updFill = document.getElementById("top-update-fill");
-    if (upd.status === "available") {
-      updPill.className = "update-pill visible";
-      updFill.style.width = "0%";
-      updLbl.textContent = `${t("Update", "Mise à jour")} v${upd.latest_version || ""}`;
-    } else if (upd.status === "downloading") {
-      updPill.className = "update-pill visible";
-      updFill.style.width = `${upd.download_percent || 0}%`;
-      updLbl.textContent = `${t("Downloading", "Téléchargement")} ${upd.download_percent || 0}%`;
-    } else if (upd.status === "ready_restart") {
-      updPill.className = "update-pill visible ready";
-      updFill.style.width = "0%";
-      updLbl.textContent = `${t("Restart", "Relancer")} v${upd.latest_version || ""}`;
-    } else {
-      updPill.className = "update-pill";
-      updFill.style.width = "0%";
+    if (updPill && updLbl && updFill) {
+      if (upd.status === "available") {
+        updPill.className = "update-pill visible";
+        updFill.style.width = "0%";
+        updLbl.textContent = `${t("Update", "Mise à jour")} v${upd.latest_version || ""}`;
+      } else if (upd.status === "downloading") {
+        updPill.className = "update-pill visible";
+        updFill.style.width = `${upd.download_percent || 0}%`;
+        updLbl.textContent = `${t("Downloading", "Téléchargement")} ${upd.download_percent || 0}%`;
+      } else if (upd.status === "ready_restart") {
+        updPill.className = "update-pill visible ready";
+        updFill.style.width = "0%";
+        updLbl.textContent = `${t("Restart", "Relancer")} v${upd.latest_version || ""}`;
+      } else {
+        updPill.className = "update-pill";
+        updFill.style.width = "0%";
+      }
     }
 
     const topLabel = document.getElementById("top-account-label");
     const topAvatar = document.getElementById("top-avatar-box");
-    if (state.account) {
-      topLabel.textContent = state.account.username;
-      topAvatar.innerHTML = `<img src="${buildLocalAvatarSvg(state.account.username, state.account.uuid)}" alt="">`;
-    } else {
-      topLabel.textContent = t("Account", "Compte");
-      topAvatar.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M5 20c1.5-3.5 12.5-3.5 14 0"/></svg>`;
+    if (topLabel && topAvatar) {
+      if (state.account) {
+        topLabel.textContent = state.account.username;
+        topAvatar.innerHTML = `<img src="${buildLocalAvatarSvg(state.account.username, state.account.uuid)}" alt="">`;
+      } else {
+        topLabel.textContent = t("Account", "Compte");
+        topAvatar.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M5 20c1.5-3.5 12.5-3.5 14 0"/></svg>`;
+      }
     }
 
     const offlineUnlocked = !!state.offline_unlocked;
@@ -5663,15 +5745,17 @@
 
     const launchBtn = document.getElementById("btn-launch");
     const launchTxt = document.getElementById("launch-btn-text");
-    launchBtn.classList.toggle("running", !!state.game_running);
-    launchTxt.textContent = state.game_running ? t("PLAYING", "EN JEU") : t("LAUNCH", "LANCER");
+    if (launchBtn) launchBtn.classList.toggle("running", !!state.game_running);
+    if (launchTxt) launchTxt.textContent = state.game_running ? t("PLAYING", "EN JEU") : t("LAUNCH", "LANCER");
 
     const uname = state.account ? state.account.username : (state.prefs.offline_username || "MashPlayer");
-    document.getElementById("mc-prev-user").textContent = uname;
+    const prevUserEl = document.getElementById("mc-prev-user");
+    if (prevUserEl) prevUserEl.textContent = uname;
   }
 
   function renderEngine() {
     const grid = document.getElementById("engine-grid");
+    if (!grid) return;
     const en = isEn();
     let html = "";
     for (const item of ENGINE_DEFS) {
@@ -5750,6 +5834,7 @@
     const qTokens = qNorm ? qNorm.split(/\s+/).filter(Boolean) : [];
     const hasSearch = qNorm.length > 0;
     const grid = document.getElementById("modules-grid");
+    if (!grid) return;
     const list = (MASH_CATALOG && Array.isArray(MASH_CATALOG.modules)) ? MASH_CATALOG.modules : [];
     let html = "";
     for (const m of list) {
@@ -6108,7 +6193,9 @@
 
   function setSlider(id, lblId, displayVal, suffix, rawVal) {
     const el = document.getElementById(id);
-    if (el) el.value = rawVal !== undefined ? rawVal : displayVal;
+    if (el && document.activeElement !== el) {
+      el.value = rawVal !== undefined ? rawVal : displayVal;
+    }
     const lbl = document.getElementById(lblId);
     if (lbl) lbl.textContent = displayVal + suffix;
   }
@@ -6127,15 +6214,19 @@
 
   function onEngineSlider(key, rawVal, labelId, suffix) {
     const v = parseInt(rawVal, 10);
+    if (!Number.isFinite(v)) return;
     state.settings[key] = v;
-    document.getElementById(labelId).textContent = v + suffix;
+    const lbl = document.getElementById(labelId);
+    if (lbl) lbl.textContent = v + suffix;
     sendIpc({ cmd: "set_setting", key, value: v });
   }
 
   function onRamInput(rawVal) {
     const v = parseInt(rawVal, 10);
+    if (!Number.isFinite(v)) return;
     state.prefs.ram_mb = v;
-    document.getElementById("lbl-ram").textContent = formatRamLabel(v);
+    const lbl = document.getElementById("lbl-ram");
+    if (lbl) lbl.textContent = formatRamLabel(v);
     sendIpc({ cmd: "set_ram", ram_mb: v });
   }
 
@@ -6147,12 +6238,14 @@
   }
 
   function clearLogs() {
-    document.getElementById("log-console").textContent = t("[MashClient] Log cleared.\n", "[MashClient] Journal effacé.\n");
+    const pre = document.getElementById("log-console");
+    if (pre) pre.textContent = t("[MashClient] Log cleared.\n", "[MashClient] Journal effacé.\n");
   }
 
   function appendLog(line) {
     const pre = document.getElementById("log-console");
-    pre.textContent += "\n" + line;
+    if (!pre) return;
+    pre.textContent += "\n" + String(line == null ? "" : line);
     if (pre.textContent.length > 24000) {
       pre.textContent = pre.textContent.slice(-18000);
     }
@@ -6160,11 +6253,12 @@
   }
 
   function showToast(msg, isError) {
-    const t = document.getElementById("toast");
-    t.textContent = msg;
-    t.className = "toast show" + (isError ? " error" : "");
+    const el = document.getElementById("toast");
+    if (!el) return;
+    el.textContent = String(msg == null ? "" : msg);
+    el.className = "toast show" + (isError ? " error" : "");
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.className = "toast"; }, 4000);
+    toastTimer = setTimeout(() => { el.className = "toast"; }, 4000);
   }
 
   function escapeHtml(s) {
@@ -6180,8 +6274,8 @@
     return String(s == null ? "" : s)
       .replace(/\\/g, "\\\\")
       .replace(/'/g, "\\'")
-      .replace(/\r/g, "")
-      .replace(/\n/g, " ")
+      .replace(/\r/g, "\\r")
+      .replace(/\n/g, "\\n")
       .replace(/\u2028/g, "\\u2028")
       .replace(/\u2029/g, "\\u2029")
       .replace(/&/g, "&amp;")
@@ -6223,10 +6317,12 @@
   window.__purePush = function(msg) {
     if (!msg || !msg.kind) return;
     if (msg.kind === "state") {
+      if (!msg.data || typeof msg.data !== "object") return;
       state = msg.data;
-      if (!state.modules || typeof state.modules !== "object") {
-        state.modules = {};
-      }
+      if (!state.modules || typeof state.modules !== "object") state.modules = {};
+      if (!state.settings || typeof state.settings !== "object") state.settings = {};
+      if (!state.prefs || typeof state.prefs !== "object") state.prefs = {};
+      if (!state.update || typeof state.update !== "object") state.update = {};
       renderAll();
     } else if (msg.kind === "launch_progress") {
       state.launch_progress = msg.progress;
@@ -6303,8 +6399,46 @@
     return data;
   }
 
+  function stepPlungeProgress(nowMs, clampedDtMs) {
+    if (!plungeActive || fixedDemoTimeSec !== null) return;
+    if (plungeProgress === 0.0 && nowMs - plungeStartMs < 40.0) {
+      plungeProgress = Math.min(1.0, Math.max(0.001, (nowMs - plungeStartMs) / PLUNGE_DURATION_MS));
+    } else {
+      plungeProgress = Math.min(1.0, plungeProgress + clampedDtMs / PLUNGE_DURATION_MS);
+    }
+
+    if (plungeProgress >= 0.72 && !blackoutShown) {
+      blackoutShown = true;
+      const blackoutEl = document.getElementById("horizon-blackout");
+      if (blackoutEl) blackoutEl.classList.add("active");
+      renderLaunchProgress(state.launch_progress);
+    }
+    if (plungeProgress >= 1.0 && !darknessSignaled) {
+      darknessSignaled = true;
+      if (hasNativeIpc()) {
+        sendIpc({ cmd: "plunge_darkness_reached" });
+      } else {
+        if (demoPreviewTimer !== null) clearTimeout(demoPreviewTimer);
+        demoPreviewTimer = setTimeout(() => {
+          demoPreviewTimer = null;
+          if (!plungeActive) return;
+          const prevEl = document.getElementById("mc-menu-preview");
+          if (prevEl) prevEl.classList.add("visible");
+        }, 420);
+      }
+    }
+  }
+
+  function replaceCanvasFor2DFallback(oldCanvas) {
+    if (!oldCanvas || !oldCanvas.parentNode) return oldCanvas;
+    const fresh = oldCanvas.cloneNode(false);
+    oldCanvas.parentNode.replaceChild(fresh, oldCanvas);
+    return fresh;
+  }
+
   function initBlackHoleRenderer() {
     const canvas = document.getElementById("singularity-canvas");
+    if (!canvas) return;
     const ctxOpts = {
       antialias: false,
       depth: false,
@@ -6518,8 +6652,23 @@
       }
     `;
 
+    const NOISE_DIM = 512;
+    const noisePixels = buildTileableNoiseRGBA(NOISE_DIM);
+    let prog = null;
+    let noiseTex = null;
+    let quadBuf = null;
+    let aPos = -1;
+    let uRes = null;
+    let uTime = null;
+    let uPlunge = null;
+    let uMouse = null;
+    let uOffsetX = null;
+    let uNoise = null;
+    let contextLost = false;
+
     function compileShader(type, src) {
       const s = gl.createShader(type);
+      if (!s) return null;
       gl.shaderSource(s, src);
       gl.compileShader(s);
       if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
@@ -6530,52 +6679,71 @@
       return s;
     }
 
-    const vs = compileShader(gl.VERTEX_SHADER, vsSource);
-    const fs = compileShader(gl.FRAGMENT_SHADER, fsSource);
-    if (!vs || !fs) {
-      initCanvas2DFallback(canvas);
-      return;
+    function setupGlResources() {
+      const vs = compileShader(gl.VERTEX_SHADER, vsSource);
+      const fs = compileShader(gl.FRAGMENT_SHADER, fsSource);
+      if (!vs || !fs) {
+        if (vs) gl.deleteShader(vs);
+        if (fs) gl.deleteShader(fs);
+        return false;
+      }
+
+      const nextProg = gl.createProgram();
+      if (!nextProg) {
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        return false;
+      }
+      gl.attachShader(nextProg, vs);
+      gl.attachShader(nextProg, fs);
+      gl.linkProgram(nextProg);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      if (!gl.getProgramParameter(nextProg, gl.LINK_STATUS)) {
+        console.error(gl.getProgramInfoLog(nextProg));
+        gl.deleteProgram(nextProg);
+        return false;
+      }
+
+      const nextTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, nextTex);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        NOISE_DIM,
+        NOISE_DIM,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        noisePixels
+      );
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+
+      const nextBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, nextBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+
+      prog = nextProg;
+      noiseTex = nextTex;
+      quadBuf = nextBuf;
+      aPos = gl.getAttribLocation(prog, "a_pos");
+      uRes = gl.getUniformLocation(prog, "u_res");
+      uTime = gl.getUniformLocation(prog, "u_time");
+      uPlunge = gl.getUniformLocation(prog, "u_plunge");
+      uMouse = gl.getUniformLocation(prog, "u_mouse");
+      uOffsetX = gl.getUniformLocation(prog, "u_offsetX");
+      uNoise = gl.getUniformLocation(prog, "u_noise");
+      return true;
     }
 
-    const prog = gl.createProgram();
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      initCanvas2DFallback(canvas);
+    if (!setupGlResources()) {
+      initCanvas2DFallback(replaceCanvasFor2DFallback(canvas));
       return;
     }
-
-    const NOISE_DIM = 512;
-    const noiseTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, noiseTex);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA,
-      NOISE_DIM,
-      NOISE_DIM,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      buildTileableNoiseRGBA(NOISE_DIM)
-    );
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-
-    const quadBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-
-    const aPos = gl.getAttribLocation(prog, "a_pos");
-    const uRes = gl.getUniformLocation(prog, "u_res");
-    const uTime = gl.getUniformLocation(prog, "u_time");
-    const uPlunge = gl.getUniformLocation(prog, "u_plunge");
-    const uMouse = gl.getUniformLocation(prog, "u_mouse");
-    const uOffsetX = gl.getUniformLocation(prog, "u_offsetX");
-    const uNoise = gl.getUniformLocation(prog, "u_noise");
 
     function resize() {
       const iw = Math.max(1, window.innerWidth);
@@ -6602,6 +6770,18 @@
       }
     }
 
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      contextLost = true;
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      contextLost = false;
+      if (setupGlResources()) {
+        lastFrameMs = performance.now();
+        scheduleNextFrame();
+      }
+    });
+
     mashResumeRenderFn = function() {
       lastFrameMs = performance.now();
       scheduleNextFrame();
@@ -6618,29 +6798,7 @@
       lastFrameMs = nowMs;
 
       resize();
-
-      if (plungeActive && fixedDemoTimeSec === null) {
-        if (plungeProgress === 0.0 && nowMs - plungeStartMs < 40.0) {
-          plungeProgress = Math.min(1.0, Math.max(0.001, (nowMs - plungeStartMs) / PLUNGE_DURATION_MS));
-        } else {
-          plungeProgress = Math.min(1.0, plungeProgress + clampedDtMs / PLUNGE_DURATION_MS);
-        }
-
-        if (plungeProgress >= 0.72) {
-          document.getElementById("horizon-blackout").classList.add("active");
-          renderLaunchProgress(state.launch_progress);
-        }
-        if (plungeProgress >= 1.0 && !darknessSignaled) {
-          darknessSignaled = true;
-          if (hasNativeIpc()) {
-            sendIpc({ cmd: "plunge_darkness_reached" });
-          } else {
-            setTimeout(() => {
-              document.getElementById("mc-menu-preview").classList.add("visible");
-            }, 420);
-          }
-        }
-      }
+      stepPlungeProgress(nowMs, clampedDtMs);
 
       const smoothFactor = 1.0 - Math.exp(-clampedDtMs * 0.0045);
       mouseSmoothX += (mouseTargetX - mouseSmoothX) * smoothFactor;
@@ -6648,6 +6806,11 @@
       if (fixedDemoTimeSec === null) {
         const targetOffsetX = activeTab === "play" ? 0.14 : 0.0;
         lensOffsetCurrentX += (targetOffsetX - lensOffsetCurrentX) * (1.0 - Math.exp(-clampedDtMs * 0.006));
+      }
+
+      if (contextLost || gl.isContextLost() || !prog) {
+        if (fixedDemoTimeSec === null) scheduleNextFrame();
+        return;
       }
 
       const tSec = fixedDemoTimeSec !== null ? fixedDemoTimeSec : (nowMs - bootMs) * 0.001;
@@ -6686,32 +6849,52 @@
   }
 
   function initCanvas2DFallback(canvas) {
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas ? canvas.getContext("2d") : null;
+    if (!ctx) return;
     let fbPending = false;
+    let lastFbMs = performance.now();
     function scheduleFb() {
       if (!fbPending && !mashSuspended) {
         fbPending = true;
         requestAnimationFrame(draw);
       }
     }
-    mashResumeRenderFn = scheduleFb;
-    function draw() {
+    mashResumeRenderFn = function() {
+      lastFbMs = performance.now();
+      scheduleFb();
+    };
+    function draw(nowMs) {
       fbPending = false;
       if (mashSuspended) return;
-      canvas.width = window.innerWidth;
-      canvas.height = window.innerHeight;
+      const now = typeof nowMs === "number" ? nowMs : performance.now();
+      const clampedDtMs = Math.min(Math.max(0.0, now - lastFbMs), 33.34);
+      lastFbMs = now;
+      stepPlungeProgress(now, clampedDtMs);
+
+      const w = Math.max(1, window.innerWidth);
+      const h = Math.max(1, window.innerHeight);
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
       ctx.fillStyle = "#000000";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      const cx = canvas.width * 0.56;
-      const cy = canvas.height * 0.5;
-      const g = ctx.createRadialGradient(cx, cy, 48, cx, cy, 260);
-      g.addColorStop(0.0, "#000000");
-      g.addColorStop(0.22, "#000000");
-      g.addColorStop(0.26, "#ffdf9e");
-      g.addColorStop(0.48, "rgba(229, 146, 52, 0.42)");
-      g.addColorStop(1.0, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const fade = 1.0 - Math.max(0.0, Math.min(1.0, (plungeProgress - 0.72) / 0.25));
+      if (fade > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = fade;
+        const cx = canvas.width * 0.56;
+        const cy = canvas.height * 0.5;
+        const g = ctx.createRadialGradient(cx, cy, 48, cx, cy, 260);
+        g.addColorStop(0.0, "#000000");
+        g.addColorStop(0.22, "#000000");
+        g.addColorStop(0.26, "#ffdf9e");
+        g.addColorStop(0.48, "rgba(229, 146, 52, 0.42)");
+        g.addColorStop(1.0, "rgba(0, 0, 0, 0)");
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.restore();
+      }
       scheduleFb();
     }
     scheduleFb();
