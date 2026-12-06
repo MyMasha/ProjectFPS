@@ -10,10 +10,7 @@ plugins {
 
 val baseGroup: String by project
 val mcVersion: String by project
-val version: String by project
-val mixinGroup = "$baseGroup.mixin"
 val modid: String by project
-val transformerFile = file("src/main/resources/accesstransformer.cfg")
 
 group = baseGroup
 
@@ -40,9 +37,6 @@ loom {
     forge {
         pack200Provider.set(dev.architectury.pack200.java.Pack200Adapter())
         mixinConfig("mixins.$modid.json")
-        if (transformerFile.exists()) {
-            accessTransformer(transformerFile)
-        }
     }
     mixin {
         defaultRefmapName.set("mixins.$modid.refmap.json")
@@ -90,9 +84,6 @@ tasks.withType(org.gradle.jvm.tasks.Jar::class) {
         this["ForceLoadAsMod"] = "true"
         this["TweakClass"] = "org.spongepowered.asm.launch.MixinTweaker"
         this["MixinConfigs"] = "mixins.$modid.json"
-        if (transformerFile.exists()) {
-            this["FMLAT"] = "${modid}_at.cfg"
-        }
     }
 }
 
@@ -104,10 +95,6 @@ tasks.processResources {
 
     filesMatching(listOf("mcmod.info", "mixins.$modid.json")) {
         expand(inputs.properties)
-    }
-
-    if (transformerFile.exists()) {
-        rename("accesstransformer.cfg", "META-INF/${modid}_at.cfg")
     }
 }
 

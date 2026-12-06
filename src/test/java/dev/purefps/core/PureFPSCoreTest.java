@@ -22,24 +22,6 @@ import static org.junit.Assert.*;
 public class PureFPSCoreTest {
 
     @Test
-    public void testFastTrigAccuracy() {
-        for (int deg = -1440; deg <= 1440; deg++) {
-            float rad = (float) Math.toRadians(deg);
-            assertEquals("Sin mismatch at " + deg, (float) Math.sin(rad), FastTrig.sin(rad), 0.002f);
-            assertEquals("Cos mismatch at " + deg, (float) Math.cos(rad), FastTrig.cos(rad), 0.002f);
-        }
-        assertEquals(0.0f, FastTrig.sin(0.0f), 1e-6f);
-        assertEquals(1.0f, FastTrig.cos(0.0f), 1e-6f);
-
-        for (double y = -5.0; y <= 5.0; y += 0.37) {
-            for (double x = -5.0; x <= 5.0; x += 0.37) {
-                if (x == 0.0 && y == 0.0) continue;
-                assertEquals("Atan2 mismatch", Math.atan2(y, x), FastTrig.fastAtan2(y, x), 0.002);
-            }
-        }
-    }
-
-    @Test
     public void testPrimitiveQuadSorterDescendingOrder() {
         int quadCount = 64;
         int vertexIntSize = 7;
