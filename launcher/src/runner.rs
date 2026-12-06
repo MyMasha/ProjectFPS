@@ -12,6 +12,11 @@ use crate::config::{
     PureClientSettings,
 };
 pub use crate::diagnostics::{CrashReportInfo, DiagnosticItem, DiagnosticTimeline, LaunchProgressInfo};
+use crate::fs_utils::{
+    copy_file_atomic, ends_with_ci, extract_zip_entry_bounded, hex_encode_lower, is_zip_symlink,
+    replace_file_atomic, unique_part_path,
+};
+use crate::net::{build_no_redirect_agent, open_trusted_mc_download};
 use crate::runtimes::{ensure_vulkan_instance_initialized, prepare_isolated_vulkan_jre};
 use crate::updater::{
     check_for_updates, download_and_install_update, extract_purefps_jar_semver,
@@ -103,19 +108,13 @@ const NATIVE_JARS_64: &[(&str, &[&str])] = &[
 const USER_AGENT: &str = concat!("MashClient/", env!("CARGO_PKG_VERSION"));
 
 pub fn offline_uuid_hex(username: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut input = String::with_capacity("OfflinePlayer:".len() + username.len());
     input.push_str("OfflinePlayer:");
     input.push_str(username);
     let mut bytes = md5::compute(input.as_bytes()).0;
     bytes[6] = (bytes[6] & 0x0f) | 0x30;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let mut hex = Vec::with_capacity(32);
-    for b in bytes {
-        hex.push(HEX[(b >> 4) as usize]);
-        hex.push(HEX[(b & 0x0f) as usize]);
-    }
-    String::from_utf8(hex).unwrap_or_default()
+    hex_encode_lower(&bytes)
 }
 
 /// Si le mod `purefps-*.jar` est absent ou plus ancien que le Launcher dans l'instance active,
@@ -231,16 +230,8 @@ pub fn sync_pureclient_jar(game_dir: &str) -> Result<String, String> {
                 && std::fs::canonicalize(&src_path).ok()
                     == std::fs::canonicalize(&target_jar).ok());
         if !same_file {
-            let tmp_jar = mods_dir.join(format!("{jar_name}.part"));
-            std::fs::copy(&src_path, &tmp_jar).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_jar);
-                format!("Copie de {jar_name}: {e}")
-            })?;
-            let _ = std::fs::remove_file(&target_jar);
-            std::fs::rename(&tmp_jar, &target_jar).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_jar);
-                format!("Validation de {jar_name}: {e}")
-            })?;
+            copy_file_atomic(&src_path, &target_jar)
+                .map_err(|e| format!("Déploiement de {jar_name}: {e}"))?;
         }
         if let Ok(entries) = std::fs::read_dir(&mods_dir) {
             for entry in entries.flatten() {
@@ -335,7 +326,6 @@ impl Sha1 {
     }
 
     fn finalize_hex(mut self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let bit_len = self.total_bits;
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -352,14 +342,11 @@ impl Sha1 {
         let block = self.buf;
         self.compress(&block);
 
-        let mut hex = Vec::with_capacity(40);
-        for word in self.state {
-            for b in word.to_be_bytes() {
-                hex.push(HEX[(b >> 4) as usize]);
-                hex.push(HEX[(b & 0x0f) as usize]);
-            }
+        let mut digest = [0u8; 20];
+        for (dst, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *dst = word.to_be_bytes();
         }
-        String::from_utf8(hex).unwrap_or_default()
+        hex_encode_lower(&digest)
     }
 }
 
@@ -399,14 +386,7 @@ fn jar_has_vulnerable_jndi_lookup(path: &Path) -> bool {
         let Ok(entry) = archive.by_index(i) else {
             return true;
         };
-        let name = entry.name();
-        let is_jndi_class = name
-            .len()
-            .checked_sub(TARGET_SUFFIX.len())
-            .is_some_and(|split| {
-                name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(TARGET_SUFFIX)
-            });
-        if is_jndi_class {
+        if ends_with_ci(entry.name(), TARGET_SUFFIX) {
             if entry.size() > 64 * 1024 {
                 return true;
             }
@@ -452,76 +432,7 @@ fn is_valid_library_file(path: &Path, is_log4j_core: bool, expected_sha1s: &[&st
 }
 
 fn build_download_agent() -> Result<ureq::Agent, String> {
-    let tls = Arc::new(
-        native_tls::TlsConnector::new()
-            .map_err(|e| format!("Initialisation TLS impossible: {e}"))?,
-    );
-    Ok(ureq::AgentBuilder::new()
-        .tls_connector(tls)
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(12))
-        .timeout_read(Duration::from_secs(90))
-        .timeout_write(Duration::from_secs(10))
-        .build())
-}
-
-fn is_trusted_mc_download_url(url: &str) -> bool {
-    let Some(host) = crate::updater::extract_valid_https_host(url) else {
-        return false;
-    };
-    const ALLOWED_MC_HOSTS: &[&str] = &[
-        "libraries.minecraft.net",
-        "resources.download.minecraft.net",
-        "piston-data.mojang.com",
-        "piston-meta.mojang.com",
-        "launchermeta.mojang.com",
-        "launcher.mojang.com",
-        "maven.minecraftforge.net",
-        "repo1.maven.org",
-        "files.multimc.org",
-        "github.com",
-        "githubusercontent.com",
-    ];
-    ALLOWED_MC_HOSTS.iter().any(|d| {
-        host == *d
-            || (host.len() > d.len()
-                && host.ends_with(d)
-                && host.as_bytes()[host.len() - d.len() - 1] == b'.')
-    })
-}
-
-fn open_trusted_mc_download(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, String> {
-    let mut current = url.to_owned();
-    for _ in 0..=5 {
-        if !is_trusted_mc_download_url(&current) {
-            return Err(format!("Refused untrusted or non-HTTPS download URL: {current}"));
-        }
-        let redirect_resp = match agent.get(&current).set("User-Agent", USER_AGENT).call() {
-            Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => resp,
-            Ok(resp) if (200..300).contains(&resp.status()) => return Ok(resp),
-            Ok(resp) => {
-                return Err(format!(
-                    "Unexpected HTTP status {} while downloading {current}",
-                    resp.status()
-                ));
-            }
-            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, resp)) => resp,
-            Err(e) => return Err(format!("Download failed for {current}: {e}")),
-        };
-        current = redirect_resp
-            .header("Location")
-            .and_then(|l| crate::updater::resolve_https_redirect_location(&current, l))
-            .ok_or_else(|| format!("Redirect missing valid Location header for {current}"))?;
-    }
-    Err(format!("Too many HTTPS redirects while downloading {url}"))
-}
-
-fn unique_part_path(dst: &Path) -> PathBuf {
-    static PART_SEQ: AtomicU32 = AtomicU32::new(1);
-    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut os = dst.as_os_str().to_os_string();
-    os.push(format!(".part.{}.{seq}", std::process::id()));
-    PathBuf::from(os)
+    build_no_redirect_agent(12, 90, 10)
 }
 
 fn download_file_to_path(
@@ -530,7 +441,7 @@ fn download_file_to_path(
     dst: &Path,
     expected_sha1s: &[&str],
 ) -> Result<(), String> {
-    let resp = open_trusted_mc_download(agent, url)?;
+    let resp = open_trusted_mc_download(agent, url, USER_AGENT)?;
     if let Some(cl) = resp
         .header("Content-Length")
         .and_then(|s| s.parse::<u64>().ok())
@@ -605,11 +516,7 @@ fn download_file_to_path(
         }
     }
 
-    let _ = std::fs::remove_file(dst);
-    std::fs::rename(&tmp, dst).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    replace_file_atomic(&tmp, dst).map_err(|e| e.to_string())
 }
 
 fn copy_dir_tree_missing(src_dir: &Path, dst_dir: &Path) {
@@ -1145,14 +1052,11 @@ pub fn extract_natives_if_needed_for_flavor(
         }
         for idx in 0..archive.len() {
             let entry = archive.by_index(idx).map_err(|e| e.to_string())?;
-            if entry
-                .unix_mode()
-                .is_some_and(|m| (m & 0o170000) == 0o120000)
-            {
+            if is_zip_symlink(&entry) {
                 continue;
             }
             let name = entry.name().to_owned();
-            if entry.is_dir() || name.to_ascii_uppercase().starts_with("META-INF") {
+            if entry.is_dir() || crate::fs_utils::starts_with_ci(&name, "META-INF") {
                 continue;
             }
             let Some(safe_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
@@ -1171,32 +1075,8 @@ pub fn extract_natives_if_needed_for_flavor(
             ) {
                 continue;
             }
-            if entry.size() > MAX_NATIVE_DLL_BYTES {
-                return Err(format!("DLL native trop volumineuse dans l'archive : {name}"));
-            }
             let dst_path = natives_dir.join(file_name);
-            let tmp_path = unique_part_path(&dst_path);
-            let mut out = File::create(&tmp_path).map_err(|e| e.to_string())?;
-            let mut limited = entry.take(MAX_NATIVE_DLL_BYTES + 1);
-            let copy_res = std::io::copy(&mut limited, &mut out)
-                .and_then(|written| out.flush().map(|()| written));
-            drop(out);
-            let written = match copy_res {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(e.to_string());
-                }
-            };
-            if written > MAX_NATIVE_DLL_BYTES {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!("Décompression native interrompue (limite dépassée) : {name}"));
-            }
-            let _ = std::fs::remove_file(&dst_path);
-            std::fs::rename(&tmp_path, &dst_path).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
-                e.to_string()
-            })?;
+            let _ = extract_zip_entry_bounded(entry, &dst_path, MAX_NATIVE_DLL_BYTES, true)?;
         }
     }
 
@@ -1253,27 +1133,6 @@ pub fn resolve_dwm_safe_borderless_size(
     }
 }
 
-#[cfg(windows)]
-fn query_virtual_screen_metrics() -> (i32, i32, i32, i32) {
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetSystemMetrics(nIndex: i32) -> i32;
-    }
-    unsafe {
-        (
-            GetSystemMetrics(76),
-            GetSystemMetrics(77),
-            GetSystemMetrics(78),
-            GetSystemMetrics(79),
-        )
-    }
-}
-
-#[cfg(not(windows))]
-fn query_virtual_screen_metrics() -> (i32, i32, i32, i32) {
-    (0, 0, 0, 0)
-}
-
 fn compute_launch_window_dimensions(game_dir: &Path, screen_w: u32, screen_h: u32) -> (u32, u32) {
     let mut borderless = true;
     let mut dwm_safe = false;
@@ -1288,88 +1147,11 @@ fn compute_launch_window_dimensions(game_dir: &Path, screen_w: u32, screen_h: u3
         }
     }
     if borderless && dwm_safe {
-        let (vx, vy, vw, vh) = query_virtual_screen_metrics();
+        let (vx, vy, vw, vh) = crate::platform::query_virtual_screen_metrics();
         resolve_dwm_safe_borderless_size(screen_w, screen_h, vx, vy, vw, vh)
     } else {
         (screen_w.max(854), screen_h.max(480))
     }
-}
-
-#[cfg(windows)]
-const LWJGL_CLASS_W: [u16; 6] = [b'L' as u16, b'W' as u16, b'J' as u16, b'G' as u16, b'L' as u16, 0];
-
-#[cfg(windows)]
-fn detect_new_lwjgl_window(existing_hwnd: usize) -> Option<usize> {
-    use core::ffi::c_void;
-    #[link(name = "user32")]
-    extern "system" {
-        fn FindWindowExW(
-            hWndParent: *mut c_void,
-            hWndChildAfter: *mut c_void,
-            lpszClass: *const u16,
-            lpszWindow: *const u16,
-        ) -> *mut c_void;
-        fn IsWindowVisible(hWnd: *mut c_void) -> i32;
-    }
-    unsafe {
-        let mut cur: *mut c_void = core::ptr::null_mut();
-        loop {
-            cur = FindWindowExW(
-                core::ptr::null_mut(),
-                cur,
-                LWJGL_CLASS_W.as_ptr(),
-                core::ptr::null(),
-            );
-            if cur.is_null() {
-                break;
-            }
-            let addr = cur as usize;
-            if addr != existing_hwnd && IsWindowVisible(cur) != 0 {
-                return Some(addr);
-            }
-        }
-    }
-    None
-}
-
-/// Active la fenêtre LWJGL de Minecraft sans JAMAIS bloquer le thread UI de MashClient.exe
-/// (n'utilise ni `AttachThreadInput` ni `SetWindowPos` synchrone, et ignore immédiatement toute fenêtre figée).
-#[cfg(windows)]
-fn promote_and_focus_lwjgl_window(existing_hwnd: usize) -> Option<usize> {
-    let hwnd = detect_new_lwjgl_window(existing_hwnd)?;
-    crate::win_compat::focus_window_nonblocking(hwnd).then_some(hwnd)
-}
-
-#[cfg(windows)]
-fn current_visible_lwjgl_hwnd() -> usize {
-    use core::ffi::c_void;
-    #[link(name = "user32")]
-    extern "system" {
-        fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> *mut c_void;
-        fn IsWindowVisible(hWnd: *mut c_void) -> i32;
-    }
-    unsafe {
-        let hwnd = FindWindowW(LWJGL_CLASS_W.as_ptr(), core::ptr::null());
-        if !hwnd.is_null() && IsWindowVisible(hwnd) != 0 {
-            hwnd as usize
-        } else {
-            0
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn current_visible_lwjgl_hwnd() -> usize {
-    0
-}
-
-#[cfg(not(windows))]
-fn detect_new_lwjgl_window(_existing_hwnd: usize) -> Option<usize> {
-    None
-}
-
-pub fn has_visible_lwjgl_window() -> bool {
-    current_visible_lwjgl_hwnd() != 0
 }
 
 fn spawn_display_ready_watcher(
@@ -1379,7 +1161,7 @@ fn spawn_display_ready_watcher(
     stop_flag: Arc<AtomicBool>,
     menu_ready_flag: Arc<AtomicBool>,
 ) {
-    let pre_existing_lwjgl = current_visible_lwjgl_hwnd();
+    let pre_existing_lwjgl = crate::platform::current_visible_lwjgl_hwnd();
     std::thread::spawn(move || {
         let start = Instant::now();
         let timeout = Duration::from_secs(90);
@@ -1398,9 +1180,9 @@ fn spawn_display_ready_watcher(
             }
             // Fallback tardif (20s) uniquement si la fenêtre LWJGL de ce PID est visible ET répond normalement
             if start.elapsed() >= Duration::from_secs(20) {
-                let target_hwnd = crate::win_compat::find_visible_window_for_pid(child_pid)
-                    .or_else(|| detect_new_lwjgl_window(pre_existing_lwjgl));
-                if target_hwnd.is_some_and(|hwnd| !crate::win_compat::is_hwnd_hung(hwnd)) {
+                let target_hwnd = crate::platform::find_visible_window_for_pid(child_pid)
+                    .or_else(|| crate::platform::detect_new_lwjgl_window(pre_existing_lwjgl));
+                if target_hwnd.is_some_and(|hwnd| !crate::platform::is_hwnd_hung(hwnd)) {
                     menu_ready_flag.store(true, Ordering::Relaxed);
                     stop_flag.store(true, Ordering::Relaxed);
                     let _ = proxy.send_event(AppEvent::MinecraftMenuReady);
@@ -1459,14 +1241,14 @@ fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) {
 
             // 2. Surveillance directe Win32 IsHungAppWindow sur la fenêtre du processus javaw.exe (HWND mis en cache)
             let active_hwnd = match cached_hwnd {
-                Some(h) if crate::win_compat::is_hwnd_valid(h) => Some(h),
+                Some(h) if crate::platform::is_hwnd_valid(h) => Some(h),
                 _ => {
-                    cached_hwnd = crate::win_compat::find_visible_window_for_pid(ctx.child_pid);
+                    cached_hwnd = crate::platform::find_visible_window_for_pid(ctx.child_pid);
                     cached_hwnd
                 }
             };
             if let Some(hwnd) = active_hwnd {
-                if crate::win_compat::is_hwnd_hung(hwnd) {
+                if crate::platform::is_hwnd_hung(hwnd) {
                     consecutive_hung_secs += 1;
                     if consecutive_hung_secs == 4 && !ctx.menu_ready_flag.load(Ordering::Relaxed) {
                         ctx.timeline.emit_stall_warning(
@@ -2411,9 +2193,9 @@ fn run_direct_jvm_inner(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
-        cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
+        cmd.creation_flags(
+            crate::platform::CREATE_NO_WINDOW | crate::platform::ABOVE_NORMAL_PRIORITY_CLASS,
+        );
     }
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -2581,17 +2363,10 @@ fn run_direct_jvm_inner(
     Ok(())
 }
 
-#[cfg(windows)]
-pub fn focus_visible_lwjgl_window() {
-    let _ = promote_and_focus_lwjgl_window(0);
-}
-
-#[cfg(not(windows))]
-pub fn focus_visible_lwjgl_window() {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::is_trusted_mc_download_url;
 
     #[test]
     fn test_offline_uuid_rfc4122_v3() {

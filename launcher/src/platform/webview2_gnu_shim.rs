@@ -66,7 +66,6 @@ fn matches_embedded_dll(path: &Path) -> bool {
 }
 
 fn ensure_extracted_dll_at(dir: &Path) -> Option<PathBuf> {
-    use std::io::Write;
     std::fs::create_dir_all(dir).ok()?;
     let file_name = embedded_dll_filename();
     let dll_path = dir.join(&file_name);
@@ -75,26 +74,7 @@ fn ensure_extracted_dll_at(dir: &Path) -> Option<PathBuf> {
         return Some(dll_path);
     }
 
-    let tmp_path = dir.join(format!("{file_name}.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp_path);
-    let write_ok = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .and_then(|mut f| {
-            f.write_all(EMBEDDED_WEBVIEW2_LOADER_DLL)?;
-            f.flush()
-        })
-        .is_ok();
-    if write_ok {
-        let _ = std::fs::remove_file(&dll_path);
-        if std::fs::rename(&tmp_path, &dll_path).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-
+    let _ = crate::fs_utils::write_bytes_atomic(&dll_path, EMBEDDED_WEBVIEW2_LOADER_DLL, false);
     matches_embedded_dll(&dll_path).then_some(dll_path)
 }
 

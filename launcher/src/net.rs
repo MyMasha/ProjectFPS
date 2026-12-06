@@ -1,0 +1,446 @@
+//! Couche réseau HTTPS de confiance partagée par `updater`, `runtimes`, `runner` et `auth` :
+//! - Agent TLS natif (`native_tls` / Windows Schannel) sans redirection automatique (`redirects(0)`)
+//! - Validation stricte des noms d'hôtes HTTPS et résolution fail-closed de chaque saut de redirection
+//! - Allowlists explicites par usage (API GitHub, Releases/Adoptium, bibliothèques Minecraft/Forge/Maven/MultiMC, Microsoft OAuth2)
+//! - Lecture bornée des flux texte (SHA256SUMS) et ouverture unifiée des assets GitHub Releases.
+
+use std::io::Read;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const GH_API_VERSION: &str = "2022-11-28";
+
+const ALLOWED_RELEASE_DOWNLOAD_DOMAINS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "githubusercontent.com",
+    "adoptium.net",
+];
+
+const ALLOWED_MC_DOWNLOAD_DOMAINS: &[&str] = &[
+    "libraries.minecraft.net",
+    "resources.download.minecraft.net",
+    "piston-data.mojang.com",
+    "piston-meta.mojang.com",
+    "launchermeta.mojang.com",
+    "launcher.mojang.com",
+    "maven.minecraftforge.net",
+    "repo1.maven.org",
+    "files.multimc.org",
+    "github.com",
+    "githubusercontent.com",
+];
+
+const ALLOWED_MS_VERIFICATION_DOMAINS: &[&str] = &[
+    "microsoft.com",
+    "microsoftonline.com",
+    "live.com",
+];
+
+/// Construit un agent HTTP `ureq` utilisant le magasin TLS natif du système sans redirection automatique.
+pub fn build_no_redirect_agent(
+    connect_secs: u64,
+    read_secs: u64,
+    write_secs: u64,
+) -> Result<ureq::Agent, String> {
+    let tls = Arc::new(
+        native_tls::TlsConnector::new()
+            .map_err(|e| format!("Initialisation TLS impossible: {e}"))?,
+    );
+    Ok(ureq::AgentBuilder::new()
+        .tls_connector(tls)
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(connect_secs))
+        .timeout_read(Duration::from_secs(read_secs))
+        .timeout_write(Duration::from_secs(write_secs))
+        .build())
+}
+
+/// Vérifie qu'un nom d'hôte normalisé correspond exactement à `domain` ou est un sous-domaine strict (`*.domain`).
+#[inline]
+pub fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+#[inline]
+fn host_matches_any(host: &str, allowed_domains: &[&str]) -> bool {
+    allowed_domains
+        .iter()
+        .any(|domain| host_matches_domain(host, domain))
+}
+
+/// Extrait et valide strictement le nom d'hôte ASCII d'une URL `https://` :
+/// rejette les antislashs (`\`, différentiel WHATWG), `@`, ports autres que 443,
+/// caractères de contrôle/espaces, labels vides et caractères hors `[a-z0-9.-]`.
+pub fn extract_valid_https_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host_raw = match authority.rsplit_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return None,
+        None => authority,
+    };
+    if host_raw.is_empty()
+        || host_raw.len() > 253
+        || host_raw.starts_with('.')
+        || host_raw.ends_with('.')
+        || host_raw.contains("..")
+    {
+        return None;
+    }
+    let host = host_raw.to_ascii_lowercase();
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    if host
+        .split('.')
+        .any(|lbl| lbl.is_empty() || lbl.starts_with('-') || lbl.ends_with('-'))
+    {
+        return None;
+    }
+    Some(host)
+}
+
+/// Résout un en-tête HTTP `Location` lors d'une redirection HTTPS en rejetant antislashs et contrôles.
+/// Les chemins relatifs `/...` (hors `//...`) sont rattachés à l'hôte HTTPS courant.
+pub fn resolve_https_redirect_location(current_url: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') {
+        return None;
+    }
+    if loc.starts_with('/') && !loc.starts_with("//") {
+        let host = extract_valid_https_host(current_url)?;
+        Some(format!("https://{host}{loc}"))
+    } else {
+        Some(loc.to_owned())
+    }
+}
+
+/// Allowlist stricte pour les requêtes vers l'API GitHub Releases (`https://api.github.com/repos/...`).
+pub fn is_trusted_github_api_url(url: &str) -> bool {
+    url.starts_with("https://api.github.com/repos/")
+        && extract_valid_https_host(url).is_some_and(|h| h == "api.github.com")
+}
+
+/// Allowlist stricte pour les téléchargements GitHub Releases & Eclipse Adoptium.
+pub fn is_trusted_release_download_url(url: &str) -> bool {
+    extract_valid_https_host(url)
+        .is_some_and(|host| host_matches_any(&host, ALLOWED_RELEASE_DOWNLOAD_DOMAINS))
+}
+
+/// Allowlist stricte pour les bibliothèques/natifs Minecraft 1.8.9, Forge, Maven Central et MultiMC.
+pub fn is_trusted_mc_download_url(url: &str) -> bool {
+    extract_valid_https_host(url)
+        .is_some_and(|host| host_matches_any(&host, ALLOWED_MC_DOWNLOAD_DOMAINS))
+}
+
+/// Allowlist stricte pour l'URL de vérification navigateur OAuth2 Microsoft Device Code.
+pub fn is_trusted_ms_verification_uri(url: &str) -> bool {
+    extract_valid_https_host(url)
+        .is_some_and(|host| host_matches_any(&host, ALLOWED_MS_VERIFICATION_DOMAINS))
+}
+
+pub enum GhApiError {
+    Status(u16),
+    Other(String),
+}
+
+enum HttpStep {
+    Ok(Box<ureq::Response>),
+    Redirect(Option<String>),
+    Status(u16),
+    Err(String),
+}
+
+enum TrustedHttpError {
+    UntrustedUrl(String),
+    MissingLocation(String),
+    TooManyRedirects,
+    Status(u16, String),
+    Transport(String, String),
+}
+
+fn call_no_redirect_step(req: ureq::Request, current_url: &str) -> HttpStep {
+    let extract_loc = |resp: &ureq::Response| {
+        resp.header("Location")
+            .and_then(|l| resolve_https_redirect_location(current_url, l))
+    };
+    match req.call() {
+        Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
+            HttpStep::Redirect(extract_loc(&resp))
+        }
+        Ok(resp) if (200..300).contains(&resp.status()) => HttpStep::Ok(Box::new(resp)),
+        Ok(resp) => HttpStep::Status(resp.status()),
+        Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, redirect_resp)) => {
+            HttpStep::Redirect(extract_loc(&redirect_resp))
+        }
+        Err(ureq::Error::Status(code, _)) => HttpStep::Status(code),
+        Err(e) => HttpStep::Err(e.to_string()),
+    }
+}
+
+fn apply_gh_headers(req: ureq::Request, accept: &str, user_agent: &str) -> ureq::Request {
+    req.set("Accept", accept)
+        .set("User-Agent", user_agent)
+        .set("X-GitHub-Api-Version", GH_API_VERSION)
+}
+
+/// Boucle fail-closed unique validant l'allowlist HTTPS avant l'URL initiale ET avant chaque saut de redirection (max 5).
+fn fetch_trusted_get(
+    no_redirect_agent: &ureq::Agent,
+    initial_url: &str,
+    is_allowed_url: impl Fn(&str) -> bool,
+    configure_request: impl Fn(ureq::Request) -> ureq::Request,
+) -> Result<ureq::Response, TrustedHttpError> {
+    let mut current = initial_url.to_owned();
+    for _ in 0..=5 {
+        if !is_allowed_url(&current) {
+            return Err(TrustedHttpError::UntrustedUrl(current));
+        }
+        match call_no_redirect_step(configure_request(no_redirect_agent.get(&current)), &current) {
+            HttpStep::Ok(resp) => return Ok(*resp),
+            HttpStep::Redirect(Some(loc)) => current = loc,
+            HttpStep::Redirect(None) => return Err(TrustedHttpError::MissingLocation(current)),
+            HttpStep::Status(code) => return Err(TrustedHttpError::Status(code, current)),
+            HttpStep::Err(e) => return Err(TrustedHttpError::Transport(current, e)),
+        }
+    }
+    Err(TrustedHttpError::TooManyRedirects)
+}
+
+/// Exécute une requête GET authentifiée par allowlist stricte vers `api.github.com/repos/...`.
+pub fn fetch_trusted_github_api_get(
+    no_redirect_agent: &ureq::Agent,
+    initial_url: &str,
+    accept: &str,
+    user_agent: &str,
+) -> Result<ureq::Response, GhApiError> {
+    fetch_trusted_get(
+        no_redirect_agent,
+        initial_url,
+        is_trusted_github_api_url,
+        |req| apply_gh_headers(req, accept, user_agent),
+    )
+    .map_err(|err| match err {
+        TrustedHttpError::UntrustedUrl(url) => GhApiError::Other(format!(
+            "URL API GitHub refusée (domaine ou protocole non fiable) : {url}"
+        )),
+        TrustedHttpError::MissingLocation(_) => {
+            GhApiError::Other("Redirection API GitHub sans en-tête Location valide.".to_owned())
+        }
+        TrustedHttpError::TooManyRedirects => {
+            GhApiError::Other("Trop de redirections HTTPS sur l'API GitHub.".to_owned())
+        }
+        TrustedHttpError::Status(code, _) => GhApiError::Status(code),
+        TrustedHttpError::Transport(_, e) => GhApiError::Other(e),
+    })
+}
+
+/// Suit une chaîne de redirections HTTPS de téléchargement (GitHub / GitHubUserContent / Adoptium).
+pub fn fetch_trusted_redirect_chain(
+    no_redirect_agent: &ureq::Agent,
+    initial_url: &str,
+    user_agent: &str,
+) -> Result<ureq::Response, String> {
+    fetch_trusted_get(
+        no_redirect_agent,
+        initial_url,
+        is_trusted_release_download_url,
+        |req| req.set("User-Agent", user_agent),
+    )
+    .map_err(|err| match err {
+        TrustedHttpError::UntrustedUrl(url) => {
+            format!("URL de téléchargement refusée (domaine ou protocole non fiable) : {url}")
+        }
+        TrustedHttpError::MissingLocation(_) => {
+            "Redirection HTTPS sans en-tête Location valide.".to_owned()
+        }
+        TrustedHttpError::TooManyRedirects => {
+            "Trop de redirections HTTPS lors du téléchargement.".to_owned()
+        }
+        TrustedHttpError::Status(code, _) => {
+            format!("Statut HTTP inattendu {code} lors du téléchargement.")
+        }
+        TrustedHttpError::Transport(_, e) => format!("Téléchargement échoué: {e}"),
+    })
+}
+
+/// Ouvre le flux de téléchargement d'un asset GitHub Release : tente d'abord l'API Releases
+/// (`Accept: application/octet-stream`) avec suivi fail-closed de la redirection, puis bascule
+/// sur `browser_url` via `fetch_trusted_redirect_chain`.
+pub fn open_trusted_github_asset_stream(
+    no_redirect_agent: &ureq::Agent,
+    api_url: Option<&str>,
+    browser_url: &str,
+    user_agent: &str,
+) -> Result<ureq::Response, String> {
+    if let Some(aurl) = api_url.filter(|u| is_trusted_github_api_url(u)) {
+        let api_req = apply_gh_headers(
+            no_redirect_agent.get(aurl),
+            "application/octet-stream",
+            user_agent,
+        );
+        match call_no_redirect_step(api_req, aurl) {
+            HttpStep::Ok(resp) => return Ok(*resp),
+            HttpStep::Redirect(Some(loc)) => {
+                return fetch_trusted_redirect_chain(no_redirect_agent, &loc, user_agent);
+            }
+            HttpStep::Redirect(None) | HttpStep::Status(_) | HttpStep::Err(_) => {}
+        }
+    }
+
+    if browser_url.is_empty() {
+        Err("URL de téléchargement GitHub absente ou non fiable.".to_owned())
+    } else {
+        fetch_trusted_redirect_chain(no_redirect_agent, browser_url, user_agent)
+    }
+}
+
+/// Télécharge et lit un fichier texte de confiance (ex. `SHA256SUMS.txt`) avec limite stricte d'octets.
+pub fn fetch_trusted_text_asset(
+    no_redirect_agent: &ureq::Agent,
+    api_url: Option<&str>,
+    browser_url: &str,
+    user_agent: &str,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, String> {
+    let resp = open_trusted_github_asset_stream(no_redirect_agent, api_url, browser_url, user_agent)?;
+    let mut raw = String::new();
+    resp.into_reader()
+        .take(max_bytes + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("Lecture {label} impossible: {e}"))?;
+    if (raw.len() as u64) > max_bytes {
+        return Err(format!(
+            "Fichier {label} refusé : taille supérieure à la limite autorisée."
+        ));
+    }
+    Ok(raw)
+}
+
+/// Ouvre un téléchargement HTTPS de confiance pour les bibliothèques/natifs Minecraft/Forge/Maven/MultiMC.
+pub fn open_trusted_mc_download(
+    agent: &ureq::Agent,
+    url: &str,
+    user_agent: &str,
+) -> Result<ureq::Response, String> {
+    fetch_trusted_get(agent, url, is_trusted_mc_download_url, |req| {
+        req.set("User-Agent", user_agent)
+    })
+    .map_err(|err| match err {
+        TrustedHttpError::UntrustedUrl(bad) => {
+            format!("Refused untrusted or non-HTTPS download URL: {bad}")
+        }
+        TrustedHttpError::MissingLocation(cur) => {
+            format!("Redirect missing valid Location header for {cur}")
+        }
+        TrustedHttpError::TooManyRedirects => {
+            format!("Too many HTTPS redirects while downloading {url}")
+        }
+        TrustedHttpError::Status(code, cur) => {
+            format!("Unexpected HTTP status {code} while downloading {cur}")
+        }
+        TrustedHttpError::Transport(cur, e) => format!("Download failed for {cur}: {e}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_host_matches_domain_and_extract_valid_https_host() {
+        assert!(host_matches_domain("github.com", "github.com"));
+        assert!(host_matches_domain("objects.githubusercontent.com", "githubusercontent.com"));
+        assert!(!host_matches_domain("evilgithub.com", "github.com"));
+        assert!(!host_matches_domain("github.com.evil.example", "github.com"));
+
+        assert_eq!(
+            extract_valid_https_host("https://API.GitHub.com:443/repos/a/b"),
+            Some("api.github.com".to_owned())
+        );
+        assert_eq!(extract_valid_https_host("http://github.com/a/b"), None);
+        assert_eq!(extract_valid_https_host("https://user@github.com/a"), None);
+        assert_eq!(extract_valid_https_host("https://github.com:8443/a"), None);
+        assert_eq!(
+            extract_valid_https_host(r"https://evil.example\.github.com/payload.exe"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_resolve_https_redirect_location() {
+        assert_eq!(
+            resolve_https_redirect_location(
+                "https://github.com/MyMasha/ProjectFPS/releases/latest",
+                "/MyMasha/ProjectFPS/releases/tag/v1.0.3"
+            ),
+            Some("https://github.com/MyMasha/ProjectFPS/releases/tag/v1.0.3".to_owned())
+        );
+        assert_eq!(
+            resolve_https_redirect_location(
+                "https://github.com/a",
+                "//evil.example/payload.exe"
+            ),
+            Some("//evil.example/payload.exe".to_owned())
+        );
+        assert!(!is_trusted_release_download_url("//evil.example/payload.exe"));
+        assert_eq!(
+            resolve_https_redirect_location("https://github.com/a", "https://evil.example\\foo"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_allowlists_preserve_security_policies() {
+        assert!(is_trusted_github_api_url(
+            "https://api.github.com/repos/MyMasha/ProjectFPS/releases/latest"
+        ));
+        assert!(!is_trusted_github_api_url(
+            r"https://api.github.com\evil.example/repos/MyMasha/ProjectFPS"
+        ));
+        assert!(is_trusted_release_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/foo"
+        ));
+        assert!(is_trusted_release_download_url(
+            "https://api.adoptium.net/v3/binary/latest/8/ga/windows/x64/jre/hotspot/normal/eclipse"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://attacker.s3.amazonaws.com/payload.exe"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://attacker.blob.core.windows.net/payload.exe"
+        ));
+
+        assert!(is_trusted_mc_download_url(
+            "https://libraries.minecraft.net/org/lwjgl/lwjgl/2.9.4/lwjgl.jar"
+        ));
+        assert!(is_trusted_mc_download_url(
+            "https://files.multimc.org/maven/org/apache/logging/log4j/log4j-core/2.0-beta9-fixed/log4j-core-2.0-beta9-fixed.jar"
+        ));
+        assert!(!is_trusted_mc_download_url(
+            "https://evil.example/minecraft.jar"
+        ));
+
+        assert!(is_trusted_ms_verification_uri("https://www.microsoft.com/link"));
+        assert!(is_trusted_ms_verification_uri(
+            "https://login.microsoftonline.com/common/oauth2/deviceauth"
+        ));
+        assert!(is_trusted_ms_verification_uri("https://login.live.com/oauth20_remoteconnect.srf"));
+        assert!(!is_trusted_ms_verification_uri("https://microsoft.com.evil.example/link"));
+        assert!(!is_trusted_ms_verification_uri("http://www.microsoft.com/link"));
+    }
+}

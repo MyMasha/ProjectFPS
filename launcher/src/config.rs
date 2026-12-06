@@ -1,25 +1,20 @@
 //! Configuration unifiée MashClient 4.5 (`purefps.properties` + `launcher.json` + `accounts.json` + `custom_profiles.json`).
 
+use crate::fs_utils::is_regular_file;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 static ACCOUNT_STORE_LOCK: Mutex<()> = Mutex::new(());
 static CUSTOM_PROFILES_LOCK: Mutex<()> = Mutex::new(());
-static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const MAX_MIGRATION_COPY_DEPTH: usize = 16;
 const MAX_IMPORT_PROFILE_BYTES: u64 = 1024 * 1024;
 
 fn lock_unpoisoned(m: &Mutex<()>) -> MutexGuard<'_, ()> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn is_regular_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -1411,30 +1406,6 @@ mod token_crypto {
         fn LocalFree(hMem: *mut c_void) -> *mut c_void;
     }
 
-    fn hex_encode(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0F) as usize] as char);
-        }
-        out
-    }
-
-    fn hex_decode(s: &str) -> Option<Vec<u8>> {
-        let bytes = s.as_bytes();
-        if !bytes.len().is_multiple_of(2) {
-            return None;
-        }
-        let mut out = Vec::with_capacity(bytes.len() / 2);
-        for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
-            let hi = (hi_b as char).to_digit(16)?;
-            let lo = (lo_b as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
-        }
-        Some(out)
-    }
-
     fn zeroize_slice(buf: &mut [u8]) {
         for b in buf.iter_mut() {
             unsafe {
@@ -1478,7 +1449,7 @@ mod token_crypto {
         }
         let cipher_hex = unsafe {
             let slice = core::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-            let encoded = hex_encode(slice);
+            let encoded = crate::fs_utils::hex_encode_lower(slice);
             let _ = LocalFree(out_blob.pbData as *mut c_void);
             encoded
         };
@@ -1489,7 +1460,7 @@ mod token_crypto {
         let Some(hex_body) = stored.strip_prefix(DPAPI_PREFIX) else {
             return Some(stored.to_owned());
         };
-        let mut cipher = hex_decode(hex_body)?;
+        let mut cipher = crate::fs_utils::hex_decode(hex_body)?;
         if cipher.is_empty() {
             return Some(String::new());
         }
@@ -1561,88 +1532,7 @@ mod token_crypto {
 }
 
 fn write_file_atomic(path: &Path, content: &str, restricted: bool) -> Result<(), String> {
-    use std::io::Write;
-    let _ = restricted;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let pid = std::process::id();
-    let mut last_err = String::new();
-    let mut created_tmp: Option<(PathBuf, std::fs::File)> = None;
-
-    for _ in 0..16 {
-        let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{base_name}.{pid}.{seq}.tmp"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        if restricted {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp) {
-            Ok(f) => {
-                created_tmp = Some((tmp, f));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                last_err = e.to_string();
-                break;
-            }
-        }
-    }
-
-    let (tmp, mut f) = created_tmp.ok_or_else(|| {
-        if last_err.is_empty() {
-            "Impossible de créer un fichier temporaire unique.".to_owned()
-        } else {
-            last_err
-        }
-    })?;
-
-    #[cfg(unix)]
-    if restricted {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-            drop(f);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-    }
-
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    drop(f);
-
-    #[cfg(not(windows))]
-    let rename_res = std::fs::rename(&tmp, path);
-    #[cfg(windows)]
-    let rename_res = {
-        let mut res = std::fs::rename(&tmp, path);
-        if res.is_err() {
-            for delay_ms in [15u64, 40, 80] {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                res = std::fs::rename(&tmp, path);
-                if res.is_ok() {
-                    break;
-                }
-            }
-        }
-        res
-    };
-    rename_res.map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    crate::fs_utils::write_text_atomic(path, content, restricted).map_err(|e| e.to_string())
 }
 
 fn write_restricted_file(path: &Path, content: &str) -> Result<(), String> {

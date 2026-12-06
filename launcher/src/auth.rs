@@ -3,6 +3,8 @@
 //! Code 8 caractères copié automatiquement dans le presse-papiers Windows + ouverture propre de `https://www.microsoft.com/link`.
 
 use crate::config::{effective_ms_client_id, MicrosoftAccount};
+use crate::fs_utils::{epoch_secs_now, HEX_UPPER};
+use crate::net::{build_no_redirect_agent, is_trusted_ms_verification_uri};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 #[cfg(windows)]
@@ -11,7 +13,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const MS_SCOPE: &str = "XboxLive.signin offline_access";
 const MS_DEVICE_ENDPOINT: &str =
@@ -25,13 +27,6 @@ const MC_PROFILE_ENDPOINT: &str = "https://api.minecraftservices.com/minecraft/p
 
 fn default_device_code_interval() -> u64 {
     5
-}
-
-fn epoch_secs_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn require_ms_client_id() -> Result<String, String> {
@@ -517,34 +512,7 @@ fn request_xbl_token(agent: &ureq::Agent, ticket: &str) -> Result<XblAuthResp, (
 }
 
 fn http_agent() -> Result<ureq::Agent, String> {
-    let tls = native_tls::TlsConnector::new()
-        .map_err(|e| format!("Initialisation TLS Windows Schannel impossible: {e}"))?;
-    Ok(ureq::AgentBuilder::new()
-        .tls_connector(Arc::new(tls))
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
-        .timeout_write(Duration::from_secs(10))
-        .build())
-}
-
-pub fn is_trusted_ms_verification_uri(url: &str) -> bool {
-    let Some(host) = crate::updater::extract_valid_https_host(url) else {
-        return false;
-    };
-
-    const ALLOWED_MS_HOSTS: &[&str] = &["microsoft.com", "microsoftonline.com", "live.com"];
-    ALLOWED_MS_HOSTS.iter().any(|&d| {
-        host == d || host.strip_suffix(d).is_some_and(|prefix| prefix.ends_with('.'))
-    })
-}
-
-#[cfg(windows)]
-fn windows_system_tool(relative: &str) -> std::path::PathBuf {
-    let root = std::env::var("SystemRoot")
-        .or_else(|_| std::env::var("WINDIR"))
-        .unwrap_or_else(|_| r"C:\Windows".to_owned());
-    std::path::Path::new(&root).join(relative)
+    build_no_redirect_agent(10, 20, 10)
 }
 
 pub fn open_verification_browser(url: &str) {
@@ -557,7 +525,7 @@ pub fn open_verification_browser(url: &str) {
     let opened = webbrowser::open(safe_url).is_ok();
     #[cfg(windows)]
     if !opened {
-        let explorer = windows_system_tool("explorer.exe");
+        let explorer = crate::platform::windows_system_exe("explorer.exe");
         let _ = Command::new(&explorer).arg(safe_url).spawn();
     }
     #[cfg(not(windows))]
@@ -565,17 +533,16 @@ pub fn open_verification_browser(url: &str) {
 }
 
 pub fn copy_to_windows_clipboard(text: &str) {
-    let copied = crate::win_compat::set_clipboard_unicode(text);
+    let copied = crate::platform::set_clipboard_unicode(text);
     #[cfg(windows)]
     if !copied {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let clip = windows_system_tool(r"System32\clip.exe");
+        let clip = crate::platform::windows_system_exe(r"System32\clip.exe");
         let mut cmd = Command::new(&clip);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
+            .creation_flags(crate::platform::CREATE_NO_WINDOW);
         if let Ok(mut child) = cmd.spawn() {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());
@@ -602,7 +569,6 @@ pub fn encode_form(pairs: &[(&str, &str)]) -> String {
 }
 
 fn push_percent_encoded(out: &mut String, input: &str) {
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     for b in input.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
