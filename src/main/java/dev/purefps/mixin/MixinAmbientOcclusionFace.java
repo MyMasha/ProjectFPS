@@ -1,7 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.StandardModelContext;
+import dev.purefps.core.RenderContexts;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
 import org.spongepowered.asm.mixin.Mixin;
@@ -36,11 +36,11 @@ public class MixinAmbientOcclusionFace {
         }
         BlockPos.MutableBlockPos[] ring = this.purefps$aoRing;
         if (ring == null) {
-            ring = StandardModelContext.getAoFaceRing();
+            ring = RenderContexts.getAoFaceRing();
             this.purefps$aoRing = ring;
         }
         int idx = this.purefps$aoRingIdx;
-        this.purefps$aoRingIdx = (idx + 1) & StandardModelContext.AO_RING_MASK;
+        this.purefps$aoRingIdx = (idx + 1) & RenderContexts.AO_RING_MASK;
         BlockPos.MutableBlockPos pos = ring[idx];
         pos.set(
                 base.getX() + facing.getFrontOffsetX(),

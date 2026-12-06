@@ -48,27 +48,27 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> {
 
     @Inject(method = "doRender(Lnet/minecraft/entity/EntityLivingBase;DDDFF)V", at = @At("HEAD"))
     private void purefps$beginLivingDistanceContext(T entity, double x, double y, double z, float entityYaw, float partialTicks, CallbackInfo ci) {
-        this.purefps$prevCtxEntity = dev.purefps.core.RenderItemContext.currentLivingEntity;
-        this.purefps$prevCtxDistSq = dev.purefps.core.RenderItemContext.currentLivingDistSq;
-        this.purefps$prevCtxIsSelf = dev.purefps.core.RenderItemContext.currentLivingIsSelf;
+        this.purefps$prevCtxEntity = dev.purefps.core.RenderContexts.currentLivingEntity;
+        this.purefps$prevCtxDistSq = dev.purefps.core.RenderContexts.currentLivingDistSq;
+        this.purefps$prevCtxIsSelf = dev.purefps.core.RenderContexts.currentLivingIsSelf;
 
-        dev.purefps.core.RenderItemContext.currentLivingEntity = entity;
+        dev.purefps.core.RenderContexts.currentLivingEntity = entity;
         Minecraft mc = Minecraft.getMinecraft();
         Entity viewer = mc != null ? mc.getRenderViewEntity() : null;
         if (viewer == null || viewer == entity) {
-            dev.purefps.core.RenderItemContext.currentLivingIsSelf = true;
-            dev.purefps.core.RenderItemContext.currentLivingDistSq = 0.0D;
+            dev.purefps.core.RenderContexts.currentLivingIsSelf = true;
+            dev.purefps.core.RenderContexts.currentLivingDistSq = 0.0D;
         } else {
-            dev.purefps.core.RenderItemContext.currentLivingIsSelf = false;
-            dev.purefps.core.RenderItemContext.currentLivingDistSq = x * x + y * y + z * z;
+            dev.purefps.core.RenderContexts.currentLivingIsSelf = false;
+            dev.purefps.core.RenderContexts.currentLivingDistSq = x * x + y * y + z * z;
         }
     }
 
     @Inject(method = "doRender(Lnet/minecraft/entity/EntityLivingBase;DDDFF)V", at = @At("RETURN"))
     private void purefps$endLivingDistanceContext(T entity, double x, double y, double z, float entityYaw, float partialTicks, CallbackInfo ci) {
-        dev.purefps.core.RenderItemContext.currentLivingEntity = this.purefps$prevCtxEntity;
-        dev.purefps.core.RenderItemContext.currentLivingDistSq = this.purefps$prevCtxDistSq;
-        dev.purefps.core.RenderItemContext.currentLivingIsSelf = this.purefps$prevCtxIsSelf;
+        dev.purefps.core.RenderContexts.currentLivingEntity = this.purefps$prevCtxEntity;
+        dev.purefps.core.RenderContexts.currentLivingDistSq = this.purefps$prevCtxDistSq;
+        dev.purefps.core.RenderContexts.currentLivingIsSelf = this.purefps$prevCtxIsSelf;
         this.purefps$prevCtxEntity = null;
     }
 

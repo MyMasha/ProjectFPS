@@ -2,7 +2,6 @@ package dev.purefps.core;
 
 import net.minecraft.util.Session;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -94,34 +93,17 @@ public final class EphemeralSessionBridge {
             burnFile(tokenFile, len);
             return null;
         }
-        try {
-            byte[] raw = readAllBytesBounded(tokenFile, MAX_TOKEN_FILE_BYTES);
-            String token = new String(raw, StandardCharsets.UTF_8).trim();
-            Arrays.fill(raw, (byte) 0);
+        try (FileInputStream in = new FileInputStream(tokenFile)) {
+            byte[] raw = PureFPSIo.readAllBytesBounded(in, MAX_TOKEN_FILE_BYTES);
+            String token = raw != null ? new String(raw, StandardCharsets.UTF_8).trim() : "";
+            if (raw != null) {
+                Arrays.fill(raw, (byte) 0);
+            }
             return token.isEmpty() ? null : token;
         } catch (IOException ex) {
             return null;
         } finally {
             burnFile(tokenFile, len);
-        }
-    }
-
-    private static byte[] readAllBytesBounded(File file, int maxBytes) throws IOException {
-        byte[] buf = new byte[1024];
-        try (FileInputStream in = new FileInputStream(file)) {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            int total = 0;
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                if (total + n > maxBytes) {
-                    throw new IOException("Token file exceeds max allowed size");
-                }
-                baos.write(buf, 0, n);
-                total += n;
-            }
-            return baos.toByteArray();
-        } finally {
-            Arrays.fill(buf, (byte) 0);
         }
     }
 

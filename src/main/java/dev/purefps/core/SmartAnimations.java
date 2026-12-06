@@ -79,14 +79,14 @@ public final class SmartAnimations {
             }
             if (sp.getClass() != TextureAtlasSprite.class) {
                 special = true;
-                if (sp instanceof AnimatedSpriteAccess) {
-                    ((AnimatedSpriteAccess) sp).purefps$setAnimIndex(-1);
+                if (sp instanceof MixinBridges.AnimatedSpriteAccess) {
+                    ((MixinBridges.AnimatedSpriteAccess) sp).purefps$setAnimIndex(-1);
                 }
                 continue;
             }
             int bitIdx = (nextIdx < OVERFLOW_BIT) ? nextIdx++ : OVERFLOW_BIT;
-            if (sp instanceof AnimatedSpriteAccess) {
-                ((AnimatedSpriteAccess) sp).purefps$setAnimIndex(bitIdx);
+            if (sp instanceof MixinBridges.AnimatedSpriteAccess) {
+                ((MixinBridges.AnimatedSpriteAccess) sp).purefps$setAnimIndex(bitIdx);
             }
 
             String name = sp.getIconName();
@@ -140,8 +140,8 @@ public final class SmartAnimations {
         st.building = false;
         st.mask0 = 0L;
         st.mask1 = 0L;
-        if (compiled instanceof CompiledChunkAnimAccess) {
-            ((CompiledChunkAnimAccess) compiled).purefps$setAnimMasks(m0, m1);
+        if (compiled instanceof MixinBridges.CompiledChunkAnimAccess) {
+            ((MixinBridges.CompiledChunkAnimAccess) compiled).purefps$setAnimMasks(m0, m1);
         }
     }
 
@@ -153,8 +153,8 @@ public final class SmartAnimations {
     }
 
     public static void markSpriteVisible(TextureAtlasSprite sprite) {
-        if (sprite instanceof AnimatedSpriteAccess) {
-            int idx = ((AnimatedSpriteAccess) sprite).purefps$getAnimIndex();
+        if (sprite instanceof MixinBridges.AnimatedSpriteAccess) {
+            int idx = ((MixinBridges.AnimatedSpriteAccess) sprite).purefps$getAnimIndex();
             if (idx >= 0 && idx < MAX_BITS) {
                 if (idx < 64) {
                     accumulatedMask0 |= (1L << idx);
@@ -248,8 +248,8 @@ public final class SmartAnimations {
     }
 
     public static void markCompiledChunkVisible(CompiledChunk compiled) {
-        if (compiled instanceof CompiledChunkAnimAccess) {
-            CompiledChunkAnimAccess acc = (CompiledChunkAnimAccess) compiled;
+        if (compiled instanceof MixinBridges.CompiledChunkAnimAccess) {
+            MixinBridges.CompiledChunkAnimAccess acc = (MixinBridges.CompiledChunkAnimAccess) compiled;
             long m0 = acc.purefps$getAnimMask0();
             long m1 = acc.purefps$getAnimMask1();
             if ((m0 | m1) != 0L) {
@@ -321,8 +321,8 @@ public final class SmartAnimations {
             // Garde toujours TextureCompass et TextureClock à jour
             return true;
         }
-        if (sprite instanceof AnimatedSpriteAccess) {
-            int bitIdx = ((AnimatedSpriteAccess) sprite).purefps$getAnimIndex();
+        if (sprite instanceof MixinBridges.AnimatedSpriteAccess) {
+            int bitIdx = ((MixinBridges.AnimatedSpriteAccess) sprite).purefps$getAnimIndex();
             if (bitIdx >= 0 && !isBitActive(bitIdx)) {
                 return false;
             }

@@ -1,7 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.TileEntityLightCache;
+import dev.purefps.core.MixinBridges;
 import net.minecraft.block.Block;
 import net.minecraft.init.Blocks;
 import net.minecraft.tileentity.TileEntity;
@@ -23,7 +23,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * 4. Met en cache {@code getCombinedLight} (TTL 10 ticks) pour éviter les lookups lumière monde par frame.
  */
 @Mixin(TileEntity.class)
-public abstract class MixinTileEntity implements TileEntityLightCache {
+public abstract class MixinTileEntity implements MixinBridges.TileEntityLightCache {
 
     @Shadow
     public abstract BlockPos getPos();

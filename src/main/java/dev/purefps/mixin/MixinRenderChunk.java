@@ -3,9 +3,9 @@ package dev.purefps.mixin;
 import com.google.common.collect.Sets;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.ChunkRegionManager;
-import dev.purefps.core.EnumCaches;
+import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.core.FastBiomeColors;
-import dev.purefps.core.FastVertexBuffer;
+import dev.purefps.core.MixinBridges;
 import dev.purefps.core.FastVisGraphBFS;
 import dev.purefps.core.IslandCoreCuller;
 import dev.purefps.core.RegionCachePool;
@@ -111,7 +111,7 @@ public abstract class MixinRenderChunk {
     @Unique
     private static void purefps$releaseVbSlot(VertexBuffer vb) {
         if (vb != null) {
-            FastVertexBuffer fvb = (FastVertexBuffer) vb;
+            MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
             fvb.purefps$releaseArenaSlot();
             fvb.purefps$setVertexCount(0);
         }
@@ -131,7 +131,7 @@ public abstract class MixinRenderChunk {
             for (int i = 0; i < limit; i++) {
                 VertexBuffer vb = this.vertexBuffers[i];
                 if (vb != null) {
-                    ((FastVertexBuffer) vb).purefps$bindOwnerChunk(self, i);
+                    ((MixinBridges.FastVertexBuffer) vb).purefps$bindOwnerChunk(self, i);
                 }
             }
         }
@@ -157,7 +157,7 @@ public abstract class MixinRenderChunk {
             ChunkRegionManager.enqueueDeferredEmptyLayerCheck((RenderChunk) (Object) this);
             return;
         }
-        EnumWorldBlockLayer[] layers = EnumCaches.BLOCK_LAYERS;
+        EnumWorldBlockLayer[] layers = WorldLookupCaches.BLOCK_LAYERS;
         int limit = Math.min(3, this.vertexBuffers.length);
         for (int i = 0; i < limit; i++) {
             if (compiledChunkIn == null || compiledChunkIn == CompiledChunk.DUMMY || compiledChunkIn.isLayerEmpty(layers[i])) {
@@ -266,7 +266,7 @@ public abstract class MixinRenderChunk {
                     boolean reuseOpaqueForVis = (coreCtx != null);
                     VisGraph visGraph = reuseOpaqueForVis ? null : new VisGraph();
                     int layerUsedMask = 0;
-                    EnumWorldBlockLayer[] layers = EnumCaches.BLOCK_LAYERS;
+                    EnumWorldBlockLayer[] layers = WorldLookupCaches.BLOCK_LAYERS;
                     RegionRenderCacheBuilder builder = generator.getRegionRenderCacheBuilder();
                     WorldRenderer wr0 = builder.getWorldRendererByLayerId(0);
                     WorldRenderer wr1 = builder.getWorldRendererByLayerId(1);
@@ -421,7 +421,7 @@ public abstract class MixinRenderChunk {
     )
     private EnumWorldBlockLayer[] purefps$cachedBlockLayers() {
         return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache)
-                ? EnumCaches.BLOCK_LAYERS
+                ? WorldLookupCaches.BLOCK_LAYERS
                 : EnumWorldBlockLayer.values();
     }
 
@@ -431,7 +431,7 @@ public abstract class MixinRenderChunk {
     )
     private EnumFacing[] purefps$cachedFacings() {
         return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache)
-                ? EnumCaches.FACINGS
+                ? WorldLookupCaches.FACINGS
                 : EnumFacing.values();
     }
 }

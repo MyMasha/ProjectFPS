@@ -239,7 +239,7 @@ public final class BlackHoleEmergenceRenderer {
                 }
                 int tex = createNoiseGlTexture();
                 if (tex == 0) {
-                    GL20.glDeleteProgram(p);
+                    GlStateCache.deleteProgramSafe(p);
                     return false;
                 }
                 this.prog = p;
@@ -253,10 +253,7 @@ public final class BlackHoleEmergenceRenderer {
                 return true;
             } catch (Exception | LinkageError t) {
                 if (p != 0 && this.prog == 0) {
-                    try {
-                        GL20.glDeleteProgram(p);
-                    } catch (Exception | LinkageError ignored) {
-                    }
+                    GlStateCache.deleteProgramSafe(p);
                 }
                 return false;
             }
@@ -423,10 +420,7 @@ public final class BlackHoleEmergenceRenderer {
     public static void onSplashThreadFinishing() {
         try {
             GL20.glUseProgram(0);
-            if (SPLASH_SHADER.prog != 0) {
-                GL20.glDeleteProgram(SPLASH_SHADER.prog);
-                SPLASH_SHADER.prog = 0;
-            }
+            SPLASH_SHADER.prog = GlStateCache.deleteProgramSafe(SPLASH_SHADER.prog);
             SPLASH_SHADER.deleteNoiseTex();
             GL11.glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
         } catch (Exception | LinkageError ignored) {
@@ -649,41 +643,8 @@ public final class BlackHoleEmergenceRenderer {
         return ok;
     }
 
-    private static int compileShader(int type, String src, String tag) {
-        int id = GL20.glCreateShader(type);
-        GL20.glShaderSource(id, src);
-        GL20.glCompileShader(id);
-        if (GL20.glGetShaderi(id, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
-            System.err.println("[MashClient] BlackHole " + tag + " error: " + GL20.glGetShaderInfoLog(id, 2048));
-            GL20.glDeleteShader(id);
-            return 0;
-        }
-        return id;
-    }
-
     private static int compileProgram() {
-        int vs = compileShader(GL20.GL_VERTEX_SHADER, VERTEX_SHADER_SRC, "VS");
-        if (vs == 0) {
-            return 0;
-        }
-        int fs = compileShader(GL20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC, "FS");
-        if (fs == 0) {
-            GL20.glDeleteShader(vs);
-            return 0;
-        }
-        int prog = GL20.glCreateProgram();
-        GL20.glAttachShader(prog, vs);
-        GL20.glAttachShader(prog, fs);
-        GL20.glLinkProgram(prog);
-        GL20.glDeleteShader(vs);
-        GL20.glDeleteShader(fs);
-
-        if (GL20.glGetProgrami(prog, GL20.GL_LINK_STATUS) == GL11.GL_FALSE) {
-            System.err.println("[MashClient] BlackHole Link error: " + GL20.glGetProgramInfoLog(prog, 2048));
-            GL20.glDeleteProgram(prog);
-            return 0;
-        }
-        return prog;
+        return GlStateCache.linkProgram(VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC, "BlackHole");
     }
 
     /**

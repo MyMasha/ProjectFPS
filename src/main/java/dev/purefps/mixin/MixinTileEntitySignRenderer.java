@@ -3,7 +3,7 @@ package dev.purefps.mixin;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.config.PureFPSProfile;
 import dev.purefps.core.FastFontBatcher;
-import dev.purefps.core.SignTextCacheAccess;
+import dev.purefps.core.MixinBridges;
 import dev.purefps.module.MashFlags;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.renderer.GlStateManager;
@@ -44,7 +44,7 @@ public abstract class MixinTileEntitySignRenderer extends TileEntitySpecialRende
             int destroyStage,
             CallbackInfo ci
     ) {
-        if (destroyStage >= 0 || !PureFPSConfig.enabled || !(te instanceof SignTextCacheAccess)) {
+        if (destroyStage >= 0 || !PureFPSConfig.enabled || !(te instanceof MixinBridges.SignTextCacheAccess)) {
             return;
         }
 
@@ -73,7 +73,7 @@ public abstract class MixinTileEntitySignRenderer extends TileEntitySpecialRende
                 FastFontBatcher.beginOuterBatch();
             }
             try {
-                SignTextCacheAccess cache = (SignTextCacheAccess) te;
+                MixinBridges.SignTextCacheAccess cache = (MixinBridges.SignTextCacheAccess) te;
                 if (te.signText != null) {
                     int lineCount = te.signText.length;
                     int baseY = -lineCount * 5;

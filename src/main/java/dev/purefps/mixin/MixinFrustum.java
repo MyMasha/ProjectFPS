@@ -1,7 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.FastFrustumAccess;
+import dev.purefps.core.MixinBridges;
 import net.minecraft.client.renderer.culling.ClippingHelper;
 import net.minecraft.client.renderer.culling.Frustum;
 import org.spongepowered.asm.mixin.Final;
@@ -19,7 +19,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * directement dans isBoxInFrustum avec sortie anticipée au plan 0 sans charger les plans suivants.
  */
 @Mixin(Frustum.class)
-public abstract class MixinFrustum implements FastFrustumAccess {
+public abstract class MixinFrustum implements MixinBridges.FastFrustumAccess {
 
     @Shadow
     @Final

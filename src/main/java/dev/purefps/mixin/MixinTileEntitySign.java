@@ -1,6 +1,6 @@
 package dev.purefps.mixin;
 
-import dev.purefps.core.SignTextCacheAccess;
+import dev.purefps.core.MixinBridges;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.GuiUtilRenderComponents;
 import net.minecraft.nbt.NBTTagCompound;
@@ -19,7 +19,7 @@ import java.util.List;
  * avec invalidation automatique dès que la référence IChatComponent change ou que readFromNBT est appelé.
  */
 @Mixin(TileEntitySign.class)
-public class MixinTileEntitySign implements SignTextCacheAccess {
+public class MixinTileEntitySign implements MixinBridges.SignTextCacheAccess {
 
     @Unique
     private final IChatComponent[] purefps$lastRaw = new IChatComponent[4];

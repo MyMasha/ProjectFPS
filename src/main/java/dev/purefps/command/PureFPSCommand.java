@@ -113,7 +113,8 @@ public class PureFPSCommand extends CommandBase {
             public void onClientTick(TickEvent.ClientTickEvent event) {
                 if (event.phase == TickEvent.Phase.END) {
                     MinecraftForge.EVENT_BUS.unregister(this);
-                    Minecraft.getMinecraft().displayGuiScreen(new GuiMashClientMenu(null, focusHudTab));
+                    Minecraft.getMinecraft().displayGuiScreen(
+                            focusHudTab ? GuiMashClientMenu.openHudEditor(null) : new GuiMashClientMenu(null));
                 }
             }
         });

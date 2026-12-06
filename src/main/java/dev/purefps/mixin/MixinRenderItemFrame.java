@@ -2,7 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastItemFrameRenderer;
-import dev.purefps.core.RenderItemContext;
+import dev.purefps.core.RenderContexts;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.BlockRendererDispatcher;
 import net.minecraft.client.renderer.GlStateManager;
@@ -215,16 +215,16 @@ public abstract class MixinRenderItemFrame extends Render<EntityItemFrame> {
                     GlStateManager.rotate(180.0F, 0.0F, 1.0F, 0.0F);
                 }
 
-                boolean prevSkipGlint = RenderItemContext.skipGlintForCurrentItem;
+                boolean prevSkipGlint = RenderContexts.skipGlintForCurrentItem;
                 if (distSq > 256.0D && PureFPSConfig.limitDistantGlint) {
-                    RenderItemContext.skipGlintForCurrentItem = true;
+                    RenderContexts.skipGlintForCurrentItem = true;
                 }
                 RenderHelper.enableStandardItemLighting();
                 try {
                     this.itemRenderer.renderItem(stack, ItemCameraTransforms.TransformType.FIXED);
                 } finally {
                     RenderHelper.disableStandardItemLighting();
-                    RenderItemContext.skipGlintForCurrentItem = prevSkipGlint;
+                    RenderContexts.skipGlintForCurrentItem = prevSkipGlint;
                 }
             }
         }

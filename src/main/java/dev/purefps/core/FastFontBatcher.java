@@ -529,27 +529,11 @@ public final class FastFontBatcher {
         finishFlushReset();
     }
 
-    private static int deleteVaoSafe(int vaoId) {
-        if (vaoId > 0) {
-            try {
-                GL30.glDeleteVertexArrays(vaoId);
-            } catch (Exception | LinkageError ignored) {
-            }
-        }
-        return -1;
-    }
-
     public static void deleteGlResources() {
         invalidateGlState();
-        glyphVaoId = deleteVaoSafe(glyphVaoId);
-        decorVaoId = deleteVaoSafe(decorVaoId);
-        if (ringVboId > 0) {
-            try {
-                OpenGlHelper.glDeleteBuffers(ringVboId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            ringVboId = -1;
-        }
+        glyphVaoId = GlStateCache.deleteVaoSafe(glyphVaoId);
+        decorVaoId = GlStateCache.deleteVaoSafe(decorVaoId);
+        ringVboId = GlStateCache.deleteBufferSafe(ringVboId);
         mappedScratch = null;
         ringWriteVert = 0;
         capsState = 0;

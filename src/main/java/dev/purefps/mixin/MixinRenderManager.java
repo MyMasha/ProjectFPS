@@ -1,7 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.EntityCullCache;
+import dev.purefps.core.MixinBridges;
 import dev.purefps.core.GpuUploadBudget;
 import dev.purefps.core.OcclusionCuller;
 import net.minecraft.client.renderer.culling.ICamera;
@@ -57,8 +57,8 @@ public abstract class MixinRenderManager {
         }
 
         if (optimizable && PureFPSConfig.entityOcclusionCulling && this.worldObj != null && this.livingPlayer != null) {
-            if (entity instanceof EntityCullCache) {
-                EntityCullCache cache = (EntityCullCache) entity;
+            if (entity instanceof MixinBridges.EntityCullCache) {
+                MixinBridges.EntityCullCache cache = (MixinBridges.EntityCullCache) entity;
                 int tick = entity.ticksExisted;
                 long packedCam = OcclusionCuller.packBlockPos(camX, camY, camZ);
                 long packedEnt = OcclusionCuller.packBlockPos(entity.posX, entity.posY + entity.height * 0.5D, entity.posZ);

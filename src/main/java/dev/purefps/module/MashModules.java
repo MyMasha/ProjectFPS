@@ -6,17 +6,14 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.PureFPSIo;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.input.Keyboard;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -388,31 +385,7 @@ public final class MashModules {
             return;
         }
         synchronized (FILE_IO_LOCK) {
-            File parent = file.getParentFile();
-            if (parent != null && !parent.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                parent.mkdirs();
-            }
-            File tmp = new File(parent != null ? parent : new File("."), file.getName() + ".tmp");
-            try {
-                try (OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(tmp, false), StandardCharsets.UTF_8)) {
-                    writer.write(content);
-                    writer.flush();
-                }
-                try {
-                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (Exception atomicFallback) {
-                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                }
-            } catch (Exception | LinkageError ignored) {
-                try {
-                    if (tmp.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        tmp.delete();
-                    }
-                } catch (Exception | LinkageError ignored2) {
-                }
-            }
+            PureFPSIo.writeAtomicUtf8(file, content);
         }
     }
 

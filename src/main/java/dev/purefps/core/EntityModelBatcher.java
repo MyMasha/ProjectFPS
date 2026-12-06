@@ -624,20 +624,8 @@ public final class EntityModelBatcher {
 
     public static void cleanup() {
         abortBatch();
-        if (ringVaoId > 0) {
-            try {
-                GL30.glDeleteVertexArrays(ringVaoId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            ringVaoId = -1;
-        }
-        if (ringVboId > 0) {
-            try {
-                OpenGlHelper.glDeleteBuffers(ringVboId);
-            } catch (Exception | LinkageError ignored) {
-            }
-            ringVboId = -1;
-        }
+        ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
+        ringVboId = GlStateCache.deleteBufferSafe(ringVboId);
         ringWriteVert = 0;
         mappedScratch = null;
     }

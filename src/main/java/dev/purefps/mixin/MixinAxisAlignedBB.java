@@ -1,6 +1,6 @@
 package dev.purefps.mixin;
 
-import dev.purefps.core.FastMutableAABB;
+import dev.purefps.core.MixinBridges;
 import net.minecraft.util.AxisAlignedBB;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -8,7 +8,7 @@ import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 
 @Mixin(AxisAlignedBB.class)
-public class MixinAxisAlignedBB implements FastMutableAABB {
+public class MixinAxisAlignedBB implements MixinBridges.FastMutableAABB {
 
     @Shadow
     @Final

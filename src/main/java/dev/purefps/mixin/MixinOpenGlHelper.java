@@ -2,7 +2,6 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.GlStateCache;
-import dev.purefps.core.LightmapStateCache;
 import net.minecraft.client.renderer.OpenGlHelper;
 import org.lwjgl.opengl.ARBFramebufferObject;
 import org.lwjgl.opengl.ARBMultitexture;
@@ -59,7 +58,7 @@ public class MixinOpenGlHelper {
         if (target == lightmapTexUnit) {
             lastBrightnessX = x;
             lastBrightnessY = y;
-            if (PureFPSConfig.enabled && PureFPSConfig.fastLightmapCoords && LightmapStateCache.checkAndUpdate(x, y)) {
+            if (PureFPSConfig.enabled && PureFPSConfig.fastLightmapCoords && GlStateCache.checkAndUpdateLightmap(x, y)) {
                 return;
             }
         }

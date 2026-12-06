@@ -147,6 +147,10 @@ public class GuiMashClientMenu extends GuiScreen {
         }
     }
 
+    public static GuiMashClientMenu openHudEditor(GuiScreen parentScreen) {
+        return new GuiMashClientMenu(parentScreen, true);
+    }
+
     private void resetDragAndInputState(boolean clearKeybind) {
         this.draggingHud = false;
         this.resizingHud = false;

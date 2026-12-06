@@ -1,7 +1,6 @@
 package dev.purefps.mixin;
 
 import dev.purefps.client.ui.ResourcePackBrowserHelper;
-import dev.purefps.client.ui.ResourcePackFolderEntry;
 import dev.purefps.config.PureFPSConfig;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiButton;
@@ -297,7 +296,7 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
                         || ResourcePackBrowserHelper.isInsideDirectory(parent, this.purefps$rootDir)))
                         ? parent
                         : this.purefps$rootDir;
-                this.availableResourcePacks.add(new ResourcePackFolderEntry(
+                this.availableResourcePacks.add(new ResourcePackBrowserHelper.FolderEntry(
                         self, targetParent, true, 0,
                         () -> {
                             this.purefps$currentDir = targetParent;
@@ -323,7 +322,7 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
             }
             for (final File folder : subfolders) {
                 int countInSubtree = purefps$countAvailableInSubtree(folder, selectedSet);
-                this.availableResourcePacks.add(new ResourcePackFolderEntry(
+                this.availableResourcePacks.add(new ResourcePackBrowserHelper.FolderEntry(
                         self, folder, false, countInSubtree,
                         () -> {
                             this.purefps$currentDir = folder;

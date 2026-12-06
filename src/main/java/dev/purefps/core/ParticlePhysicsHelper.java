@@ -18,7 +18,7 @@ import java.util.List;
  * Physique ultra-légère zéro-allocation dédiée exclusivement aux particules client (EntityFX) :
  * - Met en cache (chunkX, chunkZ, ExtendedBlockStorage[]) dans la boucle XYZ et court-circuite
  *   immédiatement data[idx] == 0 (air) : -90 % lookups LongHashMap et getBlockState.
- * - Mute l'AxisAlignedBB privée de la particule en place via FastMutableAABB (0 new AxisAlignedBB par tick).
+ * - Mute l'AxisAlignedBB privée de la particule en place via MixinBridges.FastMutableAABB (0 new AxisAlignedBB par tick).
  */
 public final class ParticlePhysicsHelper {
 
@@ -40,7 +40,7 @@ public final class ParticlePhysicsHelper {
             double maxX, double maxY, double maxZ
     ) {
         if (canMutate) {
-            ((FastMutableAABB) work).purefps$setBounds(minX, minY, minZ, maxX, maxY, maxZ);
+            ((MixinBridges.FastMutableAABB) work).purefps$setBounds(minX, minY, minZ, maxX, maxY, maxZ);
             return work;
         }
         return new AxisAlignedBB(minX, minY, minZ, maxX, maxY, maxZ);
@@ -55,8 +55,8 @@ public final class ParticlePhysicsHelper {
         // Ne mute jamais Entity.ZERO_AABB (partagée) : alloue une seule fois si la boîte est dégénérée à l'origine
         boolean maybeSharedZero = (bb.minX == 0.0D && bb.minY == 0.0D && bb.minZ == 0.0D
                 && bb.maxX == 0.0D && bb.maxY == 0.0D && bb.maxZ == 0.0D);
-        if (!maybeSharedZero && bb instanceof FastMutableAABB) {
-            ((FastMutableAABB) bb).purefps$setBounds(minX, minY, minZ, maxX, maxY, maxZ);
+        if (!maybeSharedZero && bb instanceof MixinBridges.FastMutableAABB) {
+            ((MixinBridges.FastMutableAABB) bb).purefps$setBounds(minX, minY, minZ, maxX, maxY, maxZ);
         } else {
             fx.setEntityBoundingBox(new AxisAlignedBB(minX, minY, minZ, maxX, maxY, maxZ));
         }
@@ -186,7 +186,7 @@ public final class ParticlePhysicsHelper {
                         continue;
                     }
                     if (!sweptReady) {
-                        sweptBox = updateWorkBox(sweptBox, sweptBox instanceof FastMutableAABB,
+                        sweptBox = updateWorkBox(sweptBox, sweptBox instanceof MixinBridges.FastMutableAABB,
                                 sweepMinX, sweepMinY, sweepMinZ, sweepMaxX, sweepMaxY, sweepMaxZ);
                         sweptReady = true;
                     }
@@ -207,7 +207,7 @@ public final class ParticlePhysicsHelper {
         }
 
         // Utilise sc.sweptBox comme boîte de travail temporaire pour éviter 3 new AxisAlignedBB intermédiaires
-        boolean canMutateWork = (sweptBox instanceof FastMutableAABB);
+        boolean canMutateWork = (sweptBox instanceof MixinBridges.FastMutableAABB);
         AxisAlignedBB work = canMutateWork
                 ? updateWorkBox(sweptBox, true, curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ)
                 : bb;

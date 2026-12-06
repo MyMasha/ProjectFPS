@@ -66,8 +66,8 @@ public abstract class MixinTileEntityRendererDispatcher {
         if (distSq < tileentityIn.getMaxRenderDistanceSquared()) {
             BlockPos blockpos = tileentityIn.getPos();
             if (!tileentityIn.hasFastRenderer()) {
-                int combined = (PureFPSConfig.enabled && tileentityIn instanceof dev.purefps.core.TileEntityLightCache)
-                        ? ((dev.purefps.core.TileEntityLightCache) tileentityIn).purefps$getCachedCombinedLight(this.worldObj, blockpos)
+                int combined = (PureFPSConfig.enabled && tileentityIn instanceof dev.purefps.core.MixinBridges.TileEntityLightCache)
+                        ? ((dev.purefps.core.MixinBridges.TileEntityLightCache) tileentityIn).purefps$getCachedCombinedLight(this.worldObj, blockpos)
                         : (this.worldObj != null && blockpos != null ? this.worldObj.getCombinedLight(blockpos, 0) : 0);
                 int lx = combined & 0xFFFF;
                 int ly = (combined >>> 16) & 0xFFFF;

@@ -1,8 +1,8 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.BlockPosPool;
-import dev.purefps.core.EntityCullCache;
+import dev.purefps.core.WorldLookupCaches;
+import dev.purefps.core.MixinBridges;
 import net.minecraft.entity.Entity;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.MathHelper;
@@ -21,7 +21,7 @@ import org.spongepowered.asm.mixin.Unique;
  * 3. @Overwrite zéro-allocation avec lecture directe Chunk/ExtendedBlockStorage sur getBrightnessForRender / getBrightness.
  */
 @Mixin(Entity.class)
-public abstract class MixinEntity implements EntityCullCache {
+public abstract class MixinEntity implements MixinBridges.EntityCullCache {
 
     @Shadow
     public World worldObj;
@@ -195,7 +195,7 @@ public abstract class MixinEntity implements EntityCullCache {
         ExtendedBlockStorage[] storages = chunk.getBlockStorageArray();
         ExtendedBlockStorage storage = (storages != null) ? storages[by >> 4] : null;
         if (storage == null) {
-            int sky = world.provider.getHasNoSky() ? 0 : (chunk.canSeeSky(BlockPosPool.acquire(bx, by, bz)) ? 15 : 0);
+            int sky = world.provider.getHasNoSky() ? 0 : (chunk.canSeeSky(WorldLookupCaches.acquirePos(bx, by, bz)) ? 15 : 0);
             return sky << 20;
         }
         int lx = bx & 15;
@@ -207,7 +207,7 @@ public abstract class MixinEntity implements EntityCullCache {
             int blk = storage.getExtBlocklightValue(lx, ly, lz);
             return (sky << 20) | (blk << 4);
         }
-        return world.getCombinedLight(BlockPosPool.acquire(bx, by, bz), 0);
+        return world.getCombinedLight(WorldLookupCaches.acquirePos(bx, by, bz), 0);
     }
 
     @Unique
@@ -226,7 +226,7 @@ public abstract class MixinEntity implements EntityCullCache {
         ExtendedBlockStorage[] storages = chunk.getBlockStorageArray();
         ExtendedBlockStorage storage = (storages != null) ? storages[by >> 4] : null;
         if (storage == null) {
-            int sky = (world.provider.getHasNoSky() || !chunk.canSeeSky(BlockPosPool.acquire(bx, by, bz)))
+            int sky = (world.provider.getHasNoSky() || !chunk.canSeeSky(WorldLookupCaches.acquirePos(bx, by, bz)))
                     ? 0
                     : Math.max(0, 15 - world.getSkylightSubtracted());
             return world.provider.getLightBrightnessTable()[sky & 15];
@@ -244,6 +244,6 @@ public abstract class MixinEntity implements EntityCullCache {
             if (light > 15) light = 15;
             return world.provider.getLightBrightnessTable()[light];
         }
-        return world.getLightBrightness(BlockPosPool.acquire(bx, by, bz));
+        return world.getLightBrightness(WorldLookupCaches.acquirePos(bx, by, bz));
     }
 }

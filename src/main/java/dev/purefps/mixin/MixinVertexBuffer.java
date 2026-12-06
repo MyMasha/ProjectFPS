@@ -2,7 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.ChunkRegionManager;
-import dev.purefps.core.FastVertexBuffer;
+import dev.purefps.core.MixinBridges;
 import dev.purefps.core.RegionLayerArena;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.chunk.RenderChunk;
@@ -29,7 +29,7 @@ import java.nio.ByteBuffer;
  * - Supporte un EBO uint16 dédié par chunk TRANSLUCENT (tri alpha index-only 9,3x plus léger).
  */
 @Mixin(VertexBuffer.class)
-public abstract class MixinVertexBuffer implements FastVertexBuffer {
+public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer {
 
     @Shadow
     private int glBufferId;

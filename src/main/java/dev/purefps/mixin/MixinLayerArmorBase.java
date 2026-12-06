@@ -69,7 +69,7 @@ public class MixinLayerArmorBase {
         if (!PureFPSConfig.enabled || (!PureFPSConfig.limitDistantGlint && !dev.purefps.module.MashFlags.armorGlintLimitEnabled) || this.skipRenderGlint || entity == null) {
             return;
         }
-        double distSq = dev.purefps.core.RenderItemContext.getViewerDistSqForLayer(entity);
+        double distSq = dev.purefps.core.RenderContexts.getViewerDistSqForLayer(entity);
         if (distSq < 0.0D) {
             return;
         }

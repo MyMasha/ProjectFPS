@@ -2,13 +2,12 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.ChunkRegionManager;
-import dev.purefps.core.EnumCaches;
+import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.core.FastArrayQueueList;
 import dev.purefps.core.FastVisGraphBFS;
 import dev.purefps.core.MenuUnloadManager;
 import dev.purefps.core.OcclusionCuller;
-import dev.purefps.core.OpaqueBlockLut;
-import dev.purefps.core.RenderInfoAccess;
+import dev.purefps.core.MixinBridges;
 import dev.purefps.core.SmartChunkUpdateScheduler;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
@@ -48,7 +47,7 @@ import java.util.Set;
 /**
  * Optimisation haute-fréquence de RenderGlobal (MashClient 4.5.15) :
  * 1. File BFS circulaire zéro-allocation (FastArrayQueueList) et liste renderInfos réutilisée.
- * 2. Cache de getVisibleFacings(BlockPos) avec lecture directe ExtendedBlockStorage + OpaqueBlockLut.
+ * 2. Cache de getVisibleFacings(BlockPos) avec lecture directe ExtendedBlockStorage + WorldLookupCaches.
  * 3. renderBlockLayer court-circuitant les couches vides (0 enableLightmap / 0 glEnableClientState)
  *    et omettant les états clients VAO-0 lorsque les VAOs matériels des arènes sont actifs.
  * 4. Bake initial 360° de toute la carte une seule fois, puis gel strict des chunks hors rayon joueur ±1.
@@ -212,7 +211,7 @@ public class MixinRenderGlobal {
                 int opaqueCount = 0;
                 for (int i = 0; i < 4096; i++) {
                     char raw = data[i];
-                    if (raw != 0 && OpaqueBlockLut.isOpaqueCube(raw)) {
+                    if (raw != 0 && WorldLookupCaches.isOpaqueCube(raw)) {
                         bits.set(i);
                         opaqueCount++;
                     }
@@ -256,7 +255,7 @@ public class MixinRenderGlobal {
                 this.prevRenderSortZ = entityIn.posZ;
                 int resorted = 0;
                 for (int i = 0; i < infoCount; i++) {
-                    RenderChunk rc = ((RenderInfoAccess) infos.get(i)).purefps$getRenderChunk();
+                    RenderChunk rc = ((MixinBridges.RenderInfoAccess) infos.get(i)).purefps$getRenderChunk();
                     if (rc.getCompiledChunk().isLayerStarted(blockLayerIn) && resorted++ < 15) {
                         this.renderDispatcher.updateTransparencyLater(rc);
                     }
@@ -273,7 +272,7 @@ public class MixinRenderGlobal {
         ChunkRenderContainer container = this.renderContainer;
         if (reverse) {
             for (int i = infoCount - 1; i >= 0; i--) {
-                RenderChunk rc = ((RenderInfoAccess) infos.get(i)).purefps$getRenderChunk();
+                RenderChunk rc = ((MixinBridges.RenderInfoAccess) infos.get(i)).purefps$getRenderChunk();
                 if (!rc.getCompiledChunk().isLayerEmpty(blockLayerIn)) {
                     visibleCount++;
                     container.addRenderChunk(rc, blockLayerIn);
@@ -281,7 +280,7 @@ public class MixinRenderGlobal {
             }
         } else {
             for (int i = 0; i < infoCount; i++) {
-                RenderChunk rc = ((RenderInfoAccess) infos.get(i)).purefps$getRenderChunk();
+                RenderChunk rc = ((MixinBridges.RenderInfoAccess) infos.get(i)).purefps$getRenderChunk();
                 if (!rc.getCompiledChunk().isLayerEmpty(blockLayerIn)) {
                     visibleCount++;
                     container.addRenderChunk(rc, blockLayerIn);
@@ -452,7 +451,7 @@ public class MixinRenderGlobal {
     )
     private EnumFacing[] purefps$setupTerrainCachedFacings() {
         return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache)
-                ? EnumCaches.FACINGS
+                ? WorldLookupCaches.FACINGS
                 : EnumFacing.values();
     }
 
