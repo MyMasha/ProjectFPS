@@ -55,7 +55,7 @@ public final class ZoomController {
         }
         if (keyCode <= -85) {
             int btn = keyCode + 100;
-            return btn >= 0 && btn < 16 && Mouse.isCreated() && Mouse.isButtonDown(btn);
+            return btn >= 0 && btn < 16 && Mouse.isCreated() && btn < Mouse.getButtonCount() && Mouse.isButtonDown(btn);
         }
         return keyCode > 0 && keyCode < 256 && Keyboard.isCreated() && Keyboard.isKeyDown(keyCode);
     }
@@ -68,6 +68,16 @@ public final class ZoomController {
                 && isKeybindHeld(MashFlags.zoomKeyCode);
 
         if (!holdZoom && !zooming && currentMultiplier == 1.0F) {
+            if ((appliedSmoothCamera || appliedSensitivity) && mc != null && mc.gameSettings != null) {
+                if (appliedSmoothCamera) {
+                    mc.gameSettings.smoothCamera = savedSmoothCamera;
+                    appliedSmoothCamera = false;
+                }
+                if (appliedSensitivity) {
+                    mc.gameSettings.mouseSensitivity = savedMouseSensitivity;
+                    appliedSensitivity = false;
+                }
+            }
             return baseFov;
         }
 
@@ -75,12 +85,12 @@ public final class ZoomController {
             zooming = true;
             targetDivisor = Math.max(1.25F, MashFlags.zoomInitialDivisor);
             if (mc.gameSettings != null) {
-                if (MashFlags.zoomSmoothCamera) {
+                if (MashFlags.zoomSmoothCamera && !appliedSmoothCamera) {
                     savedSmoothCamera = mc.gameSettings.smoothCamera;
                     mc.gameSettings.smoothCamera = true;
                     appliedSmoothCamera = true;
                 }
-                if (MashFlags.zoomSensitivityPct < 99.0F) {
+                if (MashFlags.zoomSensitivityPct < 99.0F && !appliedSensitivity) {
                     savedMouseSensitivity = mc.gameSettings.mouseSensitivity;
                     mc.gameSettings.mouseSensitivity = savedMouseSensitivity * (MashFlags.zoomSensitivityPct * 0.01F);
                     appliedSensitivity = true;

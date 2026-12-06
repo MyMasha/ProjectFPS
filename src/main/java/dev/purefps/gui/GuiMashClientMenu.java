@@ -144,6 +144,12 @@ public class GuiMashClientMenu extends GuiScreen {
     @Override
     public void initGui() {
         this.openedAtMs = System.currentTimeMillis();
+        this.draggingHud = false;
+        this.resizingHud = false;
+        this.activeSnap = null;
+        this.activeDraggingSlider = null;
+        this.activeColorDragChannel = -1;
+        this.listeningKeybind = null;
         Keyboard.enableRepeatEvents(true);
         MashModules.ensureRegistered();
         rebuildFilteredList();
@@ -152,6 +158,12 @@ public class GuiMashClientMenu extends GuiScreen {
     @Override
     public void onGuiClosed() {
         Keyboard.enableRepeatEvents(false);
+        this.draggingHud = false;
+        this.resizingHud = false;
+        this.activeSnap = null;
+        this.activeDraggingSlider = null;
+        this.activeColorDragChannel = -1;
+        this.listeningKeybind = null;
         persistedTab = this.currentTab;
         persistedSearch = this.searchQuery;
         MashModules.saveAsyncIfDirty();
@@ -231,7 +243,7 @@ public class GuiMashClientMenu extends GuiScreen {
 
             float bodyTop = panelY + TOP_BAR_H + SUB_HEADER_H;
             float bodyBot = panelY + panelH - FOOTER_H;
-            if (inspectedModule != null && inside(dmx, dmy, getInspectorX(), panelY + TOP_BAR_H, INSPECTOR_W, panelH - TOP_BAR_H - FOOTER_H)) {
+            if (inspectedModule != null && inside(dmx, dmy, getInspectorX(), bodyTop, INSPECTOR_W, bodyBot - bodyTop)) {
                 inspectorScrollTarget = clamp(inspectorScrollTarget + delta, 0.0F, inspectorMaxScroll);
             } else if (inside(dmx, dmy, panelX, bodyTop, panelW, bodyBot - bodyTop)) {
                 gridScrollTarget = clamp(gridScrollTarget + delta, 0.0F, gridMaxScroll);
@@ -250,6 +262,16 @@ public class GuiMashClientMenu extends GuiScreen {
         float dmy = NanoUiRenderer.desktopMouseY(this.mc);
         computeDesktopLayout(dw, dh);
 
+        if ((draggingHud || resizingHud || activeDraggingSlider != null || activeColorDragChannel >= 0)
+                && Mouse.isCreated() && !Mouse.isButtonDown(0)) {
+            draggingHud = false;
+            resizingHud = false;
+            activeSnap = null;
+            activeDraggingSlider = null;
+            activeColorDragChannel = -1;
+            MashModules.saveAsyncIfDirty();
+        }
+
         if (selectedHud != null && !selectedHud.isEnabled()) {
             selectedHud = null;
             draggingHud = false;
@@ -267,20 +289,18 @@ public class GuiMashClientMenu extends GuiScreen {
             float frac = (dmx - activeSliderX) / Math.max(1.0F, activeSliderW);
             activeDraggingSlider.setFraction(frac);
         } else if (activeColorDragChannel >= 0 && expandedColorSetting != null) {
-            float frac = clamp((dmx - activeColorBarX) / Math.max(1.0F, activeColorBarW), 0.0F, 1.0F);
-            float h = expandedColorSetting.getHue();
-            float s = expandedColorSetting.getSaturation();
-            float b = expandedColorSetting.getBrightness();
-            int a = expandedColorSetting.getAlpha();
-            if (activeColorDragChannel == 0) h = frac;
-            else if (activeColorDragChannel == 1) s = frac;
-            else if (activeColorDragChannel == 2) b = frac;
-            else if (activeColorDragChannel == 3) a = Math.round(frac * 255.0F);
-            expandedColorSetting.setHsbAndAlpha(h, s, b, a);
+            applyColorSliderFraction(expandedColorSetting, activeColorDragChannel,
+                    clamp((dmx - activeColorBarX) / Math.max(1.0F, activeColorBarW), 0.0F, 1.0F));
         }
 
         gridScroll += (gridScrollTarget - gridScroll) * 0.32F;
+        if (Math.abs(gridScrollTarget - gridScroll) < 0.1F) {
+            gridScroll = gridScrollTarget;
+        }
         inspectorScroll += (inspectorScrollTarget - inspectorScroll) * 0.32F;
+        if (Math.abs(inspectorScrollTarget - inspectorScroll) < 0.1F) {
+            inspectorScroll = inspectorScrollTarget;
+        }
 
         boolean canvasPeek = hudCanvasMode || draggingHud || resizingHud || Keyboard.isKeyDown(Keyboard.KEY_TAB);
         float targetAlpha = hudCanvasMode ? 0.0F : ((draggingHud || resizingHud || Keyboard.isKeyDown(Keyboard.KEY_TAB)) ? 0.10F : 1.0F);
@@ -472,7 +492,7 @@ public class GuiMashClientMenu extends GuiScreen {
             coordBadge = selectedHud.getDisplayName() + "  \u00B7  " + Math.round(sx) + ", " + Math.round(sy)
                     + String.format(Locale.US, "  (%.2fx)", selectedHud.getScale());
             badgeW = SmoothFontRenderer.small().getStringWidth(coordBadge) + 12.0F;
-            badgeX = clamp(sx + sw * 0.5F - badgeW * 0.5F, 4.0F, this.width - badgeW - 4.0F);
+            badgeX = clamp(sx + sw * 0.5F - badgeW * 0.5F, 4.0F, Math.max(4.0F, this.width - badgeW - 4.0F));
             badgeY = (sy > 20.0F) ? (sy - 16.5F) : (sy + sh + 5.0F);
             NanoUiRenderer.drawRoundedRect(badgeX, badgeY, badgeW, 13.5F, 4.5F, 0xEA090C14, 0x88F5B85C, 1.0F);
         }
@@ -718,8 +738,11 @@ public class GuiMashClientMenu extends GuiScreen {
         float gridH = ph - TOP_BAR_H - SUB_HEADER_H - FOOTER_H - 14.0F;
 
         NanoUiRenderer.enableDesktopScissor(this.mc, gridX - 2.0F, gridY, gridW + 4.0F, gridH);
-        renderModuleCardsGrid(gridX, gridY, gridW, gridH, dmx, dmy, alpha, boldSmallF, bodyF, smallF);
-        GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        try {
+            renderModuleCardsGrid(gridX, gridY, gridW, gridH, dmx, dmy, alpha, boldSmallF, bodyF, smallF);
+        } finally {
+            GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        }
 
         if (hasInspector) {
             float ix = getInspectorX();
@@ -727,8 +750,11 @@ public class GuiMashClientMenu extends GuiScreen {
             float iw = inspectorW - 6.0F;
             float ih = ph - TOP_BAR_H - SUB_HEADER_H - FOOTER_H - 8.0F;
             NanoUiRenderer.enableDesktopScissor(this.mc, ix, iy, iw, ih);
-            renderSubSettingsInspector(ix, iy, iw, ih, dmx, dmy, alpha, cardTitleF, bodyF, smallF);
-            GL11.glDisable(GL11.GL_SCISSOR_TEST);
+            try {
+                renderSubSettingsInspector(ix, iy, iw, ih, dmx, dmy, alpha, cardTitleF, bodyF, smallF);
+            } finally {
+                GL11.glDisable(GL11.GL_SCISSOR_TEST);
+            }
         }
     }
 
@@ -751,6 +777,7 @@ public class GuiMashClientMenu extends GuiScreen {
         int rows = (total + cols - 1) / cols;
         float contentH = rows * (CARD_H + CARD_GAP_Y);
         gridMaxScroll = Math.max(0.0F, contentH - gh + 6.0F);
+        gridScrollTarget = clamp(gridScrollTarget, 0.0F, gridMaxScroll);
         gridScroll = clamp(gridScroll, 0.0F, gridMaxScroll);
 
         float rowStride = CARD_H + CARD_GAP_Y;
@@ -942,12 +969,18 @@ public class GuiMashClientMenu extends GuiScreen {
                 ix + 12.0F, iy + 43.5F, mulAlpha(0xFF8E97AC, alpha)
         );
 
+        List<MashSetting> settings = mod.getSettings();
+        float totalH = 10.0F;
+        for (int i = 0; i < settings.size(); i++) {
+            totalH += getSettingRowHeight(settings.get(i));
+        }
+        inspectorMaxScroll = Math.max(0.0F, totalH - listH);
+        inspectorScrollTarget = clamp(inspectorScrollTarget, 0.0F, inspectorMaxScroll);
+        inspectorScroll = clamp(inspectorScroll, 0.0F, inspectorMaxScroll);
+
         NanoUiRenderer.enableDesktopScissor(this.mc, ix, listY, iw, listH);
 
-        List<MashSetting> settings = mod.getSettings();
         float curY = listY + 5.0F - inspectorScroll;
-        float totalH = 10.0F;
-
         NanoUiRenderer.beginBatch();
         for (int i = 0; i < settings.size(); i++) {
             MashSetting s = settings.get(i);
@@ -960,12 +993,8 @@ public class GuiMashClientMenu extends GuiScreen {
                 drawSettingShapes(s, ix + 12.0F, curY, iw - 18.0F, dmx, dmy, alpha);
             }
             curY += rowH;
-            totalH += rowH;
         }
         NanoUiRenderer.endBatch();
-
-        inspectorMaxScroll = Math.max(0.0F, totalH - listH);
-        inspectorScroll = clamp(inspectorScroll, 0.0F, inspectorMaxScroll);
 
         smallF.beginBatch();
         curY = listY + 5.0F - inspectorScroll;
@@ -1120,6 +1149,7 @@ public class GuiMashClientMenu extends GuiScreen {
 
     @Override
     protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws IOException {
+        MashSetting.KeybindSetting prevListening = listeningKeybind;
         if (listeningKeybind != null && mouseButton >= 2) {
             listeningKeybind.setKeyCode(-100 + mouseButton);
             listeningKeybind = null;
@@ -1206,6 +1236,8 @@ public class GuiMashClientMenu extends GuiScreen {
         if (mouseButton == 0 && inside(dmx, dmy, hudBtnX, hudBtnY, hudBtnW, 30.0F)) {
             hudCanvasMode = true;
             searchFocused = false;
+            activeDraggingSlider = null;
+            activeColorDragChannel = -1;
             playClick();
             return;
         }
@@ -1256,7 +1288,7 @@ public class GuiMashClientMenu extends GuiScreen {
         }
 
         if (inspectedModule != null && dmx >= getInspectorX() && dmy >= subY + SUB_HEADER_H && dmy <= py + ph - FOOTER_H) {
-            handleInspectorClick(dmx, dmy, mouseButton);
+            handleInspectorClick(dmx, dmy, mouseButton, prevListening);
             return;
         }
 
@@ -1289,6 +1321,8 @@ public class GuiMashClientMenu extends GuiScreen {
                         inspectorScroll = 0.0F;
                         inspectorScrollTarget = 0.0F;
                         expandedColorSetting = null;
+                        activeDraggingSlider = null;
+                        activeColorDragChannel = -1;
                         if (m.isHudWidget() && m.isEnabled()) {
                             selectedHud = m;
                         }
@@ -1319,6 +1353,9 @@ public class GuiMashClientMenu extends GuiScreen {
                 inspectedModule = hitHud;
                 inspectorScroll = 0.0F;
                 inspectorScrollTarget = 0.0F;
+                expandedColorSetting = null;
+                activeDraggingSlider = null;
+                activeColorDragChannel = -1;
                 playClick();
                 return true;
             }
@@ -1345,7 +1382,7 @@ public class GuiMashClientMenu extends GuiScreen {
         return false;
     }
 
-    private void handleInspectorClick(float dmx, float dmy, int btn) {
+    private void handleInspectorClick(float dmx, float dmy, int btn, MashSetting.KeybindSetting prevListening) {
         MashModule mod = inspectedModule;
         if (mod == null) {
             return;
@@ -1363,6 +1400,8 @@ public class GuiMashClientMenu extends GuiScreen {
         if (btn == 0 && inside(dmx, dmy, ix + iw - 29.0F, iy + 7.0F, 24.0F, 24.0F)) {
             inspectedModule = null;
             expandedColorSetting = null;
+            activeDraggingSlider = null;
+            activeColorDragChannel = -1;
             playClick();
             return;
         }
@@ -1411,7 +1450,9 @@ public class GuiMashClientMenu extends GuiScreen {
                     return;
                 }
                 if (s instanceof MashSetting.KeybindSetting && btn == 0) {
-                    listeningKeybind = (MashSetting.KeybindSetting) s;
+                    if (prevListening != s) {
+                        listeningKeybind = (MashSetting.KeybindSetting) s;
+                    }
                     playClick();
                     return;
                 }
@@ -1424,22 +1465,41 @@ public class GuiMashClientMenu extends GuiScreen {
                     }
                     if (inside(dmx, dmy, rx, curY, rw, 31.0F)) {
                         expandedColorSetting = (expandedColorSetting == cs) ? null : cs;
+                        activeColorDragChannel = -1;
                         playClick();
                         return;
                     }
                     if (expandedColorSetting == cs && btn == 0) {
                         activeColorBarX = rx + 10.0F;
                         activeColorBarW = rw - 20.0F;
-                        if (dmy >= curY + 34.0F && dmy < curY + 53.0F) activeColorDragChannel = 0;
-                        else if (dmy >= curY + 53.0F && dmy < curY + 72.0F) activeColorDragChannel = 1;
-                        else if (dmy >= curY + 72.0F && dmy < curY + 91.0F) activeColorDragChannel = 2;
-                        else if (dmy >= curY + 91.0F) activeColorDragChannel = 3;
+                        int ch = -1;
+                        if (dmy >= curY + 34.0F && dmy < curY + 53.0F) ch = 0;
+                        else if (dmy >= curY + 53.0F && dmy < curY + 72.0F) ch = 1;
+                        else if (dmy >= curY + 72.0F && dmy < curY + 91.0F) ch = 2;
+                        else if (dmy >= curY + 91.0F) ch = 3;
+                        if (ch >= 0) {
+                            activeColorDragChannel = ch;
+                            applyColorSliderFraction(cs, ch,
+                                    clamp((dmx - activeColorBarX) / Math.max(1.0F, activeColorBarW), 0.0F, 1.0F));
+                        }
                         return;
                     }
                 }
             }
             curY += rowH;
         }
+    }
+
+    private static void applyColorSliderFraction(MashSetting.ColorSetting cs, int channel, float frac) {
+        float h = cs.getHue();
+        float s = cs.getSaturation();
+        float b = cs.getBrightness();
+        int a = cs.getAlpha();
+        if (channel == 0) h = frac;
+        else if (channel == 1) s = frac;
+        else if (channel == 2) b = frac;
+        else if (channel == 3) a = Math.round(frac * 255.0F);
+        cs.setHsbAndAlpha(h, s, b, a);
     }
 
     @Override
@@ -1460,11 +1520,13 @@ public class GuiMashClientMenu extends GuiScreen {
         if (listeningKeybind != null) {
             if (keyCode == Keyboard.KEY_ESCAPE || keyCode == Keyboard.KEY_BACK || keyCode == Keyboard.KEY_DELETE) {
                 listeningKeybind.setKeyCode(0);
-            } else {
+                listeningKeybind = null;
+                playClick();
+            } else if (keyCode > 0) {
                 listeningKeybind.setKeyCode(keyCode);
+                listeningKeybind = null;
+                playClick();
             }
-            listeningKeybind = null;
-            playClick();
             return;
         }
 
@@ -1491,7 +1553,8 @@ public class GuiMashClientMenu extends GuiScreen {
                 return;
             }
             if (keyCode == Keyboard.KEY_RIGHT) {
-                selectedHud.setHudPos(Math.min(this.width - selectedHud.getScaledHudW() - 1.0F, selectedHud.getHudX() + step), selectedHud.getHudY());
+                float maxX = Math.max(1.0F, this.width - selectedHud.getScaledHudW() - 1.0F);
+                selectedHud.setHudPos(Math.min(maxX, selectedHud.getHudX() + step), selectedHud.getHudY());
                 return;
             }
             if (keyCode == Keyboard.KEY_UP) {
@@ -1499,7 +1562,8 @@ public class GuiMashClientMenu extends GuiScreen {
                 return;
             }
             if (keyCode == Keyboard.KEY_DOWN) {
-                selectedHud.setHudPos(selectedHud.getHudX(), Math.min(this.height - selectedHud.getScaledHudH() - 1.0F, selectedHud.getHudY() + step));
+                float maxY = Math.max(1.0F, this.height - selectedHud.getScaledHudH() - 1.0F);
+                selectedHud.setHudPos(selectedHud.getHudX(), Math.min(maxY, selectedHud.getHudY() + step));
                 return;
             }
         }

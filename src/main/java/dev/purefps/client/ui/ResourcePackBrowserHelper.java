@@ -63,7 +63,7 @@ public final class ResourcePackBrowserHelper {
             dir.mkdirs();
         }
         String absPath = dir.getAbsolutePath();
-        String os = System.getProperty("os.name", "").toLowerCase();
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
         try {
             if (os.contains("win")) {
                 String sysRoot = System.getenv("SystemRoot");
@@ -95,10 +95,10 @@ public final class ResourcePackBrowserHelper {
         if (children == null) {
             return;
         }
-        Arrays.sort(children, Comparator.comparing(f -> f.getName().toLowerCase()));
+        Arrays.sort(children, Comparator.comparing(f -> f.getName().toLowerCase(java.util.Locale.ROOT)));
         for (File child : children) {
             if (packFilter != null && packFilter.accept(child)) {
-                String key = child.getName().toLowerCase();
+                String key = child.getName().toLowerCase(java.util.Locale.ROOT);
                 if (seenNames.add(key)) {
                     out.add(child);
                 }
@@ -134,7 +134,7 @@ public final class ResourcePackBrowserHelper {
                 folders.add(child);
             }
         }
-        folders.sort(Comparator.comparing(f -> f.getName().toLowerCase()));
+        folders.sort(Comparator.comparing(f -> f.getName().toLowerCase(java.util.Locale.ROOT)));
         return folders;
     }
 

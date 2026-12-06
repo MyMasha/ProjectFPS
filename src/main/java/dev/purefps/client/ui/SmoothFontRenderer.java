@@ -73,6 +73,8 @@ public final class SmoothFontRenderer {
     private static int ringWriteVert = 0;
     private static ByteBuffer mappedScratch = null;
 
+    private static SmoothFontRenderer activeBatchFont = null;
+
     // Fontes HUD (ScaledResolution)
     private static SmoothFontRenderer titleFont;
     private static SmoothFontRenderer subtitleFont;
@@ -101,6 +103,7 @@ public final class SmoothFontRenderer {
     private int bakeCount = 0;
     private boolean batching = false;
     private boolean batchUsingVbo = false;
+    private SmoothFontRenderer suspendedBatchFont = null;
 
     private static final class Glyph {
         float u0;
@@ -336,10 +339,14 @@ public final class SmoothFontRenderer {
     }
 
     public String trimToWidth(String text, float maxWidthGui) {
-        if (text == null || text.isEmpty() || getStringWidth(text) <= maxWidthGui) {
-            return text != null ? text : "";
+        if (text == null || text.isEmpty()) {
+            return "";
         }
-        float ellipsisW = getStringWidth("...");
+        text = FastFontCaches.applyNickHider(text);
+        if (getStringWidthRaw(text) <= maxWidthGui) {
+            return text;
+        }
+        float ellipsisW = getStringWidthRaw("...");
         float limit = Math.max(0.0F, maxWidthGui - ellipsisW);
         float w = 0.0F;
         int len = text.length();
@@ -427,6 +434,9 @@ public final class SmoothFontRenderer {
         CPU_VERTS.position(0);
         CPU_VERTS.limit(byteLen);
 
+        boolean vaoBound = false;
+        boolean eboBound = false;
+        boolean clientStatesEnabled = false;
         try {
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
             boolean useBaseVertex = gl32Ready;
@@ -452,33 +462,43 @@ public final class SmoothFontRenderer {
                 );
                 if (mapped != null) {
                     mappedScratch = mapped;
-                    mapped.clear();
-                    mapped.put(CPU_VERTS);
-                    GL15.glUnmapBuffer(OpenGlHelper.GL_ARRAY_BUFFER);
-                    uploaded = true;
+                    boolean unmappedOk = false;
+                    try {
+                        mapped.clear();
+                        mapped.put(CPU_VERTS);
+                    } finally {
+                        unmappedOk = GL15.glUnmapBuffer(OpenGlHelper.GL_ARRAY_BUFFER);
+                    }
+                    uploaded = unmappedOk;
                 }
             }
             if (!uploaded) {
+                CPU_VERTS.position(0);
+                CPU_VERTS.limit(byteLen);
                 GL15.glBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, byteOff, CPU_VERTS);
             }
 
             int idxCount = quads * 6;
             if (ringVaoId > 0) {
                 GL30.glBindVertexArray(ringVaoId);
+                vaoBound = true;
                 if (useBaseVertex) {
                     GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
                 } else {
                     GL11.glDrawElements(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L);
                 }
-                GL30.glBindVertexArray(0);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             } else {
                 int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_BATCH_VERTS);
+                if (eboId <= 0) {
+                    return;
+                }
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+                eboBound = true;
                 OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
                 GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
                 GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
                 GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
+                clientStatesEnabled = true;
                 GL11.glVertexPointer(3, GL11.GL_FLOAT, VERT_STRIDE, 0L);
                 GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERT_STRIDE, 12L);
                 GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERT_STRIDE, 20L);
@@ -487,13 +507,20 @@ public final class SmoothFontRenderer {
                 } else {
                     GL11.glDrawElements(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L);
                 }
+            }
+        } finally {
+            if (clientStatesEnabled) {
                 GL11.glDisableClientState(GL11.GL_COLOR_ARRAY);
                 GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
                 GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
-                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             }
-        } finally {
+            if (eboBound) {
+                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+            }
+            if (vaoBound) {
+                GL30.glBindVertexArray(0);
+            }
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             CPU_VERTS.clear();
         }
     }
@@ -501,6 +528,17 @@ public final class SmoothFontRenderer {
     public void beginBatch() {
         if (this.batching) {
             return;
+        }
+        SmoothFontRenderer prev = activeBatchFont;
+        if (prev != null && prev != this && prev.batching) {
+            if (prev.batchUsingVbo) {
+                flushVboQuads();
+            } else {
+                Tessellator.getInstance().draw();
+            }
+            this.suspendedBatchFont = prev;
+        } else {
+            this.suspendedBatchFont = null;
         }
         ensureUploaded();
         GlStateManager.enableBlend();
@@ -523,6 +561,7 @@ public final class SmoothFontRenderer {
             Tessellator.getInstance().getWorldRenderer().begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX_COLOR);
         }
         this.batching = true;
+        activeBatchFont = this;
     }
 
     public void endBatch() {
@@ -530,13 +569,37 @@ public final class SmoothFontRenderer {
             return;
         }
         this.batching = false;
-        if (this.batchUsingVbo) {
-            flushVboQuads();
-        } else {
-            Tessellator.getInstance().draw();
+        SmoothFontRenderer prev = this.suspendedBatchFont;
+        this.suspendedBatchFont = null;
+        try {
+            if (this.batchUsingVbo) {
+                flushVboQuads();
+            } else {
+                Tessellator.getInstance().draw();
+            }
+        } finally {
+            if (prev != null && prev.batching) {
+                activeBatchFont = prev;
+                GlStateManager.enableBlend();
+                GlStateManager.disableAlpha();
+                GlStateManager.enableTexture2D();
+                GlStateManager.bindTexture(prev.textureId);
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                if (prev.batchUsingVbo) {
+                    queuedQuads = 0;
+                    cpuWriteOff = 0;
+                    CPU_VERTS.clear();
+                } else {
+                    Tessellator.getInstance().getWorldRenderer().begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX_COLOR);
+                }
+            } else {
+                if (activeBatchFont == this) {
+                    activeBatchFont = null;
+                }
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                GlStateManager.enableAlpha();
+            }
         }
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-        GlStateManager.enableAlpha();
     }
 
     public void drawString(String text, float x, float y, int argb) {

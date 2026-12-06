@@ -184,7 +184,7 @@ public final class MashEnglishCatalog {
         put("hyp_skywars_perk_timer", "SkyWars Strength Timer", "bulldozer perk kill buff", "Highlights active Strength duration after a kill");
         put("hyp_bridge_goal_alert", "Height Limit Overlay", "max build height warning bridge", "Warns when approaching the maximum block build height");
         put("hyp_chat_copy", "Copy Chat", "clipboard copy message", "Cleanly copies chat messages to the clipboard");
-        put("hyp_compact_join_leave", "Lobby Spam Filter", "hide join messages hub filter", "Hides noisy lobby join andmystery box announcements");
+        put("hyp_compact_join_leave", "Lobby Spam Filter", "hide join messages hub filter", "Hides noisy lobby join and mystery box announcements");
         put("hyp_friend_highlight", "Chat Mention", "name highlight ping alert", "Highlights chat messages mentioning your username");
         put("hyp_party_chat_badge", "Party & Guild Badges", "channel tags team chat", "Distinguishes Party, Team and Guild messages from All chat");
         put("hyp_mystery_dust_mute", "Quiet Lobby", "mute hub explosions mystery box", "Lowers cosmetic sound volume in lobbies");

@@ -235,13 +235,18 @@ public final class NanoUiRenderer {
         if (mc == null) {
             return;
         }
+        if (batchActive && batchedVertices > 0) {
+            flushCurrentBatch();
+        }
         float ds = desktopScale(mc);
-        int sx = Math.max(0, Math.round(x * ds));
-        int sy = Math.max(0, mc.displayHeight - Math.round((y + h) * ds));
-        int sw = Math.max(1, Math.round(w * ds));
-        int sh = Math.max(1, Math.round(h * ds));
+        int x0 = Math.max(0, Math.min(mc.displayWidth, Math.round(x * ds)));
+        int x1 = Math.max(0, Math.min(mc.displayWidth, Math.round((x + w) * ds)));
+        int yBottom = Math.max(0, Math.min(mc.displayHeight, mc.displayHeight - Math.round((y + h) * ds)));
+        int yTop = Math.max(0, Math.min(mc.displayHeight, mc.displayHeight - Math.round(y * ds)));
+        int sw = Math.max(0, x1 - x0);
+        int sh = Math.max(0, yTop - yBottom);
         GL11.glEnable(GL11.GL_SCISSOR_TEST);
-        GL11.glScissor(sx, sy, sw, sh);
+        GL11.glScissor(x0, yBottom, sw, sh);
     }
 
     public static void updateScaleFactor(Minecraft mc) {
@@ -313,133 +318,164 @@ public final class NanoUiRenderer {
         buf.position(0);
         buf.limit(uploadBytes);
 
-        boolean drewIndexedVbo = false;
-        if (!vboFailed && OpenGlHelper.vboSupported && QuadIndexBuffer.isSupported()) {
-            try {
-                // Préparer l'EBO lorsque VAO == 0 afin de ne jamais polluer un VAO actif
-                int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_VERTS_PER_FLUSH);
-                boolean ringMode = hasGL30 && hasGL32;
+        try {
+            boolean drewIndexedVbo = false;
+            if (!vboFailed && OpenGlHelper.vboSupported && QuadIndexBuffer.isSupported()) {
+                try {
+                    // Préparer l'EBO lorsque VAO == 0 afin de ne jamais polluer un VAO actif
+                    int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_VERTS_PER_FLUSH);
+                    boolean ringMode = hasGL30 && hasGL32;
 
-                if (streamingVboId <= 0) {
-                    streamingVboId = OpenGlHelper.glGenBuffers();
-                    if (streamingVboId > 0 && ringMode) {
-                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
-                        GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-                        ringWriteVert = 0;
-                    }
-                }
-
-                if (streamingVboId > 0) {
-                    if (hasGL30 && ringVaoId < 0) {
-                        ringVaoId = GL30.glGenVertexArrays();
-                        if (ringVaoId > 0) {
-                            GL30.glBindVertexArray(ringVaoId);
+                    if (eboId > 0 && streamingVboId <= 0) {
+                        streamingVboId = OpenGlHelper.glGenBuffers();
+                        if (streamingVboId > 0 && ringMode) {
                             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
-                            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-                            enableAndBindVboAttribs();
-                            GL30.glBindVertexArray(0);
-                        }
-                    }
-
-                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
-                    int baseVert = 0;
-                    if (ringMode && vertCount <= RING_CAPACITY_VERTS) {
-                        if (ringWriteVert + vertCount > RING_CAPACITY_VERTS) {
-                            // Orphaning du ring fixe : zéro stall GPU
                             GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
                             ringWriteVert = 0;
                         }
-                        baseVert = ringWriteVert;
-                        long byteOffset = (long) baseVert * VERTEX_STRIDE_BYTES;
-                        ByteBuffer mapped = GL30.glMapBufferRange(
-                                GL15.GL_ARRAY_BUFFER,
-                                byteOffset,
-                                uploadBytes,
-                                MAP_FLAGS_UNSYNC,
-                                ringMappedScratch
-                        );
-                        if (mapped != null) {
-                            ringMappedScratch = mapped;
-                            mapped.clear();
-                            mapped.put(buf);
-                            GL15.glUnmapBuffer(GL15.GL_ARRAY_BUFFER);
-                        } else {
-                            GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, byteOffset, buf);
-                        }
-                        ringWriteVert = baseVert + vertCount;
-                    } else {
-                        OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, buf, GL15.GL_STREAM_DRAW);
                     }
 
-                    GL20.glUseProgram(programId);
+                    if (eboId > 0 && streamingVboId > 0) {
+                        if (hasGL30 && ringVaoId < 0) {
+                            ringVaoId = GL30.glGenVertexArrays();
+                            if (ringVaoId > 0) {
+                                GL30.glBindVertexArray(ringVaoId);
+                                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
+                                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+                                enableAndBindVboAttribs();
+                                GL30.glBindVertexArray(0);
+                            }
+                        }
+
+                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
+                        int baseVert = 0;
+                        if (ringMode && vertCount <= RING_CAPACITY_VERTS) {
+                            if (ringWriteVert + vertCount > RING_CAPACITY_VERTS) {
+                                // Orphaning du ring fixe : zéro stall GPU
+                                GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
+                                ringWriteVert = 0;
+                            }
+                            baseVert = ringWriteVert;
+                            long byteOffset = (long) baseVert * VERTEX_STRIDE_BYTES;
+                            ByteBuffer mapped = GL30.glMapBufferRange(
+                                    GL15.GL_ARRAY_BUFFER,
+                                    byteOffset,
+                                    uploadBytes,
+                                    MAP_FLAGS_UNSYNC,
+                                    ringMappedScratch
+                            );
+                            boolean uploadedViaMap = false;
+                            if (mapped != null) {
+                                ringMappedScratch = mapped;
+                                boolean unmappedOk = false;
+                                try {
+                                    mapped.clear();
+                                    mapped.put(buf);
+                                } finally {
+                                    unmappedOk = GL15.glUnmapBuffer(GL15.GL_ARRAY_BUFFER);
+                                }
+                                uploadedViaMap = unmappedOk;
+                            }
+                            if (!uploadedViaMap) {
+                                buf.position(0);
+                                buf.limit(uploadBytes);
+                                GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, byteOffset, buf);
+                            }
+                            ringWriteVert = baseVert + vertCount;
+                        } else {
+                            OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, buf, GL15.GL_STREAM_DRAW);
+                        }
+
+                        GL20.glUseProgram(programId);
+                        if (hasGL30 && ringVaoId > 0) {
+                            GL30.glBindVertexArray(ringVaoId);
+                            if (ringMode && baseVert > 0) {
+                                GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
+                            } else {
+                                GL11.glDrawElements(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L);
+                            }
+                            GL30.glBindVertexArray(0);
+                        } else {
+                            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+                            enableAndBindVboAttribs();
+                            if (ringMode && baseVert > 0) {
+                                GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
+                            } else {
+                                GL11.glDrawElements(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L);
+                            }
+                            disableAttribs();
+                            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+                        }
+                        GL20.glUseProgram(0);
+                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                        drewIndexedVbo = true;
+                    }
+                } catch (Exception | LinkageError ignored) {
+                    vboFailed = true;
                     if (hasGL30 && ringVaoId > 0) {
-                        GL30.glBindVertexArray(ringVaoId);
-                        if (ringMode && baseVert > 0) {
-                            GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
-                        } else {
-                            GL11.glDrawElements(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L);
+                        try {
+                            GL30.glBindVertexArray(0);
+                        } catch (Exception | LinkageError ignored2) {
                         }
-                        GL30.glBindVertexArray(0);
-                    } else {
-                        GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-                        enableAndBindVboAttribs();
-                        if (ringMode && baseVert > 0) {
-                            GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
-                        } else {
-                            GL11.glDrawElements(GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L);
-                        }
-                        disableAttribs();
-                        GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
                     }
-                    GL20.glUseProgram(0);
+                    try {
+                        disableAttribs();
+                    } catch (Exception | LinkageError ignored2) {
+                    }
+                    try {
+                        GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+                    } catch (Exception | LinkageError ignored2) {
+                    }
+                    try {
+                        GL20.glUseProgram(0);
+                    } catch (Exception | LinkageError ignored2) {
+                    }
+                    try {
+                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                    } catch (Exception | LinkageError ignored2) {
+                    }
+                }
+            }
+
+            if (!drewIndexedVbo) {
+                // Critique avec VBO supporté : délier GL_ARRAY_BUFFER avant de passer un ByteBuffer client !
+                if (OpenGlHelper.vboSupported) {
                     OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-                    drewIndexedVbo = true;
                 }
-            } catch (Exception | LinkageError ignored) {
-                vboFailed = true;
-                if (hasGL30 && ringVaoId > 0) {
-                    GL30.glBindVertexArray(0);
+                GL20.glUseProgram(programId);
+                try {
+                    GL20.glEnableVertexAttribArray(attrPos);
+                    GL20.glEnableVertexAttribArray(attrLocalHalf);
+                    GL20.glEnableVertexAttribArray(attrParams);
+                    GL20.glEnableVertexAttribArray(attrFillTop);
+                    GL20.glEnableVertexAttribArray(attrFillBot);
+                    GL20.glEnableVertexAttribArray(attrBorderCol);
+
+                    buf.limit(uploadBytes);
+                    buf.position(0);
+                    GL20.glVertexAttribPointer(attrPos, 2, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, buf);
+                    buf.position(8);
+                    GL20.glVertexAttribPointer(attrLocalHalf, 4, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, buf);
+                    buf.position(24);
+                    GL20.glVertexAttribPointer(attrParams, 3, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, buf);
+                    buf.position(36);
+                    GL20.glVertexAttribPointer(attrFillTop, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, buf);
+                    buf.position(40);
+                    GL20.glVertexAttribPointer(attrFillBot, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, buf);
+                    buf.position(44);
+                    GL20.glVertexAttribPointer(attrBorderCol, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, buf);
+
+                    GL11.glDrawArrays(GL11.GL_QUADS, 0, vertCount);
+                } finally {
+                    disableAttribs();
+                    GL20.glUseProgram(0);
                 }
-                GL20.glUseProgram(0);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             }
+        } finally {
+            GlStateManager.enableCull();
+            GlStateManager.enableAlpha();
+            buf.clear();
         }
-
-        if (!drewIndexedVbo) {
-            // Critique avec VBO Minecraft actif : délier GL_ARRAY_BUFFER avant de passer un ByteBuffer client !
-            if (OpenGlHelper.useVbo()) {
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-            }
-            GL20.glUseProgram(programId);
-            GL20.glEnableVertexAttribArray(attrPos);
-            GL20.glEnableVertexAttribArray(attrLocalHalf);
-            GL20.glEnableVertexAttribArray(attrParams);
-            GL20.glEnableVertexAttribArray(attrFillTop);
-            GL20.glEnableVertexAttribArray(attrFillBot);
-            GL20.glEnableVertexAttribArray(attrBorderCol);
-
-            buf.position(0);
-            GL20.glVertexAttribPointer(attrPos, 2, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, buf);
-            buf.position(8);
-            GL20.glVertexAttribPointer(attrLocalHalf, 4, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, buf);
-            buf.position(24);
-            GL20.glVertexAttribPointer(attrParams, 3, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, buf);
-            buf.position(36);
-            GL20.glVertexAttribPointer(attrFillTop, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, buf);
-            buf.position(40);
-            GL20.glVertexAttribPointer(attrFillBot, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, buf);
-            buf.position(44);
-            GL20.glVertexAttribPointer(attrBorderCol, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, buf);
-
-            GL11.glDrawArrays(GL11.GL_QUADS, 0, vertCount);
-
-            disableAttribs();
-            GL20.glUseProgram(0);
-        }
-
-        GlStateManager.enableCull();
-        GlStateManager.enableAlpha();
-        buf.clear();
     }
 
     private static void enableAndBindVboAttribs() {

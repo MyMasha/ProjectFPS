@@ -15,6 +15,8 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -37,6 +39,7 @@ public final class MashModules {
     private static final Map<String, MashModule> BY_ID = new LinkedHashMap<>(256);
     private static volatile MashModule[] enabledHudModules = new MashModule[0];
 
+    private static final Object FILE_IO_LOCK = new Object();
     private static final ExecutorService IO_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "MashClient-ModulesIO");
         t.setDaemon(true);
@@ -46,7 +49,7 @@ public final class MashModules {
     private static volatile boolean registered = false;
     private static boolean suppressCallbacks = false;
     private static volatile boolean dirty = false;
-    private static File modulesFile = null;
+    private static volatile File modulesFile = null;
 
     // Références rapides aux modules principaux
     public static MashModule MOD_CROSSHAIR;
@@ -367,15 +370,23 @@ public final class MashModules {
 
     public static void deserializeFromJsonStringForTest(String json) {
         ensureRegistered();
+        if (json == null || json.trim().isEmpty()) {
+            return;
+        }
         suppressCallbacks = true;
         try {
-            JsonObject root = new JsonParser().parse(json).getAsJsonObject();
-            JsonObject modsObj = root.getAsJsonObject("modules");
-            for (int i = 0; i < ALL_MODULES.size(); i++) {
-                MashModule m = ALL_MODULES.get(i);
-                JsonElement el = modsObj.get(m.getId());
-                if (el != null && el.isJsonObject()) {
-                    m.fromJson(el.getAsJsonObject());
+            JsonElement parsed = new JsonParser().parse(json);
+            if (parsed != null && parsed.isJsonObject()) {
+                JsonElement modsEl = parsed.getAsJsonObject().get("modules");
+                if (modsEl != null && modsEl.isJsonObject()) {
+                    JsonObject modsObj = modsEl.getAsJsonObject();
+                    for (int i = 0; i < ALL_MODULES.size(); i++) {
+                        MashModule m = ALL_MODULES.get(i);
+                        JsonElement el = modsObj.get(m.getId());
+                        if (el != null && el.isJsonObject()) {
+                            m.fromJson(el.getAsJsonObject());
+                        }
+                    }
                 }
             }
         } finally {
@@ -385,9 +396,35 @@ public final class MashModules {
     }
 
     private static void writeStringToFile(File file, String content) {
-        try (OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8)) {
-            writer.write(content);
-        } catch (Exception | LinkageError ignored) {
+        if (file == null || content == null) {
+            return;
+        }
+        synchronized (FILE_IO_LOCK) {
+            File parent = file.getParentFile();
+            if (parent != null && !parent.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                parent.mkdirs();
+            }
+            File tmp = new File(parent != null ? parent : new File("."), file.getName() + ".tmp");
+            try {
+                try (OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(tmp, false), StandardCharsets.UTF_8)) {
+                    writer.write(content);
+                    writer.flush();
+                }
+                try {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (Exception atomicFallback) {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (Exception | LinkageError ignored) {
+                try {
+                    if (tmp.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tmp.delete();
+                    }
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
         }
     }
 
@@ -441,9 +478,11 @@ public final class MashModules {
             setSilent("hud_armor", PureFPSConfig.hudArmor);
 
             setNumSilent("eng_entity_culling", "max_dist", PureFPSConfig.maxEntityRenderDistance);
+            setBoolSilent("eng_entity_culling", "occlusion", PureFPSConfig.entityOcclusionCulling);
             setNumSilent("eng_item_frame_opt", "max_dist", PureFPSConfig.maxItemFrameDistance);
             setNumSilent("eng_tile_culling", "max_dist", PureFPSConfig.maxTileEntityRenderDistance);
             setNumSilent("eng_particle_engine", "max_particles", PureFPSConfig.maxParticlesPerLayer);
+            setNumSilent("eng_chunk_threads", "threads", PureFPSConfig.chunkWorkerThreads);
             setNumSilent("eng_unfocused_saver", "fps_cap", PureFPSConfig.unfocusedFpsLimit);
             setBoolSilent("wld_borderless", "dwm_safe_plus1", PureFPSConfig.borderlessDwmSafe);
             setBoolSilent("wld_custom_main_menu", "black_hole_sound", PureFPSConfig.blackHoleMenuSound);
@@ -753,6 +792,7 @@ public final class MashModules {
         MashFlags.witherDragonMuteEnabled = isOn("wld_wither_dragon_mute");
         MashFlags.witherDragonVolScale = clamp01Flag(num("wld_wither_dragon_mute", "vol", 35.0F) * 0.01F);
         MashFlags.mysteryDustMuteEnabled = isOn("hyp_mystery_dust_mute");
+        MashFlags.mysteryDustVolScale = clamp01Flag(num("hyp_mystery_dust_mute", "vol", 25.0F) * 0.01F);
         MashFlags.hitConfirmSoundEnabled = isOn("pvp_sound_hit_confirm");
         float hitPitch = num("pvp_sound_hit_confirm", "pitch", 1.0F);
         MashFlags.hitConfirmPitch = hitPitch < 0.5F ? 0.5F : (hitPitch > 2.0F ? 2.0F : hitPitch);
@@ -769,11 +809,13 @@ public final class MashModules {
     }
 
     public static boolean isOn(String modId) {
+        if (!registered) ensureRegistered();
         MashModule m = BY_ID.get(modId);
         return m != null && m.isEnabled();
     }
 
     public static boolean bool(String modId, String settingId, boolean def) {
+        if (!registered) ensureRegistered();
         MashModule m = BY_ID.get(modId);
         if (m == null) return def;
         MashSetting s = m.findSetting(settingId);
@@ -781,6 +823,7 @@ public final class MashModules {
     }
 
     public static float num(String modId, String settingId, float def) {
+        if (!registered) ensureRegistered();
         MashModule m = BY_ID.get(modId);
         if (m == null) return def;
         MashSetting s = m.findSetting(settingId);
@@ -788,6 +831,7 @@ public final class MashModules {
     }
 
     public static int modeIdx(String modId, String settingId, int def) {
+        if (!registered) ensureRegistered();
         MashModule m = BY_ID.get(modId);
         if (m == null) return def;
         MashSetting s = m.findSetting(settingId);
@@ -795,6 +839,7 @@ public final class MashModules {
     }
 
     public static int col(String modId, String settingId, long nowMs, int def) {
+        if (!registered) ensureRegistered();
         MashModule m = BY_ID.get(modId);
         if (m == null) return def;
         MashSetting s = m.findSetting(settingId);
@@ -802,6 +847,7 @@ public final class MashModules {
     }
 
     public static int rawCol(String modId, String settingId, int def) {
+        if (!registered) ensureRegistered();
         MashModule m = BY_ID.get(modId);
         if (m == null) return def;
         MashSetting s = m.findSetting(settingId);
@@ -809,6 +855,7 @@ public final class MashModules {
     }
 
     public static boolean isChroma(String modId, String settingId) {
+        if (!registered) ensureRegistered();
         MashModule m = BY_ID.get(modId);
         if (m == null) return false;
         MashSetting s = m.findSetting(settingId);
@@ -816,6 +863,7 @@ public final class MashModules {
     }
 
     public static int key(String modId, String settingId, int def) {
+        if (!registered) ensureRegistered();
         MashModule m = BY_ID.get(modId);
         if (m == null) return def;
         MashSetting s = m.findSetting(settingId);

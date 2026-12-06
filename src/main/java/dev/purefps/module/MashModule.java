@@ -150,8 +150,11 @@ public final class MashModule {
     }
 
     public <T extends MashSetting> T addSetting(T setting) {
+        if (setting == null) {
+            return null;
+        }
         this.settings.add(setting);
-        if (setting != null && setting.getId() != null) {
+        if (setting.getId() != null) {
             this.settingsById.put(setting.getId(), setting);
         }
         return setting;
@@ -224,12 +227,18 @@ public final class MashModule {
     }
 
     public void setHudPos(float x, float y) {
+        if (Float.isNaN(x) || Float.isInfinite(x) || Float.isNaN(y) || Float.isInfinite(y)) {
+            return;
+        }
         this.hudX = x;
         this.hudY = y;
         MashModules.markDirty();
     }
 
     public void setHudPosSilent(float x, float y) {
+        if (Float.isNaN(x) || Float.isInfinite(x) || Float.isNaN(y) || Float.isInfinite(y)) {
+            return;
+        }
         this.hudX = x;
         this.hudY = y;
     }
@@ -584,13 +593,19 @@ public final class MashModule {
             JsonElement yEl = obj.get("y");
             if (xEl != null && xEl.isJsonPrimitive()) {
                 try {
-                    this.hudX = Math.max(0.0F, Math.min(3840.0F, xEl.getAsFloat()));
+                    float parsedX = xEl.getAsFloat();
+                    if (!Float.isNaN(parsedX) && !Float.isInfinite(parsedX)) {
+                        this.hudX = Math.max(0.0F, Math.min(3840.0F, parsedX));
+                    }
                 } catch (Exception | LinkageError ignored) {
                 }
             }
             if (yEl != null && yEl.isJsonPrimitive()) {
                 try {
-                    this.hudY = Math.max(0.0F, Math.min(2160.0F, yEl.getAsFloat()));
+                    float parsedY = yEl.getAsFloat();
+                    if (!Float.isNaN(parsedY) && !Float.isInfinite(parsedY)) {
+                        this.hudY = Math.max(0.0F, Math.min(2160.0F, parsedY));
+                    }
                 } catch (Exception | LinkageError ignored) {
                 }
             }
