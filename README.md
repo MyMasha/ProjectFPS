@@ -73,8 +73,9 @@ Les binaires précompilés sont publiés dans les [**GitHub Releases**](https://
 ├── src/main/java/dev/purefps/   # Code source du mod Forge 1.8.9 (Mixins, rendu OpenGL/Vulkan, HUD, modules)
 ├── src/test/java/dev/purefps/   # Tests unitaires Java (JUnit 4)
 ├── launcher/                    # Launcher Windows natif en Rust + interface WebView2
-│   ├── src/                     # Code Rust (auth, config, diagnostics, dialog, mods_manager, runner, runtimes, tray, updater, ui.html)
-│   ├── assets/                  # Icônes et ressources embarquées (.ico, .png)
+│   ├── src/                     # Code Rust (auth, config, diagnostics, fs_utils, mods_manager, net, platform/, runner, runtimes, updater, ui.html)
+│   ├── assets/                  # Icônes et ressources embarquées (.ico, .rgba, .manifest)
+│   ├── installer/               # Script Inno Setup 6 (mashclient.iss)
 │   └── .env.example             # Modèle des variables de compilation administrateur
 ├── dist/                        # Bundle Mesa3D 26.3.0 Zink vérifié par SHA-256
 ├── .github/workflows/           # CI publique (ci.yml) et publication des releases (release.yml)
