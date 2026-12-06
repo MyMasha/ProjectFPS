@@ -54,8 +54,8 @@ public final class VulkanBackendHelper {
     private static final AtomicBoolean PRELOAD_ATTEMPTED = new AtomicBoolean(false);
     private static volatile boolean zinkDllPreloaded = false;
     private static volatile int patchedIatSlotsCount = 0;
-    private static int cachedZinkState = 0; // 0 = inconnu, 1 = Zink actif, -1 = OpenGL natif
-    private static String cachedRendererString = "";
+    private static volatile int cachedZinkState = 0; // 0 = inconnu, 1 = Zink actif, -1 = OpenGL natif
+    private static volatile String cachedRendererString = "";
 
     private VulkanBackendHelper() {
     }
@@ -501,6 +501,9 @@ public final class VulkanBackendHelper {
                 applyNativeZinkEnvVars(kernel32);
 
                 File effectiveZinkFile = preparePatchedZinkDllFiles(dllFile);
+                if (effectiveZinkFile == null) {
+                    return;
+                }
                 File parentDir = effectiveZinkFile.getParentFile();
                 boolean dllDirChanged = false;
                 try {
@@ -559,18 +562,28 @@ public final class VulkanBackendHelper {
         return patchedIatSlotsCount;
     }
 
-    private static volatile String lastCheckedBackendProp = null;
-    private static volatile boolean cachedVulkanFlag = false;
-    private static String cachedRightLabel = null;
+    private static final class PropCache {
+        final String prop;
+        final boolean vulkan;
+
+        PropCache(String prop, boolean vulkan) {
+            this.prop = prop;
+            this.vulkan = vulkan;
+        }
+    }
+
+    private static volatile PropCache cachedBackendProp = null;
+    private static volatile String cachedRightLabel = null;
 
     public static boolean isVulkanFlagSet() {
         String prop = System.getProperty(BACKEND_PROP);
-        if (prop == lastCheckedBackendProp) {
-            return cachedVulkanFlag;
+        PropCache cache = cachedBackendProp;
+        if (cache != null && java.util.Objects.equals(prop, cache.prop)) {
+            return cache.vulkan;
         }
-        lastCheckedBackendProp = prop;
-        cachedVulkanFlag = prop != null && "vulkan".equalsIgnoreCase(prop.trim());
-        return cachedVulkanFlag;
+        boolean flag = prop != null && "vulkan".equalsIgnoreCase(prop.trim());
+        cachedBackendProp = new PropCache(prop, flag);
+        return flag;
     }
 
     public static boolean isVulkanActive() {

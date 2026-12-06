@@ -143,7 +143,7 @@ public final class FastItemFrameRenderer {
         }
 
         if (isMapFrame) {
-            if (model != lastMapModel || mapVboId <= 0) {
+            if (model != lastMapModel) {
                 releaseMapVbo();
                 int[] built = buildStaticTriVbo(model);
                 lastMapModel = model;
@@ -156,7 +156,7 @@ public final class FastItemFrameRenderer {
             }
             GlStateManager.resetColor();
         } else {
-            if (model != lastNormalModel || normalVboId <= 0) {
+            if (model != lastNormalModel) {
                 releaseNormalVbo();
                 int[] built = buildStaticTriVbo(model);
                 lastNormalModel = model;
@@ -197,29 +197,45 @@ public final class FastItemFrameRenderer {
         if (vbo <= 0) {
             return new int[] { -1, -1, 0 };
         }
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
-        GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, triBuf, GL15.GL_STATIC_DRAW);
-
         int vao = -1;
-        if (vaoSupported) {
-            vao = GL30.glGenVertexArrays();
-            if (vao > 0) {
-                GL30.glBindVertexArray(vao);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
-                OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-                GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-                GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-                GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
-                GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
-                GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE, 12L);
-                GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 16L);
-                GL11.glNormalPointer(GL11.GL_BYTE, VERTEX_STRIDE, 24L);
-                GL30.glBindVertexArray(0);
+        try {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
+            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, triBuf, GL15.GL_STATIC_DRAW);
+
+            if (vaoSupported) {
+                vao = GL30.glGenVertexArrays();
+                if (vao > 0) {
+                    GL30.glBindVertexArray(vao);
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
+                    OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+                    GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                    GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
+                    GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                    GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
+                    GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
+                    GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE, 12L);
+                    GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 16L);
+                    GL11.glNormalPointer(GL11.GL_BYTE, VERTEX_STRIDE, 24L);
+                    GL30.glBindVertexArray(0);
+                }
             }
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            return new int[] { vbo, vao, triVerts };
+        } catch (Exception | LinkageError ignored) {
+            if (vao > 0) {
+                try {
+                    GL30.glBindVertexArray(0);
+                    GL30.glDeleteVertexArrays(vao);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
+            try {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                OpenGlHelper.glDeleteBuffers(vbo);
+            } catch (Exception | LinkageError ignored2) {
+            }
+            return new int[] { -1, -1, 0 };
         }
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-        return new int[] { vbo, vao, triVerts };
     }
 
     private static void drawStaticVbo(int vbo, int vao, int vertCount) {

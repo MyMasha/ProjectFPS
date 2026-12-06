@@ -28,7 +28,7 @@ public final class ChunkUploadTask implements Runnable {
     private final RenderChunk renderChunk;
     private final CompiledChunk compiledChunk;
 
-    private ByteBuffer prebakedBuf;
+    private final java.util.concurrent.atomic.AtomicReference<ByteBuffer> prebakedBuf;
     private final int prebakedVertices;
     private final boolean prebakedIndexed;
     private final int prebakedPosX;
@@ -57,7 +57,7 @@ public final class ChunkUploadTask implements Runnable {
         this.worldRenderer = worldRenderer;
         this.renderChunk = renderChunk;
         this.compiledChunk = compiledChunk;
-        this.prebakedBuf = prebakedBuf;
+        this.prebakedBuf = new java.util.concurrent.atomic.AtomicReference<ByteBuffer>(prebakedBuf);
         this.prebakedVertices = prebakedVertices;
         this.prebakedIndexed = prebakedIndexed;
         this.prebakedPosX = prebakedPosX;
@@ -68,18 +68,16 @@ public final class ChunkUploadTask implements Runnable {
     }
 
     private void releasePrebakedIfStillHeld() {
-        ByteBuffer buf = this.prebakedBuf;
+        ByteBuffer buf = this.prebakedBuf.getAndSet(null);
         if (buf != null) {
-            this.prebakedBuf = null;
             ChunkRegionManager.releaseWorkerTriBuffer(buf);
         }
     }
 
     @Override
     public void run() {
-        ByteBuffer prebaked = this.prebakedBuf;
+        ByteBuffer prebaked = this.prebakedBuf.getAndSet(null);
         if (prebaked != null) {
-            this.prebakedBuf = null;
             ChunkRegionManager.setPendingPrebakedUpload(
                     prebaked,
                     this.prebakedVertices,

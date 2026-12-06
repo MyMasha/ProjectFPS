@@ -120,7 +120,7 @@ public final class ClientHangWatchdog {
                 return el.toString();
             }
         }
-        return stack[0].toString();
+        return stack[0] != null ? stack[0].toString() : "unknown";
     }
 
     /**

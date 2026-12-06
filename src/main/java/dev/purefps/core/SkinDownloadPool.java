@@ -94,12 +94,40 @@ public final class SkinDownloadPool {
             if (payload == null || payload.length == 0) {
                 return;
             }
-            BufferedImage img;
+            BufferedImage img = TextureUtil.readBufferedImage(new java.io.ByteArrayInputStream(payload));
             if (cacheFile != null) {
-                FileUtils.writeByteArrayToFile(cacheFile, payload);
-                img = ImageIO.read(cacheFile);
-            } else {
-                img = TextureUtil.readBufferedImage(new java.io.ByteArrayInputStream(payload));
+                try {
+                    File parent = cacheFile.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        parent.mkdirs();
+                    }
+                    File tmp = new File(parent, cacheFile.getName() + "." + Thread.currentThread().getId() + "." + System.nanoTime() + ".tmp");
+                    try {
+                        FileUtils.writeByteArrayToFile(tmp, payload);
+                        try {
+                            java.nio.file.Files.move(
+                                    tmp.toPath(),
+                                    cacheFile.toPath(),
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                    java.nio.file.StandardCopyOption.ATOMIC_MOVE
+                            );
+                        } catch (java.io.IOException atomicUnsupported) {
+                            java.nio.file.Files.move(
+                                    tmp.toPath(),
+                                    cacheFile.toPath(),
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                            );
+                        }
+                    } finally {
+                        if (tmp.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            tmp.delete();
+                        }
+                    }
+                } catch (Exception ignored) {
+                    // Best-effort disk cache write; already decoded image from memory
+                }
             }
             if (img != null) {
                 if (imageBuffer != null) {

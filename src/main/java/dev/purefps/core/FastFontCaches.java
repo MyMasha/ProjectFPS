@@ -204,6 +204,9 @@ public final class FastFontCaches {
         private final int[] widths = new int[SIZE];
 
         public int get(String text) {
+            if (text == null) {
+                return -1;
+            }
             int len = text.length();
             if (len > 128) {
                 return -1;
@@ -223,7 +226,7 @@ public final class FastFontCaches {
         }
 
         public void put(String text, int width) {
-            if (text.length() > 128 || width < 0) {
+            if (text == null || text.length() > 128 || width < 0) {
                 return;
             }
             int h = text.hashCode();

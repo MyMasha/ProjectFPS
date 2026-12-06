@@ -83,10 +83,11 @@ public final class SmartChunkUpdateScheduler {
     private static int activePlayerCount = 0;
 
     private static int initialBakeCursor = 0;
-    private static int cleanSweepSlots = 0;
+    private static volatile int cleanSweepSlots = 0;
     private static volatile boolean initialBakePending = true;
     private static volatile long lastChunkLoadMs = 0L;
-    private static volatile int terrainMutationRevision = 1;
+    private static final java.util.concurrent.atomic.AtomicInteger TERRAIN_MUTATION_REVISION =
+            new java.util.concurrent.atomic.AtomicInteger(1);
     private static long lastEntitySnapshotMs = 0L;
 
     static {
@@ -97,7 +98,7 @@ public final class SmartChunkUpdateScheduler {
     }
 
     public static int getTerrainMutationRevision() {
-        return terrainMutationRevision;
+        return TERRAIN_MUTATION_REVISION.get();
     }
 
     public static void clear() {
@@ -126,7 +127,7 @@ public final class SmartChunkUpdateScheduler {
         initialBakePending = true;
         lastChunkLoadMs = System.currentTimeMillis();
         lastEntitySnapshotMs = 0L;
-        terrainMutationRevision++;
+        TERRAIN_MUTATION_REVISION.incrementAndGet();
     }
 
     public static void onViewFrustumShifted() {
@@ -162,7 +163,7 @@ public final class SmartChunkUpdateScheduler {
         lastChunkLoadMs = now;
         cleanSweepSlots = 0;
         initialBakePending = true;
-        terrainMutationRevision++;
+        TERRAIN_MUTATION_REVISION.incrementAndGet();
 
         putColumnGraceLockFree(packColumnKey(chunkX, chunkZ), expiry);
         putColumnGraceLockFree(packColumnKey(chunkX - 1, chunkZ), expiry);
@@ -189,7 +190,7 @@ public final class SmartChunkUpdateScheduler {
 
     public static void markDynamicBlockChange(int blockX, int blockY, int blockZ, boolean isBed) {
         long now = System.currentTimeMillis();
-        terrainMutationRevision++;
+        TERRAIN_MUTATION_REVISION.incrementAndGet();
         int cx = blockX >> 4;
         int cy = blockY >> 4;
         int cz = blockZ >> 4;
@@ -205,7 +206,7 @@ public final class SmartChunkUpdateScheduler {
      */
     public static void markExplosion(double x, double y, double z, float strength, List<BlockPos> affectedPositions) {
         long expiry = System.currentTimeMillis() + EXPLOSION_TTL_MS;
-        terrainMutationRevision++;
+        TERRAIN_MUTATION_REVISION.incrementAndGet();
         int centerCx = MathHelper.floor_double(x) >> 4;
         int centerCy = MathHelper.floor_double(y) >> 4;
         int centerCz = MathHelper.floor_double(z) >> 4;
@@ -396,7 +397,7 @@ public final class SmartChunkUpdateScheduler {
         }
 
         long autonomousDeadline = System.nanoTime() + 750_000L;
-        long effectiveDeadline = (finishTimeNano != 0L && finishTimeNano < autonomousDeadline)
+        long effectiveDeadline = (finishTimeNano != 0L && (finishTimeNano - autonomousDeadline) < 0L)
                 ? finishTimeNano
                 : autonomousDeadline;
 
@@ -480,6 +481,9 @@ public final class SmartChunkUpdateScheduler {
         }
 
         int total = allChunks.length;
+        if (initialBakeCursor < 0 || initialBakeCursor >= total) {
+            initialBakeCursor = 0;
+        }
         int maxScan = Math.min(total, INITIAL_SCAN_SLOTS_PER_FRAME);
         boolean perimeterSettled = (nowMs - lastChunkLoadMs) >= PERIMETER_NEIGHBOR_WAIT_MS;
         int dispatched = 0;
@@ -533,7 +537,7 @@ public final class SmartChunkUpdateScheduler {
                 continue;
             }
             net.minecraft.world.chunk.storage.ExtendedBlockStorage[] storages = cachedChunk.getBlockStorageArray();
-            if (storages == null || storages[cy] == null || storages[cy].isEmpty()) {
+            if (storages == null || cy >= storages.length || storages[cy] == null || storages[cy].isEmpty()) {
                 cleanSweepSlots++;
                 continue;
             }
@@ -679,8 +683,11 @@ public final class SmartChunkUpdateScheduler {
                 return;
             }
             if (k == EMPTY_KEY) {
+                URGENT_EXPIRY.set(idx, expiryMs);
                 if (URGENT_KEYS.compareAndSet(idx, EMPTY_KEY, key) || URGENT_KEYS.get(idx) == key) {
-                    URGENT_EXPIRY.set(idx, expiryMs);
+                    if (expiryMs > URGENT_EXPIRY.get(idx)) {
+                        URGENT_EXPIRY.set(idx, expiryMs);
+                    }
                     return;
                 }
             }
@@ -709,8 +716,11 @@ public final class SmartChunkUpdateScheduler {
                 return;
             }
             if (k == EMPTY_KEY) {
+                INITIAL_COL_EXPIRY.set(idx, expiryMs);
                 if (INITIAL_COL_KEYS.compareAndSet(idx, EMPTY_KEY, key) || INITIAL_COL_KEYS.get(idx) == key) {
-                    INITIAL_COL_EXPIRY.set(idx, expiryMs);
+                    if (expiryMs > INITIAL_COL_EXPIRY.get(idx)) {
+                        INITIAL_COL_EXPIRY.set(idx, expiryMs);
+                    }
                     return;
                 }
             }

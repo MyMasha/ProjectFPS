@@ -30,7 +30,8 @@ public final class FastScoreboardRenderer {
     private static final String[] RED_POINTS_LUT = buildRedPointsLut();
     private static final Score[] FILTERED_BUFFER = new Score[15];
 
-    private static volatile int scoreboardRevision = 1;
+    private static final java.util.concurrent.atomic.AtomicInteger SCOREBOARD_REVISION =
+            new java.util.concurrent.atomic.AtomicInteger(1);
 
     // Cache des lignes pré-calculées (valide tant que le scoreboard ne change pas)
     private static int cachedRevision = -1;
@@ -68,11 +69,11 @@ public final class FastScoreboardRenderer {
     }
 
     public static void notifyScoreboardMutated() {
-        scoreboardRevision++;
+        SCOREBOARD_REVISION.incrementAndGet();
     }
 
     public static int getRevisionForTest() {
-        return scoreboardRevision;
+        return SCOREBOARD_REVISION.get();
     }
 
     public static void clearCache() {
@@ -102,14 +103,14 @@ public final class FastScoreboardRenderer {
     }
 
     public static void render(ScoreObjective objective, ScaledResolution scaledRes, FontRenderer font) {
-        if (MashFlags.scoreboardHidden || objective == null || font == null) {
+        if (MashFlags.scoreboardHidden || objective == null || scaledRes == null || font == null) {
             return;
         }
 
         boolean hideNumbers = MashFlags.scoreboardHideNumbers;
         boolean nickOn = MashFlags.nickHiderEnabled;
         String nickName = nickOn ? MashFlags.nickReplacement : null;
-        int rev = scoreboardRevision;
+        int rev = SCOREBOARD_REVISION.get();
 
         boolean cacheHit = (rev == cachedRevision)
                 && (objective == cachedObjective)

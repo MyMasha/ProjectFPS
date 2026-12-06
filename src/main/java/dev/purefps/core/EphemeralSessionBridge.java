@@ -132,6 +132,15 @@ public final class EphemeralSessionBridge {
         if (file == null || !file.exists()) {
             return;
         }
+        try {
+            if (java.nio.file.Files.isSymbolicLink(file.toPath())) {
+                //noinspection ResultOfMethodCallIgnored
+                file.delete();
+                return;
+            }
+        } catch (Exception ignored) {
+            return;
+        }
         int overwriteLen = (int) Math.min(Math.max(knownLen, 64L), MAX_TOKEN_FILE_BYTES);
         FileOutputStream out = null;
         try {

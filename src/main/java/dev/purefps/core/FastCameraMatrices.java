@@ -123,10 +123,16 @@ public final class FastCameraMatrices {
         if (currentMode == GL11.GL_PROJECTION) {
             if (projSp > 0) {
                 System.arraycopy(PROJ_STACK[--projSp], 0, PROJECTION, 0, 16);
+            } else {
+                valid = false;
+                sawProjectionInit = false;
             }
         } else if (currentMode == GL11.GL_MODELVIEW) {
             if (mvSp > 0) {
                 System.arraycopy(MV_STACK[--mvSp], 0, MODELVIEW, 0, 16);
+            } else {
+                valid = false;
+                sawModelviewInit = false;
             }
         }
     }
@@ -261,6 +267,9 @@ public final class FastCameraMatrices {
     }
 
     public static void copyModelviewTo(FloatBuffer dst) {
+        if (dst == null || dst.remaining() < 16) {
+            return;
+        }
         int pos = dst.position();
         for (int i = 0; i < 16; i++) {
             dst.put(pos + i, MODELVIEW[i]);
@@ -268,6 +277,9 @@ public final class FastCameraMatrices {
     }
 
     public static void copyProjectionTo(FloatBuffer dst) {
+        if (dst == null || dst.remaining() < 16) {
+            return;
+        }
         int pos = dst.position();
         for (int i = 0; i < 16; i++) {
             dst.put(pos + i, PROJECTION[i]);
@@ -275,6 +287,9 @@ public final class FastCameraMatrices {
     }
 
     public static void copyViewportTo(IntBuffer dst) {
+        if (dst == null || dst.remaining() < 4) {
+            return;
+        }
         int pos = dst.position();
         dst.put(pos, vpX);
         dst.put(pos + 1, vpY);

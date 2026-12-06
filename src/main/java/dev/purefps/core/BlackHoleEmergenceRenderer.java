@@ -503,24 +503,29 @@ public final class BlackHoleEmergenceRenderer {
                 if (shouldRenderShader) {
                     lastMenuFboRenderNs = nowNs;
                     menuFbo.bindFramebuffer(true);
-                    drawWithShader(
-                            mainProg,
-                            mainNoiseTex,
-                            mainULocRes,
-                            mainULocTime,
-                            mainULocEmergence,
-                            mainULocMouse,
-                            mainULocOffsetX,
-                            mainULocNoise,
-                            fboW,
-                            fboH,
-                            timeSec,
-                            emergence,
-                            smoothMouseX,
-                            -smoothMouseY,
-                            0.14F
-                    );
-                    mc.getFramebuffer().bindFramebuffer(true);
+                    try {
+                        drawWithShader(
+                                mainProg,
+                                mainNoiseTex,
+                                mainULocRes,
+                                mainULocTime,
+                                mainULocEmergence,
+                                mainULocMouse,
+                                mainULocOffsetX,
+                                mainULocNoise,
+                                fboW,
+                                fboH,
+                                timeSec,
+                                emergence,
+                                smoothMouseX,
+                                -smoothMouseY,
+                                0.14F
+                        );
+                    } finally {
+                        GlStateManager.bindTexture(0);
+                        GlStateCache.invalidateViewportAndMatrixMode();
+                        mc.getFramebuffer().bindFramebuffer(true);
+                    }
                 }
 
                 GlStateManager.disableDepth();
@@ -657,17 +662,23 @@ public final class BlackHoleEmergenceRenderer {
         if (splashProg != 0 && splashNoiseTex != 0) {
             return true;
         }
+        int prog = 0;
         try {
             ContextCapabilities caps = GLContext.getCapabilities();
             if (caps == null || !caps.OpenGL20) {
                 return false;
             }
-            int prog = compileProgram();
+            prog = compileProgram();
             if (prog == 0) {
                 return false;
             }
+            int tex = createNoiseGlTexture();
+            if (tex == 0) {
+                GL20.glDeleteProgram(prog);
+                return false;
+            }
             splashProg = prog;
-            splashNoiseTex = createNoiseGlTexture();
+            splashNoiseTex = tex;
             splashULocRes = GL20.glGetUniformLocation(prog, "uRes");
             splashULocTime = GL20.glGetUniformLocation(prog, "uTime");
             splashULocEmergence = GL20.glGetUniformLocation(prog, "uEmergence");
@@ -676,6 +687,12 @@ public final class BlackHoleEmergenceRenderer {
             splashULocNoise = GL20.glGetUniformLocation(prog, "uNoiseTex");
             return true;
         } catch (Exception | LinkageError t) {
+            if (prog != 0 && splashProg == 0) {
+                try {
+                    GL20.glDeleteProgram(prog);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
             return false;
         }
     }
@@ -694,19 +711,26 @@ public final class BlackHoleEmergenceRenderer {
         if (mainShaderState != 0) {
             return false;
         }
+        int prog = 0;
         try {
             ContextCapabilities caps = GLContext.getCapabilities();
             if (caps == null || !caps.OpenGL20) {
                 mainShaderState = -1;
                 return false;
             }
-            int prog = compileProgram();
+            prog = compileProgram();
             if (prog == 0) {
                 mainShaderState = -1;
                 return false;
             }
+            int tex = createNoiseGlTexture();
+            if (tex == 0) {
+                GL20.glDeleteProgram(prog);
+                mainShaderState = -1;
+                return false;
+            }
             mainProg = prog;
-            mainNoiseTex = createNoiseGlTexture();
+            mainNoiseTex = tex;
             mainULocRes = GL20.glGetUniformLocation(prog, "uRes");
             mainULocTime = GL20.glGetUniformLocation(prog, "uTime");
             mainULocEmergence = GL20.glGetUniformLocation(prog, "uEmergence");
@@ -716,6 +740,12 @@ public final class BlackHoleEmergenceRenderer {
             mainShaderState = 1;
             return true;
         } catch (Exception | LinkageError t) {
+            if (prog != 0 && mainProg == 0) {
+                try {
+                    GL20.glDeleteProgram(prog);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
             mainShaderState = -1;
             return false;
         }

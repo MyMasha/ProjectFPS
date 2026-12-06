@@ -641,16 +641,19 @@ public final class BorderlessWindowHelper {
     }
 
     public static void ensurePostCreateBorderlessPlacement(Minecraft mc, boolean bringToFront) {
-        DisplayMode desktop = Display.getDesktopDisplayMode();
-        int deskW = (desktop != null && desktop.getWidth() > 0) ? desktop.getWidth() : (mc != null ? mc.displayWidth : 1920);
-        int deskH = (desktop != null && desktop.getHeight() > 0) ? desktop.getHeight() : (mc != null ? mc.displayHeight : 1080);
-        int[] bounds = computeActiveBorderlessBounds(deskW, deskH);
-        if (mc != null) {
-            mc.displayWidth = bounds[2];
-            mc.displayHeight = bounds[3];
+        try {
+            DisplayMode desktop = Display.getDesktopDisplayMode();
+            int deskW = (desktop != null && desktop.getWidth() > 0) ? desktop.getWidth() : (mc != null ? mc.displayWidth : 1920);
+            int deskH = (desktop != null && desktop.getHeight() > 0) ? desktop.getHeight() : (mc != null ? mc.displayHeight : 1080);
+            int[] bounds = computeActiveBorderlessBounds(deskW, deskH);
+            if (mc != null) {
+                mc.displayWidth = bounds[2];
+                mc.displayHeight = bounds[3];
+            }
+            currentlyBorderless = true;
+            applyWin32WindowStyle(true, bounds[0], bounds[1], bounds[2], bounds[3], bringToFront, !bringToFront);
+        } catch (Exception | LinkageError ignored) {
         }
-        currentlyBorderless = true;
-        applyWin32WindowStyle(true, bounds[0], bounds[1], bounds[2], bounds[3], bringToFront, !bringToFront);
     }
 
     /**
@@ -775,8 +778,8 @@ public final class BorderlessWindowHelper {
     private static Object cachedDisplayImplForHwnd = null;
     private static long cachedHwndValue = 0L;
     private static Pointer cachedHwndPointer = null;
-    private static boolean cachedDisplayCreated = false;
-    private static boolean cachedDisplayActive = true;
+    private static volatile boolean cachedDisplayCreated = false;
+    private static volatile boolean cachedDisplayActive = true;
 
     public static void updateCachedDisplayState(boolean created, boolean active) {
         cachedDisplayCreated = created;

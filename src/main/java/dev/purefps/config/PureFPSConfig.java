@@ -176,6 +176,7 @@ public final class PureFPSConfig {
     private static File configFile;
     private static long loadedFileLastModified = 0L;
     private static volatile boolean dirty = false;
+    private static final Object SAVE_LOCK = new Object();
     private static final java.util.concurrent.ExecutorService SAVE_EXECUTOR =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "MashClient-ConfigIO");
@@ -622,7 +623,7 @@ public final class PureFPSConfig {
             hudKeystrokesY = clamp(getInt(props, "hudKeystrokesY", hudKeystrokesY), 2, 2160);
             lastServerIp = props.getProperty("lastServerIp", lastServerIp).trim();
             lastServerName = props.getProperty("lastServerName", lastServerName).trim();
-            String rawLang = props.getProperty("language", language).trim().toLowerCase();
+            String rawLang = props.getProperty("language", language).trim().toLowerCase(java.util.Locale.ROOT);
             language = rawLang.startsWith("fr") ? "fr" : "en";
             audioOutputDevice = props.getProperty("audioOutputDevice", audioOutputDevice != null ? audioOutputDevice : "").trim();
 
@@ -634,117 +635,156 @@ public final class PureFPSConfig {
     }
 
     public static void save() {
-        dirty = false;
-        if (configFile == null) {
-            File dir = Minecraft.getMinecraft() != null ? Minecraft.getMinecraft().mcDataDir : new File(".");
-            configFile = new File(new File(dir, "config"), "purefps.properties");
-        }
-        Properties props = new Properties();
-        props.setProperty("activeProfile", activeProfile.getId());
-        props.setProperty("enabled", Boolean.toString(enabled));
-        props.setProperty("language", "fr".equalsIgnoreCase(language) ? "fr" : "en");
-        props.setProperty("audioOutputDevice", audioOutputDevice != null ? audioOutputDevice.trim() : "");
-        props.setProperty("disableGlErrorChecks", Boolean.toString(disableGlErrorChecks));
-        props.setProperty("fastMath", Boolean.toString(fastMath));
-        props.setProperty("fastWorldVertexSort", Boolean.toString(fastWorldVertexSort));
-        props.setProperty("fastChunkVisGraph", Boolean.toString(fastChunkVisGraph));
-        props.setProperty("lazyTerrainSetup", Boolean.toString(lazyTerrainSetup));
-        props.setProperty("zeroAllocEnumCache", Boolean.toString(zeroAllocEnumCache));
-        props.setProperty("zeroAllocSmoothLighting", Boolean.toString(zeroAllocSmoothLighting));
-        props.setProperty("fastBiomeColors", Boolean.toString(fastBiomeColors));
-        props.setProperty("multiThreadedChunkBuild", Boolean.toString(multiThreadedChunkBuild));
-        props.setProperty("chunkWorkerThreads", Integer.toString(chunkWorkerThreads));
-        props.setProperty("disableWorldLoadGC", Boolean.toString(disableWorldLoadGC));
-        props.setProperty("skipVoidFogLoop", Boolean.toString(skipVoidFogLoop));
-        props.setProperty("islandCoreCulling", Boolean.toString(islandCoreCulling));
-        props.setProperty("smartChunkUpdates", Boolean.toString(smartChunkUpdates));
-        props.setProperty("menuWorldUnload", Boolean.toString(menuWorldUnload));
+        synchronized (SAVE_LOCK) {
+            dirty = false;
+            if (configFile == null) {
+                File dir = Minecraft.getMinecraft() != null ? Minecraft.getMinecraft().mcDataDir : new File(".");
+                configFile = new File(new File(dir, "config"), "purefps.properties");
+            }
+            File parentDir = configFile.getParentFile();
+            if (parentDir != null && !parentDir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                parentDir.mkdirs();
+            }
+            Properties props = new Properties();
+            props.setProperty("activeProfile", activeProfile != null ? activeProfile.getId() : PureFPSProfile.BALANCED.getId());
+            props.setProperty("enabled", Boolean.toString(enabled));
+            props.setProperty("language", "fr".equalsIgnoreCase(language) ? "fr" : "en");
+            props.setProperty("audioOutputDevice", audioOutputDevice != null ? audioOutputDevice.trim() : "");
+            props.setProperty("disableGlErrorChecks", Boolean.toString(disableGlErrorChecks));
+            props.setProperty("fastMath", Boolean.toString(fastMath));
+            props.setProperty("fastWorldVertexSort", Boolean.toString(fastWorldVertexSort));
+            props.setProperty("fastChunkVisGraph", Boolean.toString(fastChunkVisGraph));
+            props.setProperty("lazyTerrainSetup", Boolean.toString(lazyTerrainSetup));
+            props.setProperty("zeroAllocEnumCache", Boolean.toString(zeroAllocEnumCache));
+            props.setProperty("zeroAllocSmoothLighting", Boolean.toString(zeroAllocSmoothLighting));
+            props.setProperty("fastBiomeColors", Boolean.toString(fastBiomeColors));
+            props.setProperty("multiThreadedChunkBuild", Boolean.toString(multiThreadedChunkBuild));
+            props.setProperty("chunkWorkerThreads", Integer.toString(chunkWorkerThreads));
+            props.setProperty("disableWorldLoadGC", Boolean.toString(disableWorldLoadGC));
+            props.setProperty("skipVoidFogLoop", Boolean.toString(skipVoidFogLoop));
+            props.setProperty("islandCoreCulling", Boolean.toString(islandCoreCulling));
+            props.setProperty("smartChunkUpdates", Boolean.toString(smartChunkUpdates));
+            props.setProperty("menuWorldUnload", Boolean.toString(menuWorldUnload));
 
-        props.setProperty("regionMultiDraw", Boolean.toString(regionMultiDraw));
-        props.setProperty("hardwareRegionVao", Boolean.toString(hardwareRegionVao));
-        props.setProperty("fastFboBlit", Boolean.toString(fastFboBlit));
-        props.setProperty("fastFrustumPVertex", Boolean.toString(fastFrustumPVertex));
-        props.setProperty("asyncSkinUploadPacing", Boolean.toString(asyncSkinUploadPacing));
-        props.setProperty("fastItemRender", Boolean.toString(fastItemRender));
-        props.setProperty("fastBakedItemModels", Boolean.toString(fastBakedItemModels));
-        props.setProperty("limitDistantGlint", Boolean.toString(limitDistantGlint));
-        props.setProperty("fastScoreboard", Boolean.toString(fastScoreboard));
-        props.setProperty("smartAnimations", Boolean.toString(smartAnimations));
-        props.setProperty("fastFontRenderer", Boolean.toString(fastFontRenderer));
-        props.setProperty("fastSkullRendering", Boolean.toString(fastSkullRendering));
-        props.setProperty("fastLightmapCoords", Boolean.toString(fastLightmapCoords));
-        props.setProperty("disableVignette", Boolean.toString(disableVignette));
+            props.setProperty("regionMultiDraw", Boolean.toString(regionMultiDraw));
+            props.setProperty("hardwareRegionVao", Boolean.toString(hardwareRegionVao));
+            props.setProperty("fastFboBlit", Boolean.toString(fastFboBlit));
+            props.setProperty("fastFrustumPVertex", Boolean.toString(fastFrustumPVertex));
+            props.setProperty("asyncSkinUploadPacing", Boolean.toString(asyncSkinUploadPacing));
+            props.setProperty("fastItemRender", Boolean.toString(fastItemRender));
+            props.setProperty("fastBakedItemModels", Boolean.toString(fastBakedItemModels));
+            props.setProperty("limitDistantGlint", Boolean.toString(limitDistantGlint));
+            props.setProperty("fastScoreboard", Boolean.toString(fastScoreboard));
+            props.setProperty("smartAnimations", Boolean.toString(smartAnimations));
+            props.setProperty("fastFontRenderer", Boolean.toString(fastFontRenderer));
+            props.setProperty("fastSkullRendering", Boolean.toString(fastSkullRendering));
+            props.setProperty("fastLightmapCoords", Boolean.toString(fastLightmapCoords));
+            props.setProperty("disableVignette", Boolean.toString(disableVignette));
 
-        props.setProperty("entityOcclusionCulling", Boolean.toString(entityOcclusionCulling));
-        props.setProperty("entityDistanceCulling", Boolean.toString(entityDistanceCulling));
-        props.setProperty("maxEntityRenderDistance", Integer.toString(maxEntityRenderDistance));
-        props.setProperty("fastDroppedItems", Boolean.toString(fastDroppedItems));
-        props.setProperty("fastItemFrames", Boolean.toString(fastItemFrames));
-        props.setProperty("maxItemFrameDistance", Integer.toString(maxItemFrameDistance));
-        props.setProperty("fastPlayerRendering", Boolean.toString(fastPlayerRendering));
-        props.setProperty("fastSignText", Boolean.toString(fastSignText));
+            props.setProperty("entityOcclusionCulling", Boolean.toString(entityOcclusionCulling));
+            props.setProperty("entityDistanceCulling", Boolean.toString(entityDistanceCulling));
+            props.setProperty("maxEntityRenderDistance", Integer.toString(maxEntityRenderDistance));
+            props.setProperty("fastDroppedItems", Boolean.toString(fastDroppedItems));
+            props.setProperty("fastItemFrames", Boolean.toString(fastItemFrames));
+            props.setProperty("maxItemFrameDistance", Integer.toString(maxItemFrameDistance));
+            props.setProperty("fastPlayerRendering", Boolean.toString(fastPlayerRendering));
+            props.setProperty("fastSignText", Boolean.toString(fastSignText));
 
-        props.setProperty("tileEntityFrustumCulling", Boolean.toString(tileEntityFrustumCulling));
-        props.setProperty("tileEntityDistanceCulling", Boolean.toString(tileEntityDistanceCulling));
-        props.setProperty("maxTileEntityRenderDistance", Integer.toString(maxTileEntityRenderDistance));
+            props.setProperty("tileEntityFrustumCulling", Boolean.toString(tileEntityFrustumCulling));
+            props.setProperty("tileEntityDistanceCulling", Boolean.toString(tileEntityDistanceCulling));
+            props.setProperty("maxTileEntityRenderDistance", Integer.toString(maxTileEntityRenderDistance));
 
-        props.setProperty("fastArmorStands", Boolean.toString(fastArmorStands));
-        props.setProperty("fastNametags", Boolean.toString(fastNametags));
-        props.setProperty("transparentNametags", Boolean.toString(transparentNametags));
-        props.setProperty("nametagDistanceCulling", Boolean.toString(nametagDistanceCulling));
-        props.setProperty("maxNametagDistance", Integer.toString(maxNametagDistance));
+            props.setProperty("fastArmorStands", Boolean.toString(fastArmorStands));
+            props.setProperty("fastNametags", Boolean.toString(fastNametags));
+            props.setProperty("transparentNametags", Boolean.toString(transparentNametags));
+            props.setProperty("nametagDistanceCulling", Boolean.toString(nametagDistanceCulling));
+            props.setProperty("maxNametagDistance", Integer.toString(maxNametagDistance));
 
-        props.setProperty("particleFrustumCulling", Boolean.toString(particleFrustumCulling));
-        props.setProperty("fastParticlePhysics", Boolean.toString(fastParticlePhysics));
-        props.setProperty("maxParticlesPerLayer", Integer.toString(maxParticlesPerLayer));
-        props.setProperty("fastBlockBreakParticles", Boolean.toString(fastBlockBreakParticles));
-        props.setProperty("skipClientSkylightUpdates", Boolean.toString(skipClientSkylightUpdates));
+            props.setProperty("particleFrustumCulling", Boolean.toString(particleFrustumCulling));
+            props.setProperty("fastParticlePhysics", Boolean.toString(fastParticlePhysics));
+            props.setProperty("maxParticlesPerLayer", Integer.toString(maxParticlesPerLayer));
+            props.setProperty("fastBlockBreakParticles", Boolean.toString(fastBlockBreakParticles));
+            props.setProperty("skipClientSkylightUpdates", Boolean.toString(skipClientSkylightUpdates));
 
-        props.setProperty("borderlessFullscreen", Boolean.toString(borderlessFullscreen));
-        props.setProperty("borderlessDwmSafe", Boolean.toString(borderlessDwmSafe));
-        props.setProperty("gpuFramePacer", Boolean.toString(gpuFramePacer));
-        props.setProperty("unfocusedFpsLimiter", Boolean.toString(unfocusedFpsLimiter));
-        props.setProperty("unfocusedFpsLimit", Integer.toString(unfocusedFpsLimit));
-        props.setProperty("showF3Stats", Boolean.toString(showF3Stats));
-        props.setProperty("fpsPacingMigrated", Boolean.toString(fpsPacingMigrated));
-        props.setProperty("fpsUncapped451Migrated", Boolean.toString(fpsUncapped451Migrated));
+            props.setProperty("borderlessFullscreen", Boolean.toString(borderlessFullscreen));
+            props.setProperty("borderlessDwmSafe", Boolean.toString(borderlessDwmSafe));
+            props.setProperty("gpuFramePacer", Boolean.toString(gpuFramePacer));
+            props.setProperty("unfocusedFpsLimiter", Boolean.toString(unfocusedFpsLimiter));
+            props.setProperty("unfocusedFpsLimit", Integer.toString(unfocusedFpsLimit));
+            props.setProperty("showF3Stats", Boolean.toString(showF3Stats));
+            props.setProperty("fpsPacingMigrated", Boolean.toString(fpsPacingMigrated));
+            props.setProperty("fpsUncapped451Migrated", Boolean.toString(fpsUncapped451Migrated));
 
-        props.setProperty("customMainMenu", Boolean.toString(customMainMenu));
-        props.setProperty("smoothClientFont", Boolean.toString(smoothClientFont));
-        props.setProperty("sfxEnabled", Boolean.toString(sfxEnabled));
-        props.setProperty("blackHoleMenuSound", Boolean.toString(blackHoleMenuSound));
-        props.setProperty("tntTimer", Boolean.toString(tntTimer));
-        props.setProperty("hudEnabled", Boolean.toString(hudEnabled));
-        props.setProperty("hudFpsCps", Boolean.toString(hudFpsCps));
-        props.setProperty("hudPing", Boolean.toString(hudPing));
-        props.setProperty("hudSprintStatus", Boolean.toString(hudSprintStatus));
-        props.setProperty("hudKeystrokes", Boolean.toString(hudKeystrokes));
-        props.setProperty("hudArmor", Boolean.toString(hudArmor));
+            props.setProperty("customMainMenu", Boolean.toString(customMainMenu));
+            props.setProperty("smoothClientFont", Boolean.toString(smoothClientFont));
+            props.setProperty("sfxEnabled", Boolean.toString(sfxEnabled));
+            props.setProperty("blackHoleMenuSound", Boolean.toString(blackHoleMenuSound));
+            props.setProperty("tntTimer", Boolean.toString(tntTimer));
+            props.setProperty("hudEnabled", Boolean.toString(hudEnabled));
+            props.setProperty("hudFpsCps", Boolean.toString(hudFpsCps));
+            props.setProperty("hudPing", Boolean.toString(hudPing));
+            props.setProperty("hudSprintStatus", Boolean.toString(hudSprintStatus));
+            props.setProperty("hudKeystrokes", Boolean.toString(hudKeystrokes));
+            props.setProperty("hudArmor", Boolean.toString(hudArmor));
 
-        props.setProperty("toggleSprint", Boolean.toString(toggleSprint));
-        props.setProperty("sprintToggledActive", Boolean.toString(sprintToggledActive));
-        props.setProperty("zoomEnabled", Boolean.toString(zoomEnabled));
-        props.setProperty("zoomSmoothCamera", Boolean.toString(zoomSmoothCamera));
-        props.setProperty("fullbright", Boolean.toString(fullbright));
-        props.setProperty("lowFire", Boolean.toString(lowFire));
-        props.setProperty("noHurtCam", Boolean.toString(noHurtCam));
-        props.setProperty("staticFov", Boolean.toString(staticFov));
-        props.setProperty("transparentChat", Boolean.toString(transparentChat));
+            props.setProperty("toggleSprint", Boolean.toString(toggleSprint));
+            props.setProperty("sprintToggledActive", Boolean.toString(sprintToggledActive));
+            props.setProperty("zoomEnabled", Boolean.toString(zoomEnabled));
+            props.setProperty("zoomSmoothCamera", Boolean.toString(zoomSmoothCamera));
+            props.setProperty("fullbright", Boolean.toString(fullbright));
+            props.setProperty("lowFire", Boolean.toString(lowFire));
+            props.setProperty("noHurtCam", Boolean.toString(noHurtCam));
+            props.setProperty("staticFov", Boolean.toString(staticFov));
+            props.setProperty("transparentChat", Boolean.toString(transparentChat));
 
-        props.setProperty("hudFpsX", Integer.toString(hudFpsX));
-        props.setProperty("hudFpsY", Integer.toString(hudFpsY));
-        props.setProperty("hudPingX", Integer.toString(hudPingX));
-        props.setProperty("hudPingY", Integer.toString(hudPingY));
-        props.setProperty("hudSprintX", Integer.toString(hudSprintX));
-        props.setProperty("hudSprintY", Integer.toString(hudSprintY));
-        props.setProperty("hudKeystrokesX", Integer.toString(hudKeystrokesX));
-        props.setProperty("hudKeystrokesY", Integer.toString(hudKeystrokesY));
-        props.setProperty("lastServerIp", lastServerIp != null ? lastServerIp : "");
-        props.setProperty("lastServerName", lastServerName != null ? lastServerName : "");
+            props.setProperty("hudFpsX", Integer.toString(hudFpsX));
+            props.setProperty("hudFpsY", Integer.toString(hudFpsY));
+            props.setProperty("hudPingX", Integer.toString(hudPingX));
+            props.setProperty("hudPingY", Integer.toString(hudPingY));
+            props.setProperty("hudSprintX", Integer.toString(hudSprintX));
+            props.setProperty("hudSprintY", Integer.toString(hudSprintY));
+            props.setProperty("hudKeystrokesX", Integer.toString(hudKeystrokesX));
+            props.setProperty("hudKeystrokesY", Integer.toString(hudKeystrokesY));
+            props.setProperty("lastServerIp", lastServerIp != null ? lastServerIp : "");
+            props.setProperty("lastServerName", lastServerName != null ? lastServerName : "");
 
-        try (FileOutputStream out = new FileOutputStream(configFile)) {
-            props.store(out, "MashClient 1.0.0 Configuration");
-        } catch (IOException ignored) {
+            File tmpFile = new File(parentDir, configFile.getName() + ".tmp");
+            try (FileOutputStream out = new FileOutputStream(tmpFile)) {
+                props.store(out, "MashClient 1.0.0 Configuration");
+            } catch (IOException e) {
+                // Fallback to direct write if temp file creation failed
+                try (FileOutputStream out = new FileOutputStream(configFile)) {
+                    props.store(out, "MashClient 1.0.0 Configuration");
+                } catch (IOException ignored) {
+                }
+                return;
+            }
+            try {
+                try {
+                    java.nio.file.Files.move(
+                            tmpFile.toPath(),
+                            configFile.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE
+                    );
+                } catch (IOException atomicUnsupported) {
+                    java.nio.file.Files.move(
+                            tmpFile.toPath(),
+                            configFile.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                    );
+                }
+            } catch (IOException moveFailed) {
+                try (FileOutputStream out = new FileOutputStream(configFile)) {
+                    props.store(out, "MashClient 1.0.0 Configuration");
+                } catch (IOException ignored) {
+                }
+                if (tmpFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmpFile.delete();
+                }
+            }
         }
     }
 

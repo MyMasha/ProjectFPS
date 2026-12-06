@@ -168,16 +168,22 @@ public final class AsyncScreenshotManager {
             boolean fboMode
     ) {
         // Inversion verticale directe en 1 seule passe (OpenGL ligne 0 = bas -> BufferedImage ligne 0 = haut)
-        int outW = fboMode ? viewWidth : texWidth;
-        int outH = fboMode ? viewHeight : texHeight;
+        int outW = Math.max(1, fboMode ? viewWidth : texWidth);
+        int outH = Math.max(1, fboMode ? viewHeight : texHeight);
         BufferedImage image = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB);
+        if (rawPixels == null || texWidth <= 0 || texHeight <= 0) {
+            return image;
+        }
         int[] dst = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
 
         int copyW = Math.min(outW, texWidth);
         for (int y = 0; y < outH; y++) {
             int glSrcRow = (outH - 1) - y;
             if (glSrcRow >= 0 && glSrcRow < texHeight) {
-                System.arraycopy(rawPixels, glSrcRow * texWidth, dst, y * outW, copyW);
+                long srcOffLong = (long) glSrcRow * (long) texWidth;
+                if (srcOffLong >= 0L && srcOffLong + copyW <= rawPixels.length) {
+                    System.arraycopy(rawPixels, (int) srcOffLong, dst, y * outW, copyW);
+                }
             }
         }
         return image;

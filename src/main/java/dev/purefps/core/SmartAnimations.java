@@ -222,8 +222,8 @@ public final class SmartAnimations {
             if (vd != null && vd.length >= 26) {
                 float u = 0.5F * (Float.intBitsToFloat(vd[4]) + Float.intBitsToFloat(vd[18]));
                 float v = 0.5F * (Float.intBitsToFloat(vd[5]) + Float.intBitsToFloat(vd[19]));
-                int gx = ((int) (u * UV_GRID_DIM)) & UV_GRID_MASK;
-                int gy = ((int) (v * UV_GRID_DIM)) & UV_GRID_MASK;
+                int gx = clampGrid((int) Math.floor(u * UV_GRID_DIM));
+                int gy = clampGrid((int) Math.floor(v * UV_GRID_DIM));
                 int encoded = grid[(gy << 7) | gx] & 0xFF;
                 if (encoded != 0) {
                     int bitIdx = encoded - 1;
@@ -267,8 +267,8 @@ public final class SmartAnimations {
             if (vd != null && vd.length >= 26) {
                 float u = 0.5F * (Float.intBitsToFloat(vd[4]) + Float.intBitsToFloat(vd[18]));
                 float v = 0.5F * (Float.intBitsToFloat(vd[5]) + Float.intBitsToFloat(vd[19]));
-                int gx = ((int) (u * UV_GRID_DIM)) & UV_GRID_MASK;
-                int gy = ((int) (v * UV_GRID_DIM)) & UV_GRID_MASK;
+                int gx = clampGrid((int) Math.floor(u * UV_GRID_DIM));
+                int gy = clampGrid((int) Math.floor(v * UV_GRID_DIM));
                 int encoded = grid[(gy << 7) | gx] & 0xFF;
                 if (encoded != 0) {
                     int bitIdx = encoded - 1;
@@ -327,7 +327,12 @@ public final class SmartAnimations {
             hasFreshFrameData = false;
         }
         Minecraft mc = Minecraft.getMinecraft();
-        skipAllThisTick = (mc == null || mc.theWorld == null || mc.isGamePaused() || !Display.isActive());
+        boolean displayInactive = false;
+        try {
+            displayInactive = Display.isCreated() && !Display.isActive();
+        } catch (Exception | LinkageError ignored) {
+        }
+        skipAllThisTick = (mc == null || mc.theWorld == null || mc.isGamePaused() || displayInactive);
     }
 
     /**
