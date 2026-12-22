@@ -229,6 +229,7 @@ public final class PureFPSConfig {
     private static final int MAX_CONFIG_FILE_BYTES = 1024 * 1024;
     private static final int MAX_STRING_VALUE_LEN = 256;
 
+    private static volatile boolean initialized = false;
     private static File configFile;
     private static long loadedFileLastModified = 0L;
     private static volatile boolean dirty = false;
@@ -647,17 +648,35 @@ public final class PureFPSConfig {
         return loadedFileLastModified;
     }
 
-    public static void init(File mcDataDir) {
-        File baseDir = mcDataDir != null ? mcDataDir : new File(".");
-        File configDir = new File(baseDir, "config");
-        if (!configDir.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            configDir.mkdirs();
+    private static boolean sameFilePath(File a, File b) {
+        if (a == null || b == null) {
+            return false;
         }
-        configFile = new File(configDir, "purefps.properties");
-        loadedFileLastModified = configFile.isFile() ? configFile.lastModified() : 0L;
-        load();
-        save();
+        try {
+            return a.getCanonicalFile().equals(b.getCanonicalFile());
+        } catch (IOException ignored) {
+            return a.getAbsoluteFile().equals(b.getAbsoluteFile());
+        }
+    }
+
+    public static void init(File mcDataDir) {
+        synchronized (SAVE_LOCK) {
+            File baseDir = mcDataDir != null ? mcDataDir : new File(".");
+            File configDir = new File(baseDir, "config");
+            File targetFile = new File(configDir, "purefps.properties");
+            if (initialized && sameFilePath(targetFile, configFile)) {
+                return;
+            }
+            if (!configDir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                configDir.mkdirs();
+            }
+            configFile = targetFile;
+            loadedFileLastModified = configFile.isFile() ? configFile.lastModified() : 0L;
+            load();
+            save();
+            initialized = true;
+        }
     }
 
     /**

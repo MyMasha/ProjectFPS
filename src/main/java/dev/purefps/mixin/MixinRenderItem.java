@@ -62,7 +62,7 @@ public abstract class MixinRenderItem {
     )
     private void purefps$renderCachedBakedModel(IBakedModel model, int color, ItemStack stack, CallbackInfo ci) {
         if (PureFPSConfig.enabled && PureFPSConfig.fastBakedItemModels) {
-            if (FastItemModelCache.tryRenderCached(model, color)) {
+            if (FastItemModelCache.tryRenderCached(model, color, stack)) {
                 ci.cancel();
             }
         }

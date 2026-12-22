@@ -2301,6 +2301,21 @@ fn main() -> wry::Result<()> {
         }
     }
 
+    // Mode profilage live (`--live-prof-launch`) : contourne SingleInstanceGuard et WebView2
+    match runner::parse_live_prof_launch_args(std::env::args().skip(1)) {
+        Ok(Some(args)) => {
+            let code = runner::run_live_prof_launch(args);
+            std::process::exit(code);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "[LIVE-PROF] CLI error: {err}");
+            let _ = std::io::stderr().flush();
+            std::process::exit(1);
+        }
+    }
+
     let after_update = std::env::args().any(|arg| arg == "--after-update");
     let Some(mut single_instance) = SingleInstanceGuard::acquire(after_update) else {
         // Une instance de MashClient est déjà ouverte en arrière-plan : elle a été réveillée et ramenée au premier plan.

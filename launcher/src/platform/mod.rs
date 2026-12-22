@@ -414,6 +414,7 @@ pub trait WindowPlatformBackend: Send + Sync {
     fn is_hwnd_valid(&self, hwnd_bits: usize) -> bool;
     fn find_visible_window_for_pid(&self, target_pid: u32) -> Option<usize>;
     fn query_virtual_screen_metrics(&self) -> (i32, i32, i32, i32);
+    fn query_primary_screen_size(&self) -> (u32, u32);
     fn detect_new_lwjgl_window(&self, existing_hwnd: usize) -> Option<usize>;
     fn current_visible_lwjgl_hwnd(&self) -> usize;
     fn has_visible_lwjgl_window(&self) -> bool {
@@ -1027,6 +1028,18 @@ mod imp {
         }
     }
 
+    pub fn query_primary_screen_size() -> (u32, u32) {
+        unsafe {
+            let w = GetSystemMetrics(0);
+            let h = GetSystemMetrics(1);
+            if w > 0 && h > 0 {
+                (w as u32, h as u32)
+            } else {
+                (1920, 1080)
+            }
+        }
+    }
+
     pub fn detect_new_lwjgl_window(existing_hwnd: usize) -> Option<usize> {
         unsafe {
             let mut cur: HWND = null_mut();
@@ -1332,6 +1345,10 @@ mod imp {
         (0, 0, 0, 0)
     }
 
+    pub fn query_primary_screen_size() -> (u32, u32) {
+        (1920, 1080)
+    }
+
     pub fn detect_new_lwjgl_window(_existing_hwnd: usize) -> Option<usize> {
         None
     }
@@ -1429,6 +1446,10 @@ impl WindowPlatformBackend for NativePlatform {
 
     fn query_virtual_screen_metrics(&self) -> (i32, i32, i32, i32) {
         imp::query_virtual_screen_metrics()
+    }
+
+    fn query_primary_screen_size(&self) -> (u32, u32) {
+        imp::query_primary_screen_size()
     }
 
     fn detect_new_lwjgl_window(&self, existing_hwnd: usize) -> Option<usize> {
@@ -1556,6 +1577,10 @@ pub fn find_visible_window_for_pid(target_pid: u32) -> Option<usize> {
 
 pub fn query_virtual_screen_metrics() -> (i32, i32, i32, i32) {
     native_platform().query_virtual_screen_metrics()
+}
+
+pub fn query_primary_screen_size() -> (u32, u32) {
+    native_platform().query_primary_screen_size()
 }
 
 pub fn detect_new_lwjgl_window(existing_hwnd: usize) -> Option<usize> {

@@ -1,16 +1,20 @@
 package dev.purefps.core;
 
 import dev.purefps.config.PureFPSConfig;
+import net.minecraft.client.renderer.EntityRenderer;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.block.model.BakedQuad;
+import net.minecraft.client.renderer.texture.TextureUtil;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.resources.model.IBakedModel;
 import net.minecraft.client.resources.model.ModelResourceLocation;
 import net.minecraft.client.resources.model.SimpleBakedModel;
 import net.minecraft.client.resources.model.WeightedBakedModel;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
 import net.minecraft.util.EnumFacing;
 import net.minecraftforge.client.model.ISmartBlockModel;
 import net.minecraftforge.client.model.ISmartItemModel;
@@ -25,6 +29,7 @@ import org.lwjgl.opengl.GLContext;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 
@@ -43,6 +48,8 @@ public final class FastItemModelCache {
 
     public static final int GLINT_COLOR = -8372020;
     private static final int MAX_CACHED_MODELS = 1024;
+    private static final int MAX_TINTED_ENTRIES = 256;
+    private static final int TINTED_TABLE_MASK = 511; // 512 slots pour <= 256 entrées (charge <= 0.5)
     private static final int VERTEX_STRIDE = 28; // DefaultVertexFormats.ITEM : XYZ(12) + RGBA(4) + UV(8) + Normal3B+Pad1B(4)
     private static final int INITIAL_ARENA_VERTS = 32768;
     private static final int MAX_ARENA_VERTS = 524288; // ~14 Mo max VRAM (131 072 quads à 4 sommets/quad)
@@ -56,7 +63,14 @@ public final class FastItemModelCache {
     private static final IdentityHashMap<IBakedModel, CachedVboSlices> CACHE =
             new IdentityHashMap<IBakedModel, CachedVboSlices>(512);
 
+    // Table ouverte bornée à 256 entrées (éviction FIFO + suppression backward-shift, zéro allocation au lookup)
+    private static final TintedSlice[] TINTED_TABLE = new TintedSlice[TINTED_TABLE_MASK + 1];
+    private static final TintedSlice[] TINTED_FIFO = new TintedSlice[MAX_TINTED_ENTRIES];
+    private static int tintedCount = 0;
+    private static int tintedFifoCursor = 0;
+
     private static final long[] TEMP_ANIM_MASKS = new long[2];
+    private static int tempSingleTintIndex = -2;
 
     private static boolean capsChecked = false;
     private static boolean vboSupported = false;
@@ -72,13 +86,22 @@ public final class FastItemModelCache {
     private static int arenaUsedVerts = 0;
 
     private static final class CachedVboSlices {
-        byte eligibility; // 1 = statique sans tint, 2 = statique avec tint (seul glint est cacheable)
+        byte eligibility; // 1 = statique sans tint, 2 = statique avec tint (mono-tint index ou couleur uniforme)
+        int singleTintIndex = -2; // -2 = aucun tint, >= 0 = tintIndex unique, -3 = multi-tint (fallback)
         int baseFirst = -1;
         int baseCount = 0;
         int glintFirst = -1;
         int glintCount = 0;
         long animMask0 = 0L;
         long animMask1 = 0L;
+    }
+
+    private static final class TintedSlice {
+        IBakedModel model;
+        int tintColor;
+        boolean perQuad; // true = teinte uniquement les quads hasTintIndex(), false = teinte uniforme
+        int first;
+        int count;
     }
 
     private FastItemModelCache() {
@@ -107,7 +130,11 @@ public final class FastItemModelCache {
     }
 
     public static boolean tryRenderCached(IBakedModel model, int color) {
-        if (model == null || (color != -1 && color != GLINT_COLOR) || !isGlReady()) {
+        return tryRenderCached(model, color, null);
+    }
+
+    public static boolean tryRenderCached(IBakedModel model, int color, ItemStack stack) {
+        if (model == null || !isGlReady()) {
             return false;
         }
 
@@ -131,12 +158,28 @@ public final class FastItemModelCache {
             CACHE.put(model, entry);
         }
 
-        if (color == -1 && entry.eligibility != 1) {
-            return false;
-        }
-
         if (PureFPSConfig.smartAnimations && (entry.animMask0 | entry.animMask1) != 0L) {
             SmartAnimations.recordVisibleMasks(entry.animMask0, entry.animMask1);
+        }
+
+        if (color == -1 && entry.eligibility == 2) {
+            if (stack == null || entry.singleTintIndex < 0) {
+                return false;
+            }
+            Item item = stack.getItem();
+            if (item == null) {
+                return false;
+            }
+            int tintColor = item.getColorFromItemStack(stack, entry.singleTintIndex);
+            if (EntityRenderer.anaglyphEnable) {
+                tintColor = TextureUtil.anaglyphColor(tintColor);
+            }
+            tintColor |= 0xFF000000;
+            return tryRenderTintedCached(model, tintColor, true);
+        }
+
+        if (color != -1 && color != GLINT_COLOR) {
+            return tryRenderTintedCached(model, color, false);
         }
 
         int first = (color == -1) ? entry.baseFirst : entry.glintFirst;
@@ -161,6 +204,159 @@ public final class FastItemModelCache {
         return true;
     }
 
+    private static int tintedHash(IBakedModel model, int tintColor, boolean perQuad) {
+        int h = System.identityHashCode(model) * 31 + tintColor;
+        if (perQuad) {
+            h ^= 0x5A5A5A5A;
+        }
+        h ^= (h >>> 16);
+        return h & TINTED_TABLE_MASK;
+    }
+
+    private static TintedSlice findTintedEntry(IBakedModel model, int tintColor, boolean perQuad) {
+        int mask = TINTED_TABLE_MASK;
+        int idx = tintedHash(model, tintColor, perQuad);
+        for (int probe = 0; probe <= mask; probe++) {
+            TintedSlice cur = TINTED_TABLE[idx];
+            if (cur == null) {
+                return null;
+            }
+            if (cur.model == model && cur.tintColor == tintColor && cur.perQuad == perQuad) {
+                return cur;
+            }
+            idx = (idx + 1) & mask;
+        }
+        return null;
+    }
+
+    private static void removeTintedEntry(TintedSlice victim) {
+        int mask = TINTED_TABLE_MASK;
+        int idx = tintedHash(victim.model, victim.tintColor, victim.perQuad);
+        int found = -1;
+        for (int probe = 0; probe <= mask; probe++) {
+            TintedSlice cur = TINTED_TABLE[idx];
+            if (cur == null) {
+                return;
+            }
+            if (cur == victim) {
+                found = idx;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        if (found < 0) {
+            return;
+        }
+        int empty = found;
+        int curIdx = (empty + 1) & mask;
+        while (true) {
+            TintedSlice cur = TINTED_TABLE[curIdx];
+            if (cur == null) {
+                TINTED_TABLE[empty] = null;
+                return;
+            }
+            int home = tintedHash(cur.model, cur.tintColor, cur.perQuad);
+            if (((curIdx - home) & mask) >= ((curIdx - empty) & mask)) {
+                TINTED_TABLE[empty] = cur;
+                empty = curIdx;
+            }
+            curIdx = (curIdx + 1) & mask;
+        }
+    }
+
+    private static void putTintedEntry(IBakedModel model, int tintColor, boolean perQuad, int first, int count) {
+        TintedSlice slot;
+        if (tintedCount >= MAX_TINTED_ENTRIES) {
+            slot = TINTED_FIFO[tintedFifoCursor];
+            if (slot != null) {
+                removeTintedEntry(slot);
+            } else {
+                slot = new TintedSlice();
+            }
+        } else {
+            slot = new TintedSlice();
+            tintedCount++;
+        }
+        slot.model = model;
+        slot.tintColor = tintColor;
+        slot.perQuad = perQuad;
+        slot.first = first;
+        slot.count = count;
+
+        int mask = TINTED_TABLE_MASK;
+        int idx = tintedHash(model, tintColor, perQuad);
+        while (TINTED_TABLE[idx] != null) {
+            idx = (idx + 1) & mask;
+        }
+        TINTED_TABLE[idx] = slot;
+        TINTED_FIFO[tintedFifoCursor] = slot;
+        tintedFifoCursor++;
+        if (tintedFifoCursor >= MAX_TINTED_ENTRIES) {
+            tintedFifoCursor = 0;
+        }
+    }
+
+    private static boolean tryRenderTintedCached(IBakedModel model, int tintColor, boolean perQuad) {
+        TintedSlice slice = findTintedEntry(model, tintColor, perQuad);
+        if (slice != null) {
+            if (slice.count > 0 && !drawArenaSlice(slice.first, slice.count)) {
+                return false;
+            }
+            GlStateManager.resetColor();
+            return true;
+        }
+
+        WorldRenderer wr = Tessellator.getInstance().getWorldRenderer();
+        int firstVert;
+        int quadVerts;
+        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.ITEM);
+        try {
+            EnumFacing[] facings = WorldLookupCaches.FACINGS;
+            if (perQuad) {
+                for (int i = 0; i < facings.length; i++) {
+                    renderQuadListPerQuadTint(wr, model.getFaceQuads(facings[i]), tintColor);
+                }
+                renderQuadListPerQuadTint(wr, model.getGeneralQuads(), tintColor);
+            } else {
+                for (int i = 0; i < facings.length; i++) {
+                    renderQuadList(wr, model.getFaceQuads(facings[i]), tintColor);
+                }
+                renderQuadList(wr, model.getGeneralQuads(), tintColor);
+            }
+            wr.finishDrawing();
+
+            quadVerts = wr.getVertexCount() & ~3;
+            if (quadVerts <= 0) {
+                firstVert = 0;
+                quadVerts = 0;
+            } else {
+                if ((long) arenaUsedVerts + (long) quadVerts > (long) MAX_ARENA_VERTS) {
+                    return false;
+                }
+                firstVert = appendQuadsIndexed(wr.getByteBuffer(), quadVerts);
+                if (firstVert < 0) {
+                    return false;
+                }
+            }
+        } finally {
+            wr.reset();
+        }
+
+        putTintedEntry(model, tintColor, perQuad, firstVert, quadVerts);
+        if (quadVerts > 0 && !drawArenaSlice(firstVert, quadVerts)) {
+            return false;
+        }
+        GlStateManager.resetColor();
+        return true;
+    }
+
+    private static void clearTintedCache() {
+        Arrays.fill(TINTED_TABLE, null);
+        Arrays.fill(TINTED_FIFO, null);
+        tintedCount = 0;
+        tintedFifoCursor = 0;
+    }
+
     private static int inspectQuads(List<BakedQuad> quads) {
         if (quads == null || quads.isEmpty()) {
             return 0;
@@ -173,6 +369,14 @@ public final class FastItemModelCache {
             }
             if (quad.hasTintIndex()) {
                 hasTint = true;
+                int tintIdx = quad.getTintIndex();
+                if (tintIdx < 0) {
+                    tempSingleTintIndex = -3;
+                } else if (tempSingleTintIndex == -2) {
+                    tempSingleTintIndex = tintIdx;
+                } else if (tempSingleTintIndex != tintIdx) {
+                    tempSingleTintIndex = -3;
+                }
             }
         }
         SmartAnimations.collectQuadsMask(quads, TEMP_ANIM_MASKS);
@@ -188,6 +392,7 @@ public final class FastItemModelCache {
         boolean hasTint = false;
         TEMP_ANIM_MASKS[0] = 0L;
         TEMP_ANIM_MASKS[1] = 0L;
+        tempSingleTintIndex = -2;
         EnumFacing[] facings = WorldLookupCaches.FACINGS;
         for (int i = 0; i < facings.length; i++) {
             int r = inspectQuads(model.getFaceQuads(facings[i]));
@@ -200,6 +405,7 @@ public final class FastItemModelCache {
 
         CachedVboSlices entry = new CachedVboSlices();
         entry.eligibility = (byte) (hasTint ? 2 : 1);
+        entry.singleTintIndex = hasTint ? tempSingleTintIndex : -2;
         entry.animMask0 = TEMP_ANIM_MASKS[0];
         entry.animMask1 = TEMP_ANIM_MASKS[1];
         return entry;
@@ -211,6 +417,17 @@ public final class FastItemModelCache {
                 BakedQuad quad = quads.get(q);
                 if (quad != null) {
                     LightUtil.renderQuadColor(wr, quad, color);
+                }
+            }
+        }
+    }
+
+    private static void renderQuadListPerQuadTint(WorldRenderer wr, List<BakedQuad> quads, int tintColor) {
+        if (quads != null) {
+            for (int q = 0, sz = quads.size(); q < sz; q++) {
+                BakedQuad quad = quads.get(q);
+                if (quad != null) {
+                    LightUtil.renderQuadColor(wr, quad, quad.hasTintIndex() ? tintColor : -1);
                 }
             }
         }
@@ -657,11 +874,13 @@ public final class FastItemModelCache {
 
     public static void clear() {
         CACHE.clear();
+        clearTintedCache();
         arenaUsedVerts = 0;
         arenaCapacityVerts = 0;
         vaoFailed = false;
         TEMP_ANIM_MASKS[0] = 0L;
         TEMP_ANIM_MASKS[1] = 0L;
+        tempSingleTintIndex = -2;
         arenaVaoId = GlStateCache.deleteVaoSafe(arenaVaoId);
         arenaVboId = GlStateCache.deleteBufferSafe(arenaVboId);
     }

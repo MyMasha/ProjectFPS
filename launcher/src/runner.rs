@@ -37,7 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use tao::event_loop::EventLoopProxy;
 
-const FALLBACK_PURECLIENT_JAR_NAME: &str = "purefps-1.0.9.jar";
+const FALLBACK_PURECLIENT_JAR_NAME: &str = "purefps-1.0.10.jar";
 const MAX_LIBRARY_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_NATIVE_DLL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_NATIVE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
@@ -2016,6 +2016,693 @@ where
     }))
 }
 
+/// Options CLI pour le mode de lancement profilage live (`--live-prof-launch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveProfLaunchArgs {
+    pub game_dir: PathBuf,
+    pub source_dir: Option<PathBuf>,
+    pub server: String,
+    pub port: u16,
+    pub mod_jar: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
+    pub extra_jvm_args: Vec<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub renderer: Option<String>,     // "vulkan" | "opengl"
+    pub display_mode: Option<String>, // "borderless" | "windowed" | "fullscreen"
+}
+
+/// Analyse les arguments CLI (sans `argv[0]`). Retourne `Ok(None)` si `--live-prof-launch` est absent.
+pub fn parse_live_prof_launch_args<I, S>(args: I) -> Result<Option<LiveProfLaunchArgs>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let raw: Vec<String> = args.into_iter().map(Into::into).collect();
+    if !raw.iter().any(|a| a == "--live-prof-launch") {
+        return Ok(None);
+    }
+
+    let mut game_dir: Option<PathBuf> = None;
+    let mut source_dir: Option<PathBuf> = None;
+    let mut server_raw: Option<String> = None;
+    let mut explicit_port: Option<u16> = None;
+    let mut mod_jar: Option<PathBuf> = None;
+    let mut log_file: Option<PathBuf> = None;
+    let mut extra_jvm_args: Vec<String> = Vec::new();
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut renderer: Option<String> = None;
+    let mut display_mode: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < raw.len() {
+        let token = raw[i].as_str();
+        if token == "--live-prof-launch" {
+            i += 1;
+            continue;
+        }
+        let (flag, inline_val) = match token.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (token, None),
+        };
+        let next_val = |idx: &mut usize| -> Result<String, String> {
+            if let Some(v) = inline_val {
+                return Ok(v.to_owned());
+            }
+            *idx += 1;
+            raw.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("Valeur manquante pour l'option {flag}."))
+        };
+        match flag {
+            "--game-dir" => {
+                let val = next_val(&mut i)?;
+                if val.trim().is_empty() {
+                    return Err("Le chemin --game-dir ne peut pas être vide.".to_owned());
+                }
+                game_dir = Some(PathBuf::from(val));
+            }
+            "--source-dir" => {
+                let val = next_val(&mut i)?;
+                if val.trim().is_empty() {
+                    return Err("Le chemin --source-dir ne peut pas être vide.".to_owned());
+                }
+                source_dir = Some(PathBuf::from(val));
+            }
+            "--server" => {
+                let val = next_val(&mut i)?.trim().to_owned();
+                if val.is_empty() {
+                    return Err("L'adresse --server ne peut pas être vide.".to_owned());
+                }
+                server_raw = Some(val);
+            }
+            "--port" => {
+                let val = next_val(&mut i)?;
+                let parsed = val
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| format!("Valeur --port invalide : '{val}'."))?;
+                if parsed == 0 {
+                    return Err("Valeur --port doit être comprise entre 1 et 65535.".to_owned());
+                }
+                explicit_port = Some(parsed);
+            }
+            "--mod-jar" => {
+                let val = next_val(&mut i)?;
+                if val.trim().is_empty() {
+                    return Err("Le chemin --mod-jar ne peut pas être vide.".to_owned());
+                }
+                mod_jar = Some(PathBuf::from(val));
+            }
+            "--log-file" => {
+                let val = next_val(&mut i)?;
+                if val.trim().is_empty() {
+                    return Err("Le chemin --log-file ne peut pas être vide.".to_owned());
+                }
+                log_file = Some(PathBuf::from(val));
+            }
+            "--jvm-arg" => {
+                let val = next_val(&mut i)?;
+                if val.is_empty() || val.chars().any(char::is_control) {
+                    return Err("Argument --jvm-arg invalide ou vide.".to_owned());
+                }
+                extra_jvm_args.push(val);
+            }
+            "--width" => {
+                let val = next_val(&mut i)?;
+                let parsed = val
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("Valeur --width invalide : '{val}'."))?;
+                if parsed == 0 {
+                    return Err("Valeur --width doit être supérieure à 0.".to_owned());
+                }
+                width = Some(parsed);
+            }
+            "--height" => {
+                let val = next_val(&mut i)?;
+                let parsed = val
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("Valeur --height invalide : '{val}'."))?;
+                if parsed == 0 {
+                    return Err("Valeur --height doit être supérieure à 0.".to_owned());
+                }
+                height = Some(parsed);
+            }
+            "--renderer" => {
+                let val = next_val(&mut i)?.trim().to_ascii_lowercase();
+                if val != "vulkan" && val != "opengl" {
+                    return Err(format!(
+                        "Rendu --renderer invalide ('{val}') : attendu 'vulkan' ou 'opengl'."
+                    ));
+                }
+                renderer = Some(val);
+            }
+            "--display-mode" => {
+                let val = next_val(&mut i)?.trim().to_ascii_lowercase();
+                if !matches!(val.as_str(), "borderless" | "windowed" | "fullscreen") {
+                    return Err(format!(
+                        "Mode --display-mode invalide ('{val}') : attendu 'borderless', 'windowed' ou 'fullscreen'."
+                    ));
+                }
+                display_mode = Some(val);
+            }
+            other => {
+                return Err(format!("Option live-prof inconnue : '{other}'."));
+            }
+        }
+        i += 1;
+    }
+
+    let game_dir = game_dir.ok_or_else(|| "Option requise manquante : --game-dir <dir>.".to_owned())?;
+    let server_raw = server_raw.ok_or_else(|| "Option requise manquante : --server <host>.".to_owned())?;
+    let clean_server = crate::config::sanitize_server_address(&server_raw)
+        .ok_or_else(|| format!("Adresse --server invalide : '{server_raw}'."))?;
+    let (host, parsed_port) = split_server_host_port(&clean_server);
+    let port = explicit_port.unwrap_or(parsed_port);
+
+    Ok(Some(LiveProfLaunchArgs {
+        game_dir,
+        source_dir,
+        server: host,
+        port,
+        mod_jar,
+        log_file,
+        extra_jvm_args,
+        width,
+        height,
+        renderer,
+        display_mode,
+    }))
+}
+
+fn wipe_and_remove_token_file(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_file() {
+            let len = (meta.len() as usize).clamp(64, 64 * 1024);
+            let zeros = vec![0u8; len];
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                let _ = f.seek(SeekFrom::Start(0));
+                let _ = f.write_all(&zeros);
+                let _ = f.sync_data();
+                let _ = f.set_len(0);
+            }
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct EphemeralTokenGuard(Option<PathBuf>);
+impl Drop for EphemeralTokenGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.0 {
+            wipe_and_remove_token_file(path);
+        }
+    }
+}
+
+fn create_ephemeral_token_file(
+    target_dir: &Path,
+    access_token: String,
+    cleanup_stale: bool,
+) -> Result<(EphemeralTokenGuard, PathBuf), String> {
+    if cleanup_stale {
+        if let Ok(entries) = std::fs::read_dir(target_dir) {
+            let now = SystemTime::now();
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let os_name = entry.file_name();
+                let name = os_name.to_string_lossy();
+                if name.starts_with(".session_token_") && name.ends_with(".tmp") {
+                    let is_stale = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mt| now.duration_since(mt).ok())
+                        .is_some_and(|age| age > Duration::from_secs(120));
+                    if is_stale {
+                        wipe_and_remove_token_file(&entry.path());
+                    }
+                }
+            }
+        }
+    }
+    static TOKEN_SEQ: AtomicU32 = AtomicU32::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(nanos);
+        h.write_u32(seq);
+        h.write_u32(std::process::id());
+        h.finish()
+    };
+    let token_path = target_dir.join(format!(
+        ".session_token_{}_{:016x}_{}.tmp",
+        std::process::id(),
+        nonce,
+        seq
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&token_path).map_err(|e| {
+        format!("Impossible de créer le pont de session éphémère sécurisé : {e}")
+    })?;
+    // Arme la garde immédiatement après création exclusive ; ferme `f` avant tout retour d'erreur (verrou Windows)
+    let guard = EphemeralTokenGuard(Some(token_path.clone()));
+    let write_res = f
+        .write_all(access_token.as_bytes())
+        .and_then(|()| f.flush())
+        .and_then(|()| f.sync_data());
+    drop(f);
+    zeroize_string(access_token);
+    write_res.map_err(|e| format!("Impossible d'écrire le jeton de session éphémère : {e}"))?;
+    Ok((guard, token_path))
+}
+
+fn jar_has_ephemeral_session_bridge(jar_path: &Path) -> bool {
+    File::open(jar_path)
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(f).ok())
+        .is_some_and(|mut z| {
+            z.by_name("dev/purefps/core/EphemeralSessionBridge.class")
+                .is_ok()
+        })
+}
+
+fn mods_dir_has_ephemeral_session_bridge(game_dir: &Path) -> bool {
+    std::fs::read_dir(game_dir.join("mods"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                return false;
+            }
+            let os_name = entry.file_name();
+            if extract_purefps_jar_semver(&os_name.to_string_lossy()).is_none() {
+                return false;
+            }
+            jar_has_ephemeral_session_bridge(&entry.path())
+        })
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        missing.push(name.to_os_string());
+        if !cur.pop() {
+            break;
+        }
+    }
+    let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+    for part in missing.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+fn paths_equal_canonical(a: &Path, b: &Path) -> bool {
+    let ca = crate::platform::strip_windows_verbatim_prefix(&canonicalize_best_effort(a));
+    let cb = crate::platform::strip_windows_verbatim_prefix(&canonicalize_best_effort(b));
+    #[cfg(windows)]
+    {
+        ca.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(cb.to_string_lossy().trim_end_matches(['\\', '/']))
+    }
+    #[cfg(not(windows))]
+    {
+        ca == cb
+    }
+}
+
+fn read_custom_main_menu_flag(game_dir: &Path) -> bool {
+    let props_path = game_dir.join("config").join("purefps.properties");
+    let Some(content) = read_regular_file_head_lossy(&props_path, 256 * 1024) else {
+        return true;
+    };
+    for line in content.lines() {
+        if let Some(rest) = line.trim().strip_prefix("customMainMenu=") {
+            return !rest.trim().eq_ignore_ascii_case("false");
+        }
+    }
+    true
+}
+
+fn validate_and_install_live_prof_mod_jar(game_dir: &Path, mod_jar: &Path) -> Result<(), String> {
+    let abs_src = if mod_jar.is_absolute() {
+        mod_jar.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Dossier courant inaccessible : {e}"))?
+            .join(mod_jar)
+    };
+    if !is_regular_file(&abs_src) {
+        return Err(format!("Mod JAR introuvable : {}", abs_src.display()));
+    }
+    let mut magic = [0u8; 4];
+    {
+        let mut f = File::open(&abs_src)
+            .map_err(|e| format!("Ouverture mod JAR impossible : {e}"))?;
+        f.read_exact(&mut magic)
+            .map_err(|_| "Mod JAR invalide ou tronqué (magic PK manquant).".to_owned())?;
+    }
+    if magic != [b'P', b'K', 0x03, 0x04] {
+        return Err("Mod JAR invalide : signature ZIP PK\\x03\\x04 absente.".to_owned());
+    }
+    if !jar_has_ephemeral_session_bridge(&abs_src) {
+        return Err(
+            "Mod JAR invalide : dev/purefps/core/EphemeralSessionBridge.class introuvable."
+                .to_owned(),
+        );
+    }
+
+    let jar_name = abs_src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && ends_with_ci(n, ".jar"))
+        .ok_or_else(|| "Nom de fichier --mod-jar invalide (.jar attendu).".to_owned())?;
+
+    let mods_dir = game_dir.join("mods");
+    std::fs::create_dir_all(&mods_dir)
+        .map_err(|e| format!("Création dossier mods impossible : {e}"))?;
+    let dst_path = mods_dir.join(jar_name);
+    let same_file = dst_path.exists() && paths_equal_canonical(&abs_src, &dst_path);
+
+    if let Ok(entries) = std::fs::read_dir(&mods_dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let entry_path = entry.path();
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
+            if crate::fs_utils::starts_with_ci(&name, "purefps-") && ends_with_ci(&name, ".jar") {
+                if paths_equal_canonical(&entry_path, &dst_path) {
+                    continue;
+                }
+                let _ = std::fs::remove_file(&entry_path);
+            }
+        }
+    }
+
+    if !same_file {
+        copy_file_atomic(&abs_src, &dst_path)
+            .map_err(|e| format!("Copie atomique du mod JAR impossible : {e}"))?;
+    }
+    Ok(())
+}
+
+/// Lance Minecraft 1.8.9 en mode profilage live (`--live-prof-launch`) sans WebView2,
+/// sans écrire dans `%APPDATA%\.PureFPS` ni rafraîchir/sauvegarder les jetons OAuth.
+pub fn run_live_prof_launch(args: LiveProfLaunchArgs) -> i32 {
+    match run_live_prof_launch_inner(args) {
+        Ok(code) => code,
+        Err(err) => {
+            let mut stderr = std::io::stderr();
+            let _ = writeln!(stderr, "[LIVE-PROF] Error: {err}");
+            let _ = stderr.flush();
+            1
+        }
+    }
+}
+
+fn run_live_prof_launch_inner(args: LiveProfLaunchArgs) -> Result<i32, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("Dossier courant inaccessible : {e}"))?;
+    let default_purefps_dir = PathBuf::from(resolve_user_appdata()).join(".PureFPS");
+    let source_dir = match args.source_dir {
+        Some(ref p) if p.is_absolute() => p.clone(),
+        Some(ref p) => cwd.join(p),
+        None => default_purefps_dir.clone(),
+    };
+    let game_dir = if args.game_dir.is_absolute() {
+        args.game_dir.clone()
+    } else {
+        cwd.join(&args.game_dir)
+    };
+
+    let game_dir_str = game_dir.to_string_lossy().into_owned();
+    let source_dir_str = source_dir.to_string_lossy().into_owned();
+    if game_dir_str.trim().is_empty()
+        || is_unc_or_control_path(&game_dir_str)
+        || game_dir.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("Chemin --game-dir invalide ou non sécurisé.".to_owned());
+    }
+    if source_dir_str.trim().is_empty()
+        || is_unc_or_control_path(&source_dir_str)
+        || source_dir.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("Chemin --source-dir invalide ou non sécurisé.".to_owned());
+    }
+    if paths_equal_canonical(&game_dir, &default_purefps_dir)
+        || paths_equal_canonical(&game_dir, &source_dir)
+    {
+        return Err(
+            "Le dossier --game-dir ne peut pas être identique à %APPDATA%\\.PureFPS ni à --source-dir."
+                .to_owned(),
+        );
+    }
+
+    let clean_server = crate::config::sanitize_server_address(&args.server)
+        .ok_or_else(|| format!("Adresse --server invalide : '{}'.", args.server))?;
+    let (host, parsed_port) = split_server_host_port(&clean_server);
+    let port = if args.port == 0 {
+        return Err("Valeur --port doit être comprise entre 1 et 65535.".to_owned());
+    } else if parsed_port != crate::config::DEFAULT_MC_PORT
+        && args.port == crate::config::DEFAULT_MC_PORT
+    {
+        parsed_port
+    } else {
+        args.port
+    };
+
+    let prefs = crate::config::load_launcher_prefs_readonly(&source_dir);
+    let is_vulkan = match args.renderer.as_deref() {
+        Some(r) if r.eq_ignore_ascii_case("vulkan") => true,
+        Some(r) if r.eq_ignore_ascii_case("opengl") => false,
+        Some(other) => {
+            return Err(format!(
+                "Rendu --renderer invalide ('{other}') : attendu 'vulkan' ou 'opengl'."
+            ));
+        }
+        None => prefs.instance_flavor == InstanceFlavor::VulkanBeta,
+    };
+
+    let display_mode = match args.display_mode.as_deref() {
+        Some(m) => {
+            let low = m.trim().to_ascii_lowercase();
+            if !matches!(low.as_str(), "borderless" | "windowed" | "fullscreen") {
+                return Err(format!(
+                    "Mode --display-mode invalide ('{m}') : attendu 'borderless', 'windowed' ou 'fullscreen'."
+                ));
+            }
+            low
+        }
+        None => normalize_display_mode(&prefs.display_mode),
+    };
+
+    let acc = crate::config::load_microsoft_account_readonly(&source_dir)?
+        .ok_or_else(|| "Cached Microsoft token expired — refresh via MashClient UI".to_owned())?;
+    if !crate::auth::is_cached_mc_token_usable(&acc) {
+        return Err("Cached Microsoft token expired — refresh via MashClient UI".to_owned());
+    }
+
+    std::fs::create_dir_all(&game_dir)
+        .map_err(|e| format!("Impossible de créer le dossier de jeu live-prof : {e}"))?;
+
+    if let Some(ref mod_jar) = args.mod_jar {
+        validate_and_install_live_prof_mod_jar(&game_dir, mod_jar)?;
+    } else if !mods_dir_has_ephemeral_session_bridge(&game_dir) {
+        return Err(
+            "Le mod PureFPS installé dans --game-dir/mods ne prend pas en charge EphemeralSessionBridge.class."
+                .to_owned(),
+        );
+    }
+
+    let libs_dir = source_dir.join("libraries");
+    let assets_dir = source_dir.join("assets");
+    if !libs_dir.is_dir() {
+        return Err(format!(
+            "Bibliothèques partagées introuvables dans {}.",
+            libs_dir.display()
+        ));
+    }
+    if !assets_dir.is_dir() || !is_regular_file(&assets_dir.join("indexes").join("1.8.json")) {
+        return Err(format!(
+            "Assets Minecraft 1.8 partagés introuvables dans {}.",
+            assets_dir.display()
+        ));
+    }
+
+    let prefer_console_java = args.log_file.is_some();
+    let (java_exe, natives_dir, vulkan_dll_in_natives) =
+        resolve_qa_java_and_natives(&source_dir, is_vulkan, prefer_console_java)?;
+
+    let libs_dir_str = libs_dir.to_string_lossy().into_owned();
+    let assets_dir_str = assets_dir.to_string_lossy().into_owned();
+    let classpath = build_classpath(&libs_dir_str)?;
+
+    let username = acc.username.trim().to_owned();
+    let clean_uuid = crate::auth::normalize_mc_uuid(&acc.uuid);
+    let access_token = acc.access_token;
+    let user_type = "msa";
+    validate_jvm_launch_inputs(
+        &username,
+        &clean_uuid,
+        &access_token,
+        user_type,
+        &game_dir_str,
+        &assets_dir_str,
+        &libs_dir_str,
+        &java_exe,
+        &natives_dir,
+    )?;
+
+    let (_ephemeral_token_guard, session_token_file) =
+        create_ephemeral_token_file(&std::env::temp_dir(), access_token, false)?;
+
+    let alsoft_ini = {
+        let mut content = build_low_latency_alsoft_ini().to_owned();
+        if let Some(dev) = read_configured_audio_output_device(&game_dir) {
+            content.push_str(&format!("device = {dev}\n"));
+        }
+        let cfg_dir = game_dir.join("config");
+        let _ = std::fs::create_dir_all(&cfg_dir);
+        let game_ini = cfg_dir.join("mashclient_alsoft.ini");
+        write_text_atomic(&game_ini, &content, false).ok().map(|()| game_ini)
+    };
+
+    let (primary_w, primary_h) = crate::platform::query_primary_screen_size();
+    let req_w = args.width.unwrap_or(primary_w);
+    let req_h = args.height.unwrap_or(primary_h);
+    let (win_w, win_h) = if display_mode == "windowed" {
+        let w = req_w.clamp(854, 16384);
+        let h = req_h.clamp(480, 16384);
+        if args.width.is_none() && args.height.is_none() {
+            (w.min(1280), h.min(720))
+        } else {
+            (w, h)
+        }
+    } else if display_mode == "borderless" && !prefs.borderless_dwm_safe {
+        (req_w.clamp(854, 16384), req_h.clamp(480, 16384))
+    } else {
+        compute_launch_window_dimensions(&game_dir, req_w, req_h)
+    };
+
+    let ram_mb = prefs.ram_mb.clamp(1024, 65536);
+    let zink_shader_cache = is_vulkan.then(|| game_dir.join("cache").join("zink-shaders"));
+
+    let server_override = if read_custom_main_menu_flag(&game_dir) {
+        let entry = crate::config::QuickServerEntry {
+            id: "liveprof".to_owned(),
+            name: "LiveProf".to_owned(),
+            address: format!("{host}:{port}"),
+        };
+        write_or_clear_quick_server_file(&game_dir_str, Some(&entry));
+        None
+    } else {
+        write_or_clear_quick_server_file(&game_dir_str, None);
+        Some((host.as_str(), port))
+    };
+
+    let mut cmd = build_minecraft_command(&MinecraftCommandConfig {
+        java_exe: &java_exe,
+        game_dir: &game_dir,
+        assets_dir: &assets_dir_str,
+        natives_dir: &natives_dir,
+        classpath: &classpath,
+        username: &username,
+        clean_uuid: &clean_uuid,
+        access_token: "__MASHCLIENT_EPHEMERAL__",
+        user_type,
+        ram_mb,
+        win_w,
+        win_h,
+        is_vulkan,
+        vulkan_dll_in_natives: vulkan_dll_in_natives.as_deref(),
+        zink_shader_cache_dir: zink_shader_cache.as_deref(),
+        alsoft_ini: alsoft_ini.as_deref(),
+        seamless_launch: false,
+        display_mode: &display_mode,
+        is_qa_mode: false,
+        extra_jvm_args: &args.extra_jvm_args,
+        session_token_file: Some(session_token_file.as_path()),
+        server_override,
+        enable_jvm_perf_data: true,
+    });
+
+    if let Some(ref log_path) = args.log_file {
+        let log_str = log_path.to_string_lossy();
+        if log_str.trim().is_empty() || is_unc_or_control_path(&log_str) {
+            return Err("Chemin --log-file invalide ou non sécurisé.".to_owned());
+        }
+        if let Some(parent) = log_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Création dossier parent --log-file impossible : {e}"))?;
+            }
+        }
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(log_path)
+            .map_err(|e| format!("Ouverture --log-file impossible : {e}"))?;
+        let out_f = f
+            .try_clone()
+            .map_err(|e| format!("Clonage handle stdout --log-file impossible : {e}"))?;
+        let err_f = f
+            .try_clone()
+            .map_err(|e| format!("Clonage handle stderr --log-file impossible : {e}"))?;
+        cmd.stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
+        drop(f);
+    } else {
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "Impossible de lancer la JVM LiveProf ({}) : {e}",
+            java_exe.display()
+        )
+    })?;
+    let child_pid = child.id();
+
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "[LIVE-PROF] CHILD_PID={child_pid}");
+    let _ = stdout.flush();
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Attente du processus JVM LiveProf impossible : {e}"))?;
+    Ok(status.code().unwrap_or(if status.success() { 0 } else { 1 }))
+}
+
 struct MinecraftCommandConfig<'a> {
     java_exe: &'a Path,
     game_dir: &'a Path,
@@ -2039,6 +2726,7 @@ struct MinecraftCommandConfig<'a> {
     extra_jvm_args: &'a [String],
     session_token_file: Option<&'a Path>,
     server_override: Option<(&'a str, u16)>,
+    pub enable_jvm_perf_data: bool,
 }
 
 fn build_minecraft_command(cfg: &MinecraftCommandConfig<'_>) -> Command {
@@ -2133,7 +2821,11 @@ fn build_minecraft_command(cfg: &MinecraftCommandConfig<'_>) -> Command {
         "-XX:+AlwaysPreTouch",
         "-XX:+DisableExplicitGC",
         "-XX:+ParallelRefProcEnabled",
-        "-XX:+PerfDisableSharedMem",
+    ]);
+    if !cfg.enable_jvm_perf_data {
+        cmd.arg("-XX:+PerfDisableSharedMem");
+    }
+    cmd.args([
         "-XX:ReservedCodeCacheSize=256M",
         "-XX:InitialCodeCacheSize=64M",
         "-XX:MaxInlineLevel=15",
@@ -2455,6 +3147,7 @@ pub fn run_qa_headless_launch(opts: QaLaunchOptions) -> Result<i32, String> {
         extra_jvm_args: &opts.extra_jvm_args,
         session_token_file: None,
         server_override: None,
+        enable_jvm_perf_data: false,
     });
 
     let mut log_header_handle: Option<File> = None;
@@ -2791,53 +3484,9 @@ fn run_direct_jvm_inner(
     )));
 
     let zink_shader_cache = is_vulkan.then(|| app_storage_dir().join("cache").join("zink-shaders"));
-    fn wipe_and_remove_token_file(path: &Path) {
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if meta.file_type().is_file() {
-                let len = (meta.len() as usize).clamp(64, 64 * 1024);
-                let zeros = vec![0u8; len];
-                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
-                    let _ = f.seek(SeekFrom::Start(0));
-                    let _ = f.write_all(&zeros);
-                    let _ = f.sync_data();
-                    let _ = f.set_len(0);
-                }
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
 
-    struct EphemeralTokenGuard(Option<PathBuf>);
-    impl Drop for EphemeralTokenGuard {
-        fn drop(&mut self) {
-            if let Some(ref path) = self.0 {
-                wipe_and_remove_token_file(path);
-            }
-        }
-    }
-
-    let supports_ephemeral_token = access_token != "0"
-        && std::fs::read_dir(Path::new(&active_game_dir).join("mods"))
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|entry| {
-                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
-                    return false;
-                }
-                let os_name = entry.file_name();
-                if extract_purefps_jar_semver(&os_name.to_string_lossy()).is_none() {
-                    return false;
-                }
-                File::open(entry.path())
-                    .ok()
-                    .and_then(|f| zip::ZipArchive::new(f).ok())
-                    .is_some_and(|mut z| {
-                        z.by_name("dev/purefps/core/EphemeralSessionBridge.class")
-                            .is_ok()
-                    })
-            });
+    let supports_ephemeral_token =
+        access_token != "0" && mods_dir_has_ephemeral_session_bridge(Path::new(&active_game_dir));
 
     let mut _ephemeral_token_guard = EphemeralTokenGuard(None);
     let mut session_token_file: Option<PathBuf> = None;
@@ -2845,70 +3494,8 @@ fn run_direct_jvm_inner(
         let storage_dir = app_storage_dir();
         std::fs::create_dir_all(&storage_dir)
             .map_err(|e| format!("Création dossier session sécurisée impossible : {e}"))?;
-        // Purge tout ancien fichier éphémère orphelin (> 2 min) laissé par un arrêt brutal précédent
-        if let Ok(entries) = std::fs::read_dir(&storage_dir) {
-            let now = SystemTime::now();
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
-                    continue;
-                }
-                let os_name = entry.file_name();
-                let name = os_name.to_string_lossy();
-                if name.starts_with(".session_token_") && name.ends_with(".tmp") {
-                    let is_stale = entry
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|mt| now.duration_since(mt).ok())
-                        .is_some_and(|age| age > Duration::from_secs(120));
-                    if is_stale {
-                        wipe_and_remove_token_file(&entry.path());
-                    }
-                }
-            }
-        }
-        static TOKEN_SEQ: AtomicU32 = AtomicU32::new(1);
-        let nanos = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nonce = {
-            use std::collections::hash_map::RandomState;
-            use std::hash::{BuildHasher, Hasher};
-            let mut h = RandomState::new().build_hasher();
-            h.write_u128(nanos);
-            h.write_u32(seq);
-            h.write_u32(std::process::id());
-            h.finish()
-        };
-        let token_path = storage_dir.join(format!(
-            ".session_token_{}_{:016x}_{}.tmp",
-            std::process::id(),
-            nonce,
-            seq
-        ));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&token_path).map_err(|e| {
-            format!("Impossible de créer le pont de session éphémère sécurisé : {e}")
-        })?;
-        // Arme la garde immédiatement après création exclusive ; ferme `f` avant tout retour d'erreur (verrou Windows)
-        _ephemeral_token_guard = EphemeralTokenGuard(Some(token_path.clone()));
-        let write_res = f
-            .write_all(access_token.as_bytes())
-            .and_then(|()| f.flush())
-            .and_then(|()| f.sync_data());
-        drop(f);
-        zeroize_string(access_token);
-        write_res.map_err(|e| {
-            format!("Impossible d'écrire le jeton de session éphémère : {e}")
-        })?;
+        let (guard, token_path) = create_ephemeral_token_file(&storage_dir, access_token, true)?;
+        _ephemeral_token_guard = guard;
         session_token_file = Some(token_path);
         "__MASHCLIENT_EPHEMERAL__".to_owned()
     } else if access_token == "0" {
@@ -2955,6 +3542,7 @@ fn run_direct_jvm_inner(
         extra_jvm_args: &[],
         session_token_file: session_token_file.as_deref(),
         server_override: server_override.as_ref().map(|(h, p)| (h.as_str(), *p)),
+        enable_jvm_perf_data: false,
     });
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -3622,6 +4210,7 @@ mod tests {
             extra_jvm_args: &extra,
             session_token_file: None,
             server_override: None,
+            enable_jvm_perf_data: false,
         });
         let vk_args: Vec<String> = vk_cmd
             .get_args()
@@ -3720,6 +4309,7 @@ mod tests {
             extra_jvm_args: &[],
             session_token_file: None,
             server_override: Some(("mc.hypixel.net", 25565)),
+            enable_jvm_perf_data: false,
         });
         let gl_args: Vec<String> = gl_cmd
             .get_args()
@@ -3759,6 +4349,7 @@ mod tests {
             extra_jvm_args: &[],
             session_token_file: None,
             server_override: None,
+            enable_jvm_perf_data: false,
         });
         let vk_normal_args: Vec<String> = vk_normal_cmd
             .get_args()
@@ -3801,6 +4392,7 @@ mod tests {
             extra_jvm_args: &[],
             session_token_file: None,
             server_override: None,
+            enable_jvm_perf_data: false,
         });
         let fs_args: Vec<String> = fs_cmd
             .get_args()
@@ -3808,6 +4400,48 @@ mod tests {
             .collect();
         assert!(fs_args.contains(&"-Dpurefps.seamlessLaunch=false".to_owned()));
         assert!(!fs_args.contains(&"-Dorg.lwjgl.opengl.Window.undecorated=true".to_owned()));
+        assert!(fs_args.contains(&"-XX:+PerfDisableSharedMem".to_owned()));
+
+        let perf_cmd = build_minecraft_command(&MinecraftCommandConfig {
+            java_exe: Path::new(r"C:\jre\bin\javaw.exe"),
+            game_dir: &game_dir,
+            assets_dir: r"C:\assets",
+            natives_dir: &natives_dir,
+            classpath: "a.jar;b.jar",
+            username: "Player",
+            clean_uuid: "00000000000030008000000000000000",
+            access_token: "__MASHCLIENT_EPHEMERAL__",
+            user_type: "msa",
+            ram_mb: 3072,
+            win_w: 1920,
+            win_h: 1080,
+            is_vulkan: true,
+            vulkan_dll_in_natives: Some(&vk_dll),
+            zink_shader_cache_dir: Some(&zink_cache),
+            alsoft_ini: None,
+            seamless_launch: false,
+            display_mode: "borderless",
+            is_qa_mode: false,
+            extra_jvm_args: &[],
+            session_token_file: None,
+            server_override: None,
+            enable_jvm_perf_data: true,
+        });
+        let perf_args: Vec<String> = perf_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!perf_args.contains(&"-XX:+PerfDisableSharedMem".to_owned()));
+        for (env_k, env_v) in [
+            ("DISABLE_VK_LAYER_reshade_1", "1"),
+            ("DISABLE_VK_LAYER_feed_vk", "1"),
+            ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+        ] {
+            let found = perf_cmd
+                .get_envs()
+                .any(|(k, v)| k == env_k && v.is_some_and(|val| val == env_v));
+            assert!(found, "live-prof vulkan command must set {env_k}={env_v}");
+        }
 
         let _ = std::fs::remove_dir_all(&game_dir);
     }

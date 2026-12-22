@@ -182,11 +182,13 @@ public class PureFPSCoreTest {
     @Test
     public void testRegionKeyPackingAndVertexTransform() {
         long kPos0 = ChunkRegionManager.packRegionLayerKey(16, 32, 0);
-        long kPos0SameRegion = ChunkRegionManager.packRegionLayerKey(240, 240, 0);
+        long kPos0SameRegion = ChunkRegionManager.packRegionLayerKey(112, 112, 0);
+        long kNextRegionX = ChunkRegionManager.packRegionLayerKey(128, 32, 0);
         long kPos1 = ChunkRegionManager.packRegionLayerKey(16, 32, 1);
         long kNeg = ChunkRegionManager.packRegionLayerKey(-16, -32, 0);
 
         assertEquals(kPos0, kPos0SameRegion);
+        assertNotEquals(kPos0, kNextRegionX);
         assertNotEquals(kPos0, kPos1);
         assertNotEquals(kPos0, kNeg);
 
@@ -1613,15 +1615,15 @@ public class PureFPSCoreTest {
             rawDirect.putLong(off + 20, 0x00F000F03F800000L + v);
         }
 
-        // Vérifie l'origine de région pour coordonnées négatives (-16 -> -256, offset local +240)
+        // Vérifie l'origine de région 128x128 pour coordonnées négatives (-16 -> -128, offset local +112)
         int negChunkX = -16;
         int negChunkZ = -272;
-        assertEquals(-256, negChunkX & ~255);
-        assertEquals(-512, negChunkZ & ~255);
+        assertEquals(-128, negChunkX & ~127);
+        assertEquals(-384, negChunkZ & ~127);
 
-        float localX = (float) (negChunkX - (negChunkX & ~255)); // +240
+        float localX = (float) (negChunkX - (negChunkX & ~127)); // +112
         float localY = 64.0F;
-        float localZ = (float) (negChunkZ - (negChunkZ & ~255)); // +240
+        float localZ = (float) (negChunkZ - (negChunkZ & ~127)); // +112
 
         ChunkRegionManager.bakeAntiSeamInPlace(rawWorker.asFloatBuffer(), rawWorker, verts);
         assertTrue(ChunkRegionManager.consumeWorkerBakedFlag(rawWorker));
@@ -1643,7 +1645,7 @@ public class PureFPSCoreTest {
         }
 
         long key = ChunkRegionManager.packRegionLayerKey(negChunkX, negChunkZ, 0);
-        RegionLayerArena arena = new RegionLayerArena(key, 0, negChunkX & ~255, negChunkZ & ~255);
+        RegionLayerArena arena = new RegionLayerArena(key, 0, negChunkX & ~127, negChunkZ & ~127);
         for (int i = 0; i < 300; i++) {
             arena.addDrawCommand(i * 64, 48);
         }
@@ -1961,14 +1963,14 @@ public class PureFPSCoreTest {
 
         int posX = 272; // originX = 256, localX = 16
         int posY = 64;  // localY = 64
-        int posZ = -16; // originZ = -256, localZ = 240
+        int posZ = -16; // originZ = -128, localZ = 112
 
         ByteBuffer workerBaked = ChunkRegionManager.bakeChunkToRegionTriangles(src, posX, posY, posZ);
         assertNotNull(workerBaked);
         assertEquals(triVerts * stride, workerBaked.limit());
 
         ByteBuffer directExpected = ByteBuffer.allocateDirect(triVerts * stride).order(ByteOrder.nativeOrder());
-        ChunkRegionManager.transformBlockQuadsToTriangles(src, quadVerts, 16.0f, 64.0f, 240.0f, directExpected);
+        ChunkRegionManager.transformBlockQuadsToTriangles(src, quadVerts, 16.0f, 64.0f, 112.0f, directExpected);
 
         for (int b = 0; b < triVerts * stride; b++) {
             assertEquals("Byte mismatch at offset " + b, directExpected.get(b), workerBaked.get(b));
@@ -2781,6 +2783,220 @@ public class PureFPSCoreTest {
             assertEquals(0, SmartChunkUpdateScheduler.getTrackedDestructiveEntityCountForTest());
         } finally {
             SmartChunkUpdateScheduler.clear();
+        }
+    }
+
+    private static class TestSkyBiome extends net.minecraft.world.biome.BiomeGenBase {
+        int baseColor = 0x112233;
+
+        TestSkyBiome(int id) {
+            super(id);
+        }
+
+        @Override
+        public int getSkyColorByTemp(float currentTemperature) {
+            return baseColor;
+        }
+    }
+
+    private static class TestSkyWorld extends net.minecraft.client.multiplayer.WorldClient {
+        TestSkyBiome biome;
+        int biomeLookups = 0;
+
+        TestSkyWorld() {
+            super(null, null, 0, null, null);
+        }
+
+        @Override
+        public net.minecraft.world.biome.BiomeGenBase getBiomeGenForCoords(BlockPos pos) {
+            biomeLookups++;
+            int xMod = (pos.getX() & 1) * 0x05;
+            int zMod = (pos.getZ() & 1) * 0x10;
+            biome.baseColor = (0x200000 | (zMod << 8) | xMod);
+            return biome;
+        }
+    }
+
+    @Test
+    public void testSkyColorCacheHitWhenZDiffersFromYAndInvalidation() throws Exception {
+        java.lang.reflect.Field mcField = null;
+        for (java.lang.reflect.Field f : net.minecraft.client.Minecraft.class.getDeclaredFields()) {
+            if (java.lang.reflect.Modifier.isStatic(f.getModifiers())
+                    && f.getType() == net.minecraft.client.Minecraft.class) {
+                mcField = f;
+                break;
+            }
+        }
+        assertNotNull("Expected static Minecraft singleton field", mcField);
+        mcField.setAccessible(true);
+        Object prevMc = mcField.get(null);
+        int[] prevBlendRanges = net.minecraftforge.common.ForgeModContainer.blendRanges;
+
+        java.io.PrintStream prevOut = System.out;
+        java.io.PrintStream prevErr = System.err;
+        try {
+            if (!net.minecraft.init.Bootstrap.isRegistered()) {
+                java.lang.reflect.Field fReg = net.minecraft.init.Bootstrap.class.getDeclaredField("alreadyRegistered");
+                fReg.setAccessible(true);
+                fReg.setBoolean(null, true);
+                net.minecraft.block.Block.registerBlocks();
+            }
+            net.minecraft.client.Minecraft fakeMc = allocateInstanceForTest(net.minecraft.client.Minecraft.class);
+            net.minecraft.client.settings.GameSettings fakeSettings =
+                    allocateInstanceForTest(net.minecraft.client.settings.GameSettings.class);
+            fakeSettings.fancyGraphics = true;
+            fakeSettings.renderDistanceChunks = 1;
+            fakeMc.gameSettings = fakeSettings;
+            mcField.set(null, fakeMc);
+            net.minecraftforge.common.ForgeModContainer.blendRanges = new int[]{0, 1, 2};
+
+            TestSkyBiome fakeBiome = allocateInstanceForTest(TestSkyBiome.class);
+            TestSkyWorld fakeWorld = allocateInstanceForTest(TestSkyWorld.class);
+            fakeWorld.biome = fakeBiome;
+
+            SkyColorCache.invalidate();
+            // z (20) != y (32) : premier appel remplit le cache (3x3 = 9 lookups)
+            int c1 = SkyColorCache.getSkyBlendColour(fakeWorld, new BlockPos(10, 32, 20));
+            assertEquals(9, fakeWorld.biomeLookups);
+
+            // Même (x, z) avec z != y : cache hit garanti (0 nouveau lookup)
+            int c2 = SkyColorCache.getSkyBlendColour(fakeWorld, new BlockPos(10, 32, 20));
+            assertEquals(c1, c2);
+            assertEquals(9, fakeWorld.biomeLookups);
+
+            // Changement de y uniquement (reste <= 64 pour éviter temperatureNoise sur instance Unsafe) : toujours cache hit
+            int c3 = SkyColorCache.getSkyBlendColour(fakeWorld, new BlockPos(10, 48, 20));
+            assertEquals(c1, c3);
+            assertEquals(9, fakeWorld.biomeLookups);
+
+            // Changement de z : invalidation + recalcul (18 lookups cumulés)
+            int c4 = SkyColorCache.getSkyBlendColour(fakeWorld, new BlockPos(10, 32, 21));
+            assertEquals(18, fakeWorld.biomeLookups);
+            assertNotEquals(c1, c4);
+
+            // invalidate() force un recalcul même à coordonnées identiques (27 lookups cumulés)
+            SkyColorCache.invalidate();
+            int c5 = SkyColorCache.getSkyBlendColour(fakeWorld, new BlockPos(10, 32, 21));
+            assertEquals(c4, c5);
+            assertEquals(27, fakeWorld.biomeLookups);
+        } finally {
+            SkyColorCache.invalidate();
+            net.minecraftforge.common.ForgeModContainer.blendRanges = prevBlendRanges;
+            mcField.set(null, prevMc);
+            System.setOut(prevOut);
+            System.setErr(prevErr);
+        }
+    }
+
+    @Test
+    public void testRegionLayerArenaGrowthBoundsAndSigned128RegionKeyPacking() {
+        // Croissance doublante jusqu'à 262144, puis pas linéaire borné strictement < 524288 sommets / < 29360128 octets
+        assertEquals(65536, RegionLayerArena.computeGrownCapacity(32768, 40000));
+        assertEquals(262144, RegionLayerArena.computeGrownCapacity(131072, 200000));
+        assertEquals(262144, RegionLayerArena.computeGrownCapacity(262144, 262144));
+
+        int step1 = RegionLayerArena.computeGrownCapacity(262144, 262145);
+        assertEquals(262144 + 131072, step1);
+        assertTrue(step1 < 524288);
+        assertTrue((long) step1 * RegionLayerArena.VERTEX_STRIDE_BYTES < 29360128L);
+
+        int step2 = RegionLayerArena.computeGrownCapacity(step1, step1 + 1);
+        assertEquals(RegionLayerArena.MAX_SOFT_CAPACITY_VERTICES, step2);
+        assertTrue(step2 < 524288);
+        assertTrue((long) step2 * RegionLayerArena.VERTEX_STRIDE_BYTES < 29360128L);
+
+        // Dépassement exceptionnel au-delà du plafond doux : pas serré de 32768 (pas de doublement à 1048576)
+        int overflow = RegionLayerArena.computeGrownCapacity(step2, 524289);
+        assertTrue(overflow >= 524289 && overflow <= 524289 + 32768);
+        assertTrue(overflow < 1048576);
+
+        // Clés de région signées 128x128 : alignement et absence de collision sur coordonnées négatives
+        long r00 = ChunkRegionManager.packRegionKeyForTest(0, 0);
+        assertEquals(r00, ChunkRegionManager.packRegionKeyForTest(127, 127));
+        assertNotEquals(r00, ChunkRegionManager.packRegionKeyForTest(128, 0));
+        assertNotEquals(r00, ChunkRegionManager.packRegionKeyForTest(0, 128));
+
+        long rNeg = ChunkRegionManager.packRegionKeyForTest(-1, -1);
+        assertEquals(rNeg, ChunkRegionManager.packRegionKeyForTest(-128, -128));
+        assertNotEquals(rNeg, r00);
+        assertNotEquals(rNeg, ChunkRegionManager.packRegionKeyForTest(-129, -1));
+        assertNotEquals(rNeg, ChunkRegionManager.packRegionKeyForTest(-1, -129));
+        assertNotEquals(ChunkRegionManager.packRegionKeyForTest(-1, 0), ChunkRegionManager.packRegionKeyForTest(0, -1));
+
+        java.util.HashSet<Long> seen = new java.util.HashSet<Long>();
+        for (int rx = -16; rx <= 16; rx++) {
+            for (int rz = -16; rz <= 16; rz++) {
+                long kMin = ChunkRegionManager.packRegionKeyForTest(rx * 128, rz * 128);
+                long kMax = ChunkRegionManager.packRegionKeyForTest(rx * 128 + 127, rz * 128 + 127);
+                assertEquals(kMin, kMax);
+                assertTrue("Region key collision for (" + rx + "," + rz + ")", seen.add(kMin));
+            }
+        }
+        assertEquals(33 * 33, seen.size());
+    }
+
+    @Test
+    public void testPureFPSConfigInitIdempotent() throws Exception {
+        java.lang.reflect.Field fInit = PureFPSConfig.class.getDeclaredField("initialized");
+        java.lang.reflect.Field fConfigFile = PureFPSConfig.class.getDeclaredField("configFile");
+        java.lang.reflect.Field fLastMod = PureFPSConfig.class.getDeclaredField("loadedFileLastModified");
+        fInit.setAccessible(true);
+        fConfigFile.setAccessible(true);
+        fLastMod.setAccessible(true);
+
+        boolean prevInit = fInit.getBoolean(null);
+        File prevConfigFile = (File) fConfigFile.get(null);
+        long prevLastMod = fLastMod.getLong(null);
+        int prevMaxParticles = PureFPSConfig.maxParticlesPerLayer;
+
+        File tmpDirA = java.nio.file.Files.createTempDirectory("purefps-cfg-a-").toFile();
+        File tmpDirB = java.nio.file.Files.createTempDirectory("purefps-cfg-b-").toFile();
+        File cfgDirA = new File(tmpDirA, "config");
+        File cfgFileA = new File(cfgDirA, "purefps.properties");
+        File cfgDirB = new File(tmpDirB, "config");
+        File cfgFileB = new File(cfgDirB, "purefps.properties");
+
+        try {
+            fInit.setBoolean(null, false);
+            fConfigFile.set(null, null);
+            fLastMod.setLong(null, 0L);
+
+            PureFPSConfig.init(tmpDirA);
+            assertTrue("config/purefps.properties should be created on first init", cfgFileA.isFile());
+            assertTrue(fInit.getBoolean(null));
+            long sizeAfterFirstInit = cfgFileA.length();
+            long mtimeAfterFirstInit = cfgFileA.lastModified();
+
+            // Modifie l'état mémoire sans sauvegarder puis rappelle init(tmpDirA) : doit être no-op
+            int sentinelParticles = 777;
+            PureFPSConfig.maxParticlesPerLayer = sentinelParticles;
+            PureFPSConfig.init(tmpDirA);
+            assertEquals("Second init on same dir must be idempotent (no reload)",
+                    sentinelParticles, PureFPSConfig.maxParticlesPerLayer);
+            assertEquals(sizeAfterFirstInit, cfgFileA.length());
+            assertEquals(mtimeAfterFirstInit, cfgFileA.lastModified());
+
+            // Un init vers un autre répertoire doit réinitialiser vers ce nouveau fichier
+            PureFPSConfig.init(tmpDirB);
+            assertTrue(cfgFileB.isFile());
+            assertEquals(cfgFileB.getCanonicalPath(), ((File) fConfigFile.get(null)).getCanonicalPath());
+        } finally {
+            PureFPSConfig.maxParticlesPerLayer = prevMaxParticles;
+            fInit.setBoolean(null, prevInit);
+            fConfigFile.set(null, prevConfigFile);
+            fLastMod.setLong(null, prevLastMod);
+            //noinspection ResultOfMethodCallIgnored
+            cfgFileA.delete();
+            //noinspection ResultOfMethodCallIgnored
+            cfgDirA.delete();
+            //noinspection ResultOfMethodCallIgnored
+            tmpDirA.delete();
+            //noinspection ResultOfMethodCallIgnored
+            cfgFileB.delete();
+            //noinspection ResultOfMethodCallIgnored
+            cfgDirB.delete();
+            //noinspection ResultOfMethodCallIgnored
+            tmpDirB.delete();
         }
     }
 }

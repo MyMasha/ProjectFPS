@@ -2,19 +2,25 @@ package dev.purefps.mixin;
 
 import dev.purefps.client.ZoomController;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.LiveFrameProfiler;
 import dev.purefps.module.MashFlags;
 import net.minecraft.block.Block;
 import net.minecraft.block.material.Material;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.entity.EntityPlayerSP;
+import net.minecraft.client.gui.GuiIngame;
+import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.particle.EffectRenderer;
 import net.minecraft.client.renderer.ActiveRenderInfo;
 import net.minecraft.client.renderer.EntityRenderer;
 import net.minecraft.client.renderer.GlStateManager;
+import net.minecraft.client.renderer.RenderGlobal;
 import net.minecraft.entity.Entity;
 import net.minecraft.item.ItemBow;
 import net.minecraft.potion.Potion;
 import net.minecraft.potion.PotionEffect;
 import net.minecraft.util.MathHelper;
+import net.minecraftforge.client.ForgeHooksClient;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -40,6 +46,14 @@ public class MixinEntityRenderer {
 
     @Shadow
     private boolean lightmapUpdateNeeded;
+
+    @Shadow
+    private void renderCloudsCheck(RenderGlobal renderGlobalIn, float partialTicks, int pass) {
+    }
+
+    @Shadow
+    protected void renderRainSnow(float partialTicks) {
+    }
 
     @Unique
     private float purefps$savedGamma = 1.0F;
@@ -352,6 +366,147 @@ public class MixinEntityRenderer {
     private void purefps$endCameraMatrixRecord(float partialTicks, int pass, CallbackInfo ci) {
         if (dev.purefps.core.FastCameraMatrices.recording) {
             dev.purefps.core.FastCameraMatrices.endCameraSetup();
+        }
+    }
+
+    @Redirect(
+            method = "renderWorldPass",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/particle/EffectRenderer;renderLitParticles(Lnet/minecraft/entity/Entity;F)V"
+            )
+    )
+    private void purefps$profRenderLitParticles(EffectRenderer effectRenderer, Entity entityIn, float partialTicks) {
+        if (!LiveFrameProfiler.ENABLED) {
+            effectRenderer.renderLitParticles(entityIn, partialTicks);
+            return;
+        }
+        long t0 = System.nanoTime();
+        try {
+            effectRenderer.renderLitParticles(entityIn, partialTicks);
+        } finally {
+            LiveFrameProfiler.addParticlesNs(System.nanoTime() - t0);
+        }
+    }
+
+    @Redirect(
+            method = "renderWorldPass",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/particle/EffectRenderer;renderParticles(Lnet/minecraft/entity/Entity;F)V"
+            )
+    )
+    private void purefps$profRenderParticles(EffectRenderer effectRenderer, Entity entityIn, float partialTicks) {
+        if (!LiveFrameProfiler.ENABLED) {
+            effectRenderer.renderParticles(entityIn, partialTicks);
+            return;
+        }
+        long t0 = System.nanoTime();
+        try {
+            effectRenderer.renderParticles(entityIn, partialTicks);
+        } finally {
+            LiveFrameProfiler.addParticlesNs(System.nanoTime() - t0);
+        }
+    }
+
+    @Redirect(
+            method = "renderWorldPass",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/RenderGlobal;renderSky(FI)V"
+            )
+    )
+    private void purefps$profRenderSky(RenderGlobal renderGlobal, float partialTicks, int pass) {
+        if (!LiveFrameProfiler.ENABLED) {
+            renderGlobal.renderSky(partialTicks, pass);
+            return;
+        }
+        long t0 = System.nanoTime();
+        try {
+            renderGlobal.renderSky(partialTicks, pass);
+        } finally {
+            LiveFrameProfiler.addSkyWeatherNs(System.nanoTime() - t0);
+        }
+    }
+
+    @Redirect(
+            method = "renderWorldPass",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/EntityRenderer;renderCloudsCheck(Lnet/minecraft/client/renderer/RenderGlobal;FI)V"
+            )
+    )
+    private void purefps$profRenderCloudsCheck(EntityRenderer self, RenderGlobal renderGlobalIn, float partialTicks, int pass) {
+        if (!LiveFrameProfiler.ENABLED) {
+            this.renderCloudsCheck(renderGlobalIn, partialTicks, pass);
+            return;
+        }
+        long t0 = System.nanoTime();
+        try {
+            this.renderCloudsCheck(renderGlobalIn, partialTicks, pass);
+        } finally {
+            LiveFrameProfiler.addSkyWeatherNs(System.nanoTime() - t0);
+        }
+    }
+
+    @Redirect(
+            method = "renderWorldPass",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/EntityRenderer;renderRainSnow(F)V"
+            )
+    )
+    private void purefps$profRenderRainSnow(EntityRenderer self, float partialTicks) {
+        if (!LiveFrameProfiler.ENABLED) {
+            this.renderRainSnow(partialTicks);
+            return;
+        }
+        long t0 = System.nanoTime();
+        try {
+            this.renderRainSnow(partialTicks);
+        } finally {
+            LiveFrameProfiler.addSkyWeatherNs(System.nanoTime() - t0);
+        }
+    }
+
+    @Redirect(
+            method = "updateCameraAndRender",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/gui/GuiIngame;renderGameOverlay(F)V"
+            )
+    )
+    private void purefps$profRenderGameOverlay(GuiIngame guiIngame, float partialTicks) {
+        if (!LiveFrameProfiler.ENABLED) {
+            guiIngame.renderGameOverlay(partialTicks);
+            return;
+        }
+        long t0 = System.nanoTime();
+        try {
+            guiIngame.renderGameOverlay(partialTicks);
+        } finally {
+            LiveFrameProfiler.addHudGuiNs(System.nanoTime() - t0);
+        }
+    }
+
+    @Redirect(
+            method = "updateCameraAndRender",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraftforge/client/ForgeHooksClient;drawScreen(Lnet/minecraft/client/gui/GuiScreen;IIF)V",
+                    remap = false
+            )
+    )
+    private void purefps$profDrawScreen(GuiScreen screen, int mouseX, int mouseY, float partialTicks) {
+        if (!LiveFrameProfiler.ENABLED) {
+            ForgeHooksClient.drawScreen(screen, mouseX, mouseY, partialTicks);
+            return;
+        }
+        long t0 = System.nanoTime();
+        try {
+            ForgeHooksClient.drawScreen(screen, mouseX, mouseY, partialTicks);
+        } finally {
+            LiveFrameProfiler.addHudGuiNs(System.nanoTime() - t0);
         }
     }
 }

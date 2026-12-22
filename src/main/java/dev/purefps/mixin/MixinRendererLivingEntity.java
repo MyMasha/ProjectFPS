@@ -4,6 +4,7 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastFontCaches;
 import dev.purefps.core.FastNametagRenderer;
 import dev.purefps.core.FastScoreboardRenderer;
+import dev.purefps.core.LiveFrameProfiler;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.module.MashFlags;
 import net.minecraft.client.Minecraft;
@@ -293,6 +294,8 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> exte
         if (entity == null) {
             return;
         }
+        long purefps$profStart = LiveFrameProfiler.ENABLED ? LiveFrameProfiler.enterNametagCpu() : 0L;
+        try {
         if (purefps$hasSpecialsListeners(true)
                 && MinecraftForge.EVENT_BUS.post(
                         new RenderLivingEvent.Specials.Pre<T>(entity, (RendererLivingEntity<T>) (Object) this, x, y, z))) {
@@ -372,6 +375,11 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> exte
         if (purefps$hasSpecialsListeners(false)) {
             MinecraftForge.EVENT_BUS.post(
                     new RenderLivingEvent.Specials.Post<T>(entity, (RendererLivingEntity<T>) (Object) this, x, y, z));
+        }
+        } finally {
+            if (LiveFrameProfiler.ENABLED) {
+                LiveFrameProfiler.exitNametagCpu(purefps$profStart);
+            }
         }
     }
 

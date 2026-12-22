@@ -11,7 +11,7 @@ import java.util.Arrays;
 
 /**
  * Arène VBO GL_STATIC_DRAW + VAO matériel OpenGL 3.0 sur le GPU pour une couche (EnumWorldBlockLayer)
- * d'une région 256x256 blocs :
+ * d'une région 128x128 blocs :
  * - Tier-1 (OpenGL 4.3 / ARB_multi_draw_indirect) : stocke 4 sommets/quad (-33 % VRAM / bande passante / VS)
  *   et lie l'EBO 16-bit partagé (QuadIndexBuffer) directement dans le VAO GL30 pour glMultiDrawElementsIndirect.
  * - Tier-2 (OpenGL 1.4-4.2) : stocke 6 sommets/quad (GL_TRIANGLES) pour GL14.glMultiDrawArrays.
@@ -20,9 +20,13 @@ import java.util.Arrays;
 public final class RegionLayerArena {
 
     public static final int VERTEX_STRIDE_BYTES = 28;
-    private static final int INITIAL_SOLID_VERTICES = 65536;         // ~1.75 Mo (Zink BAR heap=3 friendly)
-    private static final int INITIAL_CUTOUT_MIPPED_VERTICES = 16384; // ~448 Ko (Zink BAR heap=3 friendly)
-    private static final int INITIAL_ALPHA_VERTICES = 8192;          // ~224 Ko (Zink BAR heap=3 friendly)
+    public static final int INITIAL_SOLID_VERTICES = 32768;          // ~896 Ko (Zink BAR heap=3 friendly, région 128x128)
+    public static final int INITIAL_CUTOUT_MIPPED_VERTICES = 16384;  // ~448 Ko (Zink BAR heap=3 friendly)
+    public static final int INITIAL_ALPHA_VERTICES = 8192;           // ~224 Ko (Zink BAR heap=3 friendly)
+    public static final int DOUBLING_THRESHOLD_VERTICES = 262144;    // 7 Mio (seuil de fin du doublement x2)
+    public static final int LINEAR_GROWTH_STEP_VERTICES = 131072;    // +3.5 Mio au-delà de 262144 sommets
+    public static final int MAX_SOFT_CAPACITY_VERTICES = 524288 - 4096; // 520192 (< 524288, ~13.89 Mio max auto-croissance)
+    private static final int OVERFLOW_STEP_VERTICES = 32768;         // ~896 Ko si région 128x128 exceptionnellement dense
 
     public final long regionLayerKey;
     public final int layerOrdinal;
@@ -41,6 +45,17 @@ public final class RegionLayerArena {
     public int[] batchFirst = new int[256];
     public int[] batchCount = new int[256];
     public int batchSize = 0;
+
+    // Cache des commandes indirectes encodées dans INDIRECT_RING (évite re-encode + upload chaque frame)
+    public int[] cachedBatchFirst = null;
+    public int[] cachedBatchCount = null;
+    public int cachedBatchSize = 0;
+    public long cachedIndirectOffset = -1L;
+    public int cachedIndirectEmitted = 0;
+    public int cachedIndirectRingBufId = -1;
+    public int cachedIndirectRingGen = -1;
+    public int cachedIndirectRingRegion = -1;
+    public int cachedIndirectRingEpoch = -1;
 
     // File de copies staging -> arène batchées par frame (1 glBindBuffer(GL_COPY_WRITE_BUFFER) par arène)
     public long[] pendingCopySrc = new long[32];
@@ -64,19 +79,42 @@ public final class RegionLayerArena {
     private static final int MAX_CAPACITY_VERTICES = 1 << 30;
     private static final int MAX_BATCH_ARRAY_SIZE = Integer.MAX_VALUE - 8;
 
-    private static int nextSafeCapacity(int currentCap, int requiredVertices) {
-        if (requiredVertices <= 0) {
+    /**
+     * Calcule la nouvelle capacité d'arène sans explosion mémoire BAR Zink heap=3 :
+     * - Doublement x2 jusqu'à 262 144 sommets (~7 Mio).
+     * - Pas linéaire borné +131 072 sommets au-delà, plafonné strictement à MAX_SOFT_CAPACITY_VERTICES (< 524 288, ~13.89 Mio).
+     * - Si une région 128x128 exceptionnellement dense dépasse ce plafond, croissance par pas serrés de 32 768 sommets (~896 Ko)
+     *   afin d'éviter à la fois l'explosion à 28 Mio (1 048 576 sommets) et la disparition de chunks.
+     */
+    public static int computeGrownCapacity(int currentCap, int neededVerts) {
+        if (neededVerts <= 0) {
             return currentCap;
         }
-        int target = Math.min(requiredVertices, MAX_CAPACITY_VERTICES);
+        int target = Math.min(neededVerts, MAX_CAPACITY_VERTICES);
+        if (currentCap >= target) {
+            return currentCap;
+        }
         int cap = Math.max(1, currentCap);
         while (cap < target) {
-            if (cap >= (MAX_CAPACITY_VERTICES >> 1)) {
-                return MAX_CAPACITY_VERTICES;
+            if (cap < DOUBLING_THRESHOLD_VERTICES) {
+                long doubled = (long) cap << 1;
+                cap = (int) Math.min(doubled, (long) DOUBLING_THRESHOLD_VERTICES);
+            } else if (cap < MAX_SOFT_CAPACITY_VERTICES) {
+                long stepped = (long) cap + (long) LINEAR_GROWTH_STEP_VERTICES;
+                cap = (int) Math.min(stepped, (long) MAX_SOFT_CAPACITY_VERTICES);
+            } else {
+                long aligned = ((long) target + (OVERFLOW_STEP_VERTICES - 1L)) & ~(OVERFLOW_STEP_VERTICES - 1L);
+                if (aligned < (long) target || aligned > (long) MAX_CAPACITY_VERTICES) {
+                    return target;
+                }
+                return (int) aligned;
             }
-            cap <<= 1;
         }
         return cap;
+    }
+
+    private static int nextSafeCapacity(int currentCap, int requiredVertices) {
+        return computeGrownCapacity(currentCap, requiredVertices);
     }
 
     private static int alignTightCapacity(int requiredVertices) {
@@ -201,6 +239,7 @@ public final class RegionLayerArena {
         this.capacityVertices = recycledCapVertices;
         this.emptySinceMs = 0L;
         this.batchSize = 0;
+        invalidateIndirectCache();
         clearPendingCopies();
         allocator.reset();
     }
@@ -363,6 +402,65 @@ public final class RegionLayerArena {
         pendingCopyCount++;
     }
 
+    public boolean matchesCachedIndirectBatch(int n, int ringBufId, int ringGen, int ringRegion, int ringEpoch) {
+        if (this.cachedIndirectOffset < 0L
+                || this.cachedIndirectEmitted <= 0
+                || this.cachedBatchSize != n
+                || this.cachedIndirectRingBufId != ringBufId
+                || this.cachedIndirectRingGen != ringGen
+                || this.cachedIndirectRingRegion != ringRegion
+                || this.cachedIndirectRingEpoch != ringEpoch
+                || this.cachedBatchFirst == null
+                || this.cachedBatchCount == null
+                || this.cachedBatchFirst.length < n
+                || this.cachedBatchCount.length < n) {
+            return false;
+        }
+        int[] f = this.batchFirst;
+        int[] c = this.batchCount;
+        int[] cf = this.cachedBatchFirst;
+        int[] cc = this.cachedBatchCount;
+        for (int i = 0; i < n; i++) {
+            if (f[i] != cf[i] || c[i] != cc[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public void storeCachedIndirectBatch(int n, long byteOffset, int emitted, int ringBufId, int ringGen, int ringRegion, int ringEpoch) {
+        if (n <= 0 || byteOffset < 0L || emitted <= 0) {
+            invalidateIndirectCache();
+            return;
+        }
+        if (this.cachedBatchFirst == null || this.cachedBatchFirst.length < n) {
+            int allocLen = Math.max(n, this.batchFirst.length);
+            this.cachedBatchFirst = new int[allocLen];
+            this.cachedBatchCount = new int[allocLen];
+        }
+        System.arraycopy(this.batchFirst, 0, this.cachedBatchFirst, 0, n);
+        System.arraycopy(this.batchCount, 0, this.cachedBatchCount, 0, n);
+        this.cachedBatchSize = n;
+        this.cachedIndirectOffset = byteOffset;
+        this.cachedIndirectEmitted = emitted;
+        this.cachedIndirectRingBufId = ringBufId;
+        this.cachedIndirectRingGen = ringGen;
+        this.cachedIndirectRingRegion = ringRegion;
+        this.cachedIndirectRingEpoch = ringEpoch;
+    }
+
+    public void invalidateIndirectCache() {
+        this.cachedBatchFirst = null;
+        this.cachedBatchCount = null;
+        this.cachedBatchSize = 0;
+        this.cachedIndirectOffset = -1L;
+        this.cachedIndirectEmitted = 0;
+        this.cachedIndirectRingBufId = -1;
+        this.cachedIndirectRingGen = -1;
+        this.cachedIndirectRingRegion = -1;
+        this.cachedIndirectRingEpoch = -1;
+    }
+
     public void clearPendingCopies() {
         pendingCopyCount = 0;
         pendingUploadQueued = false;
@@ -370,6 +468,7 @@ public final class RegionLayerArena {
 
     public void destroy() {
         clearPendingCopies();
+        invalidateIndirectCache();
         vaoId = GlStateCache.deleteVaoSafe(vaoId);
         vaoFailed = false;
         vboId = GlStateCache.deleteBufferSafe(vboId);

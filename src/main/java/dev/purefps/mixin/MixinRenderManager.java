@@ -4,14 +4,19 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.GpuUploadBudget;
 import dev.purefps.core.OcclusionCuller;
+import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.client.renderer.entity.Render;
 import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.item.EntityArmorStand;
 import net.minecraft.world.World;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 @Mixin(RenderManager.class)
 public abstract class MixinRenderManager {
@@ -24,6 +29,53 @@ public abstract class MixinRenderManager {
 
     @Shadow
     public abstract <T extends Entity> Render<T> getEntityRenderObject(Entity entityIn);
+
+    @Unique
+    private boolean purefps$skipNextLightmap = false;
+
+    @Unique
+    private static boolean purefps$isInvisibleHologram(Entity entity) {
+        if (!(entity instanceof EntityArmorStand) || !entity.isInvisible()) {
+            return false;
+        }
+        EntityArmorStand stand = (EntityArmorStand) entity;
+        return stand.getEquipmentInSlot(0) == null
+                && stand.getEquipmentInSlot(1) == null
+                && stand.getEquipmentInSlot(2) == null
+                && stand.getEquipmentInSlot(3) == null
+                && stand.getEquipmentInSlot(4) == null;
+    }
+
+    @Redirect(
+            method = "renderEntityStatic",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/entity/Entity;getBrightnessForRender(F)I"
+            )
+    )
+    private int purefps$skipHologramBrightness(Entity entity, float partialTicks) {
+        this.purefps$skipNextLightmap = false;
+        if (PureFPSConfig.enabled && PureFPSConfig.fastArmorStands && purefps$isInvisibleHologram(entity)) {
+            this.purefps$skipNextLightmap = !entity.isBurning();
+            return 0;
+        }
+        return entity.getBrightnessForRender(partialTicks);
+    }
+
+    @Redirect(
+            method = "renderEntityStatic",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/OpenGlHelper;setLightmapTextureCoords(IFF)V"
+            )
+    )
+    private void purefps$skipHologramLightmap(int target, float x, float y) {
+        if (this.purefps$skipNextLightmap) {
+            this.purefps$skipNextLightmap = false;
+            return;
+        }
+        OpenGlHelper.setLightmapTextureCoords(target, x, y);
+    }
 
     /**
      * @author PureFPS

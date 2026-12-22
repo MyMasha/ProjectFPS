@@ -1592,6 +1592,15 @@ pub fn load_launcher_prefs() -> LauncherPrefs {
     prefs
 }
 
+pub fn load_launcher_prefs_readonly(dir: &Path) -> LauncherPrefs {
+    let path = dir.join("launcher.json");
+    let mut prefs = crate::fs_utils::read_regular_file_head_lossy(&path, 1024 * 1024)
+        .and_then(|s| serde_json::from_str::<LauncherPrefs>(&s).ok())
+        .unwrap_or_default();
+    prefs.sanitize();
+    prefs
+}
+
 pub fn save_launcher_prefs(prefs: &LauncherPrefs) -> Result<(), String> {
     let dir = app_storage_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1896,6 +1905,47 @@ pub fn public_account_views(store: &AccountStore) -> Vec<PublicAccountView> {
             active: !active_id.is_empty() && uuids_equal(&a.uuid, active_id),
         })
         .collect()
+}
+
+pub fn load_microsoft_account_readonly(dir: &Path) -> Result<Option<MicrosoftAccount>, String> {
+    let _guard = lock_unpoisoned(&ACCOUNT_STORE_LOCK);
+    let accounts_path = dir.join("accounts.json");
+    let mut store: AccountStore = match std::fs::read_to_string(&accounts_path) {
+        Ok(raw) => serde_json::from_str::<AccountStore>(&raw)
+            .map_err(|_| "Fichier accounts.json illisible.".to_owned())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => AccountStore::default(),
+        Err(e) => return Err(format!("Lecture de accounts.json impossible : {e}")),
+    };
+
+    let legacy_path = dir.join("account.json");
+    if let Some(legacy) = std::fs::read_to_string(&legacy_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<MicrosoftAccount>(&s).ok())
+    {
+        if !store
+            .accounts
+            .iter()
+            .any(|a| uuids_equal(&a.uuid, &legacy.uuid))
+        {
+            if store.active_uuid.is_none() {
+                store.active_uuid = Some(legacy.uuid.clone());
+            }
+            store.accounts.push(legacy);
+        }
+    }
+
+    let pos = store
+        .active_uuid
+        .as_ref()
+        .and_then(|act| store.accounts.iter().position(|a| uuids_equal(&a.uuid, act)))
+        .unwrap_or(0);
+    let Some(mut acc) = store.accounts.into_iter().nth(pos) else {
+        return Ok(None);
+    };
+    acc.access_token = token_crypto::unprotect(&acc.access_token)
+        .ok_or_else(|| "Impossible de déchiffrer le jeton Microsoft DPAPI en cache.".to_owned())?;
+    acc.refresh_token = token_crypto::unprotect(&acc.refresh_token).unwrap_or_default();
+    Ok(Some(acc))
 }
 
 pub fn load_microsoft_account_in_dir(dir: &Path) -> Option<MicrosoftAccount> {

@@ -1,6 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import net.minecraft.block.material.Material;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.item.EntityArmorStand;
 import net.minecraft.world.World;
@@ -38,6 +39,26 @@ public abstract class MixinEntityArmorStand extends EntityLivingBase {
             return false;
         }
         return super.handleWaterMovement();
+    }
+
+    @Override
+    public boolean isEntityInsideOpaqueBlock() {
+        if (PureFPSConfig.enabled && PureFPSConfig.fastArmorStands
+                && this.worldObj != null && this.worldObj.isRemote
+                && this.isInvisible()) {
+            return false;
+        }
+        return super.isEntityInsideOpaqueBlock();
+    }
+
+    @Override
+    public boolean isInsideOfMaterial(Material materialIn) {
+        if (PureFPSConfig.enabled && PureFPSConfig.fastArmorStands
+                && this.worldObj != null && this.worldObj.isRemote
+                && this.isInvisible()) {
+            return false;
+        }
+        return super.isInsideOfMaterial(materialIn);
     }
 
     @Inject(method = "collideWithNearbyEntities", at = @At("HEAD"), cancellable = true)

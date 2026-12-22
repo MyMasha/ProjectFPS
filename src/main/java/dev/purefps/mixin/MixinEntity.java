@@ -3,6 +3,10 @@ package dev.purefps.mixin;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.core.MixinBridges;
+import dev.purefps.module.MashFlags;
+import net.minecraft.block.Block;
+import net.minecraft.block.state.IBlockState;
+import net.minecraft.client.Minecraft;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.item.EntityArmorStand;
@@ -181,6 +185,9 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
         if (world == null) {
             return 0;
         }
+        if (PureFPSConfig.enabled && world.isRemote && purefps$isFullbrightMax()) {
+            return 0x00F000F0;
+        }
         int bx = MathHelper.floor_double(this.posX);
         int by = MathHelper.floor_double(this.posY + (double) this.getEyeHeight());
         int bz = MathHelper.floor_double(this.posZ);
@@ -234,7 +241,19 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
     }
 
     @Unique
+    private static boolean purefps$isFullbrightMax() {
+        if (PureFPSConfig.fullbright && MashFlags.fullbrightStrength >= 99.0F) {
+            return true;
+        }
+        Minecraft mc = Minecraft.getMinecraft();
+        return mc != null && mc.gameSettings != null && mc.gameSettings.gammaSetting >= 15.0F;
+    }
+
+    @Unique
     private static int purefps$readCombinedLightFast(World world, int bx, int by, int bz) {
+        if (purefps$isFullbrightMax()) {
+            return 0x00F000F0;
+        }
         if (world == null || world.provider == null) {
             return 0;
         }
@@ -262,12 +281,20 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
         char[] data = storage.getData();
         int idx = (ly << 8) | (lz << 4) | lx;
         char raw = (data != null && idx < data.length) ? data[idx] : 0;
-        if (raw == 0) {
-            int sky = world.provider.getHasNoSky() ? 0 : storage.getExtSkylightValue(lx, ly, lz);
-            int blk = storage.getExtBlocklightValue(lx, ly, lz);
-            return (sky << 20) | (blk << 4);
+        if (raw != 0) {
+            int blockId = (raw >>> 4) & 4095;
+            Block block = Block.getBlockById(blockId);
+            if (block == null && Block.BLOCK_STATE_IDS != null) {
+                IBlockState state = (IBlockState) Block.BLOCK_STATE_IDS.getByValue(raw);
+                block = (state != null) ? state.getBlock() : null;
+            }
+            if (block != null && block.getUseNeighborBrightness()) {
+                return world.getCombinedLight(WorldLookupCaches.acquirePos(bx, by, bz), 0);
+            }
         }
-        return world.getCombinedLight(WorldLookupCaches.acquirePos(bx, by, bz), 0);
+        int sky = world.provider.getHasNoSky() ? 0 : storage.getExtSkylightValue(lx, ly, lz);
+        int blk = storage.getExtBlocklightValue(lx, ly, lz);
+        return (sky << 20) | (blk << 4);
     }
 
     @Unique

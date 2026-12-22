@@ -13,6 +13,7 @@ import org.lwjgl.opengl.GLSync;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 
 /**
  * Ring buffer GPU persistant et cohérent triple-bufférisé (OpenGL 4.4 / GL_ARB_buffer_storage) :
@@ -48,6 +49,7 @@ public final class PersistentRingBuffer {
     private final int alignmentBytes;
     private final ArrayDeque<RetiredBuffer> retiredBuffers = new ArrayDeque<RetiredBuffer>(MAX_RETIRED_BUFFERS);
     private final GLSync[] regionFences = new GLSync[REGION_COUNT];
+    private final int[] regionEpochs = new int[REGION_COUNT];
 
     private boolean capsChecked = false;
     private boolean canUsePersistent = false;
@@ -82,6 +84,17 @@ public final class PersistentRingBuffer {
 
     public int getRegionBytes() {
         return this.regionBytes;
+    }
+
+    public int getRegionIndex() {
+        return this.regionIndex;
+    }
+
+    public int getRegionEpoch(int index) {
+        if (index < 0 || index >= REGION_COUNT) {
+            return -1;
+        }
+        return this.regionEpochs[index];
     }
 
     public boolean isPersistent() {
@@ -223,6 +236,7 @@ public final class PersistentRingBuffer {
 
         this.regionIndex = (this.regionIndex + 1) % REGION_COUNT;
         this.regionWriteOffset = 0;
+        this.regionEpochs[this.regionIndex]++;
 
         GLSync nextFence = this.regionFences[this.regionIndex];
         if (nextFence != null) {
@@ -281,6 +295,7 @@ public final class PersistentRingBuffer {
                         this.regionWriteOffset = 0;
                         this.mappedBuffer = mapped;
                         this.persistentActive = true;
+                        Arrays.fill(this.regionEpochs, 0);
                         clearRegionFences();
                         return true;
                     }
@@ -311,6 +326,7 @@ public final class PersistentRingBuffer {
         this.regionWriteOffset = 0;
         this.mappedBuffer = null;
         this.persistentActive = false;
+        Arrays.fill(this.regionEpochs, 0);
         clearRegionFences();
         return true;
     }
@@ -424,6 +440,13 @@ public final class PersistentRingBuffer {
             return;
         }
         try {
+            // Poll rapide sans GL_SYNC_FLUSH_COMMANDS_BIT : évite un flush forcé sous Zink si la fence est déjà signalée
+            int fastStatus = GL32.glClientWaitSync(fence, 0, 0L);
+            if (fastStatus == GL32.GL_ALREADY_SIGNALED
+                    || fastStatus == GL32.GL_CONDITION_SATISFIED
+                    || fastStatus == GL32.GL_WAIT_FAILED) {
+                return;
+            }
             for (int i = 0; i < MAX_FENCE_WAIT_SLICES; i++) {
                 int status = GL32.glClientWaitSync(fence, GL32.GL_SYNC_FLUSH_COMMANDS_BIT, FENCE_WAIT_SLICE_NS);
                 if (status == GL32.GL_ALREADY_SIGNALED
@@ -471,6 +494,7 @@ public final class PersistentRingBuffer {
         this.regionBytes = this.initialRegionBytes;
         this.regionIndex = 0;
         this.regionWriteOffset = 0;
+        Arrays.fill(this.regionEpochs, 0);
         this.capsChecked = false;
         this.canUsePersistent = false;
         this.failed = false;

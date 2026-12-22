@@ -4,6 +4,7 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.EntityShadowBatcher;
 import dev.purefps.core.FastNametagRenderer;
+import dev.purefps.core.LiveFrameProfiler;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.client.renderer.entity.Render;
@@ -14,6 +15,7 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -31,6 +33,15 @@ public abstract class MixinRender<T extends Entity> {
 
     @Shadow
     protected float shadowSize;
+
+    @Unique
+    private long purefps$profShadowStart = 0L;
+
+    @Unique
+    private long purefps$profLabelStart = 0L;
+
+    @Unique
+    private boolean purefps$profLabelEntered = false;
 
     @Shadow
     protected abstract void renderName(T entity, double x, double y, double z);
@@ -97,13 +108,20 @@ public abstract class MixinRender<T extends Entity> {
             float partialTicks,
             CallbackInfo ci
     ) {
+        long profT0 = LiveFrameProfiler.ENABLED ? System.nanoTime() : 0L;
         if (!PureFPSConfig.enabled || entityIn == null || this.renderManager == null) {
+            if (LiveFrameProfiler.ENABLED) {
+                this.purefps$profShadowStart = profT0;
+            }
             return;
         }
         double dx = entityIn.posX - this.renderManager.viewerPosX;
         double dy = entityIn.posY - this.renderManager.viewerPosY;
         double dz = entityIn.posZ - this.renderManager.viewerPosZ;
         if ((dx * dx + dy * dy + dz * dz) > 576.0D) {
+            if (LiveFrameProfiler.ENABLED) {
+                LiveFrameProfiler.addShadowsCpuNs(System.nanoTime() - profT0);
+            }
             ci.cancel();
             return;
         }
@@ -118,7 +136,33 @@ public abstract class MixinRender<T extends Entity> {
                     partialTicks,
                     this.shadowSize
             )) {
+                if (LiveFrameProfiler.ENABLED) {
+                    LiveFrameProfiler.addShadowsCpuNs(System.nanoTime() - profT0);
+                }
                 ci.cancel();
+                return;
+            }
+        }
+        if (LiveFrameProfiler.ENABLED) {
+            this.purefps$profShadowStart = profT0;
+        }
+    }
+
+    @Inject(method = "renderShadow", at = @At("RETURN"))
+    private void purefps$profRenderShadowReturn(
+            Entity entityIn,
+            double x,
+            double y,
+            double z,
+            float shadowAlpha,
+            float partialTicks,
+            CallbackInfo ci
+    ) {
+        if (LiveFrameProfiler.ENABLED) {
+            long start = this.purefps$profShadowStart;
+            if (start != 0L) {
+                this.purefps$profShadowStart = 0L;
+                LiveFrameProfiler.addShadowsCpuNs(System.nanoTime() - start);
             }
         }
     }
@@ -133,18 +177,48 @@ public abstract class MixinRender<T extends Entity> {
             int maxDistance,
             CallbackInfo ci
     ) {
+        long profT0 = LiveFrameProfiler.ENABLED ? LiveFrameProfiler.enterNametagCpu() : 0L;
         if (PureFPSConfig.enabled && (PureFPSConfig.fastNametags || PureFPSConfig.transparentNametags)) {
-            FastNametagRenderer.renderSinglePassLabel(
-                    entityIn,
-                    str,
-                    x,
-                    y,
-                    z,
-                    maxDistance,
-                    this.renderManager,
-                    this.getFontRendererFromRenderManager()
-            );
+            try {
+                FastNametagRenderer.renderSinglePassLabel(
+                        entityIn,
+                        str,
+                        x,
+                        y,
+                        z,
+                        maxDistance,
+                        this.renderManager,
+                        this.getFontRendererFromRenderManager()
+                );
+            } finally {
+                if (LiveFrameProfiler.ENABLED) {
+                    LiveFrameProfiler.exitNametagCpu(profT0);
+                }
+            }
             ci.cancel();
+            return;
+        }
+        if (LiveFrameProfiler.ENABLED) {
+            this.purefps$profLabelEntered = true;
+            this.purefps$profLabelStart = profT0;
+        }
+    }
+
+    @Inject(method = "renderLivingLabel", at = @At("RETURN"))
+    private void purefps$profRenderLivingLabelReturn(
+            T entityIn,
+            String str,
+            double x,
+            double y,
+            double z,
+            int maxDistance,
+            CallbackInfo ci
+    ) {
+        if (LiveFrameProfiler.ENABLED && this.purefps$profLabelEntered) {
+            this.purefps$profLabelEntered = false;
+            long start = this.purefps$profLabelStart;
+            this.purefps$profLabelStart = 0L;
+            LiveFrameProfiler.exitNametagCpu(start);
         }
     }
 }

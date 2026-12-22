@@ -6,9 +6,11 @@ import dev.purefps.core.EntityShadowBatcher;
 import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.FastNametagRenderer;
 import dev.purefps.core.FastVisGraphBFS;
+import dev.purefps.core.LiveFrameProfiler;
 import dev.purefps.core.MenuUnloadManager;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.OcclusionCuller;
+import dev.purefps.core.SkyColorCache;
 import dev.purefps.core.SmartChunkUpdateScheduler;
 import dev.purefps.core.TntTimerRenderer;
 import dev.purefps.core.WorldLookupCaches;
@@ -41,7 +43,6 @@ import net.minecraft.tileentity.TileEntity;
 import net.minecraft.tileentity.TileEntityChest;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.BlockPos;
-import net.minecraft.util.ClassInheritanceMultiMap;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.EnumWorldBlockLayer;
 import net.minecraft.util.MathHelper;
@@ -436,6 +437,38 @@ public class MixinRenderGlobal {
     @Unique
     private final LinkedHashSet<RenderChunk> purefps$chunksToUpdateB = new LinkedHashSet<RenderChunk>(256);
 
+    // Stamp plat O(1) des RenderChunks effectivement présents dans renderInfos (pour renderEntities pass 0)
+    @Unique
+    private int[] purefps$renderedStamp = new int[0];
+    @Unique
+    private int purefps$renderedCurrentStamp = 0;
+    @Unique
+    private int purefps$renderedCxCount = 0;
+    @Unique
+    private int purefps$renderedCyCount = 16;
+    @Unique
+    private int purefps$renderedCzCount = 0;
+    @Unique
+    private int purefps$renderedInfoSize = -1;
+    @Unique
+    private List<?> purefps$renderedSourceRef = null;
+
+    // Pré-partitionnement réutilisable des 4 EnumWorldBlockLayer rempli en 1 passage dans setupTerrain
+    @Unique
+    private final ArrayList<RenderChunk> purefps$layerSolid = new ArrayList<RenderChunk>(1024);
+    @Unique
+    private final ArrayList<RenderChunk> purefps$layerCutoutMipped = new ArrayList<RenderChunk>(512);
+    @Unique
+    private final ArrayList<RenderChunk> purefps$layerCutout = new ArrayList<RenderChunk>(512);
+    @Unique
+    private final ArrayList<RenderChunk> purefps$layerTranslucent = new ArrayList<RenderChunk>(512);
+    @Unique
+    private boolean purefps$layerListsDirty = true;
+    @Unique
+    private int purefps$layerListsInfoSize = -1;
+    @Unique
+    private List<?> purefps$layerListsSourceRef = null;
+
     // Listes pass-1 réutilisables pour renderEntities
     @Unique
     private final ArrayList<Entity> purefps$pass1Entities = new ArrayList<Entity>(32);
@@ -449,6 +482,10 @@ public class MixinRenderGlobal {
         if (this.purefps$visitedStamp.length < totalChunks) {
             this.purefps$visitedStamp = new int[totalChunks];
             this.purefps$currentStamp = 0;
+        }
+        if (this.purefps$renderedStamp.length < totalChunks) {
+            this.purefps$renderedStamp = new int[totalChunks];
+            this.purefps$renderedCurrentStamp = 0;
         }
         if (this.purefps$bfsQueue.length < totalChunks) {
             this.purefps$bfsQueue = new int[totalChunks];
@@ -526,12 +563,168 @@ public class MixinRenderGlobal {
             Arrays.fill(this.purefps$visitedStamp, 0);
         }
         this.purefps$currentStamp = 0;
+        if (this.purefps$renderedStamp.length > 0) {
+            Arrays.fill(this.purefps$renderedStamp, 0);
+        }
+        this.purefps$renderedCurrentStamp = 0;
+        this.purefps$renderedCxCount = 0;
+        this.purefps$renderedCyCount = 16;
+        this.purefps$renderedCzCount = 0;
+        this.purefps$renderedInfoSize = -1;
+        this.purefps$renderedSourceRef = null;
+        this.purefps$clearLayerLists();
         this.purefps$chunksToUpdateA.clear();
         this.purefps$chunksToUpdateB.clear();
         this.purefps$pass1Entities.clear();
         this.purefps$pass1TileEntities.clear();
         this.purefps$hasPass1Weather = false;
         MenuUnloadManager.onWorldChangeOrUnload();
+    }
+
+    @Unique
+    private void purefps$clearLayerLists() {
+        this.purefps$layerSolid.clear();
+        this.purefps$layerCutoutMipped.clear();
+        this.purefps$layerCutout.clear();
+        this.purefps$layerTranslucent.clear();
+        this.purefps$layerListsDirty = true;
+        this.purefps$layerListsInfoSize = -1;
+        this.purefps$layerListsSourceRef = null;
+    }
+
+    @Unique
+    private void purefps$partitionChunkIntoLayers(RenderChunk rc) {
+        if (rc == null) {
+            return;
+        }
+        CompiledChunk cc = rc.getCompiledChunk();
+        if (cc == null || cc == CompiledChunk.DUMMY) {
+            this.purefps$layerSolid.add(rc);
+            this.purefps$layerCutoutMipped.add(rc);
+            this.purefps$layerCutout.add(rc);
+            this.purefps$layerTranslucent.add(rc);
+            return;
+        }
+        if (!cc.isLayerEmpty(EnumWorldBlockLayer.SOLID)) {
+            this.purefps$layerSolid.add(rc);
+        }
+        if (!cc.isLayerEmpty(EnumWorldBlockLayer.CUTOUT_MIPPED)) {
+            this.purefps$layerCutoutMipped.add(rc);
+        }
+        if (!cc.isLayerEmpty(EnumWorldBlockLayer.CUTOUT)) {
+            this.purefps$layerCutout.add(rc);
+        }
+        if (!cc.isLayerEmpty(EnumWorldBlockLayer.TRANSLUCENT)) {
+            this.purefps$layerTranslucent.add(rc);
+        }
+    }
+
+    @Unique
+    private ArrayList<RenderChunk> purefps$getLayerList(EnumWorldBlockLayer layer) {
+        switch (layer.ordinal()) {
+            case 0:
+                return this.purefps$layerSolid;
+            case 1:
+                return this.purefps$layerCutoutMipped;
+            case 2:
+                return this.purefps$layerCutout;
+            case 3:
+                return this.purefps$layerTranslucent;
+            default:
+                return null;
+        }
+    }
+
+    @Unique
+    private void purefps$rebuildLayerListsFromRenderInfos(List<?> infos, int infoCount) {
+        this.purefps$layerSolid.clear();
+        this.purefps$layerCutoutMipped.clear();
+        this.purefps$layerCutout.clear();
+        this.purefps$layerTranslucent.clear();
+        for (int i = 0; i < infoCount; i++) {
+            Object infoObj = infos.get(i);
+            if (infoObj == null) {
+                continue;
+            }
+            RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
+            this.purefps$partitionChunkIntoLayers(rc);
+        }
+        this.purefps$layerListsSourceRef = infos;
+        this.purefps$layerListsInfoSize = infoCount;
+        this.purefps$layerListsDirty = false;
+    }
+
+    @Unique
+    private boolean purefps$rebuildVisibleChunkMarks(List<?> infos, int infoCount) {
+        if (this.viewFrustum == null || this.viewFrustum.renderChunks == null) {
+            return false;
+        }
+        RenderChunk[] chunks = this.viewFrustum.renderChunks;
+        int totalChunks = chunks.length;
+        if (totalChunks == 0) {
+            return false;
+        }
+        int rd = this.renderDistanceChunks;
+        int cxCount = (rd << 1) + 1;
+        int cyCount = 16;
+        int czCount = cxCount;
+        if (cxCount * cyCount * czCount != totalChunks) {
+            int horiz = (int) Math.round(Math.sqrt((double) totalChunks / (double) cyCount));
+            if (horiz <= 0 || horiz * horiz * cyCount != totalChunks) {
+                return false;
+            }
+            cxCount = horiz;
+            czCount = horiz;
+        }
+        this.purefps$ensureBfsCapacity(totalChunks);
+        int visStamp = ++this.purefps$renderedCurrentStamp;
+        if (visStamp == 0 || visStamp == Integer.MIN_VALUE) {
+            Arrays.fill(this.purefps$renderedStamp, 0);
+            this.purefps$renderedCurrentStamp = 1;
+            visStamp = 1;
+        }
+        int[] renderedStamp = this.purefps$renderedStamp;
+        for (int i = 0; i < infoCount; i++) {
+            Object infoObj = infos.get(i);
+            if (infoObj == null) {
+                continue;
+            }
+            RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
+            if (rc == null) {
+                continue;
+            }
+            BlockPos p = rc.getPosition();
+            if (p == null) {
+                continue;
+            }
+            int cy = p.getY() >> 4;
+            if (cy < 0 || cy >= cyCount) {
+                continue;
+            }
+            int cx = (p.getX() >> 4) % cxCount;
+            if (cx < 0) {
+                cx += cxCount;
+            }
+            int cz = (p.getZ() >> 4) % czCount;
+            if (cz < 0) {
+                cz += czCount;
+            }
+            int flat = (cz * cyCount + cy) * cxCount + cx;
+            if (flat >= 0 && flat < totalChunks) {
+                renderedStamp[flat] = visStamp;
+            }
+        }
+        this.purefps$renderedCxCount = cxCount;
+        this.purefps$renderedCyCount = cyCount;
+        this.purefps$renderedCzCount = czCount;
+        this.purefps$renderedSourceRef = infos;
+        this.purefps$renderedInfoSize = infoCount;
+        return true;
+    }
+
+    @Inject(method = "setWorldAndLoadRenderers", at = @At("HEAD"))
+    private void purefps$invalidateSkyCacheOnWorldChange(WorldClient worldClientIn, CallbackInfo ci) {
+        SkyColorCache.invalidate();
     }
 
     @Inject(method = "loadRenderers", at = @At("HEAD"))
@@ -633,8 +826,20 @@ public class MixinRenderGlobal {
             return 0;
         }
 
+        long purefps$profStart = LiveFrameProfiler.ENABLED ? System.nanoTime() : 0L;
+        try {
         List<?> infos = this.renderInfos;
         int infoCount = infos != null ? infos.size() : 0;
+
+        ArrayList<RenderChunk> layerList = null;
+        if (infoCount > 0) {
+            if (this.purefps$layerListsDirty
+                    || infos != this.purefps$layerListsSourceRef
+                    || infoCount != this.purefps$layerListsInfoSize) {
+                this.purefps$rebuildLayerListsFromRenderInfos(infos, infoCount);
+            }
+            layerList = this.purefps$getLayerList(blockLayerIn);
+        }
 
         if (blockLayerIn == EnumWorldBlockLayer.TRANSLUCENT && entityIn != null && this.renderDispatcher != null) {
             double d0 = entityIn.posX - this.prevRenderSortX;
@@ -647,25 +852,46 @@ public class MixinRenderGlobal {
                 boolean useVbo = OpenGlHelper.useVbo();
                 int layerOrd = blockLayerIn.ordinal();
                 int resorted = 0;
-                for (int i = 0; i < infoCount && resorted < 15; i++) {
-                    Object infoObj = infos.get(i);
-                    if (infoObj == null) {
-                        continue;
-                    }
-                    RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
-                    CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
-                    if (cc != null && cc.isLayerStarted(blockLayerIn)) {
-                        if (useVbo) {
-                            VertexBuffer vb = rc.getVertexBufferByLayer(layerOrd);
-                            if (vb instanceof MixinBridges.FastVertexBuffer) {
-                                int vCount = ((MixinBridges.FastVertexBuffer) vb).purefps$getVertexCount();
-                                if (vCount <= 4) {
-                                    continue;
+                if (layerList != null) {
+                    int layerCount = layerList.size();
+                    for (int i = 0; i < layerCount && resorted < 15; i++) {
+                        RenderChunk rc = layerList.get(i);
+                        CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
+                        if (cc != null && cc.isLayerStarted(blockLayerIn)) {
+                            if (useVbo) {
+                                VertexBuffer vb = rc.getVertexBufferByLayer(layerOrd);
+                                if (vb instanceof MixinBridges.FastVertexBuffer) {
+                                    int vCount = ((MixinBridges.FastVertexBuffer) vb).purefps$getVertexCount();
+                                    if (vCount <= 4) {
+                                        continue;
+                                    }
                                 }
                             }
+                            resorted++;
+                            this.renderDispatcher.updateTransparencyLater(rc);
                         }
-                        resorted++;
-                        this.renderDispatcher.updateTransparencyLater(rc);
+                    }
+                } else {
+                    for (int i = 0; i < infoCount && resorted < 15; i++) {
+                        Object infoObj = infos.get(i);
+                        if (infoObj == null) {
+                            continue;
+                        }
+                        RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
+                        CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
+                        if (cc != null && cc.isLayerStarted(blockLayerIn)) {
+                            if (useVbo) {
+                                VertexBuffer vb = rc.getVertexBufferByLayer(layerOrd);
+                                if (vb instanceof MixinBridges.FastVertexBuffer) {
+                                    int vCount = ((MixinBridges.FastVertexBuffer) vb).purefps$getVertexCount();
+                                    if (vCount <= 4) {
+                                        continue;
+                                    }
+                                }
+                            }
+                            resorted++;
+                            this.renderDispatcher.updateTransparencyLater(rc);
+                        }
                     }
                 }
             }
@@ -678,7 +904,28 @@ public class MixinRenderGlobal {
 
         int visibleCount = 0;
         boolean reverse = (blockLayerIn == EnumWorldBlockLayer.TRANSLUCENT);
-        if (reverse) {
+        if (layerList != null) {
+            int layerCount = layerList.size();
+            if (reverse) {
+                for (int i = layerCount - 1; i >= 0; i--) {
+                    RenderChunk rc = layerList.get(i);
+                    CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
+                    if (cc != null && !cc.isLayerEmpty(blockLayerIn)) {
+                        visibleCount++;
+                        container.addRenderChunk(rc, blockLayerIn);
+                    }
+                }
+            } else {
+                for (int i = 0; i < layerCount; i++) {
+                    RenderChunk rc = layerList.get(i);
+                    CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
+                    if (cc != null && !cc.isLayerEmpty(blockLayerIn)) {
+                        visibleCount++;
+                        container.addRenderChunk(rc, blockLayerIn);
+                    }
+                }
+            }
+        } else if (reverse) {
             for (int i = infoCount - 1; i >= 0; i--) {
                 Object infoObj = infos.get(i);
                 if (infoObj == null) {
@@ -725,6 +972,18 @@ public class MixinRenderGlobal {
             this.renderBlockLayer(blockLayerIn);
         }
         return visibleCount;
+        } finally {
+            if (LiveFrameProfiler.ENABLED) {
+                long elapsed = System.nanoTime() - purefps$profStart;
+                if (blockLayerIn == EnumWorldBlockLayer.SOLID) {
+                    LiveFrameProfiler.addTerrainSolidNs(elapsed);
+                } else if (blockLayerIn == EnumWorldBlockLayer.CUTOUT_MIPPED || blockLayerIn == EnumWorldBlockLayer.CUTOUT) {
+                    LiveFrameProfiler.addTerrainCutoutNs(elapsed);
+                } else if (blockLayerIn == EnumWorldBlockLayer.TRANSLUCENT) {
+                    LiveFrameProfiler.addTerrainTranslucentNs(elapsed);
+                }
+            }
+        }
     }
 
     /**
@@ -767,7 +1026,12 @@ public class MixinRenderGlobal {
         if (this.renderDispatcher == null || this.chunksToUpdate == null) {
             return;
         }
-        this.displayListEntitiesDirty |= this.renderDispatcher.runChunkUploads(finishTimeNano);
+        long purefps$profStart = LiveFrameProfiler.ENABLED ? System.nanoTime() : 0L;
+        try {
+        if (this.renderDispatcher.runChunkUploads(finishTimeNano)) {
+            this.displayListEntitiesDirty = true;
+            this.purefps$layerListsDirty = true;
+        }
 
         if (PureFPSConfig.enabled && PureFPSConfig.smartChunkUpdates) {
             if (this.chunksToUpdate.isEmpty() && !SmartChunkUpdateScheduler.hasPendingInitialBake()) {
@@ -804,6 +1068,11 @@ public class MixinRenderGlobal {
                 break;
             }
         }
+        } finally {
+            if (LiveFrameProfiler.ENABLED) {
+                LiveFrameProfiler.addUpdateChunksNs(System.nanoTime() - purefps$profStart);
+            }
+        }
     }
 
     /**
@@ -820,6 +1089,8 @@ public class MixinRenderGlobal {
             int frameCount,
             boolean playerSpectator
     ) {
+        long purefps$profStart = LiveFrameProfiler.ENABLED ? System.nanoTime() : 0L;
+        try {
         OcclusionCuller.setActiveCamera(camera);
 
         if (viewEntity != null && PureFPSConfig.enabled && PureFPSConfig.lazyTerrainSetup) {
@@ -927,6 +1198,15 @@ public class MixinRenderGlobal {
             ArrayList<Object> infos = PUREFPS_RENDER_INFOS;
             infos.clear();
             this.renderInfos = infos;
+            this.purefps$layerSolid.clear();
+            this.purefps$layerCutoutMipped.clear();
+            this.purefps$layerCutout.clear();
+            this.purefps$layerTranslucent.clear();
+            this.purefps$layerListsSourceRef = infos;
+            this.purefps$layerListsInfoSize = 0;
+            this.purefps$layerListsDirty = false;
+            this.purefps$renderedSourceRef = infos;
+            this.purefps$renderedInfoSize = 0;
 
             RenderChunk[] chunks = this.viewFrustum.renderChunks;
             if (chunks != null && chunks.length > 0) {
@@ -952,6 +1232,16 @@ public class MixinRenderGlobal {
                     this.purefps$currentStamp = 1;
                     stamp = 1;
                 }
+                int[] renderedStamp = this.purefps$renderedStamp;
+                int visStamp = ++this.purefps$renderedCurrentStamp;
+                if (visStamp == 0 || visStamp == Integer.MIN_VALUE) {
+                    Arrays.fill(renderedStamp, 0);
+                    this.purefps$renderedCurrentStamp = 1;
+                    visStamp = 1;
+                }
+                this.purefps$renderedCxCount = cxCount;
+                this.purefps$renderedCyCount = cyCount;
+                this.purefps$renderedCzCount = czCount;
 
                 RenderChunk[] poolChunks = this.purefps$poolChunks;
                 byte[] poolFacingOrd = this.purefps$poolFacingOrd;
@@ -987,7 +1277,27 @@ public class MixinRenderGlobal {
                     }
 
                     if (cameraEnclosed && !playerSpectator) {
+                        startChunk.setFrameIndex(frameCount);
+                        BlockPos sp = startChunk.getPosition();
+                        if (sp != null) {
+                            int scy = sp.getY() >> 4;
+                            if (scy >= 0 && scy < cyCount) {
+                                int scx = (sp.getX() >> 4) % cxCount;
+                                if (scx < 0) {
+                                    scx += cxCount;
+                                }
+                                int scz = (sp.getZ() >> 4) % czCount;
+                                if (scz < 0) {
+                                    scz += czCount;
+                                }
+                                int sFlat = (scz * cyCount + scy) * cxCount + scx;
+                                if (sFlat >= 0 && sFlat < totalChunks) {
+                                    renderedStamp[sFlat] = visStamp;
+                                }
+                            }
+                        }
                         infos.add(this.purefps$acquireRenderInfo(0, startChunk, -1, 0));
+                        this.purefps$partitionChunkIntoLayers(startChunk);
                         poolChunks[0] = startChunk;
                         poolUsed = 1;
                     } else {
@@ -1094,6 +1404,13 @@ public class MixinRenderGlobal {
                     int rcz = poolZ[slot];
 
                     infos.add(this.purefps$acquireRenderInfo(slot, rc, fOrd, parentCounter));
+                    if (cy >= 0 && cy < cyCount) {
+                        int flat = (cz * cyCount + cy) * cxCount + cx;
+                        if (flat >= 0 && flat < totalChunks) {
+                            renderedStamp[flat] = visStamp;
+                        }
+                    }
+                    this.purefps$partitionChunkIntoLayers(rc);
 
                     EnumFacing parentOpp = (fOrd >= 0) ? PUREFPS_OPPOSITE_FACINGS[fOrd] : null;
                     CompiledChunk compiled = (renderChunksMany && fOrd >= 0) ? rc.getCompiledChunk() : null;
@@ -1173,6 +1490,12 @@ public class MixinRenderGlobal {
                     if (poolUsed > this.purefps$poolHighWater) {
                         this.purefps$poolHighWater = poolUsed;
                     }
+                    int finalInfoCount = infos.size();
+                    this.purefps$renderedSourceRef = infos;
+                    this.purefps$renderedInfoSize = finalInfoCount;
+                    this.purefps$layerListsSourceRef = infos;
+                    this.purefps$layerListsInfoSize = finalInfoCount;
+                    this.purefps$layerListsDirty = false;
                 }
             }
         }
@@ -1220,6 +1543,7 @@ public class MixinRenderGlobal {
                     this.mc.mcProfiler.startSection("build near");
                     this.renderDispatcher.updateChunkNow(rc);
                     rc.setNeedsUpdate(false);
+                    this.purefps$layerListsDirty = true;
                     this.mc.mcProfiler.endSection();
                 } else {
                     nextUpdates.add(rc);
@@ -1231,6 +1555,12 @@ public class MixinRenderGlobal {
             nextUpdates.addAll(prevUpdates);
         }
         this.mc.mcProfiler.endSection();
+        } finally {
+            if (LiveFrameProfiler.ENABLED) {
+                LiveFrameProfiler.addSetupTerrainNs(System.nanoTime() - purefps$profStart);
+                LiveFrameProfiler.setChunksRendered(this.renderInfos != null ? this.renderInfos.size() : 0);
+            }
+        }
     }
 
     /**
@@ -1277,6 +1607,8 @@ public class MixinRenderGlobal {
             EntityShadowBatcher.beginFrame();
         }
         FastFontBatcher.beginOuterBatch();
+        long purefps$profEntStart = 0L;
+        boolean purefps$profEntRecorded = false;
 
         try {
             WorldClient world = this.theWorld;
@@ -1374,49 +1706,92 @@ public class MixinRenderGlobal {
             }
 
             world.theProfiler.endStartSection("entities");
+            purefps$profEntStart = LiveFrameProfiler.ENABLED ? System.nanoTime() : 0L;
             if (pass == 0) {
                 List<?> infos = this.renderInfos;
                 int infoCount = infos != null ? infos.size() : 0;
-                for (int i = 0; i < infoCount; i++) {
-                    Object infoObj = infos.get(i);
-                    if (infoObj == null) {
+                ViewFrustum vf = this.viewFrustum;
+                RenderChunk[] chunks = vf != null ? vf.renderChunks : null;
+                boolean hasStampGrid = false;
+                if (infoCount > 0 && chunks != null && chunks.length > 0) {
+                    if (infos != this.purefps$renderedSourceRef
+                            || infoCount != this.purefps$renderedInfoSize
+                            || this.purefps$renderedCxCount <= 0
+                            || this.purefps$renderedCyCount <= 0
+                            || this.purefps$renderedCzCount <= 0
+                            || this.purefps$renderedCxCount * this.purefps$renderedCyCount * this.purefps$renderedCzCount != chunks.length) {
+                        hasStampGrid = this.purefps$rebuildVisibleChunkMarks(infos, infoCount);
+                    } else {
+                        hasStampGrid = true;
+                    }
+                }
+                int[] renderedStamp = this.purefps$renderedStamp;
+                int visStamp = this.purefps$renderedCurrentStamp;
+                int cxCount = this.purefps$renderedCxCount;
+                int cyCount = this.purefps$renderedCyCount;
+                int czCount = this.purefps$renderedCzCount;
+                int loadedCount = loadedEntities.size();
+                for (int i = 0; i < loadedCount; i++) {
+                    Entity entity = loadedEntities.get(i);
+                    if (entity == null) {
                         continue;
                     }
-                    RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
-                    if (rc == null) {
+                    boolean forceCheck = entity.ignoreFrustumCheck || entity.riddenByEntity == player;
+                    boolean inLoaded = entity.addedToChunk
+                            || entity == activeViewEntity
+                            || entity.riddenByEntity == player
+                            || entity.posY < 0.0D
+                            || entity.posY >= 256.0D;
+                    if (!inLoaded) {
                         continue;
                     }
-                    BlockPos rcPos = rc.getPosition();
-                    Chunk chunk = world.getChunkFromChunkCoords(rcPos.getX() >> 4, rcPos.getZ() >> 4);
-                    if (chunk == null) {
-                        continue;
-                    }
-                    ClassInheritanceMultiMap<Entity>[] entityLists = chunk.getEntityLists();
-                    int sectionY = rcPos.getY() >> 4;
-                    if (entityLists == null || sectionY < 0 || sectionY >= entityLists.length) {
-                        continue;
-                    }
-                    ClassInheritanceMultiMap<Entity> entityMap = entityLists[sectionY];
-                    if (entityMap == null || entityMap.isEmpty()) {
-                        continue;
-                    }
-                    @SuppressWarnings("unchecked")
-                    List<Entity> entities = ((MixinClassInheritanceMultiMapAccessor<Entity>) (Object) entityMap).purefps$getValues();
-                    int entityCount = entities != null ? entities.size() : 0;
-                    for (int j = 0; j < entityCount; j++) {
-                        Entity entity = entities.get(j);
-                        if (entity == null) {
+                    if (!forceCheck) {
+                        if (!hasStampGrid) {
                             continue;
                         }
-                        if (entity.shouldRenderInPass(1)) {
-                            this.purefps$pass1Entities.add(entity);
+                        int ex = MathHelper.floor_double(entity.posX);
+                        int ey = MathHelper.floor_double(entity.posY);
+                        int ez = MathHelper.floor_double(entity.posZ);
+                        int ecx = ex >> 4;
+                        int ecy = ey >> 4;
+                        if (ecy < 0) {
+                            ecy = 0;
+                        } else if (ecy >= cyCount) {
+                            ecy = cyCount - 1;
                         }
-                        if (!entity.shouldRenderInPass(0)) {
+                        int ecz = ez >> 4;
+                        int cx = ecx % cxCount;
+                        if (cx < 0) {
+                            cx += cxCount;
+                        }
+                        int cz = ecz % czCount;
+                        if (cz < 0) {
+                            cz += czCount;
+                        }
+                        int flat = (cz * cyCount + ecy) * cxCount + cx;
+                        if (flat < 0 || flat >= renderedStamp.length || renderedStamp[flat] != visStamp) {
                             continue;
                         }
-                        this.purefps$renderSingleEntity(entity, rm, world, camera, player, activeViewEntity,
-                                viewX, viewY, viewZ, partialTicks, isFirstPerson, isSleeping);
+                        RenderChunk rc = chunks[flat];
+                        if (rc == null) {
+                            continue;
+                        }
+                        BlockPos rcPos = rc.getPosition();
+                        if (rcPos == null
+                                || rcPos.getX() != (ecx << 4)
+                                || rcPos.getY() != (ecy << 4)
+                                || rcPos.getZ() != (ecz << 4)) {
+                            continue;
+                        }
                     }
+                    if (entity.shouldRenderInPass(1)) {
+                        this.purefps$pass1Entities.add(entity);
+                    }
+                    if (!entity.shouldRenderInPass(0)) {
+                        continue;
+                    }
+                    this.purefps$renderSingleEntity(entity, rm, world, camera, player, activeViewEntity,
+                            viewX, viewY, viewZ, partialTicks, isFirstPerson, isSleeping, false);
                 }
             } else {
                 int p1Count = this.purefps$pass1Entities.size();
@@ -1426,12 +1801,24 @@ public class MixinRenderGlobal {
                         continue;
                     }
                     this.purefps$renderSingleEntity(entity, rm, world, camera, player, activeViewEntity,
-                            viewX, viewY, viewZ, partialTicks, isFirstPerson, isSleeping);
+                            viewX, viewY, viewZ, partialTicks, isFirstPerson, isSleeping, true);
+                }
+            }
+            if (LiveFrameProfiler.ENABLED && !purefps$profEntRecorded) {
+                long purefps$profEntElapsed = System.nanoTime() - purefps$profEntStart;
+                purefps$profEntRecorded = true;
+                if (pass == 0) {
+                    LiveFrameProfiler.setRenderedEntities(this.countEntitiesRendered);
+                    LiveFrameProfiler.addEntitiesPass0Ns(purefps$profEntElapsed);
+                } else if (pass == 1) {
+                    LiveFrameProfiler.addEntitiesPass1Ns(purefps$profEntElapsed);
                 }
             }
 
             world.theProfiler.endStartSection("blockentities");
             RenderHelper.enableStandardItemLighting();
+            long purefps$profTeStart = LiveFrameProfiler.ENABLED ? System.nanoTime() : 0L;
+            try {
             teDispatcher.preDrawBatch();
 
             if (pass == 0) {
@@ -1513,16 +1900,48 @@ public class MixinRenderGlobal {
                 }
                 this.postRenderDamagedBlocks();
             }
+            } finally {
+                if (LiveFrameProfiler.ENABLED) {
+                    LiveFrameProfiler.addTileEntitiesNs(System.nanoTime() - purefps$profTeStart);
+                }
+            }
 
             minecraft.entityRenderer.disableLightmap();
             minecraft.mcProfiler.endSection();
 
             if (pass == 0) {
-                EntityShadowBatcher.flush();
+                if (LiveFrameProfiler.ENABLED) {
+                    long purefps$profShGpu = System.nanoTime();
+                    try {
+                        EntityShadowBatcher.flush();
+                    } finally {
+                        LiveFrameProfiler.addShadowsGpuNs(System.nanoTime() - purefps$profShGpu);
+                    }
+                } else {
+                    EntityShadowBatcher.flush();
+                }
             }
 
-            this.purefps$flushTextBatches();
+            if (LiveFrameProfiler.ENABLED) {
+                long purefps$profTxtGpu = System.nanoTime();
+                try {
+                    this.purefps$flushTextBatches();
+                } finally {
+                    LiveFrameProfiler.addNametagsGpuNs(System.nanoTime() - purefps$profTxtGpu);
+                }
+            } else {
+                this.purefps$flushTextBatches();
+            }
         } finally {
+            if (LiveFrameProfiler.ENABLED && !purefps$profEntRecorded && purefps$profEntStart != 0L) {
+                long purefps$profEntElapsed = System.nanoTime() - purefps$profEntStart;
+                if (pass == 0) {
+                    LiveFrameProfiler.setRenderedEntities(this.countEntitiesRendered);
+                    LiveFrameProfiler.addEntitiesPass0Ns(purefps$profEntElapsed);
+                } else if (pass == 1) {
+                    LiveFrameProfiler.addEntitiesPass1Ns(purefps$profEntElapsed);
+                }
+            }
             if (pass == 0) {
                 EntityShadowBatcher.reset();
             } else {
@@ -1553,14 +1972,16 @@ public class MixinRenderGlobal {
             double viewZ,
             float partialTicks,
             boolean isFirstPerson,
-            boolean isSleeping
+            boolean isSleeping,
+            boolean checkBlockLoaded
     ) {
         boolean shouldRender = rm.shouldRender(entity, camera, viewX, viewY, viewZ) || entity.riddenByEntity == player;
         if (shouldRender) {
             if (entity == activeViewEntity && isFirstPerson && !isSleeping) {
                 return;
             }
-            if (entity.posY < 0.0D
+            if (!checkBlockLoaded
+                    || entity.posY < 0.0D
                     || entity.posY >= 256.0D
                     || world.isBlockLoaded(WorldLookupCaches.acquirePos(
                         MathHelper.floor_double(entity.posX),

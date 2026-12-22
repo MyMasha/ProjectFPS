@@ -11,7 +11,9 @@ import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.texture.ITextureObject;
 import net.minecraft.client.renderer.texture.TextureManager;
+import net.minecraft.client.renderer.texture.TextureUtil;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
+import net.minecraft.client.resources.IResource;
 import net.minecraft.client.resources.IResourceManager;
 import net.minecraft.util.ResourceLocation;
 import org.lwjgl.opengl.GL11;
@@ -25,8 +27,13 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.awt.image.BufferedImage;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Optimise massivement FontRenderer sans AUCUNE perte visuelle et avec ZÉRO allocation CallbackInfo sur le chemin chaud :
@@ -44,6 +51,17 @@ public abstract class MixinFontRenderer {
 
     @Unique
     private static final float PUREFPS_INV_256 = 1.0F / 256.0F;
+
+    @Unique
+    private static final int[] PUREFPS_PREWARM_UNICODE_PAGES = {
+            0x00, 0x26, 0x27, 0x25, 0x20, 0x21, 0x22, 0x23, 0x24, 0x28, 0x29, 0x2A, 0x2B, 0xFE, 0xFF
+    };
+
+    @Unique
+    private static final ConcurrentHashMap<Integer, BufferedImage> PUREFPS_PREWARMED_PAGES = new ConcurrentHashMap<>();
+
+    @Unique
+    private static final AtomicInteger PUREFPS_PREWARM_GEN = new AtomicInteger(0);
 
     @Shadow
     @Final
@@ -102,6 +120,9 @@ public abstract class MixinFontRenderer {
     private final int[] purefps$unicodePageTexIds = new int[256];
 
     @Unique
+    private final int[] purefps$ownedUnicodeGlTexIds = new int[256];
+
+    @Unique
     private int purefps$stringBatchDepth = 0;
 
     @Unique
@@ -118,8 +139,60 @@ public abstract class MixinFontRenderer {
         this.purefps$widthCache.clear();
         this.purefps$asciiGlTextureId = -1;
         Arrays.fill(this.purefps$unicodePageTexIds, 0);
+        for (int i = 0; i < this.purefps$ownedUnicodeGlTexIds.length; i++) {
+            int ownedId = this.purefps$ownedUnicodeGlTexIds[i];
+            if (ownedId > 0) {
+                TextureUtil.deleteTexture(ownedId);
+                this.purefps$ownedUnicodeGlTexIds[i] = 0;
+            }
+        }
         FastFontBatcher.invalidateGlState();
         FastSkullCache.clear();
+        if (this.locationFontTexture != null && "textures/font/ascii.png".equals(this.locationFontTexture.getResourcePath())) {
+            int gen = PUREFPS_PREWARM_GEN.incrementAndGet();
+            PUREFPS_PREWARMED_PAGES.clear();
+            if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer && resourceManager != null) {
+                purefps$startUnicodePrewarm(resourceManager, gen);
+            }
+        }
+    }
+
+    @Unique
+    private static void purefps$startUnicodePrewarm(final IResourceManager resourceManager, final int gen) {
+        Thread worker = new Thread(() -> {
+            for (int page : PUREFPS_PREWARM_UNICODE_PAGES) {
+                if (PUREFPS_PREWARM_GEN.get() != gen) {
+                    return;
+                }
+                ResourceLocation loc = new ResourceLocation(String.format(Locale.ROOT, "textures/font/unicode_page_%02x.png", page));
+                try {
+                    IResource res = resourceManager.getResource(loc);
+                    if (res == null) {
+                        continue;
+                    }
+                    try (InputStream in = res.getInputStream()) {
+                        if (in == null) {
+                            continue;
+                        }
+                        BufferedImage img = TextureUtil.readBufferedImage(in);
+                        if (img != null) {
+                            if (PUREFPS_PREWARM_GEN.get() != gen) {
+                                return;
+                            }
+                            PUREFPS_PREWARMED_PAGES.put(page, img);
+                            if (PUREFPS_PREWARM_GEN.get() != gen) {
+                                PUREFPS_PREWARMED_PAGES.remove(page, img);
+                                return;
+                            }
+                        }
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                }
+            }
+        }, "PureFPS-UnicodePrewarm");
+        worker.setDaemon(true);
+        worker.setPriority(Thread.MIN_PRIORITY);
+        worker.start();
     }
 
     @Inject(method = "setUnicodeFlag", at = @At("HEAD"))
@@ -300,31 +373,40 @@ public abstract class MixinFontRenderer {
         float drawW = span * 0.5F;
         float advance = (glyphEnd - glyphStart) * 0.5F + 1.0F;
 
-        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer && this.purefps$stringBatchDepth > 0) {
-            int pageTexId = this.purefps$resolveUnicodePageGlTextureId(pageIndex);
-            if (pageTexId > 0) {
-                FastFontBatcher.appendUnicodeGlyph(
-                        pageTexId,
-                        this.posX,
-                        this.posY,
-                        u0,
-                        v0,
-                        u1,
-                        v1,
-                        drawW,
-                        italicSkew,
-                        this.purefps$curR,
-                        this.purefps$curG,
-                        this.purefps$curB,
-                        this.purefps$curA
-                );
-                return advance;
+        int resolvedFallbackTex = -1;
+        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) {
+            if (this.purefps$stringBatchDepth > 0) {
+                int pageTexId = this.purefps$resolveUnicodePageGlTextureId(pageIndex);
+                if (pageTexId > 0) {
+                    FastFontBatcher.appendUnicodeGlyph(
+                            pageTexId,
+                            this.posX,
+                            this.posY,
+                            u0,
+                            v0,
+                            u1,
+                            v1,
+                            drawW,
+                            italicSkew,
+                            this.purefps$curR,
+                            this.purefps$curG,
+                            this.purefps$curB,
+                            this.purefps$curA
+                    );
+                    return advance;
+                }
+            } else {
+                resolvedFallbackTex = this.purefps$resolveUnicodePageGlTextureId(pageIndex);
             }
         }
 
         FastFontBatcher.flushIfPending();
         GlStateManager.color(this.purefps$curR, this.purefps$curG, this.purefps$curB, this.purefps$curA);
-        this.bindTexture(this.getUnicodePageLocation(pageIndex));
+        if (resolvedFallbackTex > 0) {
+            GlStateManager.bindTexture(resolvedFallbackTex);
+        } else {
+            this.bindTexture(this.getUnicodePageLocation(pageIndex));
+        }
         this.purefps$drawImmediateGlyphQuad(u0, v0, u1, v1, drawW, italicSkew);
         return advance;
     }
@@ -478,6 +560,44 @@ public abstract class MixinFontRenderer {
         return texId;
     }
 
+    @Inject(method = "loadGlyphTexture", at = @At("HEAD"), cancellable = true)
+    private void purefps$loadPrewarmedGlyphTexture(int page, CallbackInfo ci) {
+        if (!PureFPSConfig.enabled || !PureFPSConfig.fastFontRenderer) {
+            return;
+        }
+        int texId = this.purefps$resolveUnicodePageGlTextureId(page);
+        if (texId > 0) {
+            GlStateManager.bindTexture(texId);
+            ci.cancel();
+        }
+    }
+
+    @Unique
+    private int purefps$tryUploadPrewarmedUnicodePage(int page) {
+        BufferedImage img = PUREFPS_PREWARMED_PAGES.remove(page);
+        if (img == null) {
+            return -1;
+        }
+        FastFontBatcher.flushIfPending();
+        int glTexId = TextureUtil.glGenTextures();
+        if (glTexId <= 0) {
+            return -1;
+        }
+        try {
+            TextureUtil.uploadTextureImageAllocate(glTexId, img, false, false);
+        } catch (RuntimeException e) {
+            TextureUtil.deleteTexture(glTexId);
+            return -1;
+        }
+        int prevOwned = this.purefps$ownedUnicodeGlTexIds[page];
+        if (prevOwned > 0 && prevOwned != glTexId) {
+            TextureUtil.deleteTexture(prevOwned);
+        }
+        this.purefps$ownedUnicodeGlTexIds[page] = glTexId;
+        this.purefps$unicodePageTexIds[page] = glTexId;
+        return glTexId;
+    }
+
     @Unique
     private int purefps$resolveUnicodePageGlTextureId(int page) {
         if (page < 0 || page >= 256) {
@@ -487,7 +607,23 @@ public abstract class MixinFontRenderer {
         if (cached > 0) {
             return cached;
         }
-        int id = this.purefps$resolveGlTextureId(this.getUnicodePageLocation(page));
+        ResourceLocation loc = this.getUnicodePageLocation(page);
+        if (this.renderEngine != null && loc != null) {
+            ITextureObject existing = this.renderEngine.getTexture(loc);
+            if (existing != null) {
+                PUREFPS_PREWARMED_PAGES.remove(page);
+                int existingId = existing.getGlTextureId();
+                if (existingId > 0) {
+                    this.purefps$unicodePageTexIds[page] = existingId;
+                    return existingId;
+                }
+            }
+        }
+        int prewarmedId = this.purefps$tryUploadPrewarmedUnicodePage(page);
+        if (prewarmedId > 0) {
+            return prewarmedId;
+        }
+        int id = this.purefps$resolveGlTextureId(loc);
         if (id > 0) {
             this.purefps$unicodePageTexIds[page] = id;
             return id;

@@ -4,6 +4,7 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.BlackHoleEmergenceRenderer;
 import dev.purefps.core.BorderlessWindowHelper;
 import dev.purefps.core.GpuFramePacer;
+import dev.purefps.core.LiveFrameProfiler;
 import dev.purefps.core.MenuCursorRenderer;
 import dev.purefps.core.MenuUnloadManager;
 import dev.purefps.core.SeamlessLaunchTransition;
@@ -78,6 +79,9 @@ public abstract class MixinMinecraft {
     @Unique
     private long purefps$schedTasksDeadlineNs = 0L;
 
+    @Unique
+    private long purefps$profTickStart = 0L;
+
     /**
      * Élimine le point de synchronisation bloquant glGetError() appelé 2 fois par frame ("Pre render" / "Post render")
      * lorsque {@code disableGlErrorChecks} est actif.
@@ -96,6 +100,9 @@ public abstract class MixinMinecraft {
      */
     @Overwrite
     public int getLimitFramerate() {
+        if (LiveFrameProfiler.UNCAPPED && this.theWorld != null && this.currentScreen == null) {
+            return 260;
+        }
         if (PureFPSConfig.enabled && PureFPSConfig.unfocusedFpsLimiter) {
             if (BorderlessWindowHelper.isCachedDisplayCreated() && !BorderlessWindowHelper.isCachedDisplayActive()) {
                 int baseUnfocused = Math.max(1, PureFPSConfig.unfocusedFpsLimit);
@@ -133,6 +140,7 @@ public abstract class MixinMinecraft {
         Minecraft mc = (Minecraft) (Object) this;
         dev.purefps.core.ClientHangWatchdog.start(mc.mcDataDir);
         dev.purefps.core.ClientHangWatchdog.markPhase("startGame:head", false);
+        PureFPSConfig.init(mc.mcDataDir);
         this.session = dev.purefps.core.EphemeralSessionBridge.resolveSession(this.session);
         dev.purefps.core.VulkanBackendHelper.preloadZinkIfConfigured();
         SeamlessLaunchTransition.onStartGameHead(mc);
@@ -241,6 +249,41 @@ public abstract class MixinMinecraft {
         MenuCursorRenderer.onBeforeSwapBuffers((Minecraft) (Object) this);
     }
 
+    @Redirect(
+            method = "updateDisplay",
+            at = @At(value = "INVOKE", target = "Lorg/lwjgl/opengl/Display;update()V", remap = false)
+    )
+    private void purefps$profSwapBuffers() {
+        if (!LiveFrameProfiler.ENABLED) {
+            Display.update();
+            return;
+        }
+        long t0 = System.nanoTime();
+        try {
+            Display.update();
+        } finally {
+            LiveFrameProfiler.addSwapBuffersNs(System.nanoTime() - t0);
+        }
+    }
+
+    @Inject(method = "runTick", at = @At("HEAD"))
+    private void purefps$profRunTickHead(CallbackInfo ci) {
+        if (LiveFrameProfiler.ENABLED) {
+            this.purefps$profTickStart = System.nanoTime();
+        }
+    }
+
+    @Inject(method = "runTick", at = @At("RETURN"))
+    private void purefps$profRunTickReturn(CallbackInfo ci) {
+        if (LiveFrameProfiler.ENABLED) {
+            long start = this.purefps$profTickStart;
+            if (start != 0L) {
+                this.purefps$profTickStart = 0L;
+                LiveFrameProfiler.addRunTickNs(System.nanoTime() - start);
+            }
+        }
+    }
+
     @Inject(method = "displayGuiScreen", at = @At("RETURN"))
     private void purefps$ensureCursorOnGuiOpen(GuiScreen guiScreenIn, CallbackInfo ci) {
         if (this.currentScreen != null) {
@@ -269,6 +312,9 @@ public abstract class MixinMinecraft {
 
     @Inject(method = "runGameLoop", at = @At("HEAD"))
     private void purefps$restoreCursorOnFocusRegain(CallbackInfo ci) {
+        if (LiveFrameProfiler.ENABLED) {
+            LiveFrameProfiler.onFrameStart();
+        }
         this.purefps$schedTasksRan = 0;
         this.purefps$schedTasksDeadlineNs = 0L;
         dev.purefps.core.ClientHangWatchdog.heartbeat();
@@ -313,6 +359,9 @@ public abstract class MixinMinecraft {
 
     @Inject(method = "shutdownMinecraftApplet", at = @At("HEAD"))
     private void purefps$flushDirtyConfigOnShutdown(CallbackInfo ci) {
+        if (LiveFrameProfiler.ENABLED) {
+            LiveFrameProfiler.flushOnce();
+        }
         dev.purefps.core.ClientHangWatchdog.shutdown();
         if (Display.isCreated()) {
             try { GpuFramePacer.release(); } catch (Throwable ignored) {}
@@ -332,6 +381,8 @@ public abstract class MixinMinecraft {
             try { dev.purefps.core.TerrainShaderProgram.cleanup(); } catch (Throwable ignored) {}
             try { dev.purefps.core.QuadIndexBuffer.cleanup(); } catch (Throwable ignored) {}
         }
+        try { dev.purefps.core.SkyColorCache.invalidate(); } catch (Throwable ignored) {}
+        try { dev.purefps.core.RenderHelperCache.reset(); } catch (Throwable ignored) {}
         dev.purefps.module.MashModules.saveNow();
         PureFPSConfig.save();
     }
@@ -422,5 +473,8 @@ public abstract class MixinMinecraft {
             GpuFramePacer.onFramePresented();
         }
         PureFPSConfig.endFrameStats();
+        if (LiveFrameProfiler.ENABLED) {
+            LiveFrameProfiler.onFrameEnd((Minecraft) (Object) this);
+        }
     }
 }
