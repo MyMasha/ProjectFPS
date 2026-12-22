@@ -89,8 +89,10 @@ public final class SeamlessLaunchTransition {
         boolean prop = Boolean.getBoolean("purefps.seamlessLaunch");
         evaluateHandoffActivation(prop, dataDir, System.currentTimeMillis());
 
-        if (active || PureFPSConfig.borderlessFullscreen) {
+        if (PureFPSConfig.isBorderlessMode()) {
             System.setProperty("org.lwjgl.opengl.Window.undecorated", "true");
+        } else {
+            System.setProperty("org.lwjgl.opengl.Window.undecorated", "false");
         }
     }
 
@@ -115,7 +117,7 @@ public final class SeamlessLaunchTransition {
         if (!checked) {
             onStartGameHead(mc);
         }
-        if (!active && !PureFPSConfig.borderlessFullscreen) {
+        if (!PureFPSConfig.isBorderlessMode()) {
             return false;
         }
         return BorderlessWindowHelper.applyInitialBorderless(mc);
@@ -128,7 +130,7 @@ public final class SeamlessLaunchTransition {
     public static void onDisplayCreated(Minecraft mc) {
         BorderlessWindowHelper.installBlackWindowBackground();
 
-        if (active || PureFPSConfig.borderlessFullscreen) {
+        if (PureFPSConfig.isBorderlessMode()) {
             // Sous rideau Launcher (active=true) : placement silencieux SWP_NOACTIVATE ; en lancement direct : activation immédiate
             BorderlessWindowHelper.ensurePostCreateBorderlessPlacement(mc, !active);
         }

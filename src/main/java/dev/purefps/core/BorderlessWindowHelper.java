@@ -37,6 +37,8 @@ public final class BorderlessWindowHelper {
         int WS_CLIPCHILDREN = 0x02000000;
         int WS_OVERLAPPEDWINDOW = 0x00CF0000;
         int WS_EX_LAYERED = 0x00080000;
+        int SWP_NOSIZE = 0x0001;
+        int SWP_NOMOVE = 0x0002;
         int SWP_NOZORDER = 0x0004;
         int SWP_NOACTIVATE = 0x0010;
         int SWP_FRAMECHANGED = 0x0020;
@@ -128,6 +130,9 @@ public final class BorderlessWindowHelper {
     private static byte clientHardwareCursorBlank = -1; // -1=unset, 0=false, 1=true
 
     private static volatile boolean currentlyBorderless = false;
+    private static volatile boolean applyingDisplayMode = false;
+    private static Field mcFullscreenField = null;
+    private static boolean mcFullscreenFieldResolved = false;
     private static int savedWindowedW = 1280;
     private static int savedWindowedH = 720;
     private static final int MAX_BORDERLESS_DIM = 32768;
@@ -555,7 +560,7 @@ public final class BorderlessWindowHelper {
     }
 
     public static int[] computeActiveBorderlessBounds(int deskW, int deskH) {
-        if (!PureFPSConfig.borderlessDwmSafe) {
+        if (!PureFPSConfig.borderlessDwmSafe && !VulkanBackendHelper.isVulkanActive()) {
             return new int[]{0, 0, clampDim(deskW, 854), clampDim(deskH, 480)};
         }
         return computeDwmSafeBorderlessBounds(deskW, deskH);
@@ -620,63 +625,155 @@ public final class BorderlessWindowHelper {
         }
     }
 
+    private static void syncMinecraftFullscreenField(Minecraft mc, boolean isFullscreen) {
+        if (mc == null) {
+            return;
+        }
+        try {
+            if (!mcFullscreenFieldResolved) {
+                mcFullscreenFieldResolved = true;
+                mcFullscreenField = findAccessibleField(Minecraft.class, "fullscreen");
+                if (mcFullscreenField == null) {
+                    mcFullscreenField = findAccessibleField(Minecraft.class, "field_71431_Q");
+                }
+            }
+            if (mcFullscreenField != null) {
+                mcFullscreenField.setBoolean(mc, isFullscreen);
+            }
+        } catch (Exception | LinkageError ignored) {
+        }
+        if (mc.gameSettings != null) {
+            mc.gameSettings.fullScreen = isFullscreen;
+        }
+    }
+
     /**
-     * Bascule instantanément F11 entre Plein Écran Sans Bordure Natif et Fenêtré décoré centré (zéro écran noir).
+     * Bascule en direct (sans redémarrer) entre :
+     * - "windowed"   : fenêtre décorée redimensionnable (WS_OVERLAPPEDWINDOW, 1280x720 centrée)
+     * - "borderless" : fenêtre sans bordure couvrant le moniteur (+1px si borderlessDwmSafe ou Vulkan)
+     * - "fullscreen" : plein écran exclusif natif (Display.setFullscreen(true))
      */
-    public static boolean toggleBorderlessFullscreen(Minecraft mc) {
+    public static void applyDisplayModeLive(Minecraft mc, String mode) {
+        final String targetMode = PureFPSConfig.normalizeDisplayMode(mode);
+        if (mc != null && !mc.isCallingFromMinecraftThread()) {
+            mc.addScheduledTask(() -> applyDisplayModeLiveInternal(mc, targetMode));
+            return;
+        }
+        applyDisplayModeLiveInternal(mc, targetMode);
+    }
+
+    private static boolean applyDisplayModeLiveInternal(Minecraft mc, String mode) {
+        if (applyingDisplayMode) {
+            return false;
+        }
+        String targetMode = PureFPSConfig.normalizeDisplayMode(mode);
+        PureFPSConfig.setDisplayMode(targetMode);
+
+        if (!Display.isCreated()) {
+            boolean isBorderless = "borderless".equals(targetMode);
+            boolean isExclusive = "fullscreen".equals(targetMode);
+            System.setProperty("org.lwjgl.opengl.Window.undecorated", Boolean.toString(isBorderless));
+            currentlyBorderless = isBorderless;
+            syncMinecraftFullscreenField(mc, isExclusive);
+            return true;
+        }
+
+        applyingDisplayMode = true;
         try {
             int[] desk = queryDesktopSize(1920, 1080);
             int deskW = desk[0];
             int deskH = desk[1];
-            boolean enterBorderless = !currentlyBorderless;
-            int targetX;
-            int targetY;
+            boolean wasFullscreen = Display.isFullscreen();
+
+            if (!currentlyBorderless && !wasFullscreen) {
+                int curW = Display.getWidth();
+                int curH = Display.getHeight();
+                if (curW >= 854 && curW < deskW && curH >= 480 && curH < deskH) {
+                    savedWindowedW = curW;
+                    savedWindowedH = curH;
+                }
+            }
+
             int targetW;
             int targetH;
+            boolean targetExclusive = false;
 
-            if (enterBorderless) {
-                if (Display.isCreated() && Display.getWidth() < deskW && Display.getHeight() < deskH) {
-                    savedWindowedW = Math.max(854, Display.getWidth());
-                    savedWindowedH = Math.max(480, Display.getHeight());
+            if ("fullscreen".equals(targetMode)) {
+                System.setProperty("org.lwjgl.opengl.Window.undecorated", "false");
+                DisplayMode desktop = Display.getDesktopDisplayMode();
+                if (desktop != null) {
+                    Display.setDisplayMode(desktop);
                 }
+                Display.setResizable(false);
+                Display.setFullscreen(true);
+                currentlyBorderless = false;
+                targetExclusive = true;
+                DisplayMode actual = Display.getDisplayMode();
+                targetW = (actual != null && actual.getWidth() > 0) ? actual.getWidth() : deskW;
+                targetH = (actual != null && actual.getHeight() > 0) ? actual.getHeight() : deskH;
+            } else if ("borderless".equals(targetMode)) {
                 int[] bounds = computeActiveBorderlessBounds(deskW, deskH);
-                targetX = bounds[0];
-                targetY = bounds[1];
+                int targetX = bounds[0];
+                int targetY = bounds[1];
                 targetW = bounds[2];
                 targetH = bounds[3];
-            } else {
-                targetW = Math.max(854, Math.min(savedWindowedW, Math.max(854, deskW - 120)));
-                targetH = Math.max(480, Math.min(savedWindowedH, Math.max(480, deskH - 120)));
-                targetX = Math.max(0, (deskW - targetW) / 2);
-                targetY = Math.max(0, (deskH - targetH) / 2);
-            }
 
-            System.setProperty("org.lwjgl.opengl.Window.undecorated", Boolean.toString(enterBorderless));
-            Display.setFullscreen(false);
-            if (enterBorderless) {
+                System.setProperty("org.lwjgl.opengl.Window.undecorated", "true");
+                if (wasFullscreen) {
+                    Display.setFullscreen(false);
+                }
                 Display.setResizable(false);
                 Display.setDisplayMode(new DisplayMode(targetW, targetH));
+                Display.setLocation(targetX, targetY);
+                applyWin32WindowStyle(true, targetX, targetY, targetW, targetH, false, false);
+                currentlyBorderless = true;
             } else {
-                Display.setDisplayMode(new DisplayMode(targetW, targetH));
+                // "windowed" : fenêtre décorée redimensionnable 1280x720 centrée
+                int winW = savedWindowedW > 0 ? savedWindowedW : 1280;
+                int winH = savedWindowedH > 0 ? savedWindowedH : 720;
+                targetW = Math.max(854, Math.min(winW, Math.max(854, deskW - 120)));
+                targetH = Math.max(480, Math.min(winH, Math.max(480, deskH - 120)));
+                int targetX = Math.max(0, (deskW - targetW) / 2);
+                int targetY = Math.max(0, (deskH - targetH) / 2);
+
+                System.setProperty("org.lwjgl.opengl.Window.undecorated", "false");
+                if (wasFullscreen) {
+                    Display.setFullscreen(false);
+                }
+                applyWin32WindowStyle(false, targetX, targetY, targetW, targetH, false, false);
                 Display.setResizable(true);
+                Display.setDisplayMode(new DisplayMode(targetW, targetH));
+                Display.setLocation(targetX, targetY);
+                currentlyBorderless = false;
             }
-            Display.setLocation(targetX, targetY);
-            applyWin32WindowStyle(enterBorderless, targetX, targetY, targetW, targetH, false, false);
-            currentlyBorderless = enterBorderless;
+
+            syncMinecraftFullscreenField(mc, targetExclusive);
             if (mc != null) {
                 mc.displayWidth = targetW;
                 mc.displayHeight = targetH;
                 mc.resize(targetW, targetH);
             }
             Display.setVSyncEnabled(mc != null && mc.gameSettings != null && mc.gameSettings.enableVsync);
-            ensureMenuCursorVisible();
+            if (!targetExclusive) {
+                ensureMenuCursorVisible();
+            }
             if (mc != null) {
                 mc.updateDisplay();
             }
             return true;
         } catch (Exception | LinkageError ignored) {
             return false;
+        } finally {
+            applyingDisplayMode = false;
         }
+    }
+
+    /**
+     * Bascule instantanément F11 entre Plein Écran Sans Bordure Natif et Fenêtré décoré centré (zéro écran noir).
+     */
+    public static boolean toggleBorderlessFullscreen(Minecraft mc) {
+        String nextMode = currentlyBorderless ? "windowed" : "borderless";
+        return applyDisplayModeLiveInternal(mc, nextMode);
     }
 
     private static void applyWin32WindowStyle(
@@ -715,6 +812,12 @@ public final class BorderlessWindowHelper {
                     | Win32Borderless.SWP_NOOWNERZORDER;
 
             u32.ShowWindow(hwnd, 5);
+            if (!borderless) {
+                // Conserve les dimensions exactes de la zone client définies par Display.setDisplayMode
+                int styleOnlyFlags = flags | Win32Borderless.SWP_NOMOVE | Win32Borderless.SWP_NOSIZE;
+                u32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, styleOnlyFlags);
+                return;
+            }
             if (bringToFront) {
                 u32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, flags);
             }

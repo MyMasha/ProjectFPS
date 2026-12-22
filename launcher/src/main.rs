@@ -427,6 +427,22 @@ impl Controller {
             settings.language = prefs.language.clone();
             let _ = settings.save_to_game_dir(&active_dir);
         }
+        let cfg_dir = Path::new(&active_dir).join("config");
+        if cfg_dir.join("purefps.properties").is_file()
+            || cfg_dir.join("mashclient_modules.json").is_file()
+        {
+            if prefs.display_mode != settings.display_mode
+                || prefs.borderless_dwm_safe != settings.borderless_dwm_safe
+            {
+                prefs.display_mode = settings.display_mode.clone();
+                prefs.borderless_dwm_safe = settings.borderless_dwm_safe;
+                let _ = save_launcher_prefs(&prefs);
+            }
+        } else {
+            settings.display_mode = prefs.display_mode.clone();
+            settings.borderless_fullscreen = prefs.display_mode == "borderless";
+            settings.borderless_dwm_safe = prefs.borderless_dwm_safe;
+        }
         let store = load_account_store();
         let offline_unlocked = has_verified_minecraft_account(&store);
         let accounts = public_account_views(&store);
@@ -534,6 +550,9 @@ impl Controller {
         self.settings = profile.settings;
         self.settings.active_profile = PureProfile::Custom;
         self.settings.language = self.prefs.language.clone();
+        self.prefs.display_mode = self.settings.display_mode.clone();
+        self.prefs.borderless_dwm_safe = self.settings.borderless_dwm_safe;
+        let _ = save_launcher_prefs(&self.prefs);
         self.modules_json = profile.modules;
         self.active_custom_profile_id = Some(profile.id);
         if refresh_list {
@@ -564,6 +583,12 @@ impl Controller {
         apply_module_entry_to_pure_settings(mod_id, &merged, &mut self.settings);
         if let (Some(sk), Some(en)) = (setting_key, merged.get("enabled")) {
             let _ = self.settings.set_field(sk, en);
+        }
+        if mod_id == "wld_borderless" {
+            self.prefs.display_mode = self.settings.display_mode.clone();
+            self.prefs.borderless_dwm_safe = self.settings.borderless_dwm_safe;
+            let _ = save_launcher_prefs(&self.prefs);
+            self.settings.sync_options_txt_fullscreen(&self.active_game_dir());
         }
         let _ = self.save_active_configs();
         if let Some(msg) = toast {
@@ -631,8 +656,13 @@ impl Controller {
     fn pull_newer_watched_configs_and_reload(&mut self) {
         let active_dir_str = self.active_game_dir();
         let (settings, modules_json) = load_synced_configs(&active_dir_str);
-        if self.prefs.language != settings.language {
+        if self.prefs.language != settings.language
+            || self.prefs.display_mode != settings.display_mode
+            || self.prefs.borderless_dwm_safe != settings.borderless_dwm_safe
+        {
             self.prefs.language = settings.language.clone();
+            self.prefs.display_mode = settings.display_mode.clone();
+            self.prefs.borderless_dwm_safe = settings.borderless_dwm_safe;
             let _ = save_launcher_prefs(&self.prefs);
         }
         self.settings = settings;
@@ -820,11 +850,16 @@ impl Controller {
         Self::set_webview_suspended(webview, false);
 
         // Maintient l'écran noir #000000 + barre de chargement au premier plan pendant l'initialisation Forge 1.8.9
+        let is_borderless = self.prefs.display_mode == "borderless";
         window.set_minimized(false);
         window.set_visible(true);
-        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-        platform::apply_window_win10_11_styling(platform::window_hwnd_bits(window), true);
-        window.set_always_on_top(true);
+        if is_borderless {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        platform::apply_window_win10_11_styling(platform::window_hwnd_bits(window), is_borderless);
+        if is_borderless {
+            window.set_always_on_top(true);
+        }
         window.set_focus();
         self.push_launch_progress(webview);
         Self::push_plunge_command(webview, "start");
@@ -1390,6 +1425,19 @@ impl IpcContext<'_> {
                 self.ctrl.prefs.language = self.ctrl.settings.language.clone();
                 let _ = save_launcher_prefs(&self.ctrl.prefs);
             }
+            if matches!(
+                key.as_str(),
+                "display_mode" | "borderless_fullscreen" | "borderless_dwm_safe"
+            ) {
+                self.ctrl.prefs.display_mode = self.ctrl.settings.display_mode.clone();
+                self.ctrl.prefs.borderless_dwm_safe = self.ctrl.settings.borderless_dwm_safe;
+                let _ = save_launcher_prefs(&self.ctrl.prefs);
+                if matches!(key.as_str(), "display_mode" | "borderless_fullscreen") {
+                    self.ctrl
+                        .settings
+                        .sync_options_txt_fullscreen(&self.ctrl.active_game_dir());
+                }
+            }
             if self.ctrl.settings.active_profile == PureProfile::Custom {
                 self.ctrl.active_custom_profile_id = None;
             }
@@ -1758,6 +1806,31 @@ impl IpcContext<'_> {
             "Language switched to English"
         };
         Controller::push_toast(self.webview, msg, false);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_set_display_mode(&mut self, mode: String) -> IpcOutcome {
+        let norm = config::normalize_display_mode(&mode);
+        self.ctrl.prefs.display_mode = norm.clone();
+        self.ctrl.settings.display_mode = norm.clone();
+        self.ctrl.settings.borderless_fullscreen = norm == "borderless";
+        sync_pure_settings_to_modules_json(&self.ctrl.settings, &mut self.ctrl.modules_json);
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        let _ = self.ctrl.save_active_configs();
+        self.ctrl
+            .settings
+            .sync_options_txt_fullscreen(&self.ctrl.active_game_dir());
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_set_borderless_dwm_safe(&mut self, enabled: bool) -> IpcOutcome {
+        self.ctrl.prefs.borderless_dwm_safe = enabled;
+        self.ctrl.settings.borderless_dwm_safe = enabled;
+        sync_pure_settings_to_modules_json(&self.ctrl.settings, &mut self.ctrl.modules_json);
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        let _ = self.ctrl.save_active_configs();
         self.ctrl.push_full_state(self.webview);
         IpcOutcome::Continue
     }
@@ -2134,6 +2207,8 @@ fn dispatch_ipc(cmd: IpcCommand, ctx: &mut IpcContext<'_>) -> IpcOutcome {
         IpcCommand::SetGameDir { path } => ctx.on_set_game_dir(path),
         IpcCommand::SetLaunchMode { mode } => ctx.on_set_launch_mode(mode),
         IpcCommand::SetLanguage { language } => ctx.on_set_language(language),
+        IpcCommand::SetDisplayMode { mode } => ctx.on_set_display_mode(mode),
+        IpcCommand::SetBorderlessDwmSafe { enabled } => ctx.on_set_borderless_dwm_safe(enabled),
 
         // Quick Servers
         IpcCommand::ToggleQuickHypixel => ctx.on_toggle_quick_hypixel(),

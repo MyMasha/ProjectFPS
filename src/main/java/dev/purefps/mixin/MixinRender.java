@@ -83,6 +83,27 @@ public abstract class MixinRender<T extends Entity> {
         this.renderName(entity, x, y, z);
     }
 
+    @Inject(method = "renderShadow", at = @At("HEAD"), cancellable = true)
+    private void purefps$cullDistantShadow(
+            Entity entityIn,
+            double x,
+            double y,
+            double z,
+            float shadowAlpha,
+            float partialTicks,
+            CallbackInfo ci
+    ) {
+        if (!PureFPSConfig.enabled || entityIn == null || this.renderManager == null) {
+            return;
+        }
+        double dx = entityIn.posX - this.renderManager.viewerPosX;
+        double dy = entityIn.posY - this.renderManager.viewerPosY;
+        double dz = entityIn.posZ - this.renderManager.viewerPosZ;
+        if ((dx * dx + dy * dy + dz * dz) > 576.0D) {
+            ci.cancel();
+        }
+    }
+
     @Inject(method = "renderLivingLabel", at = @At("HEAD"), cancellable = true)
     private void purefps$fastSinglePassLabel(
             T entityIn,

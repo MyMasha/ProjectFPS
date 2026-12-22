@@ -210,6 +210,12 @@ pub enum IpcCommand {
     SetLanguage {
         language: String,
     },
+    SetDisplayMode {
+        mode: String,
+    },
+    SetBorderlessDwmSafe {
+        enabled: bool,
+    },
     LaunchGame,
     PlungeDarknessReached,
     AbortLaunchCurtain,
@@ -322,6 +328,8 @@ impl IpcCommand {
             Self::SetAutoUpdate { .. } => "set_auto_update",
             Self::SetGithubRepo { .. } => "set_github_repo",
             Self::SetLanguage { .. } => "set_language",
+            Self::SetDisplayMode { .. } => "set_display_mode",
+            Self::SetBorderlessDwmSafe { .. } => "set_borderless_dwm_safe",
             Self::LaunchGame => "launch_game",
             Self::PlungeDarknessReached => "plunge_darkness_reached",
             Self::AbortLaunchCurtain => "abort_launch_curtain",
@@ -368,7 +376,9 @@ impl IpcCommand {
             | Self::InstallTemurinJava8
             | Self::SetGameDir { .. }
             | Self::SetLaunchMode { .. }
-            | Self::SetLanguage { .. } => IpcCategory::RuntimeSettings,
+            | Self::SetLanguage { .. }
+            | Self::SetDisplayMode { .. }
+            | Self::SetBorderlessDwmSafe { .. } => IpcCategory::RuntimeSettings,
 
             Self::ToggleQuickHypixel
             | Self::SelectQuickServer { .. }
@@ -477,6 +487,7 @@ impl IpcCommand {
             }
             Self::SetGithubRepo { repo } => validate_no_nul_bounded(repo, 256, "repo"),
             Self::SetLanguage { language } => validate_identifier(language, "language", true),
+            Self::SetDisplayMode { mode } => validate_identifier(mode, "mode", false),
             Self::UiReady
             | Self::DragWindow
             | Self::Minimize
@@ -503,6 +514,7 @@ impl IpcCommand {
             | Self::InstallUpdate
             | Self::RestartLauncher
             | Self::SetAutoUpdate { .. }
+            | Self::SetBorderlessDwmSafe { .. }
             | Self::LaunchGame
             | Self::PlungeDarknessReached
             | Self::AbortLaunchCurtain => Ok(()),
@@ -546,6 +558,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(copy_cmd.category(), IpcCategory::Auth);
+
+        let dm_cmd = IpcCommand::parse_and_validate(
+            r#"{"cmd":"set_display_mode","mode":"windowed"}"#,
+        )
+        .unwrap();
+        assert_eq!(dm_cmd.name(), "set_display_mode");
+        assert_eq!(dm_cmd.category(), IpcCategory::RuntimeSettings);
+
+        let dwm_cmd = IpcCommand::parse_and_validate(
+            r#"{"cmd":"set_borderless_dwm_safe","enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(dwm_cmd.name(), "set_borderless_dwm_safe");
+        assert_eq!(dwm_cmd.category(), IpcCategory::RuntimeSettings);
     }
 
     #[test]

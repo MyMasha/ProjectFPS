@@ -139,9 +139,25 @@ public abstract class MixinMinecraft {
     @Inject(method = "setInitialDisplayMode", at = @At("HEAD"), cancellable = true)
     private void purefps$prepareSeamlessDisplay(CallbackInfo ci) {
         dev.purefps.core.ClientHangWatchdog.markPhase("createDisplay:setInitialDisplayMode", false);
-        if (SeamlessLaunchTransition.applyBorderlessDisplayMode((Minecraft) (Object) this)) {
+        Minecraft mc = (Minecraft) (Object) this;
+        if (PureFPSConfig.isBorderlessMode()) {
+            if (SeamlessLaunchTransition.applyBorderlessDisplayMode(mc)) {
+                this.fullscreen = false;
+                if (this.gameSettings != null) {
+                    this.gameSettings.fullScreen = false;
+                }
+                ci.cancel();
+            }
+        } else if (PureFPSConfig.isExclusiveFullscreenMode()) {
+            this.fullscreen = true;
+            if (this.gameSettings != null) {
+                this.gameSettings.fullScreen = true;
+            }
+        } else {
             this.fullscreen = false;
-            ci.cancel();
+            if (this.gameSettings != null) {
+                this.gameSettings.fullScreen = false;
+            }
         }
     }
 
@@ -150,10 +166,14 @@ public abstract class MixinMinecraft {
             at = @At(value = "INVOKE", target = "Lorg/lwjgl/opengl/Display;setResizable(Z)V", remap = false)
     )
     private void purefps$configureSeamlessBorderless(boolean resizable) throws LWJGLException {
-        if (SeamlessLaunchTransition.isActive() || PureFPSConfig.borderlessFullscreen) {
+        if (PureFPSConfig.isBorderlessMode()) {
             BorderlessWindowHelper.applyPreCreateBorderlessLocation();
+        } else if (PureFPSConfig.isExclusiveFullscreenMode()) {
+            System.setProperty("org.lwjgl.opengl.Window.undecorated", "false");
+            Display.setResizable(false);
         } else {
-            Display.setResizable(resizable);
+            System.setProperty("org.lwjgl.opengl.Window.undecorated", "false");
+            Display.setResizable(true);
         }
     }
 
@@ -179,7 +199,7 @@ public abstract class MixinMinecraft {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;toggleFullscreen()V")
     )
     private void purefps$skipExclusiveModeSwitchOnSeamlessStart(Minecraft mc) {
-        if (!SeamlessLaunchTransition.isActive() && !PureFPSConfig.borderlessFullscreen) {
+        if (PureFPSConfig.isExclusiveFullscreenMode()) {
             this.toggleFullscreen();
         }
     }
@@ -187,15 +207,17 @@ public abstract class MixinMinecraft {
     @Inject(method = "toggleFullscreen", at = @At("HEAD"), cancellable = true)
     private void purefps$toggleBorderlessFullscreenOnF11(CallbackInfo ci) {
         SeamlessLaunchTransition.onUserToggleFullscreen();
-        if (PureFPSConfig.enabled && PureFPSConfig.borderlessFullscreen) {
-            if (BorderlessWindowHelper.toggleBorderlessFullscreen((Minecraft) (Object) this)) {
-                this.fullscreen = false;
-                if (this.gameSettings != null) {
-                    this.gameSettings.fullScreen = false;
-                }
-                ci.cancel();
-            }
+        if (PureFPSConfig.isExclusiveFullscreenMode()) {
+            return;
         }
+        String nextMode = PureFPSConfig.isBorderlessMode() ? "windowed" : "borderless";
+        BorderlessWindowHelper.applyDisplayModeLive((Minecraft) (Object) this, nextMode);
+        this.fullscreen = false;
+        if (this.gameSettings != null) {
+            this.gameSettings.fullScreen = false;
+        }
+        PureFPSConfig.save();
+        ci.cancel();
     }
 
     @Inject(method = "startGame", at = @At("RETURN"))

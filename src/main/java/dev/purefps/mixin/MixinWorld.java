@@ -10,6 +10,7 @@ import net.minecraft.block.state.IBlockState;
 import net.minecraft.util.BlockPos;
 import net.minecraft.world.EnumSkyBlock;
 import net.minecraft.world.World;
+import net.minecraft.world.WorldProvider;
 import net.minecraft.world.storage.WorldInfo;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -31,6 +32,10 @@ public class MixinWorld {
     @Shadow
     @Final
     public boolean isRemote;
+
+    @Shadow
+    @Final
+    public WorldProvider provider;
 
     @Shadow
     protected WorldInfo worldInfo;
@@ -59,7 +64,46 @@ public class MixinWorld {
         if (this.isRemote && PureFPSConfig.enabled && MashFlags.timeChangerEnabled) {
             return MashFlags.customWorldTime;
         }
+        if (this.provider != null) {
+            return this.provider.getWorldTime();
+        }
         return this.worldInfo != null ? this.worldInfo.getWorldTime() : 0L;
+    }
+
+    @Inject(method = "getCelestialAngle", at = @At("HEAD"), cancellable = true)
+    private void purefps$overrideCelestialAngle(float partialTicks, CallbackInfoReturnable<Float> cir) {
+        if (this.isRemote && PureFPSConfig.enabled && MashFlags.timeChangerEnabled && this.provider != null) {
+            cir.setReturnValue(this.provider.calculateCelestialAngle(MashFlags.customWorldTime, 0.0F));
+        }
+    }
+
+    @Inject(method = "getMoonPhase", at = @At("HEAD"), cancellable = true)
+    private void purefps$overrideMoonPhase(CallbackInfoReturnable<Integer> cir) {
+        if (this.isRemote && PureFPSConfig.enabled && MashFlags.timeChangerEnabled && this.provider != null) {
+            cir.setReturnValue(this.provider.getMoonPhase(MashFlags.customWorldTime));
+        }
+    }
+
+    @Inject(method = "getCurrentMoonPhaseFactor", at = @At("HEAD"), cancellable = true)
+    private void purefps$overrideMoonPhaseFactor(CallbackInfoReturnable<Float> cir) {
+        if (this.isRemote && PureFPSConfig.enabled && MashFlags.timeChangerEnabled && this.provider != null) {
+            int phase = this.provider.getMoonPhase(MashFlags.customWorldTime);
+            float[] factors = WorldProvider.moonPhaseFactors;
+            if (factors != null && phase >= 0 && phase < factors.length) {
+                cir.setReturnValue(factors[phase]);
+            }
+        }
+    }
+
+    @Inject(method = "getCurrentMoonPhaseFactorBody", at = @At("HEAD"), cancellable = true, remap = false)
+    private void purefps$overrideMoonPhaseFactorBody(CallbackInfoReturnable<Float> cir) {
+        if (this.isRemote && PureFPSConfig.enabled && MashFlags.timeChangerEnabled && this.provider != null) {
+            int phase = this.provider.getMoonPhase(MashFlags.customWorldTime);
+            float[] factors = WorldProvider.moonPhaseFactors;
+            if (factors != null && phase >= 0 && phase < factors.length) {
+                cir.setReturnValue(factors[phase]);
+            }
+        }
     }
 
     @Inject(

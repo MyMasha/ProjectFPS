@@ -286,6 +286,21 @@ pub fn default_language() -> String {
     "en".to_owned()
 }
 
+pub fn default_display_mode() -> String {
+    "borderless".to_owned()
+}
+
+pub fn normalize_display_mode(raw: &str) -> String {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("windowed") {
+        "windowed".to_owned()
+    } else if t.eq_ignore_ascii_case("fullscreen") {
+        "fullscreen".to_owned()
+    } else {
+        "borderless".to_owned()
+    }
+}
+
 pub fn normalize_language(raw: &str) -> String {
     if raw
         .trim()
@@ -322,6 +337,10 @@ pub struct LauncherPrefs {
     pub custom_servers: Vec<QuickServerEntry>,
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default = "default_display_mode")]
+    pub display_mode: String,
+    #[serde(default = "default_true")]
+    pub borderless_dwm_safe: bool,
 }
 
 /// Detects and ranks all available 64-bit Java 8 installations on the machine,
@@ -494,15 +513,18 @@ impl Default for LauncherPrefs {
             selected_server: None,
             custom_servers: Vec::new(),
             language: default_language(),
+            display_mode: default_display_mode(),
+            borderless_dwm_safe: true,
         }
     }
 }
 
 impl LauncherPrefs {
-    /// Normalise et borne l'ensemble des préférences (RAM, langue, pseudo, repo GitHub, serveurs).
+    /// Normalise et borne l'ensemble des préférences (RAM, langue, mode d'affichage, pseudo, repo GitHub, serveurs).
     pub fn sanitize(&mut self) {
         self.ram_mb = clamp_ram_mb(self.ram_mb);
         self.language = normalize_language(&self.language);
+        self.display_mode = normalize_display_mode(&self.display_mode);
         self.offline_username = sanitize_offline_username(&self.offline_username)
             .unwrap_or_else(|| "MashPlayer".to_owned());
         self.github_repo = crate::updater::sanitize_repo(&self.github_repo)
@@ -699,8 +721,10 @@ pub struct PureClientSettings {
     pub tnt_timer: bool,
     #[serde(default = "default_true")]
     pub borderless_fullscreen: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub borderless_dwm_safe: bool,
+    #[serde(default = "default_display_mode")]
+    pub display_mode: String,
     pub smooth_client_font: bool,
     pub hud_enabled: bool,
     pub hud_fps_cps: bool,
@@ -769,7 +793,8 @@ impl Default for PureClientSettings {
             black_hole_menu_sound: true,
             tnt_timer: true,
             borderless_fullscreen: true,
-            borderless_dwm_safe: false,
+            borderless_dwm_safe: true,
+            display_mode: default_display_mode(),
             smooth_client_font: true,
             hud_enabled: true,
             hud_fps_cps: true,
@@ -832,6 +857,7 @@ macro_rules! impl_pure_settings_generated {
             pub fn sanitize_bounds(&mut self) {
                 $(self.$ei_field = self.$ei_field.clamp($ei_min, $ei_max);)*
                 self.language = normalize_language(&self.language);
+                self.display_mode = normalize_display_mode(&self.display_mode);
             }
 
             pub fn set_field(&mut self, key: &str, value: &serde_json::Value) -> bool {
@@ -841,10 +867,24 @@ macro_rules! impl_pure_settings_generated {
                         self.language = normalize_language(s);
                         true
                     }
+                    "display_mode" => {
+                        let Some(s) = value.as_str() else { return false; };
+                        let norm = normalize_display_mode(s);
+                        self.borderless_fullscreen = norm == "borderless";
+                        self.display_mode = norm;
+                        true
+                    }
                     $(
                         stringify!($ub_field) => {
                             let Some(b) = value.as_bool() else { return false; };
                             self.$ub_field = b;
+                            if stringify!($ub_field) == "borderless_fullscreen" {
+                                if b {
+                                    self.display_mode = "borderless".to_owned();
+                                } else if self.display_mode == "borderless" {
+                                    self.display_mode = "windowed".to_owned();
+                                }
+                            }
                             true
                         }
                     )*
@@ -890,12 +930,23 @@ macro_rules! impl_pure_settings_generated {
                         self.$ei_field = n;
                     }
                 )*
+                if let Some(dm) = map.get("displayMode") {
+                    self.display_mode = normalize_display_mode(dm);
+                    self.borderless_fullscreen = self.display_mode == "borderless";
+                } else if map.contains_key("borderlessFullscreen") {
+                    self.display_mode = if self.borderless_fullscreen {
+                        "borderless".to_owned()
+                    } else {
+                        "windowed".to_owned()
+                    };
+                }
             }
 
             fn populate_properties_map<'a>(&'a self, map: &mut BTreeMap<&'a str, Cow<'a, str>>) {
                 let b_str = |b: bool| Cow::Borrowed(if b { "true" } else { "false" });
                 map.insert("activeProfile", Cow::Borrowed(self.active_profile.id()));
                 map.insert("language", Cow::Owned(normalize_language(&self.language)));
+                map.insert("displayMode", Cow::Owned(normalize_display_mode(&self.display_mode)));
                 $(map.insert($ub_prop, b_str(self.$ub_field));)*
                 $(map.insert($eb_prop, b_str(self.$eb_field));)*
                 $(map.insert($ei_prop, Cow::Owned(self.$ei_field.clamp($ei_min, $ei_max).to_string()));)*
@@ -1016,13 +1067,57 @@ impl PureClientSettings {
 
         if self.enabled && matches!(self.active_profile, PureProfile::Fps | PureProfile::Balanced) {
             self.sync_vanilla_options_txt(game_dir);
+        } else {
+            self.sync_options_txt_fullscreen(game_dir);
         }
         Ok(())
     }
 
+    /// Synchronise uniquement la clé `fullscreen:` de `options.txt` avec `display_mode`
+    /// (`fullscreen:true` uniquement en mode `"fullscreen"`, `fullscreen:false` sinon).
+    pub fn sync_options_txt_fullscreen(&self, game_dir: &str) {
+        let options_path = Path::new(game_dir).join("options.txt");
+        let Ok(existing) = std::fs::read_to_string(&options_path) else {
+            return;
+        };
+        let expected_fullscreen = if normalize_display_mode(&self.display_mode) == "fullscreen" {
+            "fullscreen:true"
+        } else {
+            "fullscreen:false"
+        };
+        let mut updated_lines: Vec<&str> = Vec::with_capacity(existing.lines().count() + 1);
+        let mut saw_fullscreen = false;
+        let mut changed = false;
+        for line in existing.lines() {
+            if line.starts_with("fullscreen:") {
+                saw_fullscreen = true;
+                if line.trim() != expected_fullscreen {
+                    updated_lines.push(expected_fullscreen);
+                    changed = true;
+                } else {
+                    updated_lines.push(line);
+                }
+            } else {
+                updated_lines.push(line);
+            }
+        }
+        if !saw_fullscreen {
+            updated_lines.push(expected_fullscreen);
+            changed = true;
+        }
+        if changed {
+            let mut content = String::with_capacity(existing.len() + 24);
+            for line in updated_lines {
+                content.push_str(line);
+                content.push('\n');
+            }
+            let _ = write_file_atomic(&options_path, &content, false);
+        }
+    }
+
     /// Débride automatiquement les réglages bloquants de Minecraft Vanilla (`options.txt`) :
     /// `useVbo:true`, `enableVsync:false`, `maxFps:260` (FPS illimités)
-    /// et désactive le plein écran exclusif lorsque `borderless_fullscreen` est actif.
+    /// et aligne `fullscreen:` sur `display_mode` (`true` uniquement en `"fullscreen"`).
     pub fn sync_vanilla_options_txt(&self, game_dir: &str) {
         let options_path = Path::new(game_dir).join("options.txt");
         let Ok(existing) = std::fs::read_to_string(&options_path) else {
@@ -1033,10 +1128,16 @@ impl PureClientSettings {
         let mut saw = [false; 4]; // [useVbo, enableVsync, maxFps, fullscreen]
         let mut changed = false;
 
+        let expected_fullscreen = if normalize_display_mode(&self.display_mode) == "fullscreen" {
+            "fullscreen:true"
+        } else {
+            "fullscreen:false"
+        };
+
         let fixed_rules: [(usize, &str, &str, bool); 3] = [
             (0, "useVbo:", "useVbo:true", true),
             (1, "enableVsync:", "enableVsync:false", true),
-            (3, "fullscreen:", "fullscreen:false", self.borderless_fullscreen),
+            (3, "fullscreen:", expected_fullscreen, true),
         ];
 
         'lines: for line in existing.lines() {
@@ -1069,7 +1170,7 @@ impl PureClientSettings {
             (!saw[0], "useVbo:true"),
             (!saw[1], "enableVsync:false"),
             (!saw[2], "maxFps:260"),
-            (self.borderless_fullscreen && !saw[3], "fullscreen:false"),
+            (!saw[3], expected_fullscreen),
         ] {
             if missing {
                 updated_lines.push(entry);
@@ -1210,6 +1311,13 @@ macro_rules! define_module_bidirectional_sync {
                         engine_edited = true;
                     })*
                     _ => {}
+                }
+                if mod_id == "wld_borderless" {
+                    if en {
+                        settings.display_mode = "borderless".to_owned();
+                    } else if settings.display_mode == "borderless" {
+                        settings.display_mode = "windowed".to_owned();
+                    }
                 }
             }
             if let Some(cfg) = entry.get("settings").and_then(serde_json::Value::as_object) {
@@ -2188,6 +2296,26 @@ mod tests {
         assert!(patched_opts.contains("maxFps:260"));
         assert!(patched_opts.contains("fullscreen:false"));
 
+        // Mode fullscreen explicite -> écrit fullscreen:true dans options.txt
+        cfg.set_field("display_mode", &serde_json::json!("fullscreen"));
+        assert_eq!(cfg.display_mode, "fullscreen");
+        assert!(!cfg.borderless_fullscreen);
+        cfg.save_to_game_dir(&tmp.to_string_lossy()).unwrap();
+        assert!(std::fs::read_to_string(&opts_path).unwrap().contains("fullscreen:true"));
+        let reloaded_fs = PureClientSettings::load_from_game_dir(&tmp.to_string_lossy());
+        assert_eq!(reloaded_fs.display_mode, "fullscreen");
+        assert!(reloaded_fs.borderless_dwm_safe);
+
+        // Rétrocompatibilité: borderlessFullscreen=false sans displayMode -> windowed
+        std::fs::write(
+            tmp.join("config").join("purefps.properties"),
+            "borderlessFullscreen=false\n",
+        )
+        .unwrap();
+        let reloaded_legacy = PureClientSettings::load_from_game_dir(&tmp.to_string_lossy());
+        assert_eq!(reloaded_legacy.display_mode, "windowed");
+        assert!(reloaded_legacy.borderless_dwm_safe);
+
         prepare_seamless_launch_files(&tmp.to_string_lossy());
         let splash = std::fs::read_to_string(tmp.join("config").join("splash.properties")).unwrap();
         assert!(splash.contains("enabled=false"));
@@ -2457,6 +2585,13 @@ mod tests {
         assert_eq!(normalize_language("en-US"), "en");
         assert_eq!(normalize_language("de"), "en");
         assert_eq!(normalize_language(""), "en");
+
+        assert_eq!(normalize_display_mode("windowed"), "windowed");
+        assert_eq!(normalize_display_mode("FULLSCREEN"), "fullscreen");
+        assert_eq!(normalize_display_mode(" borderless "), "borderless");
+        assert_eq!(normalize_display_mode("invalid"), "borderless");
+        assert_eq!(LauncherPrefs::default().display_mode, "borderless");
+        assert!(LauncherPrefs::default().borderless_dwm_safe);
 
         assert_eq!(sanitize_offline_username("  Steve_123  "), Some("Steve_123".to_owned()));
         assert_eq!(

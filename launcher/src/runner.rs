@@ -7,7 +7,7 @@
 //!   via `IsHungAppWindow` + `ClientHangWatchdog.java` + chronologie de diagnostic détaillée.
 
 use crate::config::{
-    app_storage_dir, prepare_seamless_launch_files, resolve_user_appdata,
+    app_storage_dir, normalize_display_mode, prepare_seamless_launch_files, resolve_user_appdata,
     split_server_host_port, write_or_clear_quick_server_file, InstanceFlavor, LauncherPrefs,
     PureClientSettings,
 };
@@ -37,7 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use tao::event_loop::EventLoopProxy;
 
-const FALLBACK_PURECLIENT_JAR_NAME: &str = "purefps-1.0.7.jar";
+const FALLBACK_PURECLIENT_JAR_NAME: &str = "purefps-1.0.8.jar";
 const MAX_LIBRARY_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_NATIVE_DLL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_NATIVE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
@@ -1233,20 +1233,30 @@ pub fn resolve_dwm_safe_borderless_size(
 fn compute_launch_window_dimensions(game_dir: &Path, screen_w: u32, screen_h: u32) -> (u32, u32) {
     let clamped_w = screen_w.clamp(854, 16384);
     let clamped_h = screen_h.clamp(480, 16384);
+    let mut explicit_mode: Option<String> = None;
     let mut borderless = true;
-    let mut dwm_safe = false;
+    let mut dwm_safe = true;
     let props_path = game_dir.join("config").join("purefps.properties");
     if let Some(content) = read_regular_file_head_lossy(&props_path, 256 * 1024) {
         for line in content.lines() {
             let t = line.trim();
-            if let Some(rest) = t.strip_prefix("borderlessFullscreen=") {
+            if let Some(rest) = t.strip_prefix("displayMode=") {
+                explicit_mode = Some(normalize_display_mode(rest));
+            } else if let Some(rest) = t.strip_prefix("borderlessFullscreen=") {
                 borderless = !rest.trim().eq_ignore_ascii_case("false");
             } else if let Some(rest) = t.strip_prefix("borderlessDwmSafe=") {
-                dwm_safe = rest.trim().eq_ignore_ascii_case("true");
+                dwm_safe = !rest.trim().eq_ignore_ascii_case("false");
             }
         }
     }
-    if borderless && dwm_safe {
+    let mode = explicit_mode.unwrap_or_else(|| {
+        if borderless {
+            "borderless".to_owned()
+        } else {
+            "windowed".to_owned()
+        }
+    });
+    if mode == "borderless" && dwm_safe {
         let (vx, vy, vw, vh) = crate::platform::query_virtual_screen_metrics();
         resolve_dwm_safe_borderless_size(clamped_w, clamped_h, vx, vy, vw, vh)
     } else {
@@ -2024,6 +2034,7 @@ struct MinecraftCommandConfig<'a> {
     zink_shader_cache_dir: Option<&'a Path>,
     alsoft_ini: Option<&'a Path>,
     seamless_launch: bool,
+    display_mode: &'a str,
     is_qa_mode: bool,
     extra_jvm_args: &'a [String],
     session_token_file: Option<&'a Path>,
@@ -2047,14 +2058,14 @@ fn build_minecraft_command(cfg: &MinecraftCommandConfig<'_>) -> Command {
     if let Some(pref_dev) = read_configured_audio_output_device(cfg.game_dir) {
         cmd.env("ALSOFT_DEFAULT_DEVICE", pref_dev);
     }
-    if cfg.is_qa_mode {
+    if cfg.is_vulkan {
+        // Désactive les couches Vulkan implicites (ReShade64, VkLayer_feed_vk.dll...)
+        // sur Zink aussi bien en lancement normal qu'en mode QA.
         cmd.envs([
             ("DISABLE_VK_LAYER_reshade_1", "1"),
             ("DISABLE_VK_LAYER_feed_vk", "1"),
             ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
         ]);
-    }
-    if cfg.is_vulkan {
         let mut path_entries: Vec<PathBuf> = vec![cfg.natives_dir.to_path_buf()];
         if let Some(vk_bin_dir) = cfg.java_exe.parent() {
             path_entries.push(vk_bin_dir.to_path_buf());
@@ -2135,13 +2146,13 @@ fn build_minecraft_command(cfg: &MinecraftCommandConfig<'_>) -> Command {
         "-Dfml.ignoreInvalidMinecraftCertificates=true",
         "-Dfml.ignorePatchDiscrepancies=true",
         "-Dorg.lwjgl.opengl.Display.allowSoftwareOpenGL=false",
-        if cfg.seamless_launch && !cfg.is_qa_mode {
+        if cfg.seamless_launch && !cfg.is_qa_mode && cfg.display_mode == "borderless" {
             "-Dpurefps.seamlessLaunch=true"
         } else {
             "-Dpurefps.seamlessLaunch=false"
         },
     ]);
-    if !cfg.is_qa_mode {
+    if !cfg.is_qa_mode && cfg.display_mode == "borderless" {
         cmd.arg("-Dorg.lwjgl.opengl.Window.undecorated=true");
     }
     if cfg.is_vulkan {
@@ -2439,6 +2450,7 @@ pub fn run_qa_headless_launch(opts: QaLaunchOptions) -> Result<i32, String> {
         zink_shader_cache_dir: zink_shader_cache.as_deref(),
         alsoft_ini: alsoft_ini.as_deref(),
         seamless_launch: false,
+        display_mode: "windowed",
         is_qa_mode: true,
         extra_jvm_args: &opts.extra_jvm_args,
         session_token_file: None,
@@ -2756,7 +2768,15 @@ fn run_direct_jvm_inner(
 
     let game_dir_path = Path::new(&active_game_dir);
     let alsoft_ini = ensure_low_latency_alsoft_ini(game_dir_path);
-    let (win_w, win_h) = compute_launch_window_dimensions(game_dir_path, screen_w, screen_h);
+    let display_mode = normalize_display_mode(&prefs.display_mode);
+    let (win_w, win_h) = if display_mode == "windowed" {
+        (
+            screen_w.clamp(854, 16384).min(1280),
+            screen_h.clamp(480, 16384).min(720),
+        )
+    } else {
+        compute_launch_window_dimensions(game_dir_path, screen_w, screen_h)
+    };
     let flavor_tag = if is_vulkan { "Vulkan Beta" } else { "OpenGL" };
     let ram_mb = prefs.ram_mb.clamp(1024, 65536);
     timeline.record(
@@ -2929,7 +2949,8 @@ fn run_direct_jvm_inner(
         vulkan_dll_in_natives: vulkan_dll_in_natives.as_deref(),
         zink_shader_cache_dir: zink_shader_cache.as_deref(),
         alsoft_ini: alsoft_ini.as_deref(),
-        seamless_launch: true,
+        seamless_launch: display_mode == "borderless",
+        display_mode: &display_mode,
         is_qa_mode: false,
         extra_jvm_args: &[],
         session_token_file: session_token_file.as_deref(),
@@ -3596,6 +3617,7 @@ mod tests {
             zink_shader_cache_dir: Some(&zink_cache),
             alsoft_ini: None,
             seamless_launch: false,
+            display_mode: "windowed",
             is_qa_mode: true,
             extra_jvm_args: &extra,
             session_token_file: None,
@@ -3693,6 +3715,7 @@ mod tests {
             zink_shader_cache_dir: None,
             alsoft_ini: None,
             seamless_launch: true,
+            display_mode: "borderless",
             is_qa_mode: false,
             extra_jvm_args: &[],
             session_token_file: None,
@@ -3710,7 +3733,81 @@ mod tests {
         let has_layers_disable = gl_cmd
             .get_envs()
             .any(|(k, _)| k == "VK_LOADER_LAYERS_DISABLE");
-        assert!(!has_layers_disable, "non-qa command must not set VK_LOADER_LAYERS_DISABLE");
+        assert!(!has_layers_disable, "non-vulkan command must not set VK_LOADER_LAYERS_DISABLE");
+
+        // Vulkan normal (non-QA) must still disable implicit Vulkan layers
+        let vk_normal_cmd = build_minecraft_command(&MinecraftCommandConfig {
+            java_exe: Path::new(r"C:\jre\bin\javaw.exe"),
+            game_dir: &game_dir,
+            assets_dir: r"C:\assets",
+            natives_dir: &natives_dir,
+            classpath: "a.jar;b.jar",
+            username: "Player",
+            clean_uuid: "00000000000030008000000000000000",
+            access_token: "0",
+            user_type: "legacy",
+            ram_mb: 3072,
+            win_w: 1280,
+            win_h: 720,
+            is_vulkan: true,
+            vulkan_dll_in_natives: Some(&vk_dll),
+            zink_shader_cache_dir: Some(&zink_cache),
+            alsoft_ini: None,
+            seamless_launch: false,
+            display_mode: "windowed",
+            is_qa_mode: false,
+            extra_jvm_args: &[],
+            session_token_file: None,
+            server_override: None,
+        });
+        let vk_normal_args: Vec<String> = vk_normal_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(vk_normal_args.contains(&"-Dpurefps.seamlessLaunch=false".to_owned()));
+        assert!(!vk_normal_args.contains(&"-Dorg.lwjgl.opengl.Window.undecorated=true".to_owned()));
+        for (env_k, env_v) in [
+            ("DISABLE_VK_LAYER_reshade_1", "1"),
+            ("DISABLE_VK_LAYER_feed_vk", "1"),
+            ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+        ] {
+            let found = vk_normal_cmd
+                .get_envs()
+                .any(|(k, v)| k == env_k && v.is_some_and(|val| val == env_v));
+            assert!(found, "normal vulkan command must set {env_k}={env_v}");
+        }
+
+        // Fullscreen normal (non-QA) must omit undecorated and seamlessLaunch=true
+        let fs_cmd = build_minecraft_command(&MinecraftCommandConfig {
+            java_exe: Path::new(r"C:\jre\bin\javaw.exe"),
+            game_dir: &game_dir,
+            assets_dir: r"C:\assets",
+            natives_dir: &natives_dir,
+            classpath: "a.jar;b.jar",
+            username: "Player",
+            clean_uuid: "00000000000030008000000000000000",
+            access_token: "0",
+            user_type: "legacy",
+            ram_mb: 3072,
+            win_w: 1920,
+            win_h: 1080,
+            is_vulkan: false,
+            vulkan_dll_in_natives: None,
+            zink_shader_cache_dir: None,
+            alsoft_ini: None,
+            seamless_launch: true,
+            display_mode: "fullscreen",
+            is_qa_mode: false,
+            extra_jvm_args: &[],
+            session_token_file: None,
+            server_override: None,
+        });
+        let fs_args: Vec<String> = fs_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(fs_args.contains(&"-Dpurefps.seamlessLaunch=false".to_owned()));
+        assert!(!fs_args.contains(&"-Dorg.lwjgl.opengl.Window.undecorated=true".to_owned()));
 
         let _ = std::fs::remove_dir_all(&game_dir);
     }

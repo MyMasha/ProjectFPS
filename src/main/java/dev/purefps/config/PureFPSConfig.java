@@ -112,14 +112,46 @@ public final class PureFPSConfig {
     public static boolean skipClientSkylightUpdates = false;
 
     // Fenêtre & Économie GPU
+    public static String displayMode = "borderless";
     public static boolean borderlessFullscreen = true;
-    public static boolean borderlessDwmSafe = false; // false = résolution native exacte (Independent Flip/MPO), true = +1 px Win10 legacy
+    public static boolean borderlessDwmSafe = true; // true = +1 px (empêche Independent Flip/MPO sous Vulkan Zink qui casse Win+Shift+S / PrintScreen / Discord)
     public static boolean gpuFramePacer = false;     // Opt-in : régulateur GLSync en cas de GPU saturé (<60 FPS)
     public static boolean unfocusedFpsLimiter = true;
     public static int unfocusedFpsLimit = 30;
     public static boolean showF3Stats = true;
     public static boolean fpsPacingMigrated = false;
     public static boolean fpsUncapped451Migrated = false;
+
+    public static String normalizeDisplayMode(String raw) {
+        if (raw == null) {
+            return "borderless";
+        }
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        if ("windowed".equals(trimmed) || "window".equals(trimmed) || "fenetre".equals(trimmed)) {
+            return "windowed";
+        }
+        if ("fullscreen".equals(trimmed) || "exclusive".equals(trimmed) || "plein_ecran".equals(trimmed)) {
+            return "fullscreen";
+        }
+        return "borderless";
+    }
+
+    public static boolean isBorderlessMode() {
+        return "borderless".equals(normalizeDisplayMode(displayMode));
+    }
+
+    public static boolean isWindowedMode() {
+        return "windowed".equals(normalizeDisplayMode(displayMode));
+    }
+
+    public static boolean isExclusiveFullscreenMode() {
+        return "fullscreen".equals(normalizeDisplayMode(displayMode));
+    }
+
+    public static void setDisplayMode(String mode) {
+        displayMode = normalizeDisplayMode(mode);
+        borderlessFullscreen = isBorderlessMode();
+    }
 
     // Modules MashClient (synchronisés avec MashModules)
     public static boolean customMainMenu = true;
@@ -297,8 +329,9 @@ public final class PureFPSConfig {
     public static void resetToDefaults(boolean syncVanillaGameSettings) {
         applyProfile(PureFPSProfile.BALANCED, syncVanillaGameSettings);
 
+        displayMode = "borderless";
         borderlessFullscreen = true;
-        borderlessDwmSafe = false;
+        borderlessDwmSafe = true;
         gpuFramePacer = false;
         showF3Stats = true;
         transparentNametags = false;
@@ -635,6 +668,8 @@ public final class PureFPSConfig {
             activeProfile = PureFPSProfile.BALANCED;
         }
         language = normalizeLanguage(language);
+        displayMode = normalizeDisplayMode(displayMode);
+        borderlessFullscreen = isBorderlessMode();
         audioOutputDevice = sanitizeSingleLine(audioOutputDevice, MAX_STRING_VALUE_LEN);
         lastServerIp = sanitizeSingleLine(lastServerIp, MAX_STRING_VALUE_LEN);
         lastServerName = sanitizeSingleLine(lastServerName, MAX_STRING_VALUE_LEN);
@@ -685,6 +720,12 @@ public final class PureFPSConfig {
             for (int i = 0; i < BOOL_PROPS.length; i++) {
                 Field f = BOOL_FIELDS[i];
                 f.setBoolean(null, parseBoolStrict(props.getProperty(BOOL_PROPS[i]), f.getBoolean(null)));
+            }
+            String rawDisplayMode = props.getProperty("displayMode");
+            if (rawDisplayMode != null && !rawDisplayMode.trim().isEmpty()) {
+                setDisplayMode(rawDisplayMode);
+            } else {
+                displayMode = borderlessFullscreen ? "borderless" : "windowed";
             }
             for (IntProp p : INT_PROPS) {
                 int currentDefault = clampInt(p.field.getInt(null), p.min, p.max);
@@ -755,6 +796,8 @@ public final class PureFPSConfig {
             props.setProperty("activeProfile", activeProfile.getId());
             props.setProperty("language", language);
             props.setProperty("audioOutputDevice", audioOutputDevice);
+            props.setProperty("displayMode", normalizeDisplayMode(displayMode));
+            props.setProperty("borderlessFullscreen", Boolean.toString(isBorderlessMode()));
             try {
                 for (int i = 0; i < BOOL_PROPS.length; i++) {
                     props.setProperty(BOOL_PROPS[i], Boolean.toString(BOOL_FIELDS[i].getBoolean(null)));

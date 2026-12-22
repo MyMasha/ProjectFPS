@@ -226,6 +226,12 @@ public final class VulkanBackendHelper {
                 {"MESA_SHADER_CACHE_MAX_SIZE", "2G"},
                 {"mesa_no_error", "true"}
         };
+        // Désactive par processus les layers implicites Vulkan tierces (ReShade, FeedVK) si non déjà configurées.
+        String[][] envIfAbsent = new String[][]{
+                {"DISABLE_VK_LAYER_reshade_1", "1"},
+                {"DISABLE_VK_LAYER_feed_vk", "1"},
+                {"VK_LOADER_LAYERS_DISABLE", "~implicit~"}
+        };
         CrtEnvLibrary ucrt = null;
         CrtEnvLibrary msvcrt = null;
         try {
@@ -256,24 +262,53 @@ public final class VulkanBackendHelper {
             }
         }
         for (int i = 0; i < envPairs.length; i++) {
-            String k = envPairs[i][0];
-            String v = envPairs[i][1];
+            setNativeEnvVar(kernel32, ucrt, msvcrt, envPairs[i][0], envPairs[i][1]);
+        }
+        for (int i = 0; i < envIfAbsent.length; i++) {
+            String k = envIfAbsent[i][0];
+            if (!isEnvVarPresent(k)) {
+                setNativeEnvVar(kernel32, ucrt, msvcrt, k, envIfAbsent[i][1]);
+            }
+        }
+    }
+
+    private static boolean isEnvVarPresent(String key) {
+        if (key == null || key.isEmpty()) {
+            return false;
+        }
+        if (System.getenv(key) != null) {
+            return true;
+        }
+        for (String existing : System.getenv().keySet()) {
+            if (existing != null && existing.equalsIgnoreCase(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void setNativeEnvVar(
+            Win32KernelDll kernel32,
+            CrtEnvLibrary ucrt,
+            CrtEnvLibrary msvcrt,
+            String key,
+            String value
+    ) {
+        try {
+            kernel32.SetEnvironmentVariableW(new WString(key), new WString(value));
+        } catch (Exception | LinkageError ignored) {
+        }
+        String expr = key + "=" + value;
+        if (ucrt != null) {
             try {
-                kernel32.SetEnvironmentVariableW(new WString(k), new WString(v));
+                ucrt._putenv(expr);
             } catch (Exception | LinkageError ignored) {
             }
-            String expr = k + "=" + v;
-            if (ucrt != null) {
-                try {
-                    ucrt._putenv(expr);
-                } catch (Exception | LinkageError ignored) {
-                }
-            }
-            if (msvcrt != null) {
-                try {
-                    msvcrt._putenv(expr);
-                } catch (Exception | LinkageError ignored) {
-                }
+        }
+        if (msvcrt != null) {
+            try {
+                msvcrt._putenv(expr);
+            } catch (Exception | LinkageError ignored) {
             }
         }
     }

@@ -7,9 +7,11 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.BorderlessWindowHelper;
 import dev.purefps.core.PureFPSIo;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.input.Keyboard;
+import org.lwjgl.opengl.Display;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -46,6 +48,7 @@ public final class MashModules {
 
     private static volatile boolean registered = false;
     private static boolean suppressCallbacks = false;
+    private static boolean loadingConfig = false;
     private static volatile boolean dirty = false;
     private static volatile File modulesFile = null;
 
@@ -410,10 +413,15 @@ public final class MashModules {
             syncFromPureConfig();
             dirty = true;
         } else {
-            for (int i = 0; i < ALL_MODULES.size(); i++) {
-                pushModuleToPureConfig(ALL_MODULES.get(i));
+            loadingConfig = true;
+            try {
+                for (int i = 0; i < ALL_MODULES.size(); i++) {
+                    pushModuleToPureConfig(ALL_MODULES.get(i));
+                }
+                pushEngineSettingsToPureConfig();
+            } finally {
+                loadingConfig = false;
             }
-            pushEngineSettingsToPureConfig();
             syncRuntimeFlags();
         }
         saveAsyncIfDirty();
@@ -502,7 +510,7 @@ public final class MashModules {
             setSilent("vis_fullbright", PureFPSConfig.fullbright);
             setSilent("vis_tnt_timer", PureFPSConfig.tntTimer);
             setSilent("vis_gui_font_hd", PureFPSConfig.smoothClientFont);
-            setSilent("wld_borderless", PureFPSConfig.borderlessFullscreen);
+            setSilent("wld_borderless", PureFPSConfig.isBorderlessMode());
             setSilent("wld_custom_main_menu", PureFPSConfig.customMainMenu);
             setSilent("hud_fps", PureFPSConfig.hudFpsCps);
             setSilent("hud_ping", PureFPSConfig.hudPing);
@@ -570,7 +578,15 @@ public final class MashModules {
             case "vis_tnt_timer": PureFPSConfig.tntTimer = en; break;
             case "vis_vignette_ctrl": PureFPSConfig.disableVignette = en; break;
             case "vis_gui_font_hd": PureFPSConfig.smoothClientFont = en; break;
-            case "wld_borderless": PureFPSConfig.borderlessFullscreen = en; break;
+            case "wld_borderless": {
+                String targetMode = en ? "borderless" : (PureFPSConfig.isExclusiveFullscreenMode() ? "fullscreen" : "windowed");
+                boolean modeChanged = !targetMode.equals(PureFPSConfig.normalizeDisplayMode(PureFPSConfig.displayMode));
+                PureFPSConfig.setDisplayMode(targetMode);
+                if (!loadingConfig && modeChanged) {
+                    applyDisplayModeLiveIfCreated(targetMode);
+                }
+                break;
+            }
             case "wld_custom_main_menu": PureFPSConfig.customMainMenu = en; break;
             case "wld_f3_enhancer": PureFPSConfig.showF3Stats = en; break;
             case "eng_region_multidraw":
@@ -638,9 +654,22 @@ public final class MashModules {
         PureFPSConfig.maxParticlesPerLayer = Math.round(num("eng_particle_engine", "max_particles", PureFPSConfig.maxParticlesPerLayer));
         PureFPSConfig.chunkWorkerThreads = Math.round(num("eng_chunk_threads", "threads", PureFPSConfig.chunkWorkerThreads));
         PureFPSConfig.unfocusedFpsLimit = Math.round(num("eng_unfocused_saver", "fps_cap", PureFPSConfig.unfocusedFpsLimit));
+        boolean prevDwmSafe = PureFPSConfig.borderlessDwmSafe;
         PureFPSConfig.borderlessDwmSafe = bool("wld_borderless", "dwm_safe_plus1", PureFPSConfig.borderlessDwmSafe);
+        if (!loadingConfig && prevDwmSafe != PureFPSConfig.borderlessDwmSafe && PureFPSConfig.isBorderlessMode()) {
+            applyDisplayModeLiveIfCreated("borderless");
+        }
         PureFPSConfig.blackHoleMenuSound = bool("wld_custom_main_menu", "black_hole_sound", PureFPSConfig.blackHoleMenuSound);
         PureFPSConfig.markDirty();
+    }
+
+    private static void applyDisplayModeLiveIfCreated(String mode) {
+        try {
+            if (Display.isCreated()) {
+                BorderlessWindowHelper.applyDisplayModeLive(Minecraft.getMinecraft(), mode);
+            }
+        } catch (Exception | LinkageError ignored) {
+        }
     }
 
     private static void reloadRenderersIfInWorld() {
@@ -1448,7 +1477,7 @@ public final class MashModules {
 
         MOD_BORDERLESS = regMod("wld_borderless", "Plein écran sans bordure", "Bascule instantanément avec F11 et Alt-Tab sans écran noir", "borderless fullscreen plein ecran sans bordure f11", MashCategory.WORLD, true);
         MOD_BORDERLESS.addSetting(new MashSetting.BooleanSetting("f11_instant", "F11 direct", "Bascule Win32 sans recréer le contexte OpenGL", true));
-        MOD_BORDERLESS.addSetting(new MashSetting.BooleanSetting("dwm_safe_plus1", "Compatibilité capture Win10 (+1 px)", "Ajoute +1 px si Discord/Win+Shift+S fige sous ancien Windows 10 (désactive Independent Flip)", false));
+        MOD_BORDERLESS.addSetting(new MashSetting.BooleanSetting("dwm_safe_plus1", "Capture DWM (+1 px)", "Empêche Independent Flip/MPO sous Vulkan Zink pour que Win+Shift+S, PrintScreen et Discord fonctionnent", true));
 
         MOD_MUTE_UNFOCUSED = regMod("wld_mute_unfocused", "Muet en arrière-plan", "Coupe le son du jeu quand la fenêtre perd le focus", "mute unfocused alt tab son audio", MashCategory.WORLD, false);
         MOD_MUTE_UNFOCUSED.addSetting(new MashSetting.NumberSetting("bg_vol", "Volume hors focus", "0% coupe totalement le son", 0.0F, 0.0F, 50.0F, 5.0F, "%"));
