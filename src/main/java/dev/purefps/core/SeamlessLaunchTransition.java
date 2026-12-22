@@ -30,7 +30,7 @@ public final class SeamlessLaunchTransition {
     private static final float EMERGENCE_DURATION_MS = 650.0F;
 
     private static boolean checked = false;
-    private static boolean active = false;
+    private static volatile boolean active = false;
     private static boolean displaySignaled = false;
     private static boolean readySignaled = false;
     private static boolean curtainFinished = false;
@@ -164,15 +164,15 @@ public final class SeamlessLaunchTransition {
         if (!readySignaled) {
             return 255;
         }
-        long elapsed = Math.max(0L, nowMs - emergenceStartMs);
-        if (elapsed >= (long) EMERGENCE_DURATION_MS) {
+        long elapsed = (nowMs > emergenceStartMs) ? (nowMs - emergenceStartMs) : 0L;
+        if (elapsed < 0L || elapsed >= (long) EMERGENCE_DURATION_MS) {
             curtainFinished = true;
             return 0;
         }
-        float t = Math.max(0.0F, Math.min(1.0F, (float) elapsed / EMERGENCE_DURATION_MS));
+        float t = PureFPSMath.clamp01((float) elapsed / EMERGENCE_DURATION_MS);
         float inv = 1.0F - t;
         float alphaNorm = inv * inv * inv;
-        return Math.max(0, Math.min(255, Math.round(alphaNorm * 255.0F)));
+        return PureFPSMath.clampByte(alphaNorm * 255.0F);
     }
 
     public static void renderEmergenceCurtainIfNeeded(GuiScreen gui) {
@@ -198,12 +198,15 @@ public final class SeamlessLaunchTransition {
             return;
         }
         int alpha = computeMenuCurtainAlphaAt(dataDir, nowMs);
-        if (alpha <= 0) {
+        if (alpha <= 0 || gui.width <= 0 || gui.height <= 0) {
             return;
         }
         GlStateManager.disableDepth();
-        Gui.drawRect(0, 0, gui.width, gui.height, (alpha << 24));
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        try {
+            Gui.drawRect(0, 0, gui.width, gui.height, (alpha << 24));
+        } finally {
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        }
     }
 
     public static void onUserToggleFullscreen() {

@@ -21,7 +21,12 @@ public final class FastVisGraphBFS {
 
     private static final int[] BOUNDARY_INDICES = buildBoundaryIndices();
 
-    private static final EnumFacing[] FACINGS = EnumFacing.values();
+    private static final int BIT_DOWN = 1 << EnumFacing.DOWN.ordinal();
+    private static final int BIT_UP = 1 << EnumFacing.UP.ordinal();
+    private static final int BIT_NORTH = 1 << EnumFacing.NORTH.ordinal();
+    private static final int BIT_SOUTH = 1 << EnumFacing.SOUTH.ordinal();
+    private static final int BIT_WEST = 1 << EnumFacing.WEST.ordinal();
+    private static final int BIT_EAST = 1 << EnumFacing.EAST.ordinal();
 
     private static final class Scratch {
         final int[] queue = new int[4096];
@@ -53,7 +58,7 @@ public final class FastVisGraphBFS {
      * Calcule SetVisibility directement depuis le bitmask opaqueBits[64] déjà collecté par IslandCoreCuller.
      */
     public static SetVisibility computeVisibilityFromOpaqueBits(long[] opaqueBits, int opaqueCount) {
-        if (opaqueCount < 256) {
+        if (opaqueBits == null || opaqueBits.length < 64 || opaqueCount < 256) {
             return IslandCoreCuller.allOpenVisibility();
         }
         if (opaqueCount >= 4096) {
@@ -76,13 +81,14 @@ public final class FastVisGraphBFS {
                     faces.clear();
                     for (int f = 0; f < 6; f++) {
                         if ((faceMask & (1 << f)) != 0) {
-                            faces.add(FACINGS[f]);
+                            faces.add(WorldLookupCaches.FACINGS[f]);
                         }
                     }
                     setVisibility.setManyVisible(faces);
                 }
             }
         }
+        faces.clear();
         return setVisibility;
     }
 
@@ -91,7 +97,9 @@ public final class FastVisGraphBFS {
         long m = 1L << (n & 63);
         if ((visited[w] & m) == 0L) {
             visited[w] |= m;
-            queue[tail++] = n;
+            if (tail < queue.length) {
+                queue[tail++] = n;
+            }
         }
         return tail;
     }
@@ -110,22 +118,22 @@ public final class FastVisGraphBFS {
             int z = (idx >>> 4) & 15;
             int y = (idx >>> 8) & 15;
 
-            if (x == 0) faceMask |= (1 << EnumFacing.WEST.ordinal());
+            if (x == 0) faceMask |= BIT_WEST;
             else tail = enqueueLongMask(visited, queue, tail, idx - DX);
 
-            if (x == 15) faceMask |= (1 << EnumFacing.EAST.ordinal());
+            if (x == 15) faceMask |= BIT_EAST;
             else tail = enqueueLongMask(visited, queue, tail, idx + DX);
 
-            if (y == 0) faceMask |= (1 << EnumFacing.DOWN.ordinal());
+            if (y == 0) faceMask |= BIT_DOWN;
             else tail = enqueueLongMask(visited, queue, tail, idx - DY);
 
-            if (y == 15) faceMask |= (1 << EnumFacing.UP.ordinal());
+            if (y == 15) faceMask |= BIT_UP;
             else tail = enqueueLongMask(visited, queue, tail, idx + DY);
 
-            if (z == 0) faceMask |= (1 << EnumFacing.NORTH.ordinal());
+            if (z == 0) faceMask |= BIT_NORTH;
             else tail = enqueueLongMask(visited, queue, tail, idx - DZ);
 
-            if (z == 15) faceMask |= (1 << EnumFacing.SOUTH.ordinal());
+            if (z == 15) faceMask |= BIT_SOUTH;
             else tail = enqueueLongMask(visited, queue, tail, idx + DZ);
         }
 
@@ -135,13 +143,18 @@ public final class FastVisGraphBFS {
     private static int enqueueBitSet(BitSet opaqueSet, int[] queue, int tail, int n) {
         if (!opaqueSet.get(n)) {
             opaqueSet.set(n, true);
-            queue[tail++] = n;
+            if (tail < queue.length) {
+                queue[tail++] = n;
+            }
         }
         return tail;
     }
 
     public static Set<EnumFacing> floodFill(BitSet opaqueSet, int startIndex) {
         EnumSet<EnumFacing> visibleFaces = EnumSet.noneOf(EnumFacing.class);
+        if (opaqueSet == null || startIndex < 0 || startIndex >= 4096) {
+            return visibleFaces;
+        }
         int[] queue = SCRATCH.get().queue;
         int head = 0;
         int tail = 0;

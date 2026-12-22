@@ -1,35 +1,87 @@
-//! Couche d'intégration OS / Windows unifiée pour MashClient :
-//! - Constantes processus (`CREATE_NO_WINDOW`, `ABOVE_NORMAL_PRIORITY_CLASS`) & helpers UTF-16 (`encode_wide_null`, `copy_utf16_bounded`)
+//! Couche d'intégration OS / Windows & Linux unifiée pour MashClient :
+//! - Contrats extensibles (`PlatformBackend`, `WindowPlatformBackend`, `SystemPlatformBackend`, `PlatformUiBackend`)
+//!   avec façade statique zéro-coût (`NativePlatform` / `native_platform()`) préservant 100 % des fonctions publiques
+//! - Constantes processus (`CREATE_NO_WINDOW`, `ABOVE_NORMAL_PRIORITY_CLASS`) & helpers UTF-16 sécurisés
+//!   (`encode_wide_null`, `encode_wide_filter`, `encode_path_wide_null`, `copy_utf16_bounded`, `utf16_slice_to_string`)
 //! - Résolution sécurisée des exécutables système (`windows_system_exe`, `strip_windows_verbatim_prefix`, `is_unc_or_control_path`)
 //! - Compatibilité Windows 10/11 : `RtlGetVersion`, DPI Per-Monitor V2, DWM dark mode / coins arrondis Win11, détection WebView2
-//! - Presse-papiers Unicode (`CF_UNICODETEXT`), fenêtres Launcher/LWJGL (`hide_window_to_tray`, `restore_window_from_tray`,
-//!   `focus_window_nonblocking`, `IsHungAppWindow`), collecte matérielle (GPU, RAM, DPI)
-//! - Sous-modules natifs : `ui` (dialogues fichiers `comdlg32` + System Tray + instance unique) et `webview2_gnu_shim` (cross-build GNU).
+//! - Presse-papiers Unicode (`CF_UNICODETEXT` / `wl-copy` / `xclip` / `xsel`), fenêtres Launcher/LWJGL, collecte matérielle
+//! - Sous-modules natifs : `ui` (dialogues fichiers `comdlg32` / `zenity` / `kdialog` + System Tray + instance unique)
+//!   et `webview2_gnu_shim` (cross-build GNU).
 
-mod ui;
+pub mod ui;
 #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
 mod webview2_gnu_shim;
 
-pub use ui::{
-    pick_jar_files_dialog, pick_open_json_dialog, pick_save_json_dialog, SingleInstanceGuard,
-    SystemTray,
-};
+pub use ui::{PlatformUiBackend, SingleInstanceGuard, SystemTray};
 
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
+use tao::window::Window;
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 
-/// Encode une chaîne UTF-8 en tampon UTF-16 terminé par `\0` pour les API Win32 `*W`.
+/// Encode une chaîne UTF-8 en tampon UTF-16 terminé par `\0` pour les API Win32 `*W`,
+/// en filtrant tout caractère NUL embarqué afin d'empêcher toute troncature silencieuse.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn encode_wide_null(s: &str) -> Vec<u16> {
-    let mut v = Vec::with_capacity(s.len() + 1);
-    v.extend(s.encode_utf16());
+    let mut v = Vec::with_capacity(s.len().saturating_add(1));
+    v.extend(s.encode_utf16().filter(|&u| u != 0));
     v.push(0);
     v
+}
+
+/// Encode des paires `(libellé, motif)` en filtre Win32 `OPENFILENAMEW.lpstrFilter`
+/// garanti terminé par double `\0\0` et exempt de tout NUL embarqué.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn encode_wide_filter(filters: &[(&str, &str)]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for (label, pattern) in filters {
+        if label.is_empty() || pattern.is_empty() {
+            continue;
+        }
+        out.extend(label.encode_utf16().filter(|&u| u != 0));
+        out.push(0);
+        out.extend(pattern.encode_utf16().filter(|&u| u != 0));
+        out.push(0);
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// Encode un `Path` en tampon UTF-16 nul-terminé en rejetant les chemins vides ou contenant un `\0` embarqué.
+/// Préserve fidèlement WTF-16 sous Windows sans perte de surrogates.
+#[cfg_attr(
+    not(all(target_os = "windows", not(target_env = "msvc"))),
+    allow(dead_code)
+)]
+pub fn encode_path_wide_null(path: &Path) -> Option<Vec<u16>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.is_empty() || wide.contains(&0) {
+            return None;
+        }
+        wide.push(0);
+        Some(wide)
+    }
+    #[cfg(not(windows))]
+    {
+        let s = path.to_str()?;
+        if s.is_empty() || s.contains('\0') {
+            return None;
+        }
+        let mut wide: Vec<u16> = s.encode_utf16().collect();
+        wide.push(0);
+        Some(wide)
+    }
 }
 
 /// Copie une chaîne UTF-8 dans un tampon UTF-16 nul-terminé sans jamais couper une paire de surrogates
@@ -62,47 +114,218 @@ pub fn utf16_slice_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len]).trim().to_owned()
 }
 
-/// Détecte les chemins UNC (`\\server`, `//server`, `\/`, `/\`) et caractères de contrôle ASCII.
+/// Hash FNV-1a 64 bits déterministe (utilisé pour l'extraction versionnée de `WebView2Loader.dll`).
+#[cfg_attr(
+    not(all(target_os = "windows", not(target_env = "msvc"))),
+    allow(dead_code)
+)]
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Détecte les chemins UNC (`\\server`, `//server`, `\/`, `/\`) et caractères de contrôle (ASCII et Unicode C1).
 pub fn is_unc_or_control_path(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let starts_with_two_seps = bytes.len() >= 2
         && matches!(bytes[0], b'\\' | b'/')
         && matches!(bytes[1], b'\\' | b'/');
-    starts_with_two_seps || bytes.iter().any(|&b| b < 0x20 || b == 0x7F)
+    starts_with_two_seps || raw.chars().any(char::is_control)
 }
 
-/// Résout un exécutable système Windows par chemin absolu depuis `%SystemRoot%` (empêche le détournement via PATH/CWD).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn windows_system_exe(relative: &str) -> PathBuf {
-    let root = std::env::var("SystemRoot")
-        .or_else(|_| std::env::var("WINDIR"))
-        .ok()
-        .map(|s| s.trim().to_owned())
+fn is_windows_drive_absolute(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// Valide une racine système Windows (`%SystemRoot%` / `%WINDIR%`) et retombe sur `C:\Windows` en cas d'anomalie.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn sanitize_windows_root(raw: Option<&str>) -> String {
+    raw.map(str::trim)
         .filter(|s| {
             !s.is_empty()
                 && !is_unc_or_control_path(s)
-                && Path::new(s).is_absolute()
+                && (Path::new(s).is_absolute() || is_windows_drive_absolute(s))
                 && !Path::new(s)
                     .components()
                     .any(|c| matches!(c, Component::ParentDir))
+                && !s.split(['\\', '/']).any(|seg| seg == "..")
         })
-        .unwrap_or_else(|| r"C:\Windows".to_owned());
-    Path::new(&root).join(relative)
+        .map(str::to_owned)
+        .unwrap_or_else(|| r"C:\Windows".to_owned())
+}
+
+/// Résout un exécutable système Windows par chemin absolu depuis `%SystemRoot%` (empêche le détournement via PATH/CWD
+/// ainsi que toute traversée `..` ou injection de chemin absolu dans `relative`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_system_exe(relative: &str) -> PathBuf {
+    let env_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .ok();
+    let root = sanitize_windows_root(env_root.as_deref());
+    let mut out = PathBuf::from(&root);
+    let trimmed = relative.trim_start_matches(['\\', '/']);
+    if !is_unc_or_control_path(trimmed) {
+        for seg in trimmed.split(['\\', '/']) {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
+                continue;
+            }
+            out.push(seg);
+        }
+    }
+    out
 }
 
 /// Retire le préfixe verbatim Windows `\\?\` uniquement pour un lecteur local (`\\?\C:\...`),
 /// jamais pour `\\?\UNC\...`, afin que `explorer.exe /select,` et `notepad.exe` acceptent le chemin.
+/// Préserve les chemins non-UTF-8 sans remplacement lossy `U+FFFD`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+    if let Some(raw) = path.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return PathBuf::from(rest);
+            }
+        }
+        return path.to_path_buf();
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.len() >= 7
+            && wide[..4] == VERBATIM_PREFIX
+            && u8::try_from(wide[4]).is_ok_and(|b| b.is_ascii_alphabetic())
+            && wide[5] == b':' as u16
+            && wide[6] == b'\\' as u16
         {
-            return PathBuf::from(rest);
+            return PathBuf::from(OsString::from_wide(&wide[4..]));
         }
     }
+
     path.to_path_buf()
+}
+
+/// Convertit un DPI système Win32 (`48..=576`) en pourcentage d'échelle arrondi (base 96 DPI = 100 %).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn dpi_to_scale_pct(dpi: u32) -> Option<u32> {
+    (48..=576).contains(&dpi).then_some((dpi * 100 + 48) / 96)
+}
+
+/// Parse `/proc/meminfo` Linux et retourne `(total_ram_mb, avail_ram_mb)` en MiB.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn parse_proc_meminfo_mb(content: &str) -> (u64, u64) {
+    let mut total_kb: Option<u64> = None;
+    let mut avail_kb: Option<u64> = None;
+    let mut free_kb: Option<u64> = None;
+
+    for line in content.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let value = rest
+            .split_whitespace()
+            .next()
+            .and_then(|num| num.parse::<u64>().ok());
+        match (key.trim(), value) {
+            ("MemTotal", Some(v)) => total_kb = Some(v),
+            ("MemAvailable", Some(v)) => avail_kb = Some(v),
+            ("MemFree", Some(v)) => free_kb = Some(v),
+            _ => {}
+        }
+    }
+
+    let total_mb = total_kb.unwrap_or(0) / 1024;
+    let avail_mb = (avail_kb.or(free_kb).unwrap_or(0) / 1024).min(total_mb);
+    (total_mb, avail_mb)
+}
+
+/// Extrait et assainit `PRETTY_NAME` depuis le contenu de `/etc/os-release`.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn parse_os_release_pretty_name(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some(raw) = trimmed.strip_prefix("PRETTY_NAME=") else {
+            continue;
+        };
+        let unquoted = if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+            || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
+        {
+            &raw[1..raw.len() - 1]
+        } else {
+            raw
+        };
+        let mut cleaned = String::with_capacity(unquoted.len().min(128));
+        let mut escaped = false;
+        let mut chars_written = 0usize;
+        for ch in unquoted.chars() {
+            if chars_written >= 128 {
+                break;
+            }
+            if escaped {
+                escaped = false;
+                if !ch.is_control() {
+                    cleaned.push(ch);
+                    chars_written += 1;
+                }
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !ch.is_control() {
+                cleaned.push(ch);
+                chars_written += 1;
+            }
+        }
+        let cleaned = cleaned.trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_owned());
+        }
+    }
+    None
+}
+
+/// Assainit un texte destiné à une boîte de dialogue CLI (`zenity`/`kdialog`) :
+/// normalise les fins de ligne, retire les caractères de contrôle dangereux et borne la longueur.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn sanitize_dialog_text(raw: &str, max_chars: usize, single_line: bool) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len().min(max_chars));
+    let mut count = 0usize;
+    for ch in normalized.chars() {
+        if count >= max_chars {
+            break;
+        }
+        if ch == '\n' {
+            out.push(if single_line { ' ' } else { '\n' });
+            count += 1;
+        } else if ch == '\t' {
+            out.push(' ');
+            count += 1;
+        } else if !ch.is_control() {
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out.trim().to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -180,12 +403,64 @@ pub fn classify_windows_build(major: u32, minor: u32, build: u32) -> WindowsVers
     }
 }
 
+/// Contrat extensible pour le fenêtrage, le focus non-bloquant et la détection LWJGL.
+pub trait WindowPlatformBackend: Send + Sync {
+    fn allow_any_foreground_window(&self);
+    fn hide_window_to_tray(&self, window: &Window);
+    fn restore_window_from_tray(&self, window: &Window);
+    fn window_hwnd_bits(&self, window: &Window) -> usize;
+    fn apply_window_win10_11_styling(&self, hwnd_bits: usize, fullscreen: bool);
+    fn is_hwnd_hung(&self, hwnd_bits: usize) -> bool;
+    fn is_hwnd_valid(&self, hwnd_bits: usize) -> bool;
+    fn find_visible_window_for_pid(&self, target_pid: u32) -> Option<usize>;
+    fn query_virtual_screen_metrics(&self) -> (i32, i32, i32, i32);
+    fn detect_new_lwjgl_window(&self, existing_hwnd: usize) -> Option<usize>;
+    fn current_visible_lwjgl_hwnd(&self) -> usize;
+    fn has_visible_lwjgl_window(&self) -> bool {
+        self.current_visible_lwjgl_hwnd() != 0
+    }
+    fn focus_visible_lwjgl_window(&self);
+}
+
+/// Contrat extensible pour les informations système, le presse-papiers, les alertes et la gestion de processus.
+pub trait SystemPlatformBackend: Send + Sync {
+    fn detect_windows_version(&self) -> WindowsVersionInfo;
+    fn enable_process_dpi_awareness(&self);
+    fn is_webview2_runtime_installed(&self) -> bool;
+    fn set_clipboard_unicode(&self, text: &str) -> bool;
+    fn show_native_error_box(&self, title: &str, message: &str);
+    fn terminate_pid_forcefully(&self, pid: u32) -> bool;
+    fn collect_system_hardware_info(&self) -> SystemHardwareInfo;
+}
+
+/// Contrat plateforme complet combinant fenêtrage, intégration système et dialogues natifs.
+pub trait PlatformBackend:
+    WindowPlatformBackend + SystemPlatformBackend + PlatformUiBackend + Send + Sync
+{
+}
+
+impl<T> PlatformBackend for T where
+    T: WindowPlatformBackend + SystemPlatformBackend + PlatformUiBackend + Send + Sync
+{
+}
+
+/// Backend plateforme natif (zéro-coût) résolu à la compilation selon l'OS cible.
+pub struct NativePlatform;
+
+static NATIVE_PLATFORM: NativePlatform = NativePlatform;
+
+/// Retourne l'instance statique du backend natif via le contrat `PlatformBackend`.
+#[inline]
+pub fn native_platform() -> &'static impl PlatformBackend {
+    &NATIVE_PLATFORM
+}
+
 #[cfg(windows)]
 #[allow(clippy::upper_case_acronyms)]
 mod imp {
     use super::{
-        classify_windows_build, encode_wide_null, utf16_slice_to_string, SystemHardwareInfo,
-        WindowsVersionInfo,
+        classify_windows_build, dpi_to_scale_pct, encode_wide_null, utf16_slice_to_string,
+        SystemHardwareInfo, WindowsVersionInfo,
     };
     use core::ffi::{c_char, c_void, CStr};
     use std::ptr::{null, null_mut};
@@ -426,12 +701,24 @@ mod imp {
         }
     }
 
-    unsafe fn read_reg_sz(root: HKEY, subkey: &str, value_name_w: &[u16]) -> Option<String> {
+    struct RegKeyGuard(HKEY);
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+
+    unsafe fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
         let wide = encode_wide_null(subkey);
+        let value_name_w = encode_wide_null(value_name);
         let mut hkey: HKEY = null_mut();
         if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
             return None;
         }
+        let _guard = RegKeyGuard(hkey);
         let mut val_type: u32 = 0;
         let mut buf = [0u16; 128];
         let mut byte_len = core::mem::size_of_val(&buf) as u32;
@@ -443,7 +730,6 @@ mod imp {
             buf.as_mut_ptr().cast::<u8>(),
             &mut byte_len,
         );
-        let _ = RegCloseKey(hkey);
         if qres == 0 && val_type == REG_SZ && byte_len >= 2 {
             let units = (byte_len as usize / core::mem::size_of::<u16>()).min(buf.len());
             Some(utf16_slice_to_string(&buf[..units]))
@@ -612,10 +898,9 @@ mod imp {
                 r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
             ),
         ];
-        let val_name = encode_wide_null("pv");
         unsafe {
             subkeys.into_iter().any(|(root, path)| {
-                read_reg_sz(root, path, &val_name).is_some_and(|pv| !pv.is_empty() && pv != "0.0.0.0")
+                read_reg_sz(root, path, "pv").is_some_and(|pv| !pv.is_empty() && pv != "0.0.0.0")
             })
         }
     }
@@ -770,10 +1055,6 @@ mod imp {
         }
     }
 
-    pub fn has_visible_lwjgl_window() -> bool {
-        current_visible_lwjgl_hwnd() != 0
-    }
-
     pub fn focus_visible_lwjgl_window() {
         if let Some(hwnd) = detect_new_lwjgl_window(0) {
             let _ = focus_window_nonblocking(hwnd);
@@ -807,7 +1088,7 @@ mod imp {
     }
 
     pub fn terminate_pid_forcefully(pid: u32) -> bool {
-        if pid == 0 {
+        if pid == 0 || pid == std::process::id() {
             return false;
         }
         unsafe {
@@ -854,9 +1135,8 @@ mod imp {
             if let Some(p) = get_loaded_proc("user32.dll", c"GetDpiForSystem") {
                 type GetDpiFn = unsafe extern "system" fn() -> u32;
                 let func: GetDpiFn = core::mem::transmute(p);
-                let dpi = func();
-                if (48..=576).contains(&dpi) {
-                    return (dpi * 100 + 48) / 96;
+                if let Some(pct) = dpi_to_scale_pct(func()) {
+                    return pct;
                 }
             }
         }
@@ -895,8 +1175,66 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{classify_windows_build, SystemHardwareInfo, WindowsVersionInfo};
+    use super::{
+        classify_windows_build, parse_os_release_pretty_name, parse_proc_meminfo_mb,
+        sanitize_dialog_text, SystemHardwareInfo, WindowsVersionInfo,
+    };
+    use std::io::Write;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
     use tao::window::Window;
+
+    fn has_env_non_empty(var: &str) -> bool {
+        std::env::var_os(var).is_some_and(|v| !v.is_empty())
+    }
+
+    fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Exécute un utilitaire presse-papiers sans aucun argument issu de l'utilisateur :
+    /// le texte est transmis exclusivement via `stdin`, éliminant toute injection d'arguments.
+    fn pipe_to_clipboard_tool(program: &str, args: &[&str], text: &str) -> bool {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+
+        let write_ok = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).is_ok() && stdin.flush().is_ok()
+        } else {
+            false
+        };
+        if !write_ok {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        wait_child_bounded(&mut child, Duration::from_millis(1500))
+    }
 
     pub fn allow_any_foreground_window() {}
 
@@ -927,12 +1265,55 @@ mod imp {
         true
     }
 
-    pub fn set_clipboard_unicode(_text: &str) -> bool {
+    pub fn set_clipboard_unicode(text: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            if pipe_to_clipboard_tool("pbcopy", &[], text) {
+                return true;
+            }
+        }
+        if has_env_non_empty("WAYLAND_DISPLAY")
+            && pipe_to_clipboard_tool("wl-copy", &["--type", "text/plain;charset=utf-8"], text)
+        {
+            return true;
+        }
+        if has_env_non_empty("DISPLAY") {
+            if pipe_to_clipboard_tool("xclip", &["-selection", "clipboard", "-in"], text) {
+                return true;
+            }
+            if pipe_to_clipboard_tool("xsel", &["--clipboard", "--input"], text) {
+                return true;
+            }
+        }
         false
     }
 
     pub fn show_native_error_box(title: &str, message: &str) {
         eprintln!("[{title}] {message}");
+        if !has_env_non_empty("WAYLAND_DISPLAY") && !has_env_non_empty("DISPLAY") {
+            return;
+        }
+        let safe_title = sanitize_dialog_text(title, 200, true);
+        let safe_msg = sanitize_dialog_text(message, 2048, false);
+        let title_arg = format!("--title={safe_title}");
+        let text_arg = format!("--text={safe_msg}");
+
+        let zenity_ok = Command::new("zenity")
+            .args(["--error", "--no-markup", &title_arg, &text_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+        if !zenity_ok {
+            let err_arg = format!("--error={safe_msg}");
+            let _ = Command::new("kdialog")
+                .args([&title_arg, &err_arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 
     pub fn is_hwnd_hung(_hwnd_bits: usize) -> bool {
@@ -959,26 +1340,52 @@ mod imp {
         0
     }
 
-    pub fn has_visible_lwjgl_window() -> bool {
-        false
-    }
-
     pub fn focus_visible_lwjgl_window() {}
 
-    pub fn terminate_pid_forcefully(_pid: u32) -> bool {
-        false
+    pub fn terminate_pid_forcefully(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            if pid == 0 || pid == std::process::id() {
+                return false;
+            }
+            let Ok(raw_pid) = i32::try_from(pid) else {
+                return false;
+            };
+            if raw_pid <= 0 {
+                return false;
+            }
+            const SIGKILL: i32 = 9;
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe { kill(raw_pid, SIGKILL) == 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
     }
 
     pub fn collect_system_hardware_info() -> SystemHardwareInfo {
         let cpu_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        let (total_ram_mb, avail_ram_mb) = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .map(|raw| parse_proc_meminfo_mb(&raw))
+            .unwrap_or((0, 0));
+        let os_label = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|raw| parse_os_release_pretty_name(&raw))
+            .unwrap_or_else(|| std::env::consts::OS.to_owned());
+
         SystemHardwareInfo {
-            os_label: std::env::consts::OS.to_owned(),
+            os_label,
             os_build: 0,
             is_windows_11: false,
-            total_ram_mb: 0,
-            avail_ram_mb: 0,
+            total_ram_mb,
+            avail_ram_mb,
             cpu_threads,
             gpu_name: "N/A".to_owned(),
             dpi_scale_pct: 100,
@@ -987,14 +1394,193 @@ mod imp {
     }
 }
 
-pub use imp::{
-    allow_any_foreground_window, apply_window_win10_11_styling, collect_system_hardware_info,
-    current_visible_lwjgl_hwnd, detect_new_lwjgl_window, detect_windows_version,
-    enable_process_dpi_awareness, find_visible_window_for_pid, focus_visible_lwjgl_window,
-    has_visible_lwjgl_window, hide_window_to_tray, is_hwnd_hung, is_hwnd_valid,
-    is_webview2_runtime_installed, query_virtual_screen_metrics, restore_window_from_tray,
-    set_clipboard_unicode, show_native_error_box, terminate_pid_forcefully, window_hwnd_bits,
-};
+impl WindowPlatformBackend for NativePlatform {
+    fn allow_any_foreground_window(&self) {
+        imp::allow_any_foreground_window();
+    }
+
+    fn hide_window_to_tray(&self, window: &Window) {
+        imp::hide_window_to_tray(window);
+    }
+
+    fn restore_window_from_tray(&self, window: &Window) {
+        imp::restore_window_from_tray(window);
+    }
+
+    fn window_hwnd_bits(&self, window: &Window) -> usize {
+        imp::window_hwnd_bits(window)
+    }
+
+    fn apply_window_win10_11_styling(&self, hwnd_bits: usize, fullscreen: bool) {
+        imp::apply_window_win10_11_styling(hwnd_bits, fullscreen);
+    }
+
+    fn is_hwnd_hung(&self, hwnd_bits: usize) -> bool {
+        imp::is_hwnd_hung(hwnd_bits)
+    }
+
+    fn is_hwnd_valid(&self, hwnd_bits: usize) -> bool {
+        imp::is_hwnd_valid(hwnd_bits)
+    }
+
+    fn find_visible_window_for_pid(&self, target_pid: u32) -> Option<usize> {
+        imp::find_visible_window_for_pid(target_pid)
+    }
+
+    fn query_virtual_screen_metrics(&self) -> (i32, i32, i32, i32) {
+        imp::query_virtual_screen_metrics()
+    }
+
+    fn detect_new_lwjgl_window(&self, existing_hwnd: usize) -> Option<usize> {
+        imp::detect_new_lwjgl_window(existing_hwnd)
+    }
+
+    fn current_visible_lwjgl_hwnd(&self) -> usize {
+        imp::current_visible_lwjgl_hwnd()
+    }
+
+    fn focus_visible_lwjgl_window(&self) {
+        imp::focus_visible_lwjgl_window();
+    }
+}
+
+impl SystemPlatformBackend for NativePlatform {
+    fn detect_windows_version(&self) -> WindowsVersionInfo {
+        imp::detect_windows_version()
+    }
+
+    fn enable_process_dpi_awareness(&self) {
+        imp::enable_process_dpi_awareness();
+    }
+
+    fn is_webview2_runtime_installed(&self) -> bool {
+        imp::is_webview2_runtime_installed()
+    }
+
+    fn set_clipboard_unicode(&self, text: &str) -> bool {
+        imp::set_clipboard_unicode(text)
+    }
+
+    fn show_native_error_box(&self, title: &str, message: &str) {
+        imp::show_native_error_box(title, message);
+    }
+
+    fn terminate_pid_forcefully(&self, pid: u32) -> bool {
+        imp::terminate_pid_forcefully(pid)
+    }
+
+    fn collect_system_hardware_info(&self) -> SystemHardwareInfo {
+        imp::collect_system_hardware_info()
+    }
+}
+
+impl PlatformUiBackend for NativePlatform {
+    fn pick_jar_files_dialog(&self) -> Vec<PathBuf> {
+        ui::pick_jar_files_dialog()
+    }
+
+    fn pick_open_json_dialog(&self) -> Option<PathBuf> {
+        ui::pick_open_json_dialog()
+    }
+
+    fn pick_save_json_dialog(&self, default_name: &str) -> Option<PathBuf> {
+        ui::pick_save_json_dialog(default_name)
+    }
+}
+
+// --- Façades publiques stables (délèguent intégralement au contrat `PlatformBackend`) ---
+
+pub fn pick_jar_files_dialog() -> Vec<PathBuf> {
+    native_platform().pick_jar_files_dialog()
+}
+
+pub fn pick_open_json_dialog() -> Option<PathBuf> {
+    native_platform().pick_open_json_dialog()
+}
+
+pub fn pick_save_json_dialog(default_name: &str) -> Option<PathBuf> {
+    native_platform().pick_save_json_dialog(default_name)
+}
+
+pub fn allow_any_foreground_window() {
+    native_platform().allow_any_foreground_window();
+}
+
+pub fn hide_window_to_tray(window: &Window) {
+    native_platform().hide_window_to_tray(window);
+}
+
+pub fn restore_window_from_tray(window: &Window) {
+    native_platform().restore_window_from_tray(window);
+}
+
+pub fn window_hwnd_bits(window: &Window) -> usize {
+    native_platform().window_hwnd_bits(window)
+}
+
+pub fn detect_windows_version() -> WindowsVersionInfo {
+    native_platform().detect_windows_version()
+}
+
+pub fn enable_process_dpi_awareness() {
+    native_platform().enable_process_dpi_awareness();
+}
+
+pub fn apply_window_win10_11_styling(hwnd_bits: usize, fullscreen: bool) {
+    native_platform().apply_window_win10_11_styling(hwnd_bits, fullscreen);
+}
+
+pub fn is_webview2_runtime_installed() -> bool {
+    native_platform().is_webview2_runtime_installed()
+}
+
+pub fn set_clipboard_unicode(text: &str) -> bool {
+    native_platform().set_clipboard_unicode(text)
+}
+
+pub fn show_native_error_box(title: &str, message: &str) {
+    native_platform().show_native_error_box(title, message);
+}
+
+pub fn is_hwnd_hung(hwnd_bits: usize) -> bool {
+    native_platform().is_hwnd_hung(hwnd_bits)
+}
+
+pub fn is_hwnd_valid(hwnd_bits: usize) -> bool {
+    native_platform().is_hwnd_valid(hwnd_bits)
+}
+
+pub fn find_visible_window_for_pid(target_pid: u32) -> Option<usize> {
+    native_platform().find_visible_window_for_pid(target_pid)
+}
+
+pub fn query_virtual_screen_metrics() -> (i32, i32, i32, i32) {
+    native_platform().query_virtual_screen_metrics()
+}
+
+pub fn detect_new_lwjgl_window(existing_hwnd: usize) -> Option<usize> {
+    native_platform().detect_new_lwjgl_window(existing_hwnd)
+}
+
+pub fn current_visible_lwjgl_hwnd() -> usize {
+    native_platform().current_visible_lwjgl_hwnd()
+}
+
+pub fn has_visible_lwjgl_window() -> bool {
+    native_platform().has_visible_lwjgl_window()
+}
+
+pub fn focus_visible_lwjgl_window() {
+    native_platform().focus_visible_lwjgl_window();
+}
+
+pub fn terminate_pid_forcefully(pid: u32) -> bool {
+    native_platform().terminate_pid_forcefully(pid)
+}
+
+pub fn collect_system_hardware_info() -> SystemHardwareInfo {
+    native_platform().collect_system_hardware_info()
+}
 
 #[cfg(test)]
 mod tests {
@@ -1015,6 +1601,9 @@ mod tests {
         let w11_24h2 = classify_windows_build(10, 0, 26100);
         assert!(w11_24h2.is_windows_11);
         assert_eq!(w11_24h2.display_name, "Windows 11 24H2+ (Build 26100)");
+
+        let w81 = classify_windows_build(6, 3, 9600);
+        assert_eq!(w81.display_name, "Windows 8.1 (Build 9600)");
     }
 
     #[test]
@@ -1033,6 +1622,29 @@ mod tests {
         assert_eq!(wide.last(), Some(&0));
         assert_eq!(utf16_slice_to_string(&wide), "MashClient");
 
+        // Les NUL embarqués sont filtrés pour empêcher la troncature Win32
+        let sanitized = encode_wide_null("Mash\0Client\0");
+        assert_eq!(sanitized.iter().filter(|&&u| u == 0).count(), 1);
+        assert_eq!(utf16_slice_to_string(&sanitized), "MashClient");
+
+        // Filtres OPENFILENAMEW double-NUL
+        let filt = encode_wide_filter(&[("Mods\0 (*.jar)", "*.jar\0"), ("All", "*.*")]);
+        assert!(filt.ends_with(&[0, 0]));
+        assert_eq!(encode_wide_filter(&[]), vec![0, 0]);
+
+        // Chemins UTF-16 nul-terminés sécurisés
+        assert!(encode_path_wide_null(Path::new("")).is_none());
+        assert!(encode_path_wide_null(Path::new("bad\0path")).is_none());
+        let ok_path = encode_path_wide_null(Path::new("/tmp/loader.dll"));
+        assert!(ok_path.as_ref().is_some_and(|v| v.last() == Some(&0)));
+
+        // Bornes copy_utf16_bounded : tampon vide, taille 1, paire surrogate à la frontière
+        let mut empty: [u16; 0] = [];
+        copy_utf16_bounded(&mut empty, "abc", 10);
+        let mut one = [99u16; 1];
+        copy_utf16_bounded(&mut one, "abc", 10);
+        assert_eq!(one, [0]);
+
         let mut buf = vec![0u16; 8];
         // "aaa😀": 3 unités BMP + 2 unités surrogate = 5 unités ; avec limite 4, seul "aaa" doit être écrit
         copy_utf16_bounded(&mut buf, "aaa\u{1F600}", 4);
@@ -1044,6 +1656,7 @@ mod tests {
         assert!(is_unc_or_control_path(r"/\server\share"));
         assert!(is_unc_or_control_path("C:\\test\nfoo"));
         assert!(is_unc_or_control_path("C:\\test\x7f"));
+        assert!(is_unc_or_control_path("C:\\test\u{0085}foo"));
         assert!(!is_unc_or_control_path(r"C:\Users\Player\.PureFPS"));
         assert!(!is_unc_or_control_path("/home/player/.PureFPS"));
 
@@ -1059,5 +1672,86 @@ mod tests {
             strip_windows_verbatim_prefix(Path::new("/tmp/crash.txt")),
             PathBuf::from("/tmp/crash.txt")
         );
+    }
+
+    #[test]
+    fn test_sanitize_windows_root_and_system_exe_hardening() {
+        assert_eq!(sanitize_windows_root(Some(r"D:\Windows")), r"D:\Windows");
+        assert_eq!(sanitize_windows_root(Some(r"\\evil\share")), r"C:\Windows");
+        assert_eq!(
+            sanitize_windows_root(Some(r"C:\Windows\..\Evil")),
+            r"C:\Windows"
+        );
+        assert_eq!(sanitize_windows_root(Some("relative/path")), r"C:\Windows");
+        assert_eq!(sanitize_windows_root(None), r"C:\Windows");
+
+        let exe = windows_system_exe(r"..\..\System32\notepad.exe");
+        assert!(!exe
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)));
+        assert_eq!(
+            exe.file_name().and_then(|n| n.to_str()),
+            Some("notepad.exe")
+        );
+    }
+
+    #[test]
+    fn test_system_parsing_helpers_and_dpi() {
+        assert_eq!(dpi_to_scale_pct(96), Some(100));
+        assert_eq!(dpi_to_scale_pct(144), Some(150));
+        assert_eq!(dpi_to_scale_pct(192), Some(200));
+        assert_eq!(dpi_to_scale_pct(0), None);
+        assert_eq!(dpi_to_scale_pct(1000), None);
+
+        let meminfo = "\
+MemTotal:       16384000 kB\n\
+MemFree:         2048000 kB\n\
+MemAvailable:    8192000 kB\n";
+        assert_eq!(parse_proc_meminfo_mb(meminfo), (16000, 8000));
+
+        // Repli MemFree si MemAvailable absent, et bornage avail <= total
+        let legacy_meminfo = "MemTotal: 4096 kB\nMemFree: 8192 kB\n";
+        assert_eq!(parse_proc_meminfo_mb(legacy_meminfo), (4, 4));
+        assert_eq!(parse_proc_meminfo_mb("garbage"), (0, 0));
+
+        let os_rel = "\
+NAME=\"Ubuntu\"\n\
+PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n";
+        assert_eq!(
+            parse_os_release_pretty_name(os_rel).as_deref(),
+            Some("Ubuntu 24.04.1 LTS")
+        );
+        assert_eq!(
+            parse_os_release_pretty_name("PRETTY_NAME='Arch Linux\x07'\n").as_deref(),
+            Some("Arch Linux")
+        );
+        assert_eq!(parse_os_release_pretty_name("ID=linux\n"), None);
+
+        assert_eq!(
+            sanitize_dialog_text("Err\r\nLine2\x00\x1b", 64, false),
+            "Err\nLine2"
+        );
+        assert_eq!(
+            sanitize_dialog_text("Title\nInjected\tTab", 64, true),
+            "Title Injected Tab"
+        );
+    }
+
+    #[test]
+    fn test_fnv1a64_standard_vectors() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn test_native_platform_contract_smoke() {
+        let p = native_platform();
+        assert!(!p.terminate_pid_forcefully(0));
+        assert!(!p.terminate_pid_forcefully(std::process::id()));
+        assert!(!p.is_hwnd_hung(0));
+        assert!(!p.is_hwnd_valid(0));
+        let hw = p.collect_system_hardware_info();
+        assert!(hw.cpu_threads >= 1);
+        assert!(!hw.os_label.is_empty());
     }
 }

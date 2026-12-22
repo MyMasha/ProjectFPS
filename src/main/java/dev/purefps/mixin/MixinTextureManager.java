@@ -76,6 +76,9 @@ public abstract class MixinTextureManager {
             }
         }
 
+        if (this.mapTextureObjects == null) {
+            return;
+        }
         ITextureObject tex = this.mapTextureObjects.get(resource);
         if (tex == null) {
             tex = new SimpleTexture(resource);
@@ -83,6 +86,9 @@ public abstract class MixinTextureManager {
                 ITextureObject fallback = this.mapTextureObjects.get(resource);
                 tex = fallback != null ? fallback : TextureUtil.missingTexture;
             }
+        }
+        if (tex == null) {
+            return;
         }
         if (this.purefps$cacheKeys[s0] != null && this.purefps$cacheKeys[s0] != resource) {
             this.purefps$cacheKeys[s1] = this.purefps$cacheKeys[s0];

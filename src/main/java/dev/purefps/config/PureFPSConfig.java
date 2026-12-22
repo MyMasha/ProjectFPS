@@ -1,5 +1,6 @@
 package dev.purefps.config;
 
+import dev.purefps.PureFPSMod;
 import dev.purefps.core.GlStateCache;
 import dev.purefps.core.GpuUploadBudget;
 import dev.purefps.core.PureFPSIo;
@@ -8,10 +9,14 @@ import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.settings.GameSettings;
 import org.lwjgl.opengl.Display;
 
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
@@ -154,15 +159,13 @@ public final class PureFPSConfig {
     public static String lastServerName = "";
 
     public static void recordJoinedServer(String name, String ip) {
-        if (ip == null) {
-            return;
-        }
-        String cleanIp = ip.trim();
+        String cleanIp = sanitizeSingleLine(ip, MAX_STRING_VALUE_LEN);
         if (cleanIp.isEmpty()) {
             return;
         }
-        String cleanName = (name != null && !name.trim().isEmpty() && !"Minecraft Server".equalsIgnoreCase(name.trim()))
-                ? name.trim()
+        String sanitizedName = sanitizeSingleLine(name, MAX_STRING_VALUE_LEN);
+        String cleanName = (!sanitizedName.isEmpty() && !"Minecraft Server".equalsIgnoreCase(sanitizedName))
+                ? sanitizedName
                 : cleanIp;
         if (!cleanIp.equals(lastServerIp) || !cleanName.equals(lastServerName)) {
             lastServerIp = cleanIp;
@@ -190,6 +193,9 @@ public final class PureFPSConfig {
     public static int totalAnimationsCount = 0;
     public static int unloadedIslandCoresTotal = 0;
     public static int throttledStaticUpdatesTotal = 0;
+
+    private static final int MAX_CONFIG_FILE_BYTES = 1024 * 1024;
+    private static final int MAX_STRING_VALUE_LEN = 256;
 
     private static File configFile;
     private static long loadedFileLastModified = 0L;
@@ -284,9 +290,58 @@ public final class PureFPSConfig {
         }
     }
 
+    public static void resetToDefaults() {
+        resetToDefaults(true);
+    }
+
+    public static void resetToDefaults(boolean syncVanillaGameSettings) {
+        applyProfile(PureFPSProfile.BALANCED, syncVanillaGameSettings);
+
+        borderlessFullscreen = true;
+        borderlessDwmSafe = false;
+        gpuFramePacer = false;
+        showF3Stats = true;
+        transparentNametags = false;
+
+        customMainMenu = true;
+        smoothClientFont = true;
+        sfxEnabled = true;
+        blackHoleMenuSound = true;
+        tntTimer = true;
+        hudEnabled = true;
+        hudFpsCps = true;
+        hudPing = true;
+        hudSprintStatus = true;
+        hudKeystrokes = false;
+        hudArmor = true;
+
+        toggleSprint = true;
+        sprintToggledActive = true;
+        zoomEnabled = true;
+        zoomSmoothCamera = false;
+        fullbright = true;
+        lowFire = true;
+        noHurtCam = false;
+        staticFov = false;
+        transparentChat = false;
+
+        hudFpsX = 8;
+        hudFpsY = 8;
+        hudPingX = 8;
+        hudPingY = 44;
+        hudSprintX = 8;
+        hudSprintY = 66;
+        hudKeystrokesX = 8;
+        hudKeystrokesY = 92;
+
+        sanitizeAll();
+        markDirty();
+    }
+
     public static void applyProfile(PureFPSProfile profile, boolean syncVanillaGameSettings) {
         if (profile == null || profile == PureFPSProfile.CUSTOM) {
             activeProfile = PureFPSProfile.CUSTOM;
+            sanitizeAll();
             return;
         }
 
@@ -391,23 +446,29 @@ public final class PureFPSConfig {
         if (!enabled) {
             return;
         }
-        Minecraft mc = Minecraft.getMinecraft();
+        Minecraft mc = getMinecraftSafe();
         if (mc == null || mc.gameSettings == null) {
             return;
         }
         GameSettings gs = mc.gameSettings;
         boolean changed = false;
 
-        if (OpenGlHelper.vboSupported && !gs.useVbo) {
-            gs.useVbo = true;
-            changed = true;
+        try {
+            if (OpenGlHelper.vboSupported && !gs.useVbo) {
+                gs.useVbo = true;
+                changed = true;
+            }
+        } catch (Exception | LinkageError ignored) {
         }
 
         if (activeProfile != PureFPSProfile.QUALITY) {
             if (gs.enableVsync) {
                 gs.enableVsync = false;
-                if (Display.isCreated()) {
-                    Display.setVSyncEnabled(false);
+                try {
+                    if (Display.isCreated()) {
+                        Display.setVSyncEnabled(false);
+                    }
+                } catch (Exception | LinkageError ignored) {
                 }
                 changed = true;
             }
@@ -432,7 +493,7 @@ public final class PureFPSConfig {
     }
 
     private static void applyVanillaGraphicsForProfile(PureFPSProfile profile) {
-        Minecraft mc = Minecraft.getMinecraft();
+        Minecraft mc = getMinecraftSafe();
         if (mc == null || mc.gameSettings == null) {
             return;
         }
@@ -442,8 +503,11 @@ public final class PureFPSConfig {
         boolean prevVbo = gs.useVbo;
         boolean prevVsync = gs.enableVsync;
 
-        if (OpenGlHelper.vboSupported) {
-            gs.useVbo = true;
+        try {
+            if (OpenGlHelper.vboSupported) {
+                gs.useVbo = true;
+            }
+        } catch (Exception | LinkageError ignored) {
         }
 
         if (profile == PureFPSProfile.FPS) {
@@ -470,8 +534,13 @@ public final class PureFPSConfig {
             gs.entityShadows = true;
         }
 
-        if (prevVsync != gs.enableVsync && Display.isCreated()) {
-            Display.setVSyncEnabled(gs.enableVsync);
+        if (prevVsync != gs.enableVsync) {
+            try {
+                if (Display.isCreated()) {
+                    Display.setVSyncEnabled(gs.enableVsync);
+                }
+            } catch (Exception | LinkageError ignored) {
+            }
         }
         if ((prevFancy != gs.fancyGraphics || prevAo != gs.ambientOcclusion || prevVbo != gs.useVbo)
                 && mc.renderGlobal != null) {
@@ -481,6 +550,7 @@ public final class PureFPSConfig {
     }
 
     public static void refreshProfileAfterManualEdit() {
+        sanitizeAll();
         if (matchesCoreLosslessBase()) {
             if (matchesTier(true, true, 48, 36, 32, 24, 250)) {
                 activeProfile = PureFPSProfile.FPS;
@@ -533,9 +603,9 @@ public final class PureFPSConfig {
         long maxMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
         int maxSafeForRam = maxMb < 900L ? 2 : (maxMb < 1600L ? 3 : (maxMb < 4096L ? 6 : 8));
         if (chunkWorkerThreads > 0) {
-            return clamp(chunkWorkerThreads, 2, maxSafeForRam);
+            return clampInt(chunkWorkerThreads, 2, maxSafeForRam);
         }
-        int logicalCores = Runtime.getRuntime().availableProcessors();
+        int logicalCores = Math.max(1, Runtime.getRuntime().availableProcessors());
         int auto = Math.max(2, Math.min(6, logicalCores / 2));
         return Math.min(auto, maxSafeForRam);
     }
@@ -545,8 +615,10 @@ public final class PureFPSConfig {
     }
 
     public static void init(File mcDataDir) {
-        File configDir = new File(mcDataDir, "config");
+        File baseDir = mcDataDir != null ? mcDataDir : new File(".");
+        File configDir = new File(baseDir, "config");
         if (!configDir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
             configDir.mkdirs();
         }
         configFile = new File(configDir, "purefps.properties");
@@ -555,39 +627,123 @@ public final class PureFPSConfig {
         save();
     }
 
+    /**
+     * Valide et borne strictement l'ensemble des champs numériques, énumérés et chaînes en mémoire.
+     */
+    public static void sanitizeAll() {
+        if (activeProfile == null) {
+            activeProfile = PureFPSProfile.BALANCED;
+        }
+        language = normalizeLanguage(language);
+        audioOutputDevice = sanitizeSingleLine(audioOutputDevice, MAX_STRING_VALUE_LEN);
+        lastServerIp = sanitizeSingleLine(lastServerIp, MAX_STRING_VALUE_LEN);
+        lastServerName = sanitizeSingleLine(lastServerName, MAX_STRING_VALUE_LEN);
+        for (IntProp p : INT_PROPS) {
+            try {
+                int current = p.field.getInt(null);
+                int clamped = clampInt(current, p.min, p.max);
+                if (clamped != current) {
+                    p.field.setInt(null, clamped);
+                }
+            } catch (IllegalAccessException ignored) {
+            }
+        }
+        if (activeChunkThreads < 1) {
+            activeChunkThreads = 1;
+        } else if (activeChunkThreads > 16) {
+            activeChunkThreads = 16;
+        }
+    }
+
     public static void load() {
-        if (configFile == null || !configFile.exists()) {
+        if (configFile == null || !configFile.isFile()) {
+            sanitizeAll();
             return;
         }
         Properties props = new Properties();
-        try (FileInputStream in = new FileInputStream(configFile)) {
-            props.load(in);
-            activeProfile = PureFPSProfile.fromString(props.getProperty("activeProfile", activeProfile.getId()));
+        try {
+            byte[] rawBytes;
+            try (FileInputStream in = new FileInputStream(configFile)) {
+                rawBytes = PureFPSIo.readAllBytesBounded(in, MAX_CONFIG_FILE_BYTES);
+            }
+            if (rawBytes == null || rawBytes.length == 0) {
+                sanitizeAll();
+                return;
+            }
+            try {
+                props.load(new ByteArrayInputStream(rawBytes));
+            } catch (IllegalArgumentException malformedEscape) {
+                // Fichier partiellement corrompu (ex: séquence \\u invalide) -> récupération tolérante ligne par ligne
+                loadPropertiesLenient(rawBytes, props);
+            }
+
+            String rawProfile = props.getProperty("activeProfile");
+            PureFPSProfile parsedProfile = PureFPSProfile.parseOrNull(rawProfile);
+            if (parsedProfile != null) {
+                activeProfile = parsedProfile;
+            }
             for (int i = 0; i < BOOL_PROPS.length; i++) {
                 Field f = BOOL_FIELDS[i];
-                f.setBoolean(null, getBool(props, BOOL_PROPS[i], f.getBoolean(null)));
+                f.setBoolean(null, parseBoolStrict(props.getProperty(BOOL_PROPS[i]), f.getBoolean(null)));
             }
             for (IntProp p : INT_PROPS) {
-                p.field.setInt(null, clamp(getInt(props, p.key, p.field.getInt(null)), p.min, p.max));
+                int currentDefault = clampInt(p.field.getInt(null), p.min, p.max);
+                p.field.setInt(null, parseIntClamped(props.getProperty(p.key), p.min, p.max, currentDefault));
             }
-            lastServerIp = props.getProperty("lastServerIp", lastServerIp).trim();
-            lastServerName = props.getProperty("lastServerName", lastServerName).trim();
-            String rawLang = props.getProperty("language", language).trim().toLowerCase(Locale.ROOT);
-            language = rawLang.startsWith("fr") ? "fr" : "en";
-            audioOutputDevice = props.getProperty("audioOutputDevice", audioOutputDevice != null ? audioOutputDevice : "").trim();
+            lastServerIp = sanitizeSingleLine(props.getProperty("lastServerIp", lastServerIp), MAX_STRING_VALUE_LEN);
+            lastServerName = sanitizeSingleLine(props.getProperty("lastServerName", lastServerName), MAX_STRING_VALUE_LEN);
+            language = normalizeLanguage(props.getProperty("language", language));
+            audioOutputDevice = sanitizeSingleLine(
+                    props.getProperty("audioOutputDevice", audioOutputDevice != null ? audioOutputDevice : ""),
+                    MAX_STRING_VALUE_LEN
+            );
 
-            if (props.getProperty("activeProfile") == null) {
+            if (parsedProfile == null) {
                 refreshProfileAfterManualEdit();
             }
-        } catch (IOException | IllegalAccessException ignored) {
+        } catch (IOException | IllegalAccessException | RuntimeException ignored) {
+        } finally {
+            sanitizeAll();
+        }
+    }
+
+    private static void loadPropertiesLenient(byte[] rawBytes, Properties target) {
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(new ByteArrayInputStream(rawBytes), StandardCharsets.ISO_8859_1))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.charAt(0) == '#' || trimmed.charAt(0) == '!') {
+                    continue;
+                }
+                int sep = -1;
+                for (int i = 0; i < trimmed.length(); i++) {
+                    char ch = trimmed.charAt(i);
+                    if (ch == '=' || ch == ':') {
+                        sep = i;
+                        break;
+                    }
+                }
+                if (sep <= 0) {
+                    continue;
+                }
+                String key = trimmed.substring(0, sep).trim();
+                String val = trimmed.substring(sep + 1).trim();
+                if (!key.isEmpty()) {
+                    target.setProperty(key, val);
+                }
+            }
+        } catch (IOException ignored) {
         }
     }
 
     public static void save() {
         synchronized (SAVE_LOCK) {
             dirty = false;
+            sanitizeAll();
             if (configFile == null) {
-                File dir = Minecraft.getMinecraft() != null ? Minecraft.getMinecraft().mcDataDir : new File(".");
+                Minecraft mc = getMinecraftSafe();
+                File dir = (mc != null && mc.mcDataDir != null) ? mc.mcDataDir : new File(".");
                 configFile = new File(new File(dir, "config"), "purefps.properties");
             }
             File parentDir = configFile.getParentFile();
@@ -596,41 +752,192 @@ public final class PureFPSConfig {
                 parentDir.mkdirs();
             }
             Properties props = new Properties();
-            props.setProperty("activeProfile", activeProfile != null ? activeProfile.getId() : PureFPSProfile.BALANCED.getId());
-            props.setProperty("language", "fr".equalsIgnoreCase(language) ? "fr" : "en");
-            props.setProperty("audioOutputDevice", audioOutputDevice != null ? audioOutputDevice.trim() : "");
+            props.setProperty("activeProfile", activeProfile.getId());
+            props.setProperty("language", language);
+            props.setProperty("audioOutputDevice", audioOutputDevice);
             try {
                 for (int i = 0; i < BOOL_PROPS.length; i++) {
                     props.setProperty(BOOL_PROPS[i], Boolean.toString(BOOL_FIELDS[i].getBoolean(null)));
                 }
                 for (IntProp p : INT_PROPS) {
-                    props.setProperty(p.key, Integer.toString(p.field.getInt(null)));
+                    props.setProperty(p.key, Integer.toString(clampInt(p.field.getInt(null), p.min, p.max)));
                 }
             } catch (IllegalAccessException ignored) {
             }
-            props.setProperty("lastServerIp", lastServerIp != null ? lastServerIp : "");
-            props.setProperty("lastServerName", lastServerName != null ? lastServerName : "");
+            props.setProperty("lastServerIp", lastServerIp);
+            props.setProperty("lastServerName", lastServerName);
 
-            PureFPSIo.writeAtomic(configFile, out -> props.store(out, "MashClient 1.0.0 Configuration"), true);
+            final String header = "MashClient " + PureFPSMod.VERSION + " Configuration";
+            PureFPSIo.writeAtomic(configFile, out -> props.store(out, header), true);
         }
     }
 
-    private static boolean getBool(Properties props, String key, boolean def) {
-        String val = props.getProperty(key);
-        return val != null ? Boolean.parseBoolean(val.trim()) : def;
-    }
-
-    private static int getInt(Properties props, String key, int def) {
-        String val = props.getProperty(key);
-        if (val == null) return def;
+    private static Minecraft getMinecraftSafe() {
         try {
-            return Integer.parseInt(val.trim());
-        } catch (NumberFormatException e) {
-            return def;
+            return Minecraft.getMinecraft();
+        } catch (Exception | LinkageError ignored) {
+            return null;
         }
     }
 
-    private static int clamp(int val, int min, int max) {
+    private static String normalizeLanguage(String raw) {
+        if (raw == null) {
+            return "en";
+        }
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        return trimmed.startsWith("fr") ? "fr" : "en";
+    }
+
+    private static String sanitizeSingleLine(String raw, int maxLen) {
+        if (raw == null || raw.isEmpty() || maxLen <= 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(raw.length(), maxLen));
+        for (int i = 0; i < raw.length() && sb.length() < maxLen; i++) {
+            char c = raw.charAt(i);
+            if (c >= 0x20 && c != 0x7F) {
+                sb.append(c);
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    public static boolean parseBoolStrict(String raw, boolean fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        if ("true".equals(trimmed) || "1".equals(trimmed) || "yes".equals(trimmed) || "on".equals(trimmed)) {
+            return true;
+        }
+        if ("false".equals(trimmed) || "0".equals(trimmed) || "no".equals(trimmed) || "off".equals(trimmed)) {
+            return false;
+        }
+        return fallback;
+    }
+
+    public static int clampInt(int val, int min, int max) {
+        if (min > max) {
+            int tmp = min;
+            min = max;
+            max = tmp;
+        }
         return val < min ? min : (val > max ? max : val);
+    }
+
+    public static float sanitizeFloat(float val, float min, float max, float fallback) {
+        if (Float.isNaN(min) || Float.isInfinite(min) || Float.isNaN(max) || Float.isInfinite(max)) {
+            return 0.0F;
+        }
+        if (min > max) {
+            float tmp = min;
+            min = max;
+            max = tmp;
+        }
+        float safeFallback = (Float.isNaN(fallback) || Float.isInfinite(fallback)) ? min : fallback;
+        if (safeFallback < min) {
+            safeFallback = min;
+        } else if (safeFallback > max) {
+            safeFallback = max;
+        }
+        if (Float.isNaN(val) || Float.isInfinite(val)) {
+            return safeFallback == 0.0F ? 0.0F : safeFallback;
+        }
+        float clamped = val < min ? min : (val > max ? max : val);
+        return clamped == 0.0F ? 0.0F : clamped;
+    }
+
+    public static double sanitizeDouble(double val, double min, double max, double fallback) {
+        if (Double.isNaN(min) || Double.isInfinite(min) || Double.isNaN(max) || Double.isInfinite(max)) {
+            return 0.0D;
+        }
+        if (min > max) {
+            double tmp = min;
+            min = max;
+            max = tmp;
+        }
+        double safeFallback = (Double.isNaN(fallback) || Double.isInfinite(fallback)) ? min : fallback;
+        if (safeFallback < min) {
+            safeFallback = min;
+        } else if (safeFallback > max) {
+            safeFallback = max;
+        }
+        if (Double.isNaN(val) || Double.isInfinite(val)) {
+            return safeFallback == 0.0D ? 0.0D : safeFallback;
+        }
+        double clamped = val < min ? min : (val > max ? max : val);
+        return clamped == 0.0D ? 0.0D : clamped;
+    }
+
+    public static int parseIntClamped(String raw, int min, int max, int fallback) {
+        if (min > max) {
+            int tmp = min;
+            min = max;
+            max = tmp;
+        }
+        int safeFallback = clampInt(fallback, min, max);
+        if (raw == null) {
+            return safeFallback;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return safeFallback;
+        }
+        try {
+            long parsed = Long.parseLong(trimmed);
+            if (parsed < min) {
+                return min;
+            }
+            if (parsed > max) {
+                return max;
+            }
+            return (int) parsed;
+        } catch (NumberFormatException ignored) {
+        }
+        try {
+            double parsedDouble = Double.parseDouble(trimmed);
+            if (Double.isNaN(parsedDouble) || Double.isInfinite(parsedDouble)) {
+                return safeFallback;
+            }
+            if (parsedDouble <= (double) min) {
+                return min;
+            }
+            if (parsedDouble >= (double) max) {
+                return max;
+            }
+            return clampInt((int) Math.round(parsedDouble), min, max);
+        } catch (NumberFormatException ignored) {
+            return safeFallback;
+        }
+    }
+
+    public static float parseFloatClamped(String raw, float min, float max, float fallback) {
+        if (raw == null) {
+            return sanitizeFloat(fallback, min, max, fallback);
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return sanitizeFloat(fallback, min, max, fallback);
+        }
+        try {
+            return sanitizeFloat(Float.parseFloat(trimmed), min, max, fallback);
+        } catch (NumberFormatException ignored) {
+            return sanitizeFloat(fallback, min, max, fallback);
+        }
+    }
+
+    public static double parseDoubleClamped(String raw, double min, double max, double fallback) {
+        if (raw == null) {
+            return sanitizeDouble(fallback, min, max, fallback);
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return sanitizeDouble(fallback, min, max, fallback);
+        }
+        try {
+            return sanitizeDouble(Double.parseDouble(trimmed), min, max, fallback);
+        } catch (NumberFormatException ignored) {
+            return sanitizeDouble(fallback, min, max, fallback);
+        }
     }
 }

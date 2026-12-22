@@ -34,7 +34,7 @@ public class MixinGuiOverlayDebug {
 
     @Inject(method = "renderDebugInfo", at = @At("HEAD"))
     private void purefps$beginF3Batch(ScaledResolution scaledResolutionIn, CallbackInfo ci) {
-        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) {
+        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer && !this.purefps$f3BatchActive) {
             FastFontBatcher.beginOuterBatch();
             this.purefps$f3BatchActive = true;
         }
@@ -50,6 +50,7 @@ public class MixinGuiOverlayDebug {
             GlStateManager.enableBlend();
             GlStateManager.enableTexture2D();
             FastFontBatcher.endOuterBatch();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         }
     }
 
@@ -60,6 +61,7 @@ public class MixinGuiOverlayDebug {
             GlStateManager.enableBlend();
             GlStateManager.enableTexture2D();
             FastFontBatcher.endOuterBatch();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         }
     }
 
@@ -78,12 +80,15 @@ public class MixinGuiOverlayDebug {
                     : "\u00a7b[MashClient 1.0.0]\u00a7r Désactivé (/mashclient)");
         } else {
             long now = System.currentTimeMillis();
-            if (now - this.purefps$lastF3BuildMs >= 100L || this.purefps$cachedF3Line.isEmpty()) {
+            if (now - this.purefps$lastF3BuildMs >= 100L || now < this.purefps$lastF3BuildMs || this.purefps$cachedF3Line.isEmpty()) {
                 this.purefps$lastF3BuildMs = now;
                 StringBuilder sb = this.purefps$f3Builder;
                 sb.setLength(0);
+                String profileName = PureFPSConfig.activeProfile != null
+                        ? PureFPSConfig.activeProfile.getColoredName()
+                        : "\u00a7fCUSTOM";
                 sb.append("\u00a7b[MashClient 1.0.0 | ")
-                        .append(PureFPSConfig.activeProfile.getColoredName())
+                        .append(profileName)
                         .append("\u00a7b | ")
                         .append(VulkanBackendHelper.getF3BackendBadge())
                         .append("\u00a7b]\u00a7r MultiDraw: ")
@@ -116,6 +121,9 @@ public class MixinGuiOverlayDebug {
             return;
         }
         String label = VulkanBackendHelper.getF3RightBackendLabel();
+        if (label == null || label.isEmpty()) {
+            return;
+        }
         for (int i = 0; i < rightLines.size(); i++) {
             String line = rightLines.get(i);
             if (line != null && line.startsWith("Display: ")) {

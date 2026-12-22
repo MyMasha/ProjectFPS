@@ -53,7 +53,7 @@ public class MixinWorld {
         if (this.isRemote && PureFPSConfig.enabled && MashFlags.timeChangerEnabled) {
             return MashFlags.customWorldTime;
         }
-        return this.worldInfo.getWorldTime();
+        return this.worldInfo != null ? this.worldInfo.getWorldTime() : 0L;
     }
 
     @Inject(

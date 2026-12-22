@@ -45,7 +45,7 @@ public abstract class MixinGuiIngame {
         if (!PureFPSConfig.enabled || !PureFPSConfig.disableVignette) {
             return;
         }
-        if (this.mc.theWorld != null && this.mc.thePlayer != null) {
+        if (this.mc != null && this.mc.theWorld != null && this.mc.thePlayer != null) {
             WorldBorder border = this.mc.theWorld.getWorldBorder();
             if (border != null) {
                 double dist = border.getClosestDistance(this.mc.thePlayer);
@@ -58,7 +58,7 @@ public abstract class MixinGuiIngame {
         GlStateManager.depthMask(true);
         GlStateManager.enableDepth();
         GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 771);
+        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
         ci.cancel();
     }
 
@@ -71,9 +71,13 @@ public abstract class MixinGuiIngame {
             ci.cancel();
             return;
         }
-        if (PureFPSConfig.fastScoreboard && objective != null) {
-            FastScoreboardRenderer.render(objective, scaledRes, this.getFontRenderer());
-            ci.cancel();
+        if (PureFPSConfig.fastScoreboard && objective != null && scaledRes != null) {
+            FontRenderer font = this.getFontRenderer();
+            if (font != null) {
+                FastScoreboardRenderer.render(objective, scaledRes, font);
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                ci.cancel();
+            }
         }
     }
 

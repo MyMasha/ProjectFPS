@@ -197,39 +197,44 @@ public final class FastItemModelCache {
     private static void renderQuadList(WorldRenderer wr, List<BakedQuad> quads, int color) {
         if (quads != null) {
             for (int q = 0, sz = quads.size(); q < sz; q++) {
-                LightUtil.renderQuadColor(wr, quads.get(q), color);
+                BakedQuad quad = quads.get(q);
+                if (quad != null) {
+                    LightUtil.renderQuadColor(wr, quad, color);
+                }
             }
         }
     }
 
     private static boolean compileModelIntoArena(IBakedModel model, int color, CachedVboSlices entry) {
         WorldRenderer wr = Tessellator.getInstance().getWorldRenderer();
-        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.ITEM);
-        EnumFacing[] facings = WorldLookupCaches.FACINGS;
-        for (int i = 0; i < facings.length; i++) {
-            renderQuadList(wr, model.getFaceQuads(facings[i]), color);
-        }
-        renderQuadList(wr, model.getGeneralQuads(), color);
-        wr.finishDrawing();
-
-        int quadVerts = wr.getVertexCount() & ~3;
         int firstVert;
         int triVerts;
-        if (quadVerts <= 0) {
-            wr.reset();
-            firstVert = 0;
-            triVerts = 0;
-        } else {
-            triVerts = (quadVerts >> 2) * 6;
-            if (arenaUsedVerts + triVerts > MAX_ARENA_VERTS) {
-                wr.reset();
-                return false;
+        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.ITEM);
+        try {
+            EnumFacing[] facings = WorldLookupCaches.FACINGS;
+            for (int i = 0; i < facings.length; i++) {
+                renderQuadList(wr, model.getFaceQuads(facings[i]), color);
             }
-            firstVert = appendQuadsAsTriangles(wr.getByteBuffer(), quadVerts);
-            wr.reset();
-            if (firstVert < 0) {
-                return false;
+            renderQuadList(wr, model.getGeneralQuads(), color);
+            wr.finishDrawing();
+
+            int quadVerts = wr.getVertexCount() & ~3;
+            if (quadVerts <= 0) {
+                firstVert = 0;
+                triVerts = 0;
+            } else {
+                long triVertsLong = (long) (quadVerts >> 2) * 6L;
+                if (triVertsLong <= 0L || (long) arenaUsedVerts + triVertsLong > (long) MAX_ARENA_VERTS) {
+                    return false;
+                }
+                triVerts = (int) triVertsLong;
+                firstVert = appendQuadsAsTriangles(wr.getByteBuffer(), quadVerts);
+                if (firstVert < 0) {
+                    return false;
+                }
             }
+        } finally {
+            wr.reset();
         }
         if (color == -1) {
             entry.baseFirst = firstVert;
@@ -243,22 +248,40 @@ public final class FastItemModelCache {
 
     private static int appendQuadsAsTriangles(ByteBuffer srcQuadBytes, int quadVerts) {
         int quadCount = quadVerts >> 2;
-        int triVerts = quadCount * 6;
-        int triBytes = triVerts * VERTEX_STRIDE;
+        long triVertsLong = (long) quadCount * 6L;
+        long triBytesLong = triVertsLong * VERTEX_STRIDE;
+        if (triVertsLong <= 0L || triBytesLong > Integer.MAX_VALUE) {
+            return -1;
+        }
+        int triVerts = (int) triVertsLong;
+        int triBytes = (int) triBytesLong;
 
         if (uploadScratch == null || uploadScratch.capacity() < triBytes) {
             int newCap = Math.max(triBytes, 16384);
-            uploadScratch = ByteBuffer.allocateDirect(newCap).order(ByteOrder.nativeOrder());
+            try {
+                uploadScratch = ByteBuffer.allocateDirect(newCap).order(ByteOrder.nativeOrder());
+            } catch (OutOfMemoryError oom) {
+                return -1;
+            }
         }
         expandQuads28ToTriangles(srcQuadBytes, quadCount, uploadScratch);
+        if (uploadScratch.limit() < triBytes) {
+            uploadScratch.clear();
+            return -1;
+        }
 
         int firstVert = arenaUsedVerts;
         int neededVerts = firstVert + triVerts;
-        if (!ensureArenaCapacity(neededVerts)) {
+        if (neededVerts < firstVert || !ensureArenaCapacity(neededVerts) || arenaShadow == null) {
+            uploadScratch.clear();
             return -1;
         }
 
         int byteOffset = firstVert * VERTEX_STRIDE;
+        if (byteOffset < 0 || byteOffset + triBytes > arenaShadow.capacity()) {
+            uploadScratch.clear();
+            return -1;
+        }
         arenaShadow.limit(byteOffset + triBytes);
         arenaShadow.position(byteOffset);
         uploadScratch.position(0);
@@ -269,9 +292,12 @@ public final class FastItemModelCache {
         uploadScratch.position(0);
         uploadScratch.limit(triBytes);
         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
-        GL15.glBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, (long) byteOffset, uploadScratch);
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-        uploadScratch.clear();
+        try {
+            GL15.glBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, (long) byteOffset, uploadScratch);
+        } finally {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            uploadScratch.clear();
+        }
 
         arenaUsedVerts = neededVerts;
         return firstVert;
@@ -288,7 +314,14 @@ public final class FastItemModelCache {
             }
             return;
         }
-        int requiredSrcBytes = quadCount * (VERTEX_STRIDE * 4);
+        long reqSrcLong = (long) quadCount * (VERTEX_STRIDE * 4L);
+        long reqDstLong = (long) quadCount * (VERTEX_STRIDE * 6L);
+        if (reqSrcLong <= 0L || reqSrcLong > src.capacity() || reqDstLong > dst.capacity()) {
+            dst.position(0);
+            dst.limit(0);
+            return;
+        }
+        int requiredSrcBytes = (int) reqSrcLong;
         int prevPos = src.position();
         int prevLimit = src.limit();
         dst.clear();
@@ -325,7 +358,7 @@ public final class FastItemModelCache {
         dst.putInt(dOff + 24, src.getInt(sOff + 24));
     }
 
-    private static void enableAndBindItemPointers() {
+    static void enableAndBindItemPointers() {
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
         GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
         GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
@@ -338,15 +371,18 @@ public final class FastItemModelCache {
     }
 
     private static boolean ensureArenaCapacity(int neededVerts) {
+        if (neededVerts <= 0 || neededVerts > MAX_ARENA_VERTS) {
+            return false;
+        }
         if (arenaVboId > 0 && neededVerts <= arenaCapacityVerts) {
             return true;
         }
         int newCap = Math.max(INITIAL_ARENA_VERTS, arenaCapacityVerts << 1);
-        while (newCap < neededVerts) {
+        while (newCap < neededVerts && newCap < MAX_ARENA_VERTS) {
             newCap <<= 1;
         }
         if (newCap > MAX_ARENA_VERTS) {
-            newCap = Math.max(neededVerts, MAX_ARENA_VERTS);
+            newCap = MAX_ARENA_VERTS;
         }
 
         if (arenaVboId <= 0) {
@@ -357,7 +393,12 @@ public final class FastItemModelCache {
             }
         }
 
-        ByteBuffer nextShadow = ByteBuffer.allocateDirect(newCap * VERTEX_STRIDE).order(ByteOrder.nativeOrder());
+        ByteBuffer nextShadow;
+        try {
+            nextShadow = ByteBuffer.allocateDirect(newCap * VERTEX_STRIDE).order(ByteOrder.nativeOrder());
+        } catch (OutOfMemoryError oom) {
+            return false;
+        }
         if (arenaShadow != null && arenaUsedVerts > 0) {
             int usedBytes = arenaUsedVerts * VERTEX_STRIDE;
             arenaShadow.position(0);
@@ -367,44 +408,63 @@ public final class FastItemModelCache {
         }
 
         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
-        if (arenaUsedVerts > 0) {
-            nextShadow.position(0);
-            nextShadow.limit(newCap * VERTEX_STRIDE);
-            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, nextShadow, GL15.GL_STATIC_DRAW);
-        } else {
-            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, (long) newCap * VERTEX_STRIDE, GL15.GL_STATIC_DRAW);
-        }
-        arenaShadow = nextShadow;
-        arenaCapacityVerts = newCap;
-
-        if (vaoSupported && arenaVaoId <= 0) {
-            arenaVaoId = GL30.glGenVertexArrays();
-            if (arenaVaoId > 0) {
-                GL30.glBindVertexArray(arenaVaoId);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
-                enableAndBindItemPointers();
-                GL30.glBindVertexArray(0);
+        try {
+            if (arenaUsedVerts > 0) {
+                nextShadow.position(0);
+                nextShadow.limit(newCap * VERTEX_STRIDE);
+                GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, nextShadow, GL15.GL_STATIC_DRAW);
+            } else {
+                GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, (long) newCap * VERTEX_STRIDE, GL15.GL_STATIC_DRAW);
             }
+            arenaShadow = nextShadow;
+            arenaCapacityVerts = newCap;
+
+            if (vaoSupported && arenaVaoId <= 0) {
+                arenaVaoId = GL30.glGenVertexArrays();
+                if (arenaVaoId > 0) {
+                    GL30.glBindVertexArray(arenaVaoId);
+                    try {
+                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
+                        enableAndBindItemPointers();
+                    } finally {
+                        GL30.glBindVertexArray(0);
+                    }
+                }
+            }
+            return true;
+        } finally {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-        return true;
     }
 
     private static void drawArenaSlice(int firstVert, int vertCount) {
-        if (arenaVaoId > 0) {
-            GL30.glBindVertexArray(arenaVaoId);
-            GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, vertCount);
-            GL30.glBindVertexArray(0);
+        drawItemTrianglesVboOrVao(arenaVboId, arenaVaoId, firstVert, vertCount);
+    }
+
+    static void drawItemTrianglesVboOrVao(int vboId, int vaoId, int firstVert, int vertCount) {
+        if (vaoId > 0) {
+            GL30.glBindVertexArray(vaoId);
+            try {
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, vertCount);
+            } finally {
+                GL30.glBindVertexArray(0);
+            }
             return;
         }
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
-        enableAndBindItemPointers();
-        GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, vertCount);
-        GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
-        GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-        GL11.glDisableClientState(GL11.GL_COLOR_ARRAY);
-        GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
+        try {
+            enableAndBindItemPointers();
+            try {
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, vertCount);
+            } finally {
+                GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
+                GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                GL11.glDisableClientState(GL11.GL_COLOR_ARRAY);
+                GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
+            }
+        } finally {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+        }
     }
 
     public static void clear() {
@@ -412,6 +472,9 @@ public final class FastItemModelCache {
         arenaUsedVerts = 0;
         arenaCapacityVerts = 0;
         arenaShadow = null;
+        uploadScratch = null;
+        TEMP_ANIM_MASKS[0] = 0L;
+        TEMP_ANIM_MASKS[1] = 0L;
         arenaVaoId = GlStateCache.deleteVaoSafe(arenaVaoId);
         arenaVboId = GlStateCache.deleteBufferSafe(arenaVboId);
     }

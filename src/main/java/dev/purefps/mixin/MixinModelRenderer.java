@@ -85,34 +85,40 @@ public abstract class MixinModelRenderer {
         if (EntityModelBatcher.isBatching()) {
             if (!hasCubes || EntityModelBatcher.areAllStandardModelBoxes(this.cubeList)) {
                 EntityModelBatcher.onPushMatrix();
-                if (this.offsetX != 0.0F || this.offsetY != 0.0F || this.offsetZ != 0.0F) {
-                    EntityModelBatcher.onTranslate(this.offsetX, this.offsetY, this.offsetZ);
-                }
-                if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
-                    EntityModelBatcher.onTranslate(
-                            this.rotationPointX * scale,
-                            this.rotationPointY * scale,
-                            this.rotationPointZ * scale
-                    );
-                }
-                if (this.rotateAngleZ != 0.0F) {
-                    EntityModelBatcher.rotateRadiansZ(this.rotateAngleZ);
-                }
-                if (this.rotateAngleY != 0.0F) {
-                    EntityModelBatcher.rotateRadiansY(this.rotateAngleY);
-                }
-                if (this.rotateAngleX != 0.0F) {
-                    EntityModelBatcher.rotateRadiansX(this.rotateAngleX);
-                }
-                if (hasCubes) {
-                    EntityModelBatcher.emitCubesTransformed(this.cubeList, scale);
-                }
-                if (hasChildren) {
-                    for (int i = 0, sz = this.childModels.size(); i < sz; ++i) {
-                        this.childModels.get(i).render(scale);
+                try {
+                    if (this.offsetX != 0.0F || this.offsetY != 0.0F || this.offsetZ != 0.0F) {
+                        EntityModelBatcher.onTranslate(this.offsetX, this.offsetY, this.offsetZ);
                     }
+                    if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
+                        EntityModelBatcher.onTranslate(
+                                this.rotationPointX * scale,
+                                this.rotationPointY * scale,
+                                this.rotationPointZ * scale
+                        );
+                    }
+                    if (this.rotateAngleZ != 0.0F) {
+                        EntityModelBatcher.rotateRadiansZ(this.rotateAngleZ);
+                    }
+                    if (this.rotateAngleY != 0.0F) {
+                        EntityModelBatcher.rotateRadiansY(this.rotateAngleY);
+                    }
+                    if (this.rotateAngleX != 0.0F) {
+                        EntityModelBatcher.rotateRadiansX(this.rotateAngleX);
+                    }
+                    if (hasCubes) {
+                        EntityModelBatcher.emitCubesTransformed(this.cubeList, scale);
+                    }
+                    if (hasChildren) {
+                        for (int i = 0, sz = this.childModels.size(); i < sz; ++i) {
+                            ModelRenderer child = this.childModels.get(i);
+                            if (child != null) {
+                                child.render(scale);
+                            }
+                        }
+                    }
+                } finally {
+                    EntityModelBatcher.onPopMatrix();
                 }
-                EntityModelBatcher.onPopMatrix();
                 return;
             }
             // Si un cube custom moddé apparaît pendant un batch, vide le batch, suspend la capture CPU
@@ -125,51 +131,60 @@ public abstract class MixinModelRenderer {
                     this.compileDisplayList(scale);
                 }
                 GlStateManager.pushMatrix();
-                if (this.offsetX != 0.0F || this.offsetY != 0.0F || this.offsetZ != 0.0F) {
-                    GlStateManager.translate(this.offsetX, this.offsetY, this.offsetZ);
+                try {
+                    if (this.offsetX != 0.0F || this.offsetY != 0.0F || this.offsetZ != 0.0F) {
+                        GlStateManager.translate(this.offsetX, this.offsetY, this.offsetZ);
+                    }
+                    if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
+                        GlStateManager.translate(this.rotationPointX * scale, this.rotationPointY * scale, this.rotationPointZ * scale);
+                    }
+                    if (this.rotateAngleZ != 0.0F) {
+                        GlStateManager.rotate(this.rotateAngleZ * 57.295776F, 0.0F, 0.0F, 1.0F);
+                    }
+                    if (this.rotateAngleY != 0.0F) {
+                        GlStateManager.rotate(this.rotateAngleY * 57.295776F, 0.0F, 1.0F, 0.0F);
+                    }
+                    if (this.rotateAngleX != 0.0F) {
+                        GlStateManager.rotate(this.rotateAngleX * 57.295776F, 1.0F, 0.0F, 0.0F);
+                    }
+                    GlStateManager.callList(this.displayList);
+                } finally {
+                    GlStateManager.popMatrix();
                 }
-                if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
-                    GlStateManager.translate(this.rotationPointX * scale, this.rotationPointY * scale, this.rotationPointZ * scale);
-                }
-                if (this.rotateAngleZ != 0.0F) {
-                    GlStateManager.rotate(this.rotateAngleZ * 57.295776F, 0.0F, 0.0F, 1.0F);
-                }
-                if (this.rotateAngleY != 0.0F) {
-                    GlStateManager.rotate(this.rotateAngleY * 57.295776F, 0.0F, 1.0F, 0.0F);
-                }
-                if (this.rotateAngleX != 0.0F) {
-                    GlStateManager.rotate(this.rotateAngleX * 57.295776F, 1.0F, 0.0F, 0.0F);
-                }
-                GlStateManager.callList(this.displayList);
-                GlStateManager.popMatrix();
             } finally {
                 EntityModelBatcher.capturing = prevCapturing;
             }
             if (hasChildren) {
                 EntityModelBatcher.onPushMatrix();
-                if (this.offsetX != 0.0F || this.offsetY != 0.0F || this.offsetZ != 0.0F) {
-                    EntityModelBatcher.onTranslate(this.offsetX, this.offsetY, this.offsetZ);
+                try {
+                    if (this.offsetX != 0.0F || this.offsetY != 0.0F || this.offsetZ != 0.0F) {
+                        EntityModelBatcher.onTranslate(this.offsetX, this.offsetY, this.offsetZ);
+                    }
+                    if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
+                        EntityModelBatcher.onTranslate(
+                                this.rotationPointX * scale,
+                                this.rotationPointY * scale,
+                                this.rotationPointZ * scale
+                        );
+                    }
+                    if (this.rotateAngleZ != 0.0F) {
+                        EntityModelBatcher.rotateRadiansZ(this.rotateAngleZ);
+                    }
+                    if (this.rotateAngleY != 0.0F) {
+                        EntityModelBatcher.rotateRadiansY(this.rotateAngleY);
+                    }
+                    if (this.rotateAngleX != 0.0F) {
+                        EntityModelBatcher.rotateRadiansX(this.rotateAngleX);
+                    }
+                    for (int i = 0, sz = this.childModels.size(); i < sz; ++i) {
+                        ModelRenderer child = this.childModels.get(i);
+                        if (child != null) {
+                            child.render(scale);
+                        }
+                    }
+                } finally {
+                    EntityModelBatcher.onPopMatrix();
                 }
-                if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
-                    EntityModelBatcher.onTranslate(
-                            this.rotationPointX * scale,
-                            this.rotationPointY * scale,
-                            this.rotationPointZ * scale
-                    );
-                }
-                if (this.rotateAngleZ != 0.0F) {
-                    EntityModelBatcher.rotateRadiansZ(this.rotateAngleZ);
-                }
-                if (this.rotateAngleY != 0.0F) {
-                    EntityModelBatcher.rotateRadiansY(this.rotateAngleY);
-                }
-                if (this.rotateAngleX != 0.0F) {
-                    EntityModelBatcher.rotateRadiansX(this.rotateAngleX);
-                }
-                for (int i = 0, sz = this.childModels.size(); i < sz; ++i) {
-                    this.childModels.get(i).render(scale);
-                }
-                EntityModelBatcher.onPopMatrix();
             }
             return;
         }
@@ -189,64 +204,81 @@ public abstract class MixinModelRenderer {
             GlStateManager.translate(this.offsetX, this.offsetY, this.offsetZ);
         }
 
-        if (this.rotateAngleX == 0.0F && this.rotateAngleY == 0.0F && this.rotateAngleZ == 0.0F) {
-            if (this.rotationPointX == 0.0F && this.rotationPointY == 0.0F && this.rotationPointZ == 0.0F) {
-                if (useImmediateVbo) {
-                    EntityModelBatcher.drawCubesImmediate(this.cubeList, scale);
-                } else if (hasCubes || !PureFPSConfig.enabled) {
-                    GlStateManager.callList(this.displayList);
-                }
-                if (hasChildren) {
-                    for (int k = 0, sz = this.childModels.size(); k < sz; ++k) {
-                        this.childModels.get(k).render(scale);
+        try {
+            if (this.rotateAngleX == 0.0F && this.rotateAngleY == 0.0F && this.rotateAngleZ == 0.0F) {
+                if (this.rotationPointX == 0.0F && this.rotationPointY == 0.0F && this.rotationPointZ == 0.0F) {
+                    if (useImmediateVbo) {
+                        EntityModelBatcher.drawCubesImmediate(this.cubeList, scale);
+                    } else if (hasCubes || !PureFPSConfig.enabled) {
+                        GlStateManager.callList(this.displayList);
+                    }
+                    if (hasChildren) {
+                        for (int k = 0, sz = this.childModels.size(); k < sz; ++k) {
+                            ModelRenderer child = this.childModels.get(k);
+                            if (child != null) {
+                                child.render(scale);
+                            }
+                        }
+                    }
+                } else {
+                    float tx = this.rotationPointX * scale;
+                    float ty = this.rotationPointY * scale;
+                    float tz = this.rotationPointZ * scale;
+                    GlStateManager.translate(tx, ty, tz);
+                    try {
+                        if (useImmediateVbo) {
+                            EntityModelBatcher.drawCubesImmediate(this.cubeList, scale);
+                        } else if (hasCubes || !PureFPSConfig.enabled) {
+                            GlStateManager.callList(this.displayList);
+                        }
+                        if (hasChildren) {
+                            for (int j = 0, sz = this.childModels.size(); j < sz; ++j) {
+                                ModelRenderer child = this.childModels.get(j);
+                                if (child != null) {
+                                    child.render(scale);
+                                }
+                            }
+                        }
+                    } finally {
+                        GlStateManager.translate(-tx, -ty, -tz);
                     }
                 }
             } else {
-                float tx = this.rotationPointX * scale;
-                float ty = this.rotationPointY * scale;
-                float tz = this.rotationPointZ * scale;
-                GlStateManager.translate(tx, ty, tz);
-                if (useImmediateVbo) {
-                    EntityModelBatcher.drawCubesImmediate(this.cubeList, scale);
-                } else if (hasCubes || !PureFPSConfig.enabled) {
-                    GlStateManager.callList(this.displayList);
-                }
-                if (hasChildren) {
-                    for (int j = 0, sz = this.childModels.size(); j < sz; ++j) {
-                        this.childModels.get(j).render(scale);
+                GlStateManager.pushMatrix();
+                try {
+                    if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
+                        GlStateManager.translate(this.rotationPointX * scale, this.rotationPointY * scale, this.rotationPointZ * scale);
                     }
+                    if (this.rotateAngleZ != 0.0F) {
+                        GlStateManager.rotate(this.rotateAngleZ * 57.295776F, 0.0F, 0.0F, 1.0F);
+                    }
+                    if (this.rotateAngleY != 0.0F) {
+                        GlStateManager.rotate(this.rotateAngleY * 57.295776F, 0.0F, 1.0F, 0.0F);
+                    }
+                    if (this.rotateAngleX != 0.0F) {
+                        GlStateManager.rotate(this.rotateAngleX * 57.295776F, 1.0F, 0.0F, 0.0F);
+                    }
+                    if (useImmediateVbo) {
+                        EntityModelBatcher.drawCubesImmediate(this.cubeList, scale);
+                    } else if (hasCubes || !PureFPSConfig.enabled) {
+                        GlStateManager.callList(this.displayList);
+                    }
+                    if (hasChildren) {
+                        for (int i = 0, sz = this.childModels.size(); i < sz; ++i) {
+                            ModelRenderer child = this.childModels.get(i);
+                            if (child != null) {
+                                child.render(scale);
+                            }
+                        }
+                    }
+                } finally {
+                    GlStateManager.popMatrix();
                 }
-                GlStateManager.translate(-tx, -ty, -tz);
             }
-        } else {
-            GlStateManager.pushMatrix();
-            if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
-                GlStateManager.translate(this.rotationPointX * scale, this.rotationPointY * scale, this.rotationPointZ * scale);
+        } finally {
+            if (hasOffset) {
+                GlStateManager.translate(-this.offsetX, -this.offsetY, -this.offsetZ);
             }
-            if (this.rotateAngleZ != 0.0F) {
-                GlStateManager.rotate(this.rotateAngleZ * 57.295776F, 0.0F, 0.0F, 1.0F);
-            }
-            if (this.rotateAngleY != 0.0F) {
-                GlStateManager.rotate(this.rotateAngleY * 57.295776F, 0.0F, 1.0F, 0.0F);
-            }
-            if (this.rotateAngleX != 0.0F) {
-                GlStateManager.rotate(this.rotateAngleX * 57.295776F, 1.0F, 0.0F, 0.0F);
-            }
-            if (useImmediateVbo) {
-                EntityModelBatcher.drawCubesImmediate(this.cubeList, scale);
-            } else if (hasCubes || !PureFPSConfig.enabled) {
-                GlStateManager.callList(this.displayList);
-            }
-            if (hasChildren) {
-                for (int i = 0, sz = this.childModels.size(); i < sz; ++i) {
-                    this.childModels.get(i).render(scale);
-                }
-            }
-            GlStateManager.popMatrix();
-        }
-
-        if (hasOffset) {
-            GlStateManager.translate(-this.offsetX, -this.offsetY, -this.offsetZ);
         }
     }
 }

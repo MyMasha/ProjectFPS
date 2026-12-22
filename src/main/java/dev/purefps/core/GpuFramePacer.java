@@ -22,6 +22,7 @@ public final class GpuFramePacer {
     private static GLSync oldestFrameFence = null;
     private static GLSync previousFrameFence = null;
     private static long lastPresentNs = 0L;
+    private static boolean hasLastPresent = false;
     private static int slowConsecutiveFrames = 0;
 
     private GpuFramePacer() {
@@ -55,14 +56,16 @@ public final class GpuFramePacer {
                 release();
             }
             slowConsecutiveFrames = 0;
+            hasLastPresent = false;
             lastPresentNs = 0L;
             return;
         }
         long now = System.nanoTime();
-        long dt = lastPresentNs == 0L ? 0L : (now - lastPresentNs);
+        long dt = hasLastPresent ? (now - lastPresentNs) : 0L;
         lastPresentNs = now;
+        hasLastPresent = true;
 
-        if (VulkanBackendHelper.isVulkanActive() || dt < SLOW_FRAME_THRESHOLD_NS) {
+        if (VulkanBackendHelper.isVulkanActive() || dt < 0L || dt < SLOW_FRAME_THRESHOLD_NS) {
             slowConsecutiveFrames = 0;
             if (oldestFrameFence != null || previousFrameFence != null) {
                 release();
@@ -70,7 +73,10 @@ public final class GpuFramePacer {
             return;
         }
 
-        if (++slowConsecutiveFrames < HYSTERESIS_FRAMES) {
+        if (slowConsecutiveFrames < HYSTERESIS_FRAMES) {
+            slowConsecutiveFrames++;
+        }
+        if (slowConsecutiveFrames < HYSTERESIS_FRAMES) {
             return;
         }
 
@@ -80,22 +86,27 @@ public final class GpuFramePacer {
         }
         try {
             if (oldestFrameFence != null) {
-                if (backend == 1) {
-                    GL32.glClientWaitSync(oldestFrameFence, GL32.GL_SYNC_FLUSH_COMMANDS_BIT, 60_000L);
-                } else {
-                    ARBSync.glClientWaitSync(oldestFrameFence, ARBSync.GL_SYNC_FLUSH_COMMANDS_BIT, 60_000L);
-                }
-                deleteSync(oldestFrameFence);
+                GLSync toWait = oldestFrameFence;
                 oldestFrameFence = null;
+                try {
+                    if (backend == 1) {
+                        GL32.glClientWaitSync(toWait, GL32.GL_SYNC_FLUSH_COMMANDS_BIT, 60_000L);
+                    } else {
+                        ARBSync.glClientWaitSync(toWait, ARBSync.GL_SYNC_FLUSH_COMMANDS_BIT, 60_000L);
+                    }
+                } finally {
+                    deleteSync(toWait);
+                }
             }
 
-            oldestFrameFence = previousFrameFence;
+            GLSync promoted = previousFrameFence;
+            previousFrameFence = null;
+            oldestFrameFence = promoted;
             previousFrameFence = (backend == 1)
                     ? GL32.glFenceSync(GL32.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
                     : ARBSync.glFenceSync(ARBSync.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         } catch (Exception | LinkageError t) {
-            oldestFrameFence = null;
-            previousFrameFence = null;
+            release();
             syncBackend = -1;
         }
     }
@@ -104,21 +115,27 @@ public final class GpuFramePacer {
         if (fence == null) {
             return;
         }
-        if (syncBackend == 1) {
-            GL32.glDeleteSync(fence);
-        } else if (syncBackend == 2) {
-            ARBSync.glDeleteSync(fence);
+        try {
+            if (syncBackend == 1) {
+                GL32.glDeleteSync(fence);
+            } else if (syncBackend == 2) {
+                ARBSync.glDeleteSync(fence);
+            }
+        } catch (Exception | LinkageError ignored) {
         }
     }
 
     public static void release() {
-        try {
-            deleteSync(oldestFrameFence);
-            deleteSync(previousFrameFence);
-        } catch (Exception | LinkageError ignored) {
-        } finally {
-            oldestFrameFence = null;
-            previousFrameFence = null;
+        GLSync f1 = oldestFrameFence;
+        GLSync f2 = previousFrameFence;
+        oldestFrameFence = null;
+        previousFrameFence = null;
+        slowConsecutiveFrames = 0;
+        hasLastPresent = false;
+        lastPresentNs = 0L;
+        deleteSync(f1);
+        if (f2 != f1) {
+            deleteSync(f2);
         }
     }
 }

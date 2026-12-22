@@ -27,7 +27,8 @@ public class MixinVisGraph {
 
     @Inject(method = "func_178604_a", at = @At("HEAD"), cancellable = true)
     private void purefps$fastFloodFill(int startIndex, CallbackInfoReturnable<Set<EnumFacing>> cir) {
-        if (PureFPSConfig.enabled && PureFPSConfig.fastChunkVisGraph) {
+        if (PureFPSConfig.enabled && PureFPSConfig.fastChunkVisGraph
+                && this.field_178612_d != null && startIndex >= 0 && startIndex < 4096) {
             cir.setReturnValue(FastVisGraphBFS.floodFill(this.field_178612_d, startIndex));
         }
     }

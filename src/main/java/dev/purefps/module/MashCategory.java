@@ -21,11 +21,47 @@ public enum MashCategory {
         this.accentArgb = accentArgb;
     }
 
+    public String getEnglishName() {
+        return englishName;
+    }
+
+    public String getFrenchName() {
+        return frenchName;
+    }
+
     public String getDisplayName() {
         return PureFPSConfig.isEnglish() ? englishName : frenchName;
     }
 
     public int getAccentArgb() {
         return accentArgb;
+    }
+
+    public boolean matchesQuery(String rawQuery) {
+        String q = MashModule.normalizeSearch(rawQuery);
+        if (q.isEmpty()) {
+            return false;
+        }
+        String normEnum = MashModule.normalizeSearch(name());
+        String normEn = MashModule.normalizeSearch(englishName);
+        String normFr = MashModule.normalizeSearch(frenchName);
+        return normEnum.contains(q) || normEn.contains(q) || normFr.contains(q);
+    }
+
+    public static MashCategory fromName(String rawName) {
+        String q = MashModule.normalizeSearch(rawName);
+        if (q.isEmpty()) {
+            return null;
+        }
+        MashCategory[] values = values();
+        for (int i = 0; i < values.length; i++) {
+            MashCategory c = values[i];
+            if (q.equals(MashModule.normalizeSearch(c.name()))
+                    || q.equals(MashModule.normalizeSearch(c.englishName))
+                    || q.equals(MashModule.normalizeSearch(c.frenchName))) {
+                return c;
+            }
+        }
+        return null;
     }
 }

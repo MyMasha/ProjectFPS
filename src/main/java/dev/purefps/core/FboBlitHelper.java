@@ -66,6 +66,12 @@ public final class FboBlitHelper {
         if (opaqueShaderState != 0) {
             return opaqueShaderState == 1;
         }
+        int prog = 0;
+        int vbo = -1;
+        int vao = -1;
+        boolean boundProg = false;
+        boolean boundVao = false;
+        boolean boundVbo = false;
         try {
             ContextCapabilities caps = GLContext.getCapabilities();
             if (caps == null || !caps.OpenGL20 || !OpenGlHelper.vboSupported) {
@@ -73,19 +79,21 @@ public final class FboBlitHelper {
                 return false;
             }
 
-            int prog = GlStateCache.linkProgram(OPAQUE_VS_SRC, OPAQUE_FS_SRC, null);
-            if (prog == 0) {
+            prog = GlStateCache.linkProgram(OPAQUE_VS_SRC, OPAQUE_FS_SRC, null);
+            if (prog <= 0) {
                 opaqueShaderState = -1;
                 return false;
             }
 
             int texLoc = GL20.glGetUniformLocation(prog, "uTex");
-            uUvScaleLoc = GL20.glGetUniformLocation(prog, "uUvScale");
+            int uvLoc = GL20.glGetUniformLocation(prog, "uUvScale");
             GL20.glUseProgram(prog);
+            boundProg = true;
             if (texLoc >= 0) {
                 GL20.glUniform1i(texLoc, 0);
             }
             GL20.glUseProgram(0);
+            boundProg = false;
 
             FloatBuffer triBuf = BufferUtils.createFloatBuffer(6);
             triBuf.put(-1.0F).put(-1.0F);
@@ -93,24 +101,35 @@ public final class FboBlitHelper {
             triBuf.put(-1.0F).put(3.0F);
             triBuf.flip();
 
-            int vbo = OpenGlHelper.glGenBuffers();
+            vbo = OpenGlHelper.glGenBuffers();
+            if (vbo <= 0) {
+                prog = GlStateCache.deleteProgramSafe(prog);
+                opaqueShaderState = -1;
+                return false;
+            }
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
+            boundVbo = true;
             GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, triBuf, GL15.GL_STATIC_DRAW);
 
-            int vao = -1;
             if (caps.OpenGL30) {
                 vao = GL30.glGenVertexArrays();
                 if (vao > 0) {
                     GL30.glBindVertexArray(vao);
+                    boundVao = true;
                     OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
                     GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
                     GL11.glVertexPointer(2, GL11.GL_FLOAT, 0, 0L);
                     GL30.glBindVertexArray(0);
+                    boundVao = false;
+                } else {
+                    vao = -1;
                 }
             }
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            boundVbo = false;
 
             opaqueProgram = prog;
+            uUvScaleLoc = uvLoc;
             fullscreenTriVbo = vbo;
             fullscreenTriVao = vao;
             cachedUScale = -1.0F;
@@ -118,6 +137,27 @@ public final class FboBlitHelper {
             opaqueShaderState = 1;
             return true;
         } catch (Exception | LinkageError t) {
+            if (boundVao) {
+                try {
+                    GL30.glBindVertexArray(0);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            if (boundVbo) {
+                try {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            if (boundProg) {
+                try {
+                    GL20.glUseProgram(0);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            GlStateCache.deleteVaoSafe(vao);
+            GlStateCache.deleteBufferSafe(vbo);
+            GlStateCache.deleteProgramSafe(prog);
             opaqueShaderState = -1;
             return false;
         }
@@ -138,7 +178,7 @@ public final class FboBlitHelper {
         if (fboTexId <= 0 || srcW <= 0 || srcH <= 0 || texW <= 0 || texH <= 0 || dstW <= 0 || dstH <= 0) {
             return false;
         }
-        if (!ensureOpaqueShaderReady()) {
+        if (!ensureOpaqueShaderReady() || opaqueProgram <= 0 || (fullscreenTriVao <= 0 && fullscreenTriVbo <= 0)) {
             OpenGlHelper.glBindFramebuffer(OpenGlHelper.GL_FRAMEBUFFER, 0);
             GlStateManager.colorMask(false, false, false, true);
             GlStateManager.clearColor(0.0F, 0.0F, 0.0F, 1.0F);
@@ -148,6 +188,7 @@ public final class FboBlitHelper {
         }
 
         OpenGlHelper.glBindFramebuffer(OpenGlHelper.GL_FRAMEBUFFER, 0);
+        GL11.glDisable(GL11.GL_SCISSOR_TEST);
         GlStateManager.viewport(0, 0, dstW, dstH);
         GlStateManager.disableDepth();
         GlStateManager.depthMask(false);
@@ -165,30 +206,44 @@ public final class FboBlitHelper {
         float uScale = (float) srcW / (float) texW;
         float vScale = (float) srcH / (float) texH;
 
-        GL20.glUseProgram(opaqueProgram);
-        if (uUvScaleLoc >= 0 && (uScale != cachedUScale || vScale != cachedVScale)) {
-            GL20.glUniform2f(uUvScaleLoc, uScale, vScale);
-            cachedUScale = uScale;
-            cachedVScale = vScale;
-        }
+        boolean vaoBound = false;
+        boolean clientArrayEnabled = false;
+        boolean vboBound = false;
+        try {
+            GL20.glUseProgram(opaqueProgram);
+            if (uUvScaleLoc >= 0 && (uScale != cachedUScale || vScale != cachedVScale)) {
+                GL20.glUniform2f(uUvScaleLoc, uScale, vScale);
+                cachedUScale = uScale;
+                cachedVScale = vScale;
+            }
 
-        if (fullscreenTriVao > 0) {
-            GL30.glBindVertexArray(fullscreenTriVao);
-            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
-            GL30.glBindVertexArray(0);
-        } else {
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, fullscreenTriVbo);
-            GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-            GL11.glVertexPointer(2, GL11.GL_FLOAT, 0, 0L);
-            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
-            GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            if (fullscreenTriVao > 0) {
+                GL30.glBindVertexArray(fullscreenTriVao);
+                vaoBound = true;
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+            } else {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, fullscreenTriVbo);
+                vboBound = true;
+                GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                clientArrayEnabled = true;
+                GL11.glVertexPointer(2, GL11.GL_FLOAT, 0, 0L);
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+            }
+        } finally {
+            if (vaoBound) {
+                GL30.glBindVertexArray(0);
+            }
+            if (clientArrayEnabled) {
+                GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
+            }
+            if (vboBound) {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            }
+            GL20.glUseProgram(0);
+            GlStateManager.enableAlpha();
+            GlStateManager.depthMask(true);
+            GlStateManager.colorMask(true, true, true, true);
         }
-
-        GL20.glUseProgram(0);
-        GlStateManager.enableAlpha();
-        GlStateManager.depthMask(true);
-        GlStateManager.colorMask(true, true, true, true);
         return true;
     }
 
@@ -196,19 +251,32 @@ public final class FboBlitHelper {
      * Copie matérielle directe GL30.glBlitFramebuffer vers Backbuffer 0 (chemin ultra-rapide OpenGL natif).
      */
     public static boolean blitToBackbuffer(int fboId, int srcW, int srcH, int dstW, int dstH) {
-        if (fboId < 0 || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 || !canHardwareBlit()) {
+        if (fboId <= 0 || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 || !canHardwareBlit()) {
             return false;
         }
         GL11.glDisable(GL11.GL_SCISSOR_TEST);
         GlStateManager.colorMask(true, true, true, true);
         GlStateManager.viewport(0, 0, dstW, dstH);
-        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, fboId);
-        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, 0);
-        int filter = (srcW == dstW && srcH == dstH) ? GL11.GL_NEAREST : GL11.GL_LINEAR;
-        GL30.glBlitFramebuffer(0, 0, srcW, srcH, 0, 0, dstW, dstH, GL11.GL_COLOR_BUFFER_BIT, filter);
-        GlStateCache.invalidateFramebuffer();
-        OpenGlHelper.glBindFramebuffer(OpenGlHelper.GL_FRAMEBUFFER, 0);
+        try {
+            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, fboId);
+            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, 0);
+            int filter = (srcW == dstW && srcH == dstH) ? GL11.GL_NEAREST : GL11.GL_LINEAR;
+            GL30.glBlitFramebuffer(0, 0, srcW, srcH, 0, 0, dstW, dstH, GL11.GL_COLOR_BUFFER_BIT, filter);
+        } finally {
+            GlStateCache.invalidateFramebuffer();
+            OpenGlHelper.glBindFramebuffer(OpenGlHelper.GL_FRAMEBUFFER, 0);
+        }
         return true;
+    }
+
+    public static void release() {
+        fullscreenTriVao = GlStateCache.deleteVaoSafe(fullscreenTriVao);
+        fullscreenTriVbo = GlStateCache.deleteBufferSafe(fullscreenTriVbo);
+        opaqueProgram = GlStateCache.deleteProgramSafe(opaqueProgram);
+        uUvScaleLoc = -1;
+        cachedUScale = -1.0F;
+        cachedVScale = -1.0F;
+        opaqueShaderState = 0;
     }
 
     /**
@@ -240,6 +308,6 @@ public final class FboBlitHelper {
         if (f4x * (f4x >= 0.0D ? maxX : minX) + f4y * (f4y >= 0.0D ? maxY : minY) + f4z * (f4z >= 0.0D ? maxZ : minZ) + f4w <= 0.0D) {
             return false;
         }
-        return f5x * (f5x >= 0.0D ? maxX : minX) + f5y * (f5y >= 0.0D ? maxY : minY) + f5z * (f5z >= 0.0D ? maxZ : minZ) + f5w > 0.0D;
+        return !(f5x * (f5x >= 0.0D ? maxX : minX) + f5y * (f5y >= 0.0D ? maxY : minY) + f5z * (f5z >= 0.0D ? maxZ : minZ) + f5w <= 0.0D);
     }
 }

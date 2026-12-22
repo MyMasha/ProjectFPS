@@ -50,8 +50,8 @@ public final class FastCameraMatrices {
     public static void setViewport(int x, int y, int width, int height) {
         vpX = x;
         vpY = y;
-        vpW = width;
-        vpH = height;
+        vpW = Math.max(0, width);
+        vpH = Math.max(0, height);
     }
 
     public static void beginCameraSetup(int initialMatrixMode) {
@@ -66,7 +66,16 @@ public final class FastCameraMatrices {
 
     public static void endCameraSetup() {
         recording = false;
-        valid = sawProjectionInit && sawModelviewInit;
+        valid = sawProjectionInit && sawModelviewInit && isMatrixFinite(PROJECTION) && isMatrixFinite(MODELVIEW);
+    }
+
+    private static boolean isMatrixFinite(float[] m) {
+        for (int i = 0; i < 16; i++) {
+            if (!Float.isFinite(m[i])) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static boolean isValid() {
@@ -143,6 +152,10 @@ public final class FastCameraMatrices {
         if (m == null) {
             return;
         }
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
+            invalidate();
+            return;
+        }
         m[12] += m[0] * x + m[4] * y + m[8] * z;
         m[13] += m[1] * x + m[5] * y + m[9] * z;
         m[14] += m[2] * x + m[6] * y + m[10] * z;
@@ -152,6 +165,10 @@ public final class FastCameraMatrices {
     public static void onScale(float x, float y, float z) {
         float[] m = activeMatrix();
         if (m == null) {
+            return;
+        }
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
+            invalidate();
             return;
         }
         m[0] *= x; m[1] *= x; m[2] *= x; m[3] *= x;
@@ -164,11 +181,15 @@ public final class FastCameraMatrices {
         if (m == null || angleDeg == 0.0F) {
             return;
         }
-        float lenSq = x * x + y * y + z * z;
-        if (lenSq <= 1.0E-12F) {
+        if (!Float.isFinite(angleDeg) || !Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
+            invalidate();
             return;
         }
-        float invLen = (lenSq == 1.0F) ? 1.0F : (float) (1.0D / Math.sqrt(lenSq));
+        double lenSq = (double) x * (double) x + (double) y * (double) y + (double) z * (double) z;
+        if (!Double.isFinite(lenSq) || lenSq <= 1.0E-12D) {
+            return;
+        }
+        float invLen = (lenSq == 1.0D) ? 1.0F : (float) (1.0D / Math.sqrt(lenSq));
         float ux = x * invLen;
         float uy = y * invLen;
         float uz = z * invLen;
@@ -207,20 +228,32 @@ public final class FastCameraMatrices {
         if (m == null) {
             return;
         }
-        float radians = (float) Math.toRadians(fovy * 0.5F);
-        float deltaZ = zFar - zNear;
-        float sine = (float) Math.sin(radians);
-        if (deltaZ == 0.0F || sine == 0.0F || aspect == 0.0F) {
+        if (!Float.isFinite(fovy) || !Float.isFinite(aspect) || !Float.isFinite(zNear) || !Float.isFinite(zFar)) {
+            invalidate();
             return;
         }
-        float cotangent = (float) Math.cos(radians) / sine;
+        double radians = Math.toRadians(fovy * 0.5D);
+        double deltaZ = (double) zFar - (double) zNear;
+        double sine = Math.sin(radians);
+        if (Math.abs(deltaZ) < 1.0E-7D || Math.abs(sine) < 1.0E-7D || Math.abs(aspect) < 1.0E-7F) {
+            return;
+        }
+        double cotangent = Math.cos(radians) / sine;
+        float p0 = (float) (cotangent / (double) aspect);
+        float p5 = (float) cotangent;
+        float p10 = (float) (-((double) zFar + (double) zNear) / deltaZ);
+        float p14 = (float) (-2.0D * (double) zNear * (double) zFar / deltaZ);
+        if (!Float.isFinite(p0) || !Float.isFinite(p5) || !Float.isFinite(p10) || !Float.isFinite(p14)) {
+            invalidate();
+            return;
+        }
         float[] p = SCRATCH;
         Arrays.fill(p, 0.0F);
-        p[0] = cotangent / aspect;
-        p[5] = cotangent;
-        p[10] = -(zFar + zNear) / deltaZ;
+        p[0] = p0;
+        p[5] = p5;
+        p[10] = p10;
         p[11] = -1.0F;
-        p[14] = -2.0F * zNear * zFar / deltaZ;
+        p[14] = p14;
         multiplyInPlace(m, p);
     }
 
@@ -232,7 +265,12 @@ public final class FastCameraMatrices {
         int pos = buf.position();
         float[] r = SCRATCH;
         for (int i = 0; i < 16; i++) {
-            r[i] = buf.get(pos + i);
+            float v = buf.get(pos + i);
+            if (!Float.isFinite(v)) {
+                invalidate();
+                return;
+            }
+            r[i] = v;
         }
         multiplyInPlace(m, r);
     }
@@ -242,20 +280,37 @@ public final class FastCameraMatrices {
         if (m == null) {
             return;
         }
+        if (!Double.isFinite(left) || !Double.isFinite(right)
+                || !Double.isFinite(bottom) || !Double.isFinite(top)
+                || !Double.isFinite(zNear) || !Double.isFinite(zFar)) {
+            invalidate();
+            return;
+        }
         double rl = right - left;
         double tb = top - bottom;
         double fn = zFar - zNear;
-        if (rl == 0.0D || tb == 0.0D || fn == 0.0D) {
+        if (Math.abs(rl) < 1.0E-12D || Math.abs(tb) < 1.0E-12D || Math.abs(fn) < 1.0E-12D) {
+            return;
+        }
+        float o0 = (float) (2.0D / rl);
+        float o5 = (float) (2.0D / tb);
+        float o10 = (float) (-2.0D / fn);
+        float o12 = (float) (-(right + left) / rl);
+        float o13 = (float) (-(top + bottom) / tb);
+        float o14 = (float) (-(zFar + zNear) / fn);
+        if (!Float.isFinite(o0) || !Float.isFinite(o5) || !Float.isFinite(o10)
+                || !Float.isFinite(o12) || !Float.isFinite(o13) || !Float.isFinite(o14)) {
+            invalidate();
             return;
         }
         float[] o = SCRATCH;
         Arrays.fill(o, 0.0F);
-        o[0] = (float) (2.0D / rl);
-        o[5] = (float) (2.0D / tb);
-        o[10] = (float) (-2.0D / fn);
-        o[12] = (float) (-(right + left) / rl);
-        o[13] = (float) (-(top + bottom) / tb);
-        o[14] = (float) (-(zFar + zNear) / fn);
+        o[0] = o0;
+        o[5] = o5;
+        o[10] = o10;
+        o[12] = o12;
+        o[13] = o13;
+        o[14] = o14;
         o[15] = 1.0F;
         multiplyInPlace(m, o);
     }

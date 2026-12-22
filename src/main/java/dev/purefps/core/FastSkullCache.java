@@ -36,7 +36,8 @@ public final class FastSkullCache {
             new MinecraftProfileTexture("https://purefps.local/sentinel", null);
     private static final Map<MinecraftProfileTexture.Type, MinecraftProfileTexture> SENTINEL_SKIN_MAP =
             Collections.singletonMap(MinecraftProfileTexture.Type.SKIN, SENTINEL_TEXTURE);
-    private static ResourceLocation pendingFastSkullTexture;
+    private static final int MAX_CONTENT_KEY_LENGTH = 4096;
+    private static volatile ResourceLocation pendingFastSkullTexture;
 
     private static final class TagEntry {
         final NBTTagCompound key;
@@ -111,7 +112,12 @@ public final class FastSkullCache {
             return e1.profile;
         }
 
-        GameProfile parsed = NBTUtil.readGameProfileFromNBT(skullOwnerTag);
+        GameProfile parsed;
+        try {
+            parsed = NBTUtil.readGameProfileFromNBT(skullOwnerTag);
+        } catch (Exception ignored) {
+            return null;
+        }
         if (parsed != null) {
             if (e0 != null && e0.key != skullOwnerTag) {
                 TAG_ENTRIES[slot1] = e0;
@@ -162,20 +168,23 @@ public final class FastSkullCache {
         }
 
         SkinManager skinManager = mc.getSkinManager();
-        Map<MinecraftProfileTexture.Type, MinecraftProfileTexture> map = skinManager.loadSkinFromCache(profile);
-        ResourceLocation resolved;
+        ResourceLocation resolved = null;
         long nextRetry;
-
-        MinecraftProfileTexture skinTex = map != null ? map.get(MinecraftProfileTexture.Type.SKIN) : null;
-        if (skinTex != null) {
-            resolved = skinManager.loadSkin(skinTex, MinecraftProfileTexture.Type.SKIN);
-            nextRetry = Long.MAX_VALUE;
-            if (resolved != null && contentKey != null) {
-                storeContentCache(contentKey, resolved);
+        try {
+            Map<MinecraftProfileTexture.Type, MinecraftProfileTexture> map = skinManager.loadSkinFromCache(profile);
+            MinecraftProfileTexture skinTex = map != null ? map.get(MinecraftProfileTexture.Type.SKIN) : null;
+            if (skinTex != null) {
+                resolved = skinManager.loadSkin(skinTex, MinecraftProfileTexture.Type.SKIN);
+                nextRetry = Long.MAX_VALUE;
+                if (resolved != null && contentKey != null) {
+                    storeContentCache(contentKey, resolved);
+                }
+            } else {
+                UUID uuid = EntityPlayer.getUUID(profile);
+                resolved = DefaultPlayerSkin.getDefaultSkin(uuid);
+                nextRetry = System.currentTimeMillis() + 1000L;
             }
-        } else {
-            UUID uuid = EntityPlayer.getUUID(profile);
-            resolved = DefaultPlayerSkin.getDefaultSkin(uuid);
+        } catch (Exception | LinkageError ignored) {
             nextRetry = System.currentTimeMillis() + 1000L;
         }
         if (resolved == null) {
@@ -195,8 +204,11 @@ public final class FastSkullCache {
                 Collection<Property> props = profile.getProperties().get("textures");
                 if (props != null && !props.isEmpty()) {
                     for (Property prop : props) {
-                        if (prop != null && prop.getValue() != null && !prop.getValue().isEmpty()) {
-                            return prop.getValue();
+                        if (prop != null) {
+                            String val = prop.getValue();
+                            if (val != null && !val.isEmpty() && val.length() <= MAX_CONTENT_KEY_LENGTH) {
+                                return val;
+                            }
                         }
                     }
                 }
@@ -207,6 +219,9 @@ public final class FastSkullCache {
     }
 
     private static ResourceLocation lookupContentCache(String key) {
+        if (key == null) {
+            return null;
+        }
         int h = key.hashCode();
         int c0 = (h ^ (h >>> 11)) & CONTENT_MASK;
         ContentEntry ce0 = CONTENT_ENTRIES[c0];
@@ -222,6 +237,9 @@ public final class FastSkullCache {
     }
 
     private static void storeContentCache(String key, ResourceLocation loc) {
+        if (key == null || loc == null || key.length() > MAX_CONTENT_KEY_LENGTH) {
+            return;
+        }
         int h = key.hashCode();
         int c0 = (h ^ (h >>> 11)) & CONTENT_MASK;
         ContentEntry existing = CONTENT_ENTRIES[c0];
@@ -229,24 +247,5 @@ public final class FastSkullCache {
             CONTENT_ENTRIES[(c0 + 1) & CONTENT_MASK] = existing;
         }
         CONTENT_ENTRIES[c0] = new ContentEntry(key, loc);
-    }
-
-    public static ResourceLocation resolveVanillaSkullTexture(GameProfile profile) {
-        if (profile == null) {
-            return DefaultPlayerSkin.getDefaultSkinLegacy();
-        }
-        Minecraft mc = Minecraft.getMinecraft();
-        if (mc == null || mc.getSkinManager() == null) {
-            return DefaultPlayerSkin.getDefaultSkinLegacy();
-        }
-        Map<MinecraftProfileTexture.Type, MinecraftProfileTexture> map = mc.getSkinManager().loadSkinFromCache(profile);
-        if (map != null && map.containsKey(MinecraftProfileTexture.Type.SKIN)) {
-            ResourceLocation loc = mc.getSkinManager().loadSkin(map.get(MinecraftProfileTexture.Type.SKIN), MinecraftProfileTexture.Type.SKIN);
-            if (loc != null) {
-                return loc;
-            }
-        }
-        ResourceLocation def = DefaultPlayerSkin.getDefaultSkin(EntityPlayer.getUUID(profile));
-        return def != null ? def : DefaultPlayerSkin.getDefaultSkinLegacy();
     }
 }

@@ -7,42 +7,37 @@
 //!   fermeture complète de la fenêtre Launcher vers la zone de notification en bas à droite (System Tray Windows, 0% GPU) ->
 //!   remplacement de l'écran "Mojang" par la caméra du joueur qui sort du Trou Noir à 100+ FPS constants.
 
-mod auth;
-mod config;
-mod diagnostics;
-mod fs_utils;
-mod mods_manager;
-mod net;
-mod platform;
-mod runner;
-mod runtimes;
-mod updater;
+use MashClient::{
+    auth, config, diagnostics, events, fs_utils, mods_manager, platform, runner, runtimes, updater,
+    AppEvent,
+};
 
 use auth::{
     copy_to_windows_clipboard, open_verification_browser, poll_device_code_until_complete,
     refresh_microsoft_session, start_device_code_flow, DeviceCodeChallenge,
 };
 use config::{
-    apply_module_entry_to_pure_settings, app_storage_dir, builtin_quick_servers,
-    clear_microsoft_account, delete_custom_profile_entry,
+    apply_module_entry_to_pure_settings, app_storage_dir, builtin_quick_servers, clamp_ram_mb,
+    clear_microsoft_account, delete_custom_profile_entry, empty_modules_json,
     export_profile_bundle_to_path, has_verified_minecraft_account,
-    import_profile_bundle_from_path, load_account_store,
-    load_custom_profiles, load_launcher_prefs, load_microsoft_account, load_modules_json,
-    public_account_views, remove_microsoft_account, sanitize_server_address,
-    sanitize_server_name, save_all_client_configs,
+    import_profile_bundle_from_path, load_account_store, load_custom_profiles, load_launcher_prefs,
+    load_microsoft_account, load_modules_json, public_account_views, remove_microsoft_account,
+    sanitize_offline_username, sanitize_quick_server_entry, sanitize_resolution,
+    sanitize_server_address, sanitize_server_name, save_all_client_configs,
     save_custom_profile_entry, save_launcher_prefs, save_microsoft_account,
     switch_microsoft_account, sync_pure_settings_to_modules_json, CustomProfile,
     CustomProfileSummary, InstanceFlavor, LaunchMode, LauncherPrefs, MicrosoftAccount,
-    PublicAccountView, PureClientSettings, PureProfile, QuickServerEntry,
+    PublicAccountView, PureClientSettings, PureProfile, QuickServerEntry, MAX_CUSTOM_SERVERS,
 };
 use diagnostics::{LaunchProgressInfo, UiHangWatchdog};
+use events::{IpcCommand, MAX_IPC_PAYLOAD_BYTES};
 use fs_utils::{ends_with_ci, is_regular_file, starts_with_ci};
 use mods_manager::InstalledModEntry;
 use platform::{is_unc_or_control_path, SingleInstanceGuard, SystemTray};
 use runner::{
     auto_fetch_mod_jar_if_needed, offline_uuid_hex, run_direct_jvm_blocking, CrashReportInfo,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
@@ -56,8 +51,8 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
 use updater::{
     check_for_updates, cleanup_old_launcher_binary, download_and_install_update, format_semver,
-    installed_mod_version, parse_semver, restart_launcher_process, sanitize_repo, InstallOutcome,
-    PendingUpdate, UiUpdateView, UpdateCheckOutcome, LAUNCHER_VERSION,
+    installed_mod_version, parse_semver, restart_launcher_process, sanitize_repo, PendingUpdate,
+    UiUpdateView, UpdateCheckOutcome, LAUNCHER_VERSION,
 };
 use wry::WebViewBuilder;
 #[cfg(windows)]
@@ -65,8 +60,6 @@ use wry::WebViewBuilderExtWindows;
 
 const UI_HTML: &str = include_str!("ui.html");
 const WINDOW_ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
-
-const MAX_IPC_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
 /// Vérifie qu'un rapport de crash ouvert par IPC appartient strictement au dossier Minecraft actif
 /// ou au dossier de diagnostics MashClient (`crash-reports/*.txt`, `logs/*.log`, ou `hs_err_pid*.log`).
@@ -195,180 +188,6 @@ fn validate_game_dir_path(raw: &str) -> Result<String, String> {
     Ok(clean.to_owned())
 }
 
-#[derive(Debug)]
-pub enum AppEvent {
-    IpcRaw(String),
-    DeviceCodeStarted {
-        flow_id: u64,
-        result: Result<DeviceCodeChallenge, String>,
-    },
-    AuthCompleted {
-        flow_id: Option<u64>,
-        result: Result<MicrosoftAccount, String>,
-    },
-    UpdateChecked {
-        manual: bool,
-        result: Result<UpdateCheckOutcome, String>,
-    },
-    UpdateProgress {
-        percent: u8,
-        message: String,
-    },
-    UpdateInstalled(Result<InstallOutcome, String>),
-    TemurinInstalled(Result<(String, String), String>),
-    ModsImported(Result<usize, String>),
-    ProfileImported(Result<CustomProfile, String>),
-    PreLaunchModSynced,
-    LaunchProgress(LaunchProgressInfo),
-    GameRunning(bool),
-    GameCrashed(CrashReportInfo),
-    GameHangDetected(CrashReportInfo),
-    LauncherHangRecovered(CrashReportInfo),
-    MinecraftMenuReady,
-    RevealMinecraftNow(u64),
-    CurtainSafetyTimeout(u64),
-    LaunchAborted(String),
-    UiTick,
-    TrayRestore,
-    TrayQuit,
-    LogLine(String),
-    Toast {
-        message: String,
-        is_error: bool,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-enum IpcCommand {
-    UiReady,
-    DragWindow,
-    Minimize,
-    MinimizeToTray,
-    ToggleMaximize,
-    Close,
-    SetInstanceFlavor {
-        flavor: InstanceFlavor,
-    },
-    SetProfile {
-        profile: String,
-    },
-    SaveCustomProfile {
-        name: String,
-    },
-    ApplyCustomProfile {
-        id: String,
-    },
-    DeleteCustomProfile {
-        id: String,
-    },
-    ExportProfileJson {
-        #[serde(default)]
-        id: Option<String>,
-    },
-    ImportProfileJson,
-    SetSetting {
-        key: String,
-        value: serde_json::Value,
-    },
-    SaveModuleEntry {
-        mod_id: String,
-        entry: serde_json::Value,
-        #[serde(default)]
-        setting_key: Option<String>,
-    },
-    ResetModuleEntry {
-        mod_id: String,
-        default_entry: serde_json::Value,
-        #[serde(default)]
-        setting_key: Option<String>,
-    },
-    SaveHudLayout {
-        positions: std::collections::BTreeMap<String, [f32; 2]>,
-    },
-    ResetHudLayout {
-        defaults: std::collections::BTreeMap<String, [f32; 2]>,
-    },
-    RefreshModsList,
-    ImportModsDialog,
-    ToggleThirdPartyMod {
-        file_name: String,
-    },
-    DeleteThirdPartyMod {
-        file_name: String,
-    },
-    OpenCrashReport {
-        path: String,
-    },
-    ForceKillGame,
-    RequestHangDiagnostic,
-    SetRam {
-        ram_mb: u32,
-    },
-    SetOfflineName {
-        name: String,
-    },
-    SetJavaPath {
-        path: String,
-    },
-    InstallTemurinJava8,
-    SetGameDir {
-        path: String,
-    },
-    SetLaunchMode {
-        mode: LaunchMode,
-    },
-    ToggleQuickHypixel,
-    SelectQuickServer {
-        #[serde(default)]
-        server: Option<QuickServerEntry>,
-    },
-    QuickConnectServer {
-        id: String,
-        name: String,
-        address: String,
-    },
-    AddCustomServer {
-        name: String,
-        address: String,
-    },
-    RemoveCustomServer {
-        id: String,
-    },
-    StartMsLogin,
-    CancelMsLogin,
-    OpenMsLink,
-    CopyCode {
-        code: String,
-    },
-    RefreshMs,
-    SwitchMsAccount {
-        uuid: String,
-    },
-    RemoveMsAccount {
-        uuid: String,
-    },
-    LogoutMs,
-    OpenModsFolder,
-    CheckUpdates {
-        #[serde(default)]
-        manual: bool,
-    },
-    InstallUpdate,
-    RestartLauncher,
-    SetAutoUpdate {
-        enabled: bool,
-    },
-    SetGithubRepo {
-        repo: String,
-    },
-    SetLanguage {
-        language: String,
-    },
-    LaunchGame,
-    PlungeDarknessReached,
-    AbortLaunchCurtain,
-}
 
 #[derive(Serialize)]
 struct UiDeviceCodeView<'a> {
@@ -465,7 +284,7 @@ fn ensure_modules_map(
     modules_json: &mut serde_json::Value,
 ) -> Option<&mut serde_json::Map<String, serde_json::Value>> {
     if !modules_json.is_object() {
-        *modules_json = json!({ "client": "MashClient", "version": "1.0.0", "modules": {} });
+        *modules_json = empty_modules_json();
     }
     ensure_child_object(modules_json.as_object_mut()?, "modules")
 }
@@ -1094,11 +913,9 @@ impl Controller {
 fn current_monitor_resolution(window: &Window) -> (u32, u32) {
     if let Some(mon) = window.current_monitor().or_else(|| window.primary_monitor()) {
         let sz = mon.size();
-        if sz.width > 0 && sz.height > 0 {
-            return (sz.width, sz.height);
-        }
+        return sanitize_resolution(sz.width, sz.height);
     }
-    (1920, 1080)
+    sanitize_resolution(0, 0)
 }
 
 fn begin_singularity_launch_now(
@@ -1171,7 +988,7 @@ fn begin_singularity_launch_now(
                         fresh
                     }
                     Err(err_msg) => {
-                        if crate::auth::is_cached_mc_token_usable(&acc) {
+                        if auth::is_cached_mc_token_usable(&acc) {
                             let _ = p.send_event(AppEvent::LogLine(format!(
                                 "[MashClient] Avertissement session Microsoft (jeton en cache encore valide) : {err_msg}"
                             )));
@@ -1288,7 +1105,7 @@ fn try_trigger_game_launch(
         ctrl.prefs.game_dir.clone()
     };
 
-    let launcher_ver = parse_semver(LAUNCHER_VERSION).unwrap_or((1, 0, 0));
+    let launcher_ver = parse_semver(LAUNCHER_VERSION).unwrap_or((1, 0, 4));
     let mod_up_to_date = installed_mod_version(&active_dir).is_some_and(|cur| cur >= launcher_ver);
 
     if !mod_up_to_date {
@@ -1345,722 +1162,1010 @@ fn apply_hud_positions_map(
     }
 }
 
-fn handle_ipc(
-    cmd: IpcCommand,
-    ctrl: &mut Controller,
-    window: &Window,
-    webview: &wry::WebView,
-    tray: &SystemTray,
-    single_instance: &mut SingleInstanceGuard,
-    proxy: &EventLoopProxy<AppEvent>,
-) -> bool {
-    match cmd {
-        IpcCommand::UiReady => {
-            ctrl.push_full_state(webview);
-            ctrl.push_launch_progress(webview);
-            if let Some(prev_hang) = ctrl.pending_prev_hang.take() {
-                Controller::push_crash(webview, &prev_hang);
-            }
-            if !ctrl.startup_update_checked {
-                ctrl.startup_update_checked = true;
-                if ctrl.prefs.auto_update_check {
-                    ctrl.spawn_update_check(false, webview, proxy);
-                }
-            }
+/// Résultat d'exécution d'une commande IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpcOutcome {
+    Continue,
+    ExitApp,
+}
+
+/// Contexte mutable partagé par tous les handlers IPC spécialisés.
+struct IpcContext<'a> {
+    ctrl: &'a mut Controller,
+    window: &'a Window,
+    webview: &'a wry::WebView,
+    tray: &'a SystemTray,
+    single_instance: &'a mut SingleInstanceGuard,
+    proxy: &'a EventLoopProxy<AppEvent>,
+}
+
+impl IpcContext<'_> {
+    // -- Window & Lifecycle ---------------------------------------------------
+
+    fn on_ui_ready(&mut self) -> IpcOutcome {
+        self.ctrl.push_full_state(self.webview);
+        self.ctrl.push_launch_progress(self.webview);
+        if let Some(prev_hang) = self.ctrl.pending_prev_hang.take() {
+            Controller::push_crash(self.webview, &prev_hang);
         }
-        IpcCommand::DragWindow => {
-            if !ctrl.curtain_active {
-                let _ = window.drag_window();
-            }
-        }
-        IpcCommand::Minimize => {
-            if ctrl.game_running {
-                ctrl.suspend_to_system_tray(window, webview, tray, true);
-            } else if !ctrl.curtain_active {
-                window.set_minimized(true);
+        if !self.ctrl.startup_update_checked {
+            self.ctrl.startup_update_checked = true;
+            if self.ctrl.prefs.auto_update_check {
+                self.ctrl.spawn_update_check(false, self.webview, self.proxy);
             }
         }
-        IpcCommand::MinimizeToTray => {
-            ctrl.suspend_to_system_tray(window, webview, tray, ctrl.game_running);
+        IpcOutcome::Continue
+    }
+
+    fn on_drag_window(&mut self) -> IpcOutcome {
+        if !self.ctrl.curtain_active {
+            let _ = self.window.drag_window();
         }
-        IpcCommand::ToggleMaximize => {
-            if !ctrl.curtain_active {
-                window.set_maximized(!window.is_maximized());
-            }
+        IpcOutcome::Continue
+    }
+
+    fn on_minimize(&mut self) -> IpcOutcome {
+        if self.ctrl.game_running {
+            self.ctrl
+                .suspend_to_system_tray(self.window, self.webview, self.tray, true);
+        } else if !self.ctrl.curtain_active {
+            self.window.set_minimized(true);
         }
-        IpcCommand::Close => {
-            ctrl.auth_cancel.store(true, Ordering::Release);
-            return true;
+        IpcOutcome::Continue
+    }
+
+    fn on_minimize_to_tray(&mut self) -> IpcOutcome {
+        let in_game = self.ctrl.game_running;
+        self.ctrl
+            .suspend_to_system_tray(self.window, self.webview, self.tray, in_game);
+        IpcOutcome::Continue
+    }
+
+    fn on_toggle_maximize(&mut self) -> IpcOutcome {
+        if !self.ctrl.curtain_active {
+            self.window.set_maximized(!self.window.is_maximized());
         }
-        IpcCommand::SetInstanceFlavor { flavor } => {
-            if ctrl.prefs.instance_flavor != flavor {
-                if ctrl.is_session_busy() {
-                    Controller::push_toast(
-                        webview,
-                        ctrl.tr(
-                            "Impossible de changer d'instance pendant un lancement ou une session active.",
-                            "Cannot switch instance while a launch or game session is active.",
-                        ),
-                        true,
-                    );
-                    ctrl.push_full_state(webview);
-                    return false;
-                }
-                ctrl.prefs.instance_flavor = flavor;
-                let _ = save_launcher_prefs(&ctrl.prefs);
-                ctrl.reload_active_instance_state();
-                let label = match flavor {
-                    InstanceFlavor::Standard => "Instance 1.8.9 PureFPS active.",
-                    InstanceFlavor::VulkanBeta => "Instance 1.8.9 PureFPS Vulkan (Bêta) active.",
-                };
-                Controller::push_toast(webview, label, false);
-                ctrl.push_full_state(webview);
-            }
+        IpcOutcome::Continue
+    }
+
+    fn on_close(&mut self) -> IpcOutcome {
+        self.ctrl.auth_cancel.store(true, Ordering::Release);
+        IpcOutcome::ExitApp
+    }
+
+    // -- Profiles -------------------------------------------------------------
+
+    fn on_set_profile(&mut self, profile: String) -> IpcOutcome {
+        let target = PureProfile::from_id(&profile);
+        self.ctrl.settings.apply_profile(target);
+        self.ctrl.active_custom_profile_id = None;
+        sync_pure_settings_to_modules_json(&self.ctrl.settings, &mut self.ctrl.modules_json);
+        if let Err(e) = self.ctrl.save_active_configs() {
+            Controller::push_toast(self.webview, &e, true);
+        } else {
+            Controller::push_toast(
+                self.webview,
+                &format!("Profil '{}' synchronisé.", target.id().to_uppercase()),
+                false,
+            );
         }
-        IpcCommand::SetProfile { profile } => {
-            let target = PureProfile::from_id(&profile);
-            ctrl.settings.apply_profile(target);
-            ctrl.active_custom_profile_id = None;
-            sync_pure_settings_to_modules_json(&ctrl.settings, &mut ctrl.modules_json);
-            if let Err(e) = ctrl.save_active_configs() {
-                Controller::push_toast(webview, &e, true);
-            } else {
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_save_custom_profile(&mut self, name: String) -> IpcOutcome {
+        match save_custom_profile_entry(&name, &self.ctrl.settings, &self.ctrl.modules_json) {
+            Ok(saved) => {
+                self.ctrl.settings.active_profile = PureProfile::Custom;
+                self.ctrl.active_custom_profile_id = Some(saved.id);
+                self.ctrl.refresh_custom_profiles_cache();
+                let _ = self.ctrl.save_active_configs();
                 Controller::push_toast(
-                    webview,
-                    &format!("Profil '{}' synchronisé.", target.id().to_uppercase()),
+                    self.webview,
+                    &format!("Profil '{}' enregistré.", saved.name),
                     false,
                 );
+                self.ctrl.push_full_state(self.webview);
             }
-            ctrl.push_full_state(webview);
+            Err(e) => Controller::push_toast(self.webview, &e, true),
         }
-        IpcCommand::SaveCustomProfile { name } => {
-            match save_custom_profile_entry(&name, &ctrl.settings, &ctrl.modules_json) {
-                Ok(saved) => {
-                    ctrl.settings.active_profile = PureProfile::Custom;
-                    ctrl.active_custom_profile_id = Some(saved.id);
-                    ctrl.refresh_custom_profiles_cache();
-                    let _ = ctrl.save_active_configs();
-                    Controller::push_toast(
-                        webview,
-                        &format!("Profil '{}' enregistré.", saved.name),
-                        false,
-                    );
-                    ctrl.push_full_state(webview);
-                }
-                Err(e) => Controller::push_toast(webview, &e, true),
+        IpcOutcome::Continue
+    }
+
+    fn on_apply_custom_profile(&mut self, id: String) -> IpcOutcome {
+        if let Some(found) = load_custom_profiles().into_iter().find(|p| p.id == id) {
+            self.ctrl
+                .activate_custom_profile(found, false, "appliqué", self.webview);
+        }
+        IpcOutcome::Continue
+    }
+
+    fn on_delete_custom_profile(&mut self, id: String) -> IpcOutcome {
+        if let Err(e) = delete_custom_profile_entry(&id) {
+            Controller::push_toast(self.webview, &e, true);
+        } else {
+            if self.ctrl.active_custom_profile_id.as_deref() == Some(id.as_str()) {
+                self.ctrl.active_custom_profile_id = None;
             }
+            self.ctrl.refresh_custom_profiles_cache();
+            Controller::push_toast(self.webview, "Profil personnalisé supprimé.", false);
+            self.ctrl.push_full_state(self.webview);
         }
-        IpcCommand::ApplyCustomProfile { id } => {
-            if let Some(found) = load_custom_profiles().into_iter().find(|p| p.id == id) {
-                ctrl.activate_custom_profile(found, false, "appliqué", webview);
-            }
-        }
-        IpcCommand::DeleteCustomProfile { id } => {
-            if let Err(e) = delete_custom_profile_entry(&id) {
-                Controller::push_toast(webview, &e, true);
+        IpcOutcome::Continue
+    }
+
+    fn on_export_profile_json(&mut self, id: Option<String>) -> IpcOutcome {
+        let Some(dlg_guard) = AtomicFlagGuard::try_acquire(&self.ctrl.dialog_open) else {
+            return IpcOutcome::Continue;
+        };
+        let (prof_name, prof_settings, prof_modules) = if let Some(target_id) = id {
+            if let Some(p) = load_custom_profiles().into_iter().find(|x| x.id == target_id) {
+                (p.name, p.settings, p.modules)
             } else {
-                if ctrl.active_custom_profile_id.as_deref() == Some(id.as_str()) {
-                    ctrl.active_custom_profile_id = None;
-                }
-                ctrl.refresh_custom_profiles_cache();
-                Controller::push_toast(webview, "Profil personnalisé supprimé.", false);
-                ctrl.push_full_state(webview);
-            }
-        }
-        IpcCommand::ExportProfileJson { id } => {
-            let Some(dlg_guard) = AtomicFlagGuard::try_acquire(&ctrl.dialog_open) else {
-                return false;
-            };
-            let (prof_name, prof_settings, prof_modules) = if let Some(target_id) = id {
-                if let Some(p) = load_custom_profiles().into_iter().find(|x| x.id == target_id) {
-                    (p.name, p.settings, p.modules)
-                } else {
-                    (
-                        "MashClient_Profil".to_owned(),
-                        ctrl.settings.clone(),
-                        ctrl.modules_json.clone(),
-                    )
-                }
-            } else {
-                let current_name = ctrl
-                    .active_custom_profile_id
-                    .as_ref()
-                    .and_then(|cid| {
-                        ctrl.custom_profiles
-                            .iter()
-                            .find(|p| &p.id == cid)
-                            .map(|p| p.name.clone())
-                    })
-                    .unwrap_or_else(|| format!("MashClient_{}", ctrl.settings.active_profile.id()));
                 (
-                    current_name,
-                    ctrl.settings.clone(),
-                    ctrl.modules_json.clone(),
+                    "MashClient_Profil".to_owned(),
+                    self.ctrl.settings.clone(),
+                    self.ctrl.modules_json.clone(),
                 )
-            };
-            let clean_stem: String = prof_name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
+            }
+        } else {
+            let current_name = self
+                .ctrl
+                .active_custom_profile_id
+                .as_ref()
+                .and_then(|cid| {
+                    self.ctrl
+                        .custom_profiles
+                        .iter()
+                        .find(|p| &p.id == cid)
+                        .map(|p| p.name.clone())
                 })
-                .take(80)
-                .collect();
-            let clean_stem = clean_stem.trim_matches('_');
-            let suggested_file = format!(
-                "{}.json",
-                if clean_stem.is_empty() {
-                    "MashClient_Profil"
+                .unwrap_or_else(|| format!("MashClient_{}", self.ctrl.settings.active_profile.id()));
+            (
+                current_name,
+                self.ctrl.settings.clone(),
+                self.ctrl.modules_json.clone(),
+            )
+        };
+        let clean_stem: String = prof_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
                 } else {
-                    clean_stem
+                    '_'
                 }
+            })
+            .take(80)
+            .collect();
+        let clean_stem = clean_stem.trim_matches('_');
+        let suggested_file = format!(
+            "{}.json",
+            if clean_stem.is_empty() {
+                "MashClient_Profil"
+            } else {
+                clean_stem
+            }
+        );
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _guard = dlg_guard;
+            if let Some(dest) = platform::pick_save_json_dialog(&suggested_file) {
+                let (message, is_error) = match export_profile_bundle_to_path(
+                    &dest,
+                    &prof_name,
+                    &prof_settings,
+                    &prof_modules,
+                ) {
+                    Ok(()) => (format!("Profil exporté : {}", dest.display()), false),
+                    Err(e) => (e, true),
+                };
+                let _ = p.send_event(AppEvent::Toast { message, is_error });
+            }
+        });
+        IpcOutcome::Continue
+    }
+
+    fn on_import_profile_json(&mut self) -> IpcOutcome {
+        let Some(dlg_guard) = AtomicFlagGuard::try_acquire(&self.ctrl.dialog_open) else {
+            return IpcOutcome::Continue;
+        };
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _guard = dlg_guard;
+            if let Some(src) = platform::pick_open_json_dialog() {
+                let _ = p.send_event(AppEvent::ProfileImported(
+                    import_profile_bundle_from_path(&src),
+                ));
+            }
+        });
+        IpcOutcome::Continue
+    }
+
+    // -- Settings, Modules & HUD ----------------------------------------------
+
+    fn on_set_setting(&mut self, key: String, value: serde_json::Value) -> IpcOutcome {
+        if self.ctrl.settings.set_field(&key, &value) {
+            if key == "language" {
+                self.ctrl.prefs.language = self.ctrl.settings.language.clone();
+                let _ = save_launcher_prefs(&self.ctrl.prefs);
+            }
+            if self.ctrl.settings.active_profile == PureProfile::Custom {
+                self.ctrl.active_custom_profile_id = None;
+            }
+            sync_pure_settings_to_modules_json(&self.ctrl.settings, &mut self.ctrl.modules_json);
+            let _ = self.ctrl.save_active_configs();
+            self.ctrl.push_full_state(self.webview);
+        }
+        IpcOutcome::Continue
+    }
+
+    fn on_save_module_entry(
+        &mut self,
+        mod_id: String,
+        entry: serde_json::Value,
+        setting_key: Option<String>,
+    ) -> IpcOutcome {
+        self.ctrl.apply_module_update(
+            self.webview,
+            &mod_id,
+            &entry,
+            setting_key.as_deref(),
+            false,
+            None,
+        );
+        IpcOutcome::Continue
+    }
+
+    fn on_reset_module_entry(
+        &mut self,
+        mod_id: String,
+        default_entry: serde_json::Value,
+        setting_key: Option<String>,
+    ) -> IpcOutcome {
+        self.ctrl.apply_module_update(
+            self.webview,
+            &mod_id,
+            &default_entry,
+            setting_key.as_deref(),
+            true,
+            Some("Réglages du module réinitialisés."),
+        );
+        IpcOutcome::Continue
+    }
+
+    fn on_save_hud_layout(
+        &mut self,
+        positions: std::collections::BTreeMap<String, [f32; 2]>,
+    ) -> IpcOutcome {
+        self.ctrl.apply_hud_layout(self.webview, &positions, None);
+        IpcOutcome::Continue
+    }
+
+    fn on_reset_hud_layout(
+        &mut self,
+        defaults: std::collections::BTreeMap<String, [f32; 2]>,
+    ) -> IpcOutcome {
+        self.ctrl.apply_hud_layout(
+            self.webview,
+            &defaults,
+            Some("Positions du HUD réinitialisées."),
+        );
+        IpcOutcome::Continue
+    }
+
+    // -- Third-Party Mods -----------------------------------------------------
+
+    fn on_refresh_mods_list(&mut self) -> IpcOutcome {
+        self.ctrl.installed_mods = mods_manager::list_installed_mods(&self.ctrl.active_game_dir());
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_import_mods_dialog(&mut self) -> IpcOutcome {
+        let Some(dlg_guard) = AtomicFlagGuard::try_acquire(&self.ctrl.dialog_open) else {
+            return IpcOutcome::Continue;
+        };
+        let active_dir = self.ctrl.active_game_dir();
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _guard = dlg_guard;
+            let picked = platform::pick_jar_files_dialog();
+            if !picked.is_empty() {
+                let res = mods_manager::import_mod_jars(&active_dir, &picked);
+                let _ = p.send_event(AppEvent::ModsImported(res));
+            }
+        });
+        IpcOutcome::Continue
+    }
+
+    fn on_toggle_third_party_mod(&mut self, file_name: String) -> IpcOutcome {
+        let active_dir = self.ctrl.active_game_dir();
+        match mods_manager::toggle_mod_file(&active_dir, &file_name) {
+            Ok((_, now_enabled)) => {
+                self.ctrl.installed_mods = mods_manager::list_installed_mods(&active_dir);
+                Controller::push_toast(
+                    self.webview,
+                    if now_enabled { "Mod activé." } else { "Mod désactivé." },
+                    false,
+                );
+                self.ctrl.push_full_state(self.webview);
+            }
+            Err(e) => Controller::push_toast(self.webview, &e, true),
+        }
+        IpcOutcome::Continue
+    }
+
+    fn on_delete_third_party_mod(&mut self, file_name: String) -> IpcOutcome {
+        let active_dir = self.ctrl.active_game_dir();
+        match mods_manager::delete_mod_file(&active_dir, &file_name) {
+            Ok(()) => {
+                self.ctrl.installed_mods = mods_manager::list_installed_mods(&active_dir);
+                Controller::push_toast(self.webview, "Mod supprimé du dossier mods/.", false);
+                self.ctrl.push_full_state(self.webview);
+            }
+            Err(e) => Controller::push_toast(self.webview, &e, true),
+        }
+        IpcOutcome::Continue
+    }
+
+    fn on_open_mods_folder(&mut self) -> IpcOutcome {
+        let mods_dir = Path::new(&self.ctrl.active_game_dir()).join("mods");
+        let _ = std::fs::create_dir_all(&mods_dir);
+        let explorer = platform::windows_system_exe("explorer.exe");
+        let _ = Command::new(&explorer).arg(mods_dir).spawn();
+        IpcOutcome::Continue
+    }
+
+    // -- Diagnostics & Crash Recovery -----------------------------------------
+
+    fn on_open_crash_report(&mut self, path: String) -> IpcOutcome {
+        if let Some(safe_path) = is_safe_crash_report_path(&path, &self.ctrl.active_game_dir()) {
+            let launch_path = platform::strip_windows_verbatim_prefix(&safe_path);
+            let notepad = platform::windows_system_exe(r"System32\notepad.exe");
+            if Command::new(&notepad).arg(&launch_path).spawn().is_err() {
+                let explorer = platform::windows_system_exe("explorer.exe");
+                let _ = Command::new(&explorer)
+                    .arg(format!("/select,{}", launch_path.display()))
+                    .spawn();
+            }
+        } else {
+            Controller::push_toast(
+                self.webview,
+                "Chemin de rapport de crash refusé par sécurité.",
+                true,
             );
-            let p = proxy.clone();
+        }
+        IpcOutcome::Continue
+    }
+
+    fn on_force_kill_game(&mut self) -> IpcOutcome {
+        let pid = self.ctrl.active_game_pid.swap(0, Ordering::AcqRel);
+        let killed = pid != 0 && platform::terminate_pid_forcefully(pid);
+        self.ctrl.game_running = false;
+        self.ctrl
+            .restore_normal_window(self.window, self.webview, self.tray);
+        if killed {
+            Controller::push_toast(
+                self.webview,
+                &format!("Processus Minecraft (PID {pid}) arrêté de force."),
+                false,
+            );
+        } else {
+            Controller::push_toast(
+                self.webview,
+                "Aucun processus Minecraft actif à arrêter.",
+                false,
+            );
+        }
+        IpcOutcome::Continue
+    }
+
+    fn on_request_hang_diagnostic(&mut self) -> IpcOutcome {
+        if self.ctrl.active_game_pid.load(Ordering::Relaxed) != 0 {
+            self.ctrl.manual_diag_flag.store(true, Ordering::Release);
+            Controller::push_toast(
+                self.webview,
+                "Collecte du diagnostic détaillé en cours...",
+                false,
+            );
+            return IpcOutcome::Continue;
+        }
+        let stage = self.ctrl.launch_progress.stage_title.clone();
+        let detail = self.ctrl.launch_progress.detail.clone();
+        let env_lines = self.ctrl.collect_env_diagnostic_lines();
+        let steps = self
+            .ctrl
+            .launch_progress
+            .recent_steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| runner::DiagnosticItem {
+                time: format!("#{:02}", i + 1),
+                level: "info".to_owned(),
+                stage: "LAUNCH".to_owned(),
+                message: s.clone(),
+            })
+            .collect();
+        let loc = if detail.is_empty() {
+            stage.clone()
+        } else {
+            format!("{stage} → {detail}")
+        };
+        self.ctrl
+            .restore_normal_window(self.window, self.webview, self.tray);
+        Controller::push_crash(
+            self.webview,
+            &CrashReportInfo {
+                title: "Diagnostic de lancement".to_owned(),
+                summary: format!("Étape en cours au moment du diagnostic : {loc}"),
+                details: format!(
+                    "Étape : {stage}\nDétail : {detail}\n\n{}",
+                    env_lines.join("\n")
+                ),
+                exit_code: None,
+                report_path: None,
+                suspected_mod_file: None,
+                is_not_responding: true,
+                crash_location: Some(loc),
+                environment_lines: env_lines,
+                diagnostic_steps: steps,
+                thread_stack_lines: Vec::new(),
+                can_force_kill: false,
+            },
+        );
+        IpcOutcome::Continue
+    }
+
+    // -- Runtime & Launcher Preferences ---------------------------------------
+
+    fn on_set_instance_flavor(&mut self, flavor: InstanceFlavor) -> IpcOutcome {
+        if self.ctrl.prefs.instance_flavor == flavor {
+            return IpcOutcome::Continue;
+        }
+        if self.ctrl.is_session_busy() {
+            Controller::push_toast(
+                self.webview,
+                self.ctrl.tr(
+                    "Impossible de changer d'instance pendant un lancement ou une session active.",
+                    "Cannot switch instance while a launch or game session is active.",
+                ),
+                true,
+            );
+            self.ctrl.push_full_state(self.webview);
+            return IpcOutcome::Continue;
+        }
+        self.ctrl.prefs.instance_flavor = flavor;
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        self.ctrl.reload_active_instance_state();
+        let label = match flavor {
+            InstanceFlavor::Standard => "Instance 1.8.9 PureFPS active.",
+            InstanceFlavor::VulkanBeta => "Instance 1.8.9 PureFPS Vulkan (Bêta) active.",
+        };
+        Controller::push_toast(self.webview, label, false);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_set_ram(&mut self, ram_mb: u32) -> IpcOutcome {
+        self.ctrl.prefs.ram_mb = clamp_ram_mb(ram_mb);
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        IpcOutcome::Continue
+    }
+
+    fn on_set_offline_name(&mut self, name: String) -> IpcOutcome {
+        if !self.ctrl.require_offline_unlocked(self.webview) {
+            return IpcOutcome::Continue;
+        }
+        let Some(clean) = sanitize_offline_username(&name) else {
+            Controller::push_toast(
+                self.webview,
+                self.ctrl.tr(
+                    "Pseudo hors-ligne invalide (lettres, chiffres et '_' uniquement).",
+                    "Invalid offline username (letters, digits, and '_' only).",
+                ),
+                true,
+            );
+            return IpcOutcome::Continue;
+        };
+        self.ctrl.prefs.offline_username = clean;
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_set_java_path(&mut self, path: String) -> IpcOutcome {
+        match validate_java_executable_path(&path) {
+            Ok(valid_java) => {
+                self.ctrl.prefs.java_path = valid_java;
+                self.ctrl.refresh_java_probe();
+                let _ = save_launcher_prefs(&self.ctrl.prefs);
+                self.ctrl.push_full_state(self.webview);
+            }
+            Err(e) => Controller::push_toast(self.webview, &e, true),
+        }
+        IpcOutcome::Continue
+    }
+
+    fn on_install_temurin_java8(&mut self) -> IpcOutcome {
+        if self.ctrl.java_installing {
+            return IpcOutcome::Continue;
+        }
+        self.ctrl.java_installing = true;
+        self.ctrl.push_full_state(self.webview);
+        Controller::push_toast(
+            self.webview,
+            "Téléchargement d'Eclipse Temurin Java 8 64-bit...",
+            false,
+        );
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let res = runtimes::install_temurin_jre8(&p);
+            let _ = p.send_event(AppEvent::TemurinInstalled(res));
+        });
+        IpcOutcome::Continue
+    }
+
+    fn on_set_game_dir(&mut self, path: String) -> IpcOutcome {
+        if self.ctrl.is_session_busy() {
+            Controller::push_toast(
+                self.webview,
+                self.ctrl.tr(
+                    "Impossible de modifier le dossier de jeu pendant un lancement ou une session active.",
+                    "Cannot change game directory while a launch or game session is active.",
+                ),
+                true,
+            );
+            self.ctrl.push_full_state(self.webview);
+            return IpcOutcome::Continue;
+        }
+        match validate_game_dir_path(&path) {
+            Ok(valid_dir) => {
+                let p = Path::new(&valid_dir);
+                self.ctrl.prefs.libraries_dir = p.join("libraries").to_string_lossy().into_owned();
+                self.ctrl.prefs.assets_dir = p.join("assets").to_string_lossy().into_owned();
+                self.ctrl.prefs.game_dir = valid_dir;
+                self.ctrl.reload_active_instance_state();
+                let _ = save_launcher_prefs(&self.ctrl.prefs);
+                self.ctrl.push_full_state(self.webview);
+            }
+            Err(e) => Controller::push_toast(self.webview, &e, true),
+        }
+        IpcOutcome::Continue
+    }
+
+    fn on_set_launch_mode(&mut self, mode: LaunchMode) -> IpcOutcome {
+        if mode == LaunchMode::DirectOffline && !self.ctrl.require_offline_unlocked(self.webview) {
+            self.ctrl.push_full_state(self.webview);
+            return IpcOutcome::Continue;
+        }
+        self.ctrl.prefs.launch_mode = mode;
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_set_language(&mut self, language: String) -> IpcOutcome {
+        let norm = config::normalize_language(&language);
+        let is_fr = norm == "fr";
+        self.ctrl.prefs.language = norm.clone();
+        self.ctrl.settings.language = norm;
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        let _ = self.ctrl.save_active_configs();
+        let msg = if is_fr {
+            "Langue changée : Français"
+        } else {
+            "Language switched to English"
+        };
+        Controller::push_toast(self.webview, msg, false);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    // -- Quick Servers --------------------------------------------------------
+
+    fn on_toggle_quick_hypixel(&mut self) -> IpcOutcome {
+        self.ctrl.prefs.selected_server = if self
+            .ctrl
+            .prefs
+            .selected_server
+            .as_ref()
+            .is_some_and(|s| s.id == "hypixel")
+        {
+            None
+        } else {
+            builtin_quick_servers().into_iter().next()
+        };
+        self.ctrl.prefs.quick_join_hypixel = false;
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_select_quick_server(&mut self, server: Option<QuickServerEntry>) -> IpcOutcome {
+        self.ctrl.prefs.selected_server = server
+            .as_ref()
+            .and_then(sanitize_quick_server_entry);
+        self.ctrl.prefs.quick_join_hypixel = false;
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_quick_connect_server(
+        &mut self,
+        id: String,
+        name: String,
+        address: String,
+    ) -> IpcOutcome {
+        let Some(clean_addr) = sanitize_server_address(&address) else {
+            Controller::push_toast(self.webview, "Adresse IP du serveur invalide.", true);
+            return IpcOutcome::Continue;
+        };
+        let clean_name = sanitize_server_name(&name, &clean_addr);
+        self.ctrl.prefs.selected_server = Some(QuickServerEntry {
+            id,
+            name: clean_name,
+            address: clean_addr,
+        });
+        self.ctrl.prefs.quick_join_hypixel = false;
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        self.ctrl.push_full_state(self.webview);
+        try_trigger_game_launch(self.ctrl, self.window, self.webview, self.proxy);
+        IpcOutcome::Continue
+    }
+
+    fn on_add_custom_server(&mut self, name: String, address: String) -> IpcOutcome {
+        if self.ctrl.prefs.custom_servers.len() >= MAX_CUSTOM_SERVERS {
+            Controller::push_toast(
+                self.webview,
+                &format!("Limite maximale de {MAX_CUSTOM_SERVERS} serveurs atteinte."),
+                true,
+            );
+            return IpcOutcome::Continue;
+        }
+        let Some(clean_addr) = sanitize_server_address(&address) else {
+            Controller::push_toast(self.webview, "Adresse IP du serveur invalide.", true);
+            return IpcOutcome::Continue;
+        };
+        let clean_name = sanitize_server_name(&name, &clean_addr);
+        let slug: String = clean_addr
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(12)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let slug = if slug.is_empty() {
+            "custom"
+        } else {
+            slug.as_str()
+        };
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut seq: u64 = 1;
+        let id = loop {
+            let candidate = format!("srv_{slug}_{ts_ms}_{seq}");
+            if !self
+                .ctrl
+                .prefs
+                .custom_servers
+                .iter()
+                .any(|s| s.id == candidate)
+            {
+                break candidate;
+            }
+            seq = seq.saturating_add(1);
+        };
+        let toast_msg = format!("Serveur '{clean_name}' ajouté.");
+        let entry = QuickServerEntry {
+            id,
+            name: clean_name,
+            address: clean_addr,
+        };
+        self.ctrl.prefs.custom_servers.push(entry.clone());
+        self.ctrl.prefs.selected_server = Some(entry);
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        Controller::push_toast(self.webview, &toast_msg, false);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_remove_custom_server(&mut self, id: String) -> IpcOutcome {
+        self.ctrl.prefs.custom_servers.retain(|s| s.id != id);
+        if self
+            .ctrl
+            .prefs
+            .selected_server
+            .as_ref()
+            .is_some_and(|s| s.id == id)
+        {
+            self.ctrl.prefs.selected_server = None;
+        }
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    // -- Microsoft Auth -------------------------------------------------------
+
+    fn on_start_ms_login(&mut self) -> IpcOutcome {
+        self.ctrl.auth_cancel.store(true, Ordering::Release);
+        self.ctrl.auth_flow_id = self.ctrl.auth_flow_id.wrapping_add(1);
+        let flow_id = self.ctrl.auth_flow_id;
+        self.ctrl.auth_cancel = Arc::new(AtomicBool::new(false));
+        let p = self.proxy.clone();
+        Controller::push_toast(
+            self.webview,
+            "Génération du code de connexion Microsoft sécurisé...",
+            false,
+        );
+        std::thread::spawn(move || {
+            let result = start_device_code_flow();
+            let _ = p.send_event(AppEvent::DeviceCodeStarted { flow_id, result });
+        });
+        IpcOutcome::Continue
+    }
+
+    fn on_cancel_ms_login(&mut self) -> IpcOutcome {
+        self.ctrl.auth_cancel.store(true, Ordering::Release);
+        self.ctrl.auth_flow_id = self.ctrl.auth_flow_id.wrapping_add(1);
+        self.ctrl.active_challenge = None;
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_open_ms_link(&mut self) -> IpcOutcome {
+        let url = self
+            .ctrl
+            .active_challenge
+            .as_ref()
+            .map(|c| c.verification_uri.as_str())
+            .unwrap_or("https://www.microsoft.com/link");
+        open_verification_browser(url);
+        IpcOutcome::Continue
+    }
+
+    fn on_copy_code(&mut self, code: String) -> IpcOutcome {
+        copy_to_windows_clipboard(&code);
+        IpcOutcome::Continue
+    }
+
+    fn on_refresh_ms(&mut self) -> IpcOutcome {
+        if let Some(existing) = self.ctrl.account.clone() {
+            let p = self.proxy.clone();
+            Controller::push_toast(
+                self.webview,
+                "Rafraîchissement de la session Microsoft...",
+                false,
+            );
             std::thread::spawn(move || {
-                let _guard = dlg_guard;
-                if let Some(dest) = platform::pick_save_json_dialog(&suggested_file) {
-                    let (message, is_error) = match export_profile_bundle_to_path(
-                        &dest,
-                        &prof_name,
-                        &prof_settings,
-                        &prof_modules,
-                    ) {
-                        Ok(()) => (format!("Profil exporté : {}", dest.display()), false),
-                        Err(e) => (e, true),
-                    };
-                    let _ = p.send_event(AppEvent::Toast { message, is_error });
-                }
+                let result = refresh_microsoft_session(&existing);
+                let _ = p.send_event(AppEvent::AuthCompleted {
+                    flow_id: None,
+                    result,
+                });
             });
         }
-        IpcCommand::ImportProfileJson => {
-            let Some(dlg_guard) = AtomicFlagGuard::try_acquire(&ctrl.dialog_open) else {
-                return false;
-            };
-            let p = proxy.clone();
-            std::thread::spawn(move || {
-                let _guard = dlg_guard;
-                if let Some(src) = platform::pick_open_json_dialog() {
-                    let _ = p.send_event(AppEvent::ProfileImported(
-                        import_profile_bundle_from_path(&src),
-                    ));
+        IpcOutcome::Continue
+    }
+
+    fn on_switch_ms_account(&mut self, uuid: String) -> IpcOutcome {
+        match switch_microsoft_account(&uuid) {
+            Ok(switched) => {
+                self.ctrl.refresh_accounts_cache();
+                if self.ctrl.prefs.launch_mode == LaunchMode::DirectOffline {
+                    self.ctrl.prefs.launch_mode = LaunchMode::DirectMicrosoft;
+                    let _ = save_launcher_prefs(&self.ctrl.prefs);
                 }
-            });
+                Controller::push_toast(
+                    self.webview,
+                    &format!("Compte Microsoft actif : {}", switched.username),
+                    false,
+                );
+                self.ctrl.push_full_state(self.webview);
+            }
+            Err(e) => Controller::push_toast(self.webview, &e, true),
         }
-        IpcCommand::SetSetting { key, value } => {
-            if ctrl.settings.set_field(&key, &value) {
-                if key == "language" {
-                    ctrl.prefs.language = ctrl.settings.language.clone();
-                    let _ = save_launcher_prefs(&ctrl.prefs);
+        IpcOutcome::Continue
+    }
+
+    fn on_remove_ms_account(&mut self, uuid: String) -> IpcOutcome {
+        match remove_microsoft_account(&uuid) {
+            Ok(_) => {
+                self.ctrl.refresh_accounts_cache();
+                Controller::push_toast(self.webview, "Compte Microsoft retiré.", false);
+                self.ctrl.push_full_state(self.webview);
+            }
+            Err(e) => Controller::push_toast(self.webview, &e, true),
+        }
+        IpcOutcome::Continue
+    }
+
+    fn on_logout_ms(&mut self) -> IpcOutcome {
+        clear_microsoft_account();
+        self.ctrl.refresh_accounts_cache();
+        Controller::push_toast(self.webview, "Compte Microsoft déconnecté.", false);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    // -- Auto-Updater ---------------------------------------------------------
+
+    fn on_check_updates(&mut self, manual: bool) -> IpcOutcome {
+        self.ctrl.spawn_update_check(manual, self.webview, self.proxy);
+        IpcOutcome::Continue
+    }
+
+    fn on_install_update(&mut self) -> IpcOutcome {
+        if self.ctrl.update_view.status == "downloading" {
+            return IpcOutcome::Continue;
+        }
+        let Some(plan) = self.ctrl.pending_update.clone() else {
+            Controller::push_toast(self.webview, "Aucune mise à jour en attente.", false);
+            return IpcOutcome::Continue;
+        };
+        self.ctrl.update_view.status = "downloading".to_owned();
+        self.ctrl.update_view.download_percent = 0;
+        self.ctrl.update_view.message = format!("Téléchargement de MashClient v{}...", plan.version);
+        self.ctrl.push_full_state(self.webview);
+
+        let game_dir = self.ctrl.active_game_dir();
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let res = download_and_install_update(&plan, &game_dir, &p);
+            let _ = p.send_event(AppEvent::UpdateInstalled(res));
+        });
+        IpcOutcome::Continue
+    }
+
+    fn on_restart_launcher(&mut self) -> IpcOutcome {
+        self.single_instance.release();
+        match restart_launcher_process() {
+            Ok(()) => {
+                self.ctrl.auth_cancel.store(true, Ordering::Relaxed);
+                IpcOutcome::ExitApp
+            }
+            Err(e) => {
+                if let Some(reacquired) = SingleInstanceGuard::acquire(false) {
+                    *self.single_instance = reacquired;
                 }
-                if ctrl.settings.active_profile == PureProfile::Custom {
-                    ctrl.active_custom_profile_id = None;
-                }
-                sync_pure_settings_to_modules_json(&ctrl.settings, &mut ctrl.modules_json);
-                let _ = ctrl.save_active_configs();
-                ctrl.push_full_state(webview);
+                Controller::push_toast(self.webview, &e, true);
+                IpcOutcome::Continue
             }
         }
+    }
+
+    fn on_set_auto_update(&mut self, enabled: bool) -> IpcOutcome {
+        self.ctrl.prefs.auto_update_check = enabled;
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_set_github_repo(&mut self, repo: String) -> IpcOutcome {
+        match sanitize_repo(&repo) {
+            Ok(clean_repo) => {
+                self.ctrl.prefs.github_repo = clean_repo;
+                let _ = save_launcher_prefs(&self.ctrl.prefs);
+                self.ctrl.push_full_state(self.webview);
+                self.ctrl.spawn_update_check(true, self.webview, self.proxy);
+            }
+            Err(e) => Controller::push_toast(self.webview, &e, true),
+        }
+        IpcOutcome::Continue
+    }
+
+    // -- Game Launch & Singularity Curtain ------------------------------------
+
+    fn on_launch_game(&mut self) -> IpcOutcome {
+        try_trigger_game_launch(self.ctrl, self.window, self.webview, self.proxy);
+        IpcOutcome::Continue
+    }
+
+    fn on_plunge_darkness_reached(&mut self) -> IpcOutcome {
+        self.ctrl.plunge_darkness_reached = true;
+        self.ctrl
+            .try_schedule_seamless_handoff(self.window, self.proxy);
+        IpcOutcome::Continue
+    }
+
+    fn on_abort_launch_curtain(&mut self) -> IpcOutcome {
+        self.ctrl
+            .restore_normal_window(self.window, self.webview, self.tray);
+        IpcOutcome::Continue
+    }
+}
+
+/// Routeur IPC exhaustif et extensible : chaque variante validée d'`IpcCommand` est
+/// acheminée vers son gestionnaire métier dédié sur `IpcContext`.
+fn dispatch_ipc(cmd: IpcCommand, ctx: &mut IpcContext<'_>) -> IpcOutcome {
+    match cmd {
+        // Window & Lifecycle
+        IpcCommand::UiReady => ctx.on_ui_ready(),
+        IpcCommand::DragWindow => ctx.on_drag_window(),
+        IpcCommand::Minimize => ctx.on_minimize(),
+        IpcCommand::MinimizeToTray => ctx.on_minimize_to_tray(),
+        IpcCommand::ToggleMaximize => ctx.on_toggle_maximize(),
+        IpcCommand::Close => ctx.on_close(),
+
+        // Profiles
+        IpcCommand::SetProfile { profile } => ctx.on_set_profile(profile),
+        IpcCommand::SaveCustomProfile { name } => ctx.on_save_custom_profile(name),
+        IpcCommand::ApplyCustomProfile { id } => ctx.on_apply_custom_profile(id),
+        IpcCommand::DeleteCustomProfile { id } => ctx.on_delete_custom_profile(id),
+        IpcCommand::ExportProfileJson { id } => ctx.on_export_profile_json(id),
+        IpcCommand::ImportProfileJson => ctx.on_import_profile_json(),
+
+        // Settings, Modules & HUD
+        IpcCommand::SetSetting { key, value } => ctx.on_set_setting(key, value),
         IpcCommand::SaveModuleEntry {
             mod_id,
             entry,
             setting_key,
-        } => {
-            ctrl.apply_module_update(webview, &mod_id, &entry, setting_key.as_deref(), false, None);
-        }
+        } => ctx.on_save_module_entry(mod_id, entry, setting_key),
         IpcCommand::ResetModuleEntry {
             mod_id,
             default_entry,
             setting_key,
-        } => {
-            ctrl.apply_module_update(
-                webview,
-                &mod_id,
-                &default_entry,
-                setting_key.as_deref(),
-                true,
-                Some("Réglages du module réinitialisés."),
-            );
-        }
-        IpcCommand::SaveHudLayout { positions } => {
-            ctrl.apply_hud_layout(webview, &positions, None);
-        }
-        IpcCommand::ResetHudLayout { defaults } => {
-            ctrl.apply_hud_layout(webview, &defaults, Some("Positions du HUD réinitialisées."));
-        }
-        IpcCommand::RefreshModsList => {
-            ctrl.installed_mods = mods_manager::list_installed_mods(&ctrl.active_game_dir());
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::ImportModsDialog => {
-            let Some(dlg_guard) = AtomicFlagGuard::try_acquire(&ctrl.dialog_open) else {
-                return false;
-            };
-            let active_dir = ctrl.active_game_dir();
-            let p = proxy.clone();
-            std::thread::spawn(move || {
-                let _guard = dlg_guard;
-                let picked = platform::pick_jar_files_dialog();
-                if !picked.is_empty() {
-                    let res = mods_manager::import_mod_jars(&active_dir, &picked);
-                    let _ = p.send_event(AppEvent::ModsImported(res));
-                }
-            });
-        }
-        IpcCommand::ToggleThirdPartyMod { file_name } => {
-            let active_dir = ctrl.active_game_dir();
-            match mods_manager::toggle_mod_file(&active_dir, &file_name) {
-                Ok((_, now_enabled)) => {
-                    ctrl.installed_mods = mods_manager::list_installed_mods(&active_dir);
-                    Controller::push_toast(
-                        webview,
-                        if now_enabled { "Mod activé." } else { "Mod désactivé." },
-                        false,
-                    );
-                    ctrl.push_full_state(webview);
-                }
-                Err(e) => Controller::push_toast(webview, &e, true),
-            }
-        }
-        IpcCommand::DeleteThirdPartyMod { file_name } => {
-            let active_dir = ctrl.active_game_dir();
-            match mods_manager::delete_mod_file(&active_dir, &file_name) {
-                Ok(()) => {
-                    ctrl.installed_mods = mods_manager::list_installed_mods(&active_dir);
-                    Controller::push_toast(webview, "Mod supprimé du dossier mods/.", false);
-                    ctrl.push_full_state(webview);
-                }
-                Err(e) => Controller::push_toast(webview, &e, true),
-            }
-        }
-        IpcCommand::OpenCrashReport { path } => {
-            if let Some(safe_path) = is_safe_crash_report_path(&path, &ctrl.active_game_dir()) {
-                let launch_path = platform::strip_windows_verbatim_prefix(&safe_path);
-                let notepad = platform::windows_system_exe(r"System32\notepad.exe");
-                if Command::new(&notepad).arg(&launch_path).spawn().is_err() {
-                    let explorer = platform::windows_system_exe("explorer.exe");
-                    let _ = Command::new(&explorer)
-                        .arg(format!("/select,{}", launch_path.display()))
-                        .spawn();
-                }
-            } else {
-                Controller::push_toast(
-                    webview,
-                    "Chemin de rapport de crash refusé par sécurité.",
-                    true,
-                );
-            }
-        }
-        IpcCommand::ForceKillGame => {
-            let pid = ctrl.active_game_pid.swap(0, Ordering::AcqRel);
-            let killed = pid != 0 && platform::terminate_pid_forcefully(pid);
-            ctrl.game_running = false;
-            ctrl.restore_normal_window(window, webview, tray);
-            if killed {
-                Controller::push_toast(
-                    webview,
-                    &format!("Processus Minecraft (PID {pid}) arrêté de force."),
-                    false,
-                );
-            } else {
-                Controller::push_toast(webview, "Aucun processus Minecraft actif à arrêter.", false);
-            }
-        }
-        IpcCommand::RequestHangDiagnostic => {
-            if ctrl.active_game_pid.load(Ordering::Relaxed) != 0 {
-                ctrl.manual_diag_flag.store(true, Ordering::Release);
-                Controller::push_toast(
-                    webview,
-                    "Collecte du diagnostic détaillé en cours...",
-                    false,
-                );
-            } else {
-                let stage = ctrl.launch_progress.stage_title.clone();
-                let detail = ctrl.launch_progress.detail.clone();
-                let env_lines = ctrl.collect_env_diagnostic_lines();
-                let steps = ctrl
-                    .launch_progress
-                    .recent_steps
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| runner::DiagnosticItem {
-                        time: format!("#{:02}", i + 1),
-                        level: "info".to_owned(),
-                        stage: "LAUNCH".to_owned(),
-                        message: s.clone(),
-                    })
-                    .collect();
-                let loc = if detail.is_empty() {
-                    stage.clone()
-                } else {
-                    format!("{stage} → {detail}")
-                };
-                ctrl.restore_normal_window(window, webview, tray);
-                Controller::push_crash(
-                    webview,
-                    &CrashReportInfo {
-                        title: "Diagnostic de lancement".to_owned(),
-                        summary: format!("Étape en cours au moment du diagnostic : {loc}"),
-                        details: format!(
-                            "Étape : {stage}\nDétail : {detail}\n\n{}",
-                            env_lines.join("\n")
-                        ),
-                        exit_code: None,
-                        report_path: None,
-                        suspected_mod_file: None,
-                        is_not_responding: true,
-                        crash_location: Some(loc),
-                        environment_lines: env_lines,
-                        diagnostic_steps: steps,
-                        thread_stack_lines: Vec::new(),
-                        can_force_kill: false,
-                    },
-                );
-            }
-        }
-        IpcCommand::SetRam { ram_mb } => {
-            ctrl.prefs.ram_mb = ram_mb.clamp(2048, 65536);
-            let _ = save_launcher_prefs(&ctrl.prefs);
-        }
-        IpcCommand::SetOfflineName { name } => {
-            if !ctrl.require_offline_unlocked(webview) {
-                return false;
-            }
-            let clean: String = name
-                .trim()
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .take(16)
-                .collect();
-            if clean.is_empty() {
-                Controller::push_toast(
-                    webview,
-                    ctrl.tr(
-                        "Pseudo hors-ligne invalide (lettres, chiffres et '_' uniquement).",
-                        "Invalid offline username (letters, digits, and '_' only).",
-                    ),
-                    true,
-                );
-                return false;
-            }
-            ctrl.prefs.offline_username = clean;
-            let _ = save_launcher_prefs(&ctrl.prefs);
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::SetJavaPath { path } => match validate_java_executable_path(&path) {
-            Ok(valid_java) => {
-                ctrl.prefs.java_path = valid_java;
-                ctrl.refresh_java_probe();
-                let _ = save_launcher_prefs(&ctrl.prefs);
-                ctrl.push_full_state(webview);
-            }
-            Err(e) => Controller::push_toast(webview, &e, true),
-        },
-        IpcCommand::InstallTemurinJava8 => {
-            if ctrl.java_installing {
-                return false;
-            }
-            ctrl.java_installing = true;
-            ctrl.push_full_state(webview);
-            Controller::push_toast(
-                webview,
-                "Téléchargement d'Eclipse Temurin Java 8 64-bit...",
-                false,
-            );
-            let p = proxy.clone();
-            std::thread::spawn(move || {
-                let res = runtimes::install_temurin_jre8(&p);
-                let _ = p.send_event(AppEvent::TemurinInstalled(res));
-            });
-        }
-        IpcCommand::SetGameDir { path } => {
-            if ctrl.is_session_busy() {
-                Controller::push_toast(
-                    webview,
-                    ctrl.tr(
-                        "Impossible de modifier le dossier de jeu pendant un lancement ou une session active.",
-                        "Cannot change game directory while a launch or game session is active.",
-                    ),
-                    true,
-                );
-                ctrl.push_full_state(webview);
-                return false;
-            }
-            match validate_game_dir_path(&path) {
-                Ok(valid_dir) => {
-                    let p = Path::new(&valid_dir);
-                    ctrl.prefs.libraries_dir = p.join("libraries").to_string_lossy().into_owned();
-                    ctrl.prefs.assets_dir = p.join("assets").to_string_lossy().into_owned();
-                    ctrl.prefs.game_dir = valid_dir;
-                    ctrl.reload_active_instance_state();
-                    let _ = save_launcher_prefs(&ctrl.prefs);
-                    ctrl.push_full_state(webview);
-                }
-                Err(e) => Controller::push_toast(webview, &e, true),
-            }
-        }
-        IpcCommand::SetLaunchMode { mode } => {
-            if mode == LaunchMode::DirectOffline && !ctrl.require_offline_unlocked(webview) {
-                ctrl.push_full_state(webview);
-                return false;
-            }
-            ctrl.prefs.launch_mode = mode;
-            let _ = save_launcher_prefs(&ctrl.prefs);
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::ToggleQuickHypixel => {
-            ctrl.prefs.selected_server =
-                if ctrl.prefs.selected_server.as_ref().is_some_and(|s| s.id == "hypixel") {
-                    None
-                } else {
-                    builtin_quick_servers().into_iter().next()
-                };
-            ctrl.prefs.quick_join_hypixel = false;
-            let _ = save_launcher_prefs(&ctrl.prefs);
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::SelectQuickServer { server } => {
-            ctrl.prefs.selected_server = server.and_then(|s| {
-                let clean_addr = sanitize_server_address(&s.address)?;
-                let clean_name = sanitize_server_name(&s.name, &clean_addr);
-                Some(QuickServerEntry {
-                    id: s.id,
-                    name: clean_name,
-                    address: clean_addr,
-                })
-            });
-            ctrl.prefs.quick_join_hypixel = false;
-            let _ = save_launcher_prefs(&ctrl.prefs);
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::QuickConnectServer { id, name, address } => {
-            let Some(clean_addr) = sanitize_server_address(&address) else {
-                Controller::push_toast(webview, "Adresse IP du serveur invalide.", true);
-                return false;
-            };
-            let clean_name = sanitize_server_name(&name, &clean_addr);
-            ctrl.prefs.selected_server = Some(QuickServerEntry {
-                id,
-                name: clean_name,
-                address: clean_addr,
-            });
-            ctrl.prefs.quick_join_hypixel = false;
-            let _ = save_launcher_prefs(&ctrl.prefs);
-            ctrl.push_full_state(webview);
-            try_trigger_game_launch(ctrl, window, webview, proxy);
-        }
-        IpcCommand::AddCustomServer { name, address } => {
-            let Some(clean_addr) = sanitize_server_address(&address) else {
-                Controller::push_toast(webview, "Adresse IP du serveur invalide.", true);
-                return false;
-            };
-            let clean_name = sanitize_server_name(&name, &clean_addr);
-            let slug: String = clean_addr
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .take(12)
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            let slug = if slug.is_empty() { "custom" } else { slug.as_str() };
-            let ts_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let mut seq: u64 = 1;
-            let id = loop {
-                let candidate = format!("srv_{slug}_{ts_ms}_{seq}");
-                if !ctrl.prefs.custom_servers.iter().any(|s| s.id == candidate) {
-                    break candidate;
-                }
-                seq = seq.saturating_add(1);
-            };
-            let toast_msg = format!("Serveur '{clean_name}' ajouté.");
-            let entry = QuickServerEntry {
-                id,
-                name: clean_name,
-                address: clean_addr,
-            };
-            ctrl.prefs.custom_servers.push(entry.clone());
-            ctrl.prefs.selected_server = Some(entry);
-            let _ = save_launcher_prefs(&ctrl.prefs);
-            Controller::push_toast(webview, &toast_msg, false);
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::RemoveCustomServer { id } => {
-            ctrl.prefs.custom_servers.retain(|s| s.id != id);
-            if ctrl.prefs.selected_server.as_ref().is_some_and(|s| s.id == id) {
-                ctrl.prefs.selected_server = None;
-            }
-            let _ = save_launcher_prefs(&ctrl.prefs);
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::StartMsLogin => {
-            ctrl.auth_cancel.store(true, Ordering::Release);
-            ctrl.auth_flow_id = ctrl.auth_flow_id.wrapping_add(1);
-            let flow_id = ctrl.auth_flow_id;
-            ctrl.auth_cancel = Arc::new(AtomicBool::new(false));
-            let p = proxy.clone();
-            Controller::push_toast(
-                webview,
-                "Génération du code de connexion Microsoft sécurisé...",
-                false,
-            );
-            std::thread::spawn(move || {
-                let result = start_device_code_flow();
-                let _ = p.send_event(AppEvent::DeviceCodeStarted { flow_id, result });
-            });
-        }
-        IpcCommand::CancelMsLogin => {
-            ctrl.auth_cancel.store(true, Ordering::Release);
-            ctrl.auth_flow_id = ctrl.auth_flow_id.wrapping_add(1);
-            ctrl.active_challenge = None;
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::OpenMsLink => {
-            let url = ctrl
-                .active_challenge
-                .as_ref()
-                .map(|c| c.verification_uri.as_str())
-                .unwrap_or("https://www.microsoft.com/link");
-            open_verification_browser(url);
-        }
-        IpcCommand::CopyCode { code } => {
-            copy_to_windows_clipboard(&code);
-        }
-        IpcCommand::RefreshMs => {
-            if let Some(existing) = ctrl.account.clone() {
-                let p = proxy.clone();
-                Controller::push_toast(
-                    webview,
-                    "Rafraîchissement de la session Microsoft...",
-                    false,
-                );
-                std::thread::spawn(move || {
-                    let result = refresh_microsoft_session(&existing);
-                    let _ = p.send_event(AppEvent::AuthCompleted {
-                        flow_id: None,
-                        result,
-                    });
-                });
-            }
-        }
-        IpcCommand::SwitchMsAccount { uuid } => match switch_microsoft_account(&uuid) {
-            Ok(switched) => {
-                ctrl.refresh_accounts_cache();
-                if ctrl.prefs.launch_mode == LaunchMode::DirectOffline {
-                    ctrl.prefs.launch_mode = LaunchMode::DirectMicrosoft;
-                    let _ = save_launcher_prefs(&ctrl.prefs);
-                }
-                Controller::push_toast(
-                    webview,
-                    &format!("Compte Microsoft actif : {}", switched.username),
-                    false,
-                );
-                ctrl.push_full_state(webview);
-            }
-            Err(e) => Controller::push_toast(webview, &e, true),
-        },
-        IpcCommand::RemoveMsAccount { uuid } => match remove_microsoft_account(&uuid) {
-            Ok(_) => {
-                ctrl.refresh_accounts_cache();
-                Controller::push_toast(webview, "Compte Microsoft retiré.", false);
-                ctrl.push_full_state(webview);
-            }
-            Err(e) => Controller::push_toast(webview, &e, true),
-        },
-        IpcCommand::LogoutMs => {
-            clear_microsoft_account();
-            ctrl.refresh_accounts_cache();
-            Controller::push_toast(webview, "Compte Microsoft déconnecté.", false);
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::OpenModsFolder => {
-            let mods_dir = Path::new(&ctrl.active_game_dir()).join("mods");
-            let _ = std::fs::create_dir_all(&mods_dir);
-            let explorer = platform::windows_system_exe("explorer.exe");
-            let _ = Command::new(&explorer).arg(mods_dir).spawn();
-        }
-        IpcCommand::CheckUpdates { manual } => {
-            ctrl.spawn_update_check(manual, webview, proxy);
-        }
-        IpcCommand::InstallUpdate => {
-            if ctrl.update_view.status == "downloading" {
-                return false;
-            }
-            let Some(plan) = ctrl.pending_update.clone() else {
-                Controller::push_toast(webview, "Aucune mise à jour en attente.", false);
-                return false;
-            };
-            ctrl.update_view.status = "downloading".to_owned();
-            ctrl.update_view.download_percent = 0;
-            ctrl.update_view.message = format!("Téléchargement de MashClient v{}...", plan.version);
-            ctrl.push_full_state(webview);
+        } => ctx.on_reset_module_entry(mod_id, default_entry, setting_key),
+        IpcCommand::SaveHudLayout { positions } => ctx.on_save_hud_layout(positions),
+        IpcCommand::ResetHudLayout { defaults } => ctx.on_reset_hud_layout(defaults),
 
-            let game_dir = ctrl.active_game_dir();
-            let p = proxy.clone();
-            std::thread::spawn(move || {
-                let res = download_and_install_update(&plan, &game_dir, &p);
-                let _ = p.send_event(AppEvent::UpdateInstalled(res));
-            });
+        // Third-Party Mods
+        IpcCommand::RefreshModsList => ctx.on_refresh_mods_list(),
+        IpcCommand::ImportModsDialog => ctx.on_import_mods_dialog(),
+        IpcCommand::ToggleThirdPartyMod { file_name } => ctx.on_toggle_third_party_mod(file_name),
+        IpcCommand::DeleteThirdPartyMod { file_name } => ctx.on_delete_third_party_mod(file_name),
+        IpcCommand::OpenModsFolder => ctx.on_open_mods_folder(),
+
+        // Diagnostics & Crash Recovery
+        IpcCommand::OpenCrashReport { path } => ctx.on_open_crash_report(path),
+        IpcCommand::ForceKillGame => ctx.on_force_kill_game(),
+        IpcCommand::RequestHangDiagnostic => ctx.on_request_hang_diagnostic(),
+
+        // Runtime & Launcher Preferences
+        IpcCommand::SetInstanceFlavor { flavor } => ctx.on_set_instance_flavor(flavor),
+        IpcCommand::SetRam { ram_mb } => ctx.on_set_ram(ram_mb),
+        IpcCommand::SetOfflineName { name } => ctx.on_set_offline_name(name),
+        IpcCommand::SetJavaPath { path } => ctx.on_set_java_path(path),
+        IpcCommand::InstallTemurinJava8 => ctx.on_install_temurin_java8(),
+        IpcCommand::SetGameDir { path } => ctx.on_set_game_dir(path),
+        IpcCommand::SetLaunchMode { mode } => ctx.on_set_launch_mode(mode),
+        IpcCommand::SetLanguage { language } => ctx.on_set_language(language),
+
+        // Quick Servers
+        IpcCommand::ToggleQuickHypixel => ctx.on_toggle_quick_hypixel(),
+        IpcCommand::SelectQuickServer { server } => ctx.on_select_quick_server(server),
+        IpcCommand::QuickConnectServer { id, name, address } => {
+            ctx.on_quick_connect_server(id, name, address)
         }
-        IpcCommand::RestartLauncher => {
-            single_instance.release();
-            match restart_launcher_process() {
-                Ok(()) => {
-                    ctrl.auth_cancel.store(true, Ordering::Relaxed);
-                    return true;
-                }
-                Err(e) => {
-                    if let Some(reacquired) = SingleInstanceGuard::acquire(false) {
-                        *single_instance = reacquired;
-                    }
-                    Controller::push_toast(webview, &e, true);
-                }
-            }
-        }
-        IpcCommand::SetAutoUpdate { enabled } => {
-            ctrl.prefs.auto_update_check = enabled;
-            let _ = save_launcher_prefs(&ctrl.prefs);
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::SetGithubRepo { repo } => match sanitize_repo(&repo) {
-            Ok(clean_repo) => {
-                ctrl.prefs.github_repo = clean_repo;
-                let _ = save_launcher_prefs(&ctrl.prefs);
-                ctrl.push_full_state(webview);
-                ctrl.spawn_update_check(true, webview, proxy);
-            }
-            Err(e) => Controller::push_toast(webview, &e, true),
-        },
-        IpcCommand::SetLanguage { language } => {
-            let norm = config::normalize_language(&language);
-            let is_fr = norm == "fr";
-            ctrl.prefs.language = norm.clone();
-            ctrl.settings.language = norm;
-            let _ = save_launcher_prefs(&ctrl.prefs);
-            let _ = ctrl.save_active_configs();
-            let msg = if is_fr {
-                "Langue changée : Français"
-            } else {
-                "Language switched to English"
-            };
-            Controller::push_toast(webview, msg, false);
-            ctrl.push_full_state(webview);
-        }
-        IpcCommand::PlungeDarknessReached => {
-            ctrl.plunge_darkness_reached = true;
-            ctrl.try_schedule_seamless_handoff(window, proxy);
-        }
-        IpcCommand::AbortLaunchCurtain => {
-            ctrl.restore_normal_window(window, webview, tray);
-        }
-        IpcCommand::LaunchGame => {
-            try_trigger_game_launch(ctrl, window, webview, proxy);
-        }
+        IpcCommand::AddCustomServer { name, address } => ctx.on_add_custom_server(name, address),
+        IpcCommand::RemoveCustomServer { id } => ctx.on_remove_custom_server(id),
+
+        // Microsoft Auth
+        IpcCommand::StartMsLogin => ctx.on_start_ms_login(),
+        IpcCommand::CancelMsLogin => ctx.on_cancel_ms_login(),
+        IpcCommand::OpenMsLink => ctx.on_open_ms_link(),
+        IpcCommand::CopyCode { code } => ctx.on_copy_code(code),
+        IpcCommand::RefreshMs => ctx.on_refresh_ms(),
+        IpcCommand::SwitchMsAccount { uuid } => ctx.on_switch_ms_account(uuid),
+        IpcCommand::RemoveMsAccount { uuid } => ctx.on_remove_ms_account(uuid),
+        IpcCommand::LogoutMs => ctx.on_logout_ms(),
+
+        // Auto-Updater
+        IpcCommand::CheckUpdates { manual } => ctx.on_check_updates(manual),
+        IpcCommand::InstallUpdate => ctx.on_install_update(),
+        IpcCommand::RestartLauncher => ctx.on_restart_launcher(),
+        IpcCommand::SetAutoUpdate { enabled } => ctx.on_set_auto_update(enabled),
+        IpcCommand::SetGithubRepo { repo } => ctx.on_set_github_repo(repo),
+
+        // Launch & Curtain
+        IpcCommand::LaunchGame => ctx.on_launch_game(),
+        IpcCommand::PlungeDarknessReached => ctx.on_plunge_darkness_reached(),
+        IpcCommand::AbortLaunchCurtain => ctx.on_abort_launch_curtain(),
     }
-    false
 }
 
 fn is_trusted_webview_uri(uri: &str) -> bool {
@@ -2262,23 +2367,32 @@ fn main() -> wry::Result<()> {
                 AppEvent::UiTick => {
                     ctrl.flush_deferred_logs(&webview);
                 }
-                AppEvent::IpcRaw(raw) => {
-                    if let Ok(cmd) = serde_json::from_str::<IpcCommand>(&raw) {
-                        ui_watchdog.set_op(format!("IPC {:?}", std::mem::discriminant(&cmd)));
-                        if handle_ipc(
-                            cmd,
-                            &mut ctrl,
-                            &window,
-                            &webview,
-                            &tray,
-                            &mut single_instance,
-                            &proxy,
-                        ) {
+                AppEvent::IpcRaw(raw) => match IpcCommand::parse_and_validate(&raw) {
+                    Ok(cmd) => {
+                        ui_watchdog.set_op(format!("IPC {}", cmd.name()));
+                        let outcome = {
+                            let mut ctx = IpcContext {
+                                ctrl: &mut ctrl,
+                                window: &window,
+                                webview: &webview,
+                                tray: &tray,
+                                single_instance: &mut single_instance,
+                                proxy: &proxy,
+                            };
+                            dispatch_ipc(cmd, &mut ctx)
+                        };
+                        if outcome == IpcOutcome::ExitApp {
                             request_exit(&ctrl, control_flow);
                         }
                         ui_watchdog.set_op("Boucle principale UI active");
                     }
-                }
+                    Err(err) => {
+                        ctrl.append_or_buffer_log(
+                            &webview,
+                            format!("[IPC] Requête invalide ignorée : {err}"),
+                        );
+                    }
+                },
                 AppEvent::PreLaunchModSynced => {
                     ctrl.prelaunch_syncing = false;
                     let active_dir = ctrl.active_game_dir();
@@ -2766,6 +2880,16 @@ mod tests {
         assert_eq!(
             script,
             r#"if(window.__purePush)window.__purePush({"a":"<\/script>\u2028x\u2029"});"#
+        );
+    }
+
+    #[test]
+    fn test_ensure_modules_map_uses_current_package_version() {
+        let mut root = json!(null);
+        assert!(ensure_modules_map(&mut root).is_some());
+        assert_eq!(
+            root.get("version").and_then(|v| v.as_str()),
+            Some(env!("CARGO_PKG_VERSION"))
         );
     }
 }

@@ -10,6 +10,8 @@ import java.util.Arrays;
 public final class FreeRangeAllocator {
 
     public static final int ALIGN_VERTICES = 64;
+    private static final int MAX_ALIGNED_VERTICES = Integer.MAX_VALUE & ~(ALIGN_VERTICES - 1);
+    private static final int MAX_FREE_ARRAY_SIZE = Integer.MAX_VALUE - 8;
 
     private int[] freeStarts = new int[32];
     private int[] freeLengths = new int[32];
@@ -21,11 +23,14 @@ public final class FreeRangeAllocator {
         if (vertexCount <= 0) {
             return 0;
         }
+        if (vertexCount > MAX_ALIGNED_VERTICES) {
+            return -1;
+        }
         return (vertexCount + (ALIGN_VERTICES - 1)) & ~(ALIGN_VERTICES - 1);
     }
 
     public int allocate(int alignedVertices) {
-        if (alignedVertices <= 0) {
+        if (alignedVertices <= 0 || liveAllocations == Integer.MAX_VALUE) {
             return -1;
         }
         for (int i = 0; i < freeCount; i++) {
@@ -42,6 +47,9 @@ public final class FreeRangeAllocator {
                 return start;
             }
         }
+        if (alignedVertices > Integer.MAX_VALUE - highWaterMark) {
+            return -1;
+        }
         int start = highWaterMark;
         highWaterMark += alignedVertices;
         liveAllocations++;
@@ -49,17 +57,14 @@ public final class FreeRangeAllocator {
     }
 
     public void free(int startVertex, int alignedVertices) {
-        if (startVertex < 0 || alignedVertices <= 0) {
+        if (startVertex < 0 || alignedVertices <= 0 || liveAllocations <= 0) {
             return;
         }
-        if (liveAllocations > 0) {
-            liveAllocations--;
-        }
-        if (liveAllocations == 0) {
-            freeCount = 0;
-            highWaterMark = 0;
+        long endLong = (long) startVertex + (long) alignedVertices;
+        if (endLong > (long) highWaterMark) {
             return;
         }
+        int endVertex = (int) endLong;
 
         // Recherche binaire de la position d'insertion triée par startVertex
         int lo = 0;
@@ -75,8 +80,26 @@ public final class FreeRangeAllocator {
         }
         int idx = lo;
 
-        boolean mergePrev = idx > 0 && (freeStarts[idx - 1] + freeLengths[idx - 1] == startVertex);
-        boolean mergeNext = idx < freeCount && (startVertex + alignedVertices == freeStarts[idx]);
+        // Protection anti double-free et chevauchement avant toute mutation d'état
+        if (idx > 0) {
+            long prevEnd = (long) freeStarts[idx - 1] + (long) freeLengths[idx - 1];
+            if (prevEnd > (long) startVertex) {
+                return;
+            }
+        }
+        if (idx < freeCount && endLong > (long) freeStarts[idx]) {
+            return;
+        }
+
+        liveAllocations--;
+        if (liveAllocations == 0) {
+            freeCount = 0;
+            highWaterMark = 0;
+            return;
+        }
+
+        boolean mergePrev = idx > 0 && ((long) freeStarts[idx - 1] + (long) freeLengths[idx - 1] == (long) startVertex);
+        boolean mergeNext = idx < freeCount && (endLong == (long) freeStarts[idx]);
 
         if (mergePrev && mergeNext) {
             freeLengths[idx - 1] += alignedVertices + freeLengths[idx];
@@ -90,7 +113,7 @@ public final class FreeRangeAllocator {
             freeLengths[idx] += alignedVertices;
             trimTailIfPossible(idx);
         } else {
-            if (startVertex + alignedVertices == highWaterMark) {
+            if (endVertex == highWaterMark) {
                 highWaterMark = startVertex;
                 if (freeCount > 0) {
                     trimTailIfPossible(freeCount - 1);
@@ -102,17 +125,24 @@ public final class FreeRangeAllocator {
     }
 
     private void trimTailIfPossible(int index) {
-        if (index >= 0 && index == freeCount - 1) {
-            if (freeStarts[index] + freeLengths[index] == highWaterMark) {
+        while (index >= 0 && index == freeCount - 1) {
+            if ((long) freeStarts[index] + (long) freeLengths[index] == (long) highWaterMark) {
                 highWaterMark = freeStarts[index];
                 freeCount--;
+                index--;
+            } else {
+                break;
             }
         }
     }
 
     private void insertAt(int idx, int start, int length) {
         if (freeCount == freeStarts.length) {
-            int newCap = freeStarts.length * 2;
+            int oldCap = freeStarts.length;
+            if (oldCap >= MAX_FREE_ARRAY_SIZE) {
+                return;
+            }
+            int newCap = (oldCap >= (MAX_FREE_ARRAY_SIZE >> 1)) ? MAX_FREE_ARRAY_SIZE : (oldCap << 1);
             freeStarts = Arrays.copyOf(freeStarts, newCap);
             freeLengths = Arrays.copyOf(freeLengths, newCap);
         }

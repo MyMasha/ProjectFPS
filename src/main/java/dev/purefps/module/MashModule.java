@@ -4,6 +4,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -48,6 +49,8 @@ public final class MashModule {
     private final String[] aliasWords;
     private final String normId;
     private final String compactId;
+    private final String normFullId;
+    private final String compactFullId;
     private final String normFull;
     private final String compactFull;
     private final String[] fullWords;
@@ -74,6 +77,7 @@ public final class MashModule {
     public final MashSetting.ColorSetting hudAccentColor;
 
     private final List<MashSetting> settings = new ArrayList<>();
+    private final List<MashSetting> unmodifiableSettings = Collections.unmodifiableList(settings);
     private final java.util.HashMap<String, MashSetting> settingsById = new java.util.HashMap<>(16);
 
     public MashModule(
@@ -89,32 +93,32 @@ public final class MashModule {
             float initialW,
             float initialH
     ) {
-        this.id = id;
-        this.name = name;
-        this.description = description;
-        this.category = category;
+        this.id = id != null ? id : "";
+        this.name = name != null ? name : "";
+        this.description = description != null ? description : "";
+        this.category = category != null ? category : MashCategory.ALL;
         this.defaultEnabled = defaultEnabled;
         this.enabled = defaultEnabled;
         this.hudWidget = hudWidget;
-        this.defaultHudX = defaultHudX;
-        this.defaultHudY = defaultHudY;
-        this.hudX = defaultHudX;
-        this.hudY = defaultHudY;
-        this.baseHudW = Math.max(24.0F, initialW);
-        this.baseHudH = Math.max(14.0F, initialH);
+        this.defaultHudX = Float.isFinite(defaultHudX) ? defaultHudX : 0.0F;
+        this.defaultHudY = Float.isFinite(defaultHudY) ? defaultHudY : 0.0F;
+        this.hudX = this.defaultHudX;
+        this.hudY = this.defaultHudY;
+        this.baseHudW = Float.isFinite(initialW) ? Math.max(24.0F, initialW) : 24.0F;
+        this.baseHudH = Float.isFinite(initialH) ? Math.max(14.0F, initialH) : 14.0F;
 
-        MashEnglishCatalog.Entry catEntry = MashEnglishCatalog.lookup(id);
-        String resolvedEn = catEntry != null ? catEntry.englishName : humanizeIdFallback(id);
+        MashEnglishCatalog.Entry catEntry = MashEnglishCatalog.lookup(this.id);
+        String resolvedEn = catEntry != null ? catEntry.englishName : humanizeIdFallback(this.id);
         String extraEn = catEntry != null ? catEntry.englishAliases : "";
         String descEn = catEntry != null ? catEntry.englishDesc : "";
         this.englishName = resolvedEn;
 
-        String strippedId = stripCategoryPrefix(id);
+        String strippedId = stripCategoryPrefix(this.id);
         this.normEnglish = normalizeSearch(resolvedEn);
         this.compactEnglish = removeSpaces(this.normEnglish);
         this.englishWords = splitWords(this.normEnglish);
 
-        this.normFrench = normalizeSearch(name);
+        this.normFrench = normalizeSearch(this.name);
         this.compactFrench = removeSpaces(this.normFrench);
         this.frenchWords = splitWords(this.normFrench);
 
@@ -124,18 +128,22 @@ public final class MashModule {
 
         this.normId = normalizeSearch(strippedId);
         this.compactId = removeSpaces(this.normId);
+        this.normFullId = normalizeSearch(this.id);
+        this.compactFullId = removeSpaces(this.normFullId);
 
-        String catKeywords = category == MashCategory.HUD ? "hud widget display overlay"
-                : (category == MashCategory.PVP ? "pvp combat camera"
-                : (category == MashCategory.VISUAL ? "visual render ui"
-                : (category == MashCategory.HYPIXEL ? "hypixel bedwars skywars chat"
-                : (category == MashCategory.WORLD ? "world window audio"
-                : "fps engine gpu cpu boost performance"))));
+        String catKeywords = this.category == MashCategory.HUD ? "hud widget display overlay"
+                : (this.category == MashCategory.PVP ? "pvp combat camera"
+                : (this.category == MashCategory.VISUAL ? "visual visuel render ui"
+                : (this.category == MashCategory.HYPIXEL ? "hypixel bedwars skywars chat"
+                : (this.category == MashCategory.WORLD ? "world monde window audio"
+                : "fps engine moteur gpu cpu boost performance"))));
 
         this.normFull = normalizeSearch(
-                resolvedEn + " " + extraEn + " " + descEn + " " + name + " "
+                resolvedEn + " " + extraEn + " " + descEn + " " + this.name + " "
                         + (keywords != null ? keywords : "") + " "
-                        + strippedId + " " + id + " " + description + " " + catKeywords
+                        + strippedId + " " + this.id + " " + this.description + " "
+                        + this.category.getEnglishName() + " " + this.category.getFrenchName() + " "
+                        + this.category.name() + " " + catKeywords
         );
         this.compactFull = removeSpaces(this.normFull);
         this.fullWords = splitWords(this.normFull);
@@ -230,6 +238,18 @@ public final class MashModule {
         return hudWidget;
     }
 
+    public boolean isDefaultEnabled() {
+        return defaultEnabled;
+    }
+
+    public float getDefaultHudX() {
+        return defaultHudX;
+    }
+
+    public float getDefaultHudY() {
+        return defaultHudY;
+    }
+
     public float getHudX() {
         return hudX;
     }
@@ -239,7 +259,7 @@ public final class MashModule {
     }
 
     public void setHudPos(float x, float y) {
-        if (Float.isNaN(x) || Float.isInfinite(x) || Float.isNaN(y) || Float.isInfinite(y)) {
+        if (!Float.isFinite(x) || !Float.isFinite(y)) {
             return;
         }
         this.hudX = x;
@@ -248,7 +268,7 @@ public final class MashModule {
     }
 
     public void setHudPosSilent(float x, float y) {
-        if (Float.isNaN(x) || Float.isInfinite(x) || Float.isNaN(y) || Float.isInfinite(y)) {
+        if (!Float.isFinite(x) || !Float.isFinite(y)) {
             return;
         }
         this.hudX = x;
@@ -260,8 +280,12 @@ public final class MashModule {
     }
 
     public void setBaseHudSize(float w, float h) {
-        this.baseHudW = Math.max(18.0F, w);
-        this.baseHudH = Math.max(12.0F, h);
+        if (Float.isFinite(w)) {
+            this.baseHudW = Math.max(18.0F, w);
+        }
+        if (Float.isFinite(h)) {
+            this.baseHudH = Math.max(12.0F, h);
+        }
     }
 
     public float getBaseHudW() {
@@ -281,7 +305,7 @@ public final class MashModule {
     }
 
     public List<MashSetting> getSettings() {
-        return settings;
+        return unmodifiableSettings;
     }
 
     public MashSetting findSetting(String settingId) {
@@ -289,6 +313,58 @@ public final class MashModule {
             return null;
         }
         return this.settingsById.get(settingId);
+    }
+
+    public MashSetting getSetting(String settingId) {
+        return findSetting(settingId);
+    }
+
+    public <T extends MashSetting> T getSetting(String settingId, Class<T> type) {
+        if (settingId == null || type == null) {
+            return null;
+        }
+        MashSetting s = this.settingsById.get(settingId);
+        return type.isInstance(s) ? type.cast(s) : null;
+    }
+
+    public boolean getBoolSetting(String settingId, boolean fallback) {
+        MashSetting s = findSetting(settingId);
+        return (s instanceof MashSetting.BooleanSetting) ? ((MashSetting.BooleanSetting) s).get() : fallback;
+    }
+
+    public float getNumberSetting(String settingId, float fallback) {
+        MashSetting s = findSetting(settingId);
+        return (s instanceof MashSetting.NumberSetting) ? ((MashSetting.NumberSetting) s).get() : fallback;
+    }
+
+    public int getIntSetting(String settingId, int fallback) {
+        MashSetting s = findSetting(settingId);
+        return (s instanceof MashSetting.NumberSetting) ? ((MashSetting.NumberSetting) s).getInt() : fallback;
+    }
+
+    public int getModeIndex(String settingId, int fallback) {
+        MashSetting s = findSetting(settingId);
+        return (s instanceof MashSetting.ModeSetting) ? ((MashSetting.ModeSetting) s).getIndex() : fallback;
+    }
+
+    public String getModeSetting(String settingId, String fallback) {
+        MashSetting s = findSetting(settingId);
+        return (s instanceof MashSetting.ModeSetting) ? ((MashSetting.ModeSetting) s).getMode() : fallback;
+    }
+
+    public int getColorSetting(String settingId, long nowMs, int fallback) {
+        MashSetting s = findSetting(settingId);
+        return (s instanceof MashSetting.ColorSetting) ? ((MashSetting.ColorSetting) s).resolveArgb(nowMs, 0) : fallback;
+    }
+
+    public int getRawColorSetting(String settingId, int fallback) {
+        MashSetting s = findSetting(settingId);
+        return (s instanceof MashSetting.ColorSetting) ? ((MashSetting.ColorSetting) s).getRawArgb() : fallback;
+    }
+
+    public int getKeybindSetting(String settingId, int fallback) {
+        MashSetting s = findSetting(settingId);
+        return (s instanceof MashSetting.KeybindSetting) ? ((MashSetting.KeybindSetting) s).getKeyCode() : fallback;
     }
 
     public boolean matchesQuery(String rawQuery) {
@@ -318,9 +394,11 @@ public final class MashModule {
         int score = scoreTitle(normEnglish, compactEnglish, q, qCompact, 1500, 950, 680)
                 + scoreTitle(normFrench, compactFrench, q, qCompact, 1450, 900, 640);
 
-        if (normId.equals(q) || (!qCompact.isEmpty() && compactId.equals(qCompact))) {
+        if (normFullId.equals(q) || (!qCompact.isEmpty() && compactFullId.equals(qCompact))) {
+            score += 1400;
+        } else if (normId.equals(q) || (!qCompact.isEmpty() && compactId.equals(qCompact))) {
             score += 1350;
-        } else if (qCompact.length() >= 3 && compactId.contains(qCompact)) {
+        } else if (qCompact.length() >= 3 && (compactId.contains(qCompact) || compactFullId.contains(qCompact))) {
             score += 520;
         }
 
@@ -507,14 +585,44 @@ public final class MashModule {
         return true;
     }
 
-    public void resetDefaults() {
+    /**
+     * Réinitialise tous les sous-paramètres du module à leur valeur par défaut
+     * sans altérer son état d'activation ou de favori.
+     */
+    public void resetSettingsToDefaults() {
+        for (int i = 0; i < settings.size(); i++) {
+            settings.get(i).resetToDefaultSilent();
+        }
+        MashModules.onSettingMutated();
+    }
+
+    /**
+     * Réinitialise la position (hudX, hudY) et l'échelle d'un widget HUD à leurs valeurs par défaut.
+     */
+    public void resetHudToDefault() {
+        if (!hudWidget) {
+            return;
+        }
+        this.hudX = this.defaultHudX;
+        this.hudY = this.defaultHudY;
+        if (this.hudScale != null) {
+            this.hudScale.resetToDefaultSilent();
+        }
+        MashModules.onSettingMutated();
+    }
+
+    void resetDefaultsSilent() {
         this.enabled = this.defaultEnabled;
         this.hudX = this.defaultHudX;
         this.hudY = this.defaultHudY;
         for (int i = 0; i < settings.size(); i++) {
-            settings.get(i).resetToDefault();
+            settings.get(i).resetToDefaultSilent();
         }
-        MashModules.onModuleToggled(this);
+    }
+
+    public void resetDefaults() {
+        resetDefaultsSilent();
+        MashModules.onModuleReset(this);
     }
 
     public JsonObject toJson() {
@@ -553,25 +661,18 @@ public final class MashModule {
     }
 
     private static boolean readJsonBool(JsonObject obj, String key, boolean fallback) {
-        JsonElement el = obj.get(key);
-        if (el != null && el.isJsonPrimitive()) {
-            try {
-                return el.getAsBoolean();
-            } catch (Exception | LinkageError ignored) {
-            }
-        }
-        return fallback;
+        Boolean parsed = MashSetting.readStrictJsonBoolean(obj.get(key));
+        return parsed != null ? parsed.booleanValue() : fallback;
     }
 
     private static float readJsonClampedFloat(JsonObject obj, String key, float fallback, float min, float max) {
-        JsonElement el = obj.get(key);
-        if (el != null && el.isJsonPrimitive()) {
-            try {
-                float parsed = el.getAsFloat();
-                if (Float.isFinite(parsed)) {
-                    return Math.max(min, Math.min(max, parsed));
-                }
-            } catch (Exception | LinkageError ignored) {
+        Double parsed = MashSetting.readStrictJsonDouble(obj.get(key));
+        if (parsed != null) {
+            double d = parsed.doubleValue();
+            double clamped = d < (double) min ? (double) min : (d > (double) max ? (double) max : d);
+            float f = (float) clamped;
+            if (Float.isFinite(f)) {
+                return f;
             }
         }
         return fallback;

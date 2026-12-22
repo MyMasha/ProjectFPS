@@ -1,10 +1,9 @@
 package dev.purefps.client.ui;
 
-import dev.purefps.client.GlUiBatchRenderer;
 import dev.purefps.core.GlStateCache;
 import dev.purefps.core.QuadIndexBuffer;
+import dev.purefps.module.MashCategory;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.Tessellator;
@@ -139,6 +138,91 @@ public final class NanoUiRenderer {
     private NanoUiRenderer() {
     }
 
+    /**
+     * Borne {@code v} dans l'intervalle {@code [min, max]}.
+     * Gère l'inversion {@code min > max} et retourne la borne inférieure si {@code v} est {@code NaN} ou infini.
+     */
+    public static float clamp(float v, float min, float max) {
+        float lo = min;
+        float hi = max;
+        if (lo > hi) {
+            lo = max;
+            hi = min;
+        }
+        if (!Float.isFinite(v)) {
+            return Float.isFinite(lo) ? lo : 0.0F;
+        }
+        if (v < lo) {
+            return lo;
+        }
+        return v > hi ? hi : v;
+    }
+
+    /**
+     * Borne l'entier {@code v} dans l'intervalle {@code [min, max]} (gère {@code min > max}).
+     */
+    public static int clamp(int v, int min, int max) {
+        int lo = min;
+        int hi = max;
+        if (lo > hi) {
+            lo = max;
+            hi = min;
+        }
+        if (v < lo) {
+            return lo;
+        }
+        return v > hi ? hi : v;
+    }
+
+    /**
+     * Borne {@code v} dans {@code [0, 1]}. Retourne {@code 0.0F} si {@code v} est {@code NaN} ou infini.
+     */
+    public static float clamp01(float v) {
+        if (!Float.isFinite(v) || v <= 0.0F) {
+            return 0.0F;
+        }
+        return v >= 1.0F ? 1.0F : v;
+    }
+
+    /**
+     * Remplace le canal alpha d'une couleur RGB ou ARGB par {@code alpha} (borné dans {@code [0, 255]}).
+     */
+    public static int withAlpha(int rgbOrArgb, int alpha) {
+        int clampedAlpha = clamp(alpha, 0, 255);
+        return (clampedAlpha << 24) | (rgbOrArgb & 0x00FFFFFF);
+    }
+
+    /**
+     * Multiplie le canal alpha d'une couleur ARGB par {@code alphaMul} (borné dans {@code [0, 1]}).
+     * Si {@code alphaMul} est {@code NaN} ou infini, le facteur est ramené à {@code 0.0F}.
+     */
+    public static int mulAlpha(int argb, float alphaMul) {
+        float factor = clamp01(alphaMul);
+        if (factor >= 0.995F) {
+            return argb;
+        }
+        if (factor <= 0.0F) {
+            return argb & 0x00FFFFFF;
+        }
+        int a = (argb >>> 24) & 0xFF;
+        int na = Math.round(a * factor);
+        return withAlpha(argb, na);
+    }
+
+    /**
+     * Teste si le point {@code (mx, my)} se trouve dans le rectangle {@code [x, x + w] x [y, y + h]}.
+     * Retourne {@code false} si la largeur/hauteur est négative ou si un paramètre est non fini.
+     */
+    public static boolean inside(float mx, float my, float x, float y, float w, float h) {
+        if (w < 0.0F || h < 0.0F
+                || !Float.isFinite(mx) || !Float.isFinite(my)
+                || !Float.isFinite(x) || !Float.isFinite(y)
+                || !Float.isFinite(w) || !Float.isFinite(h)) {
+            return false;
+        }
+        return mx >= x && mx <= x + w && my >= y && my <= y + h;
+    }
+
     public static float desktopScale(Minecraft mc) {
         if (mc == null) {
             return 1.5F;
@@ -146,7 +230,7 @@ public final class NanoUiRenderer {
         float w = Math.max(320, mc.displayWidth);
         float h = Math.max(240, mc.displayHeight);
         float s = Math.min(w / DESKTOP_BASE_W, h / DESKTOP_BASE_H);
-        return Math.max(0.50F, Math.min(4.0F, s));
+        return clamp(s, 0.50F, 4.0F);
     }
 
     public static float desktopWidth(Minecraft mc) {
@@ -220,41 +304,44 @@ public final class NanoUiRenderer {
         if (!desktopViewportActive) {
             return;
         }
-        if (batchActive) {
-            endBatch();
+        try {
+            if (batchActive) {
+                endBatch();
+            }
+        } finally {
+            GL11.glMatrixMode(GL11.GL_MODELVIEW);
+            GL11.glPopMatrix();
+            GL11.glMatrixMode(GL11.GL_PROJECTION);
+            GL11.glPopMatrix();
+            GL11.glMatrixMode(GL11.GL_MODELVIEW);
+            cachedScaleFactor = savedScaleBeforeDesktop;
+            desktopViewportActive = false;
         }
-        GL11.glMatrixMode(GL11.GL_MODELVIEW);
-        GL11.glPopMatrix();
-        GL11.glMatrixMode(GL11.GL_PROJECTION);
-        GL11.glPopMatrix();
-        GL11.glMatrixMode(GL11.GL_MODELVIEW);
-        cachedScaleFactor = savedScaleBeforeDesktop;
-        desktopViewportActive = false;
     }
 
     public static void enableDesktopScissor(Minecraft mc, float x, float y, float w, float h) {
-        if (mc == null) {
+        if (mc == null || mc.displayWidth <= 0 || mc.displayHeight <= 0) {
             return;
         }
         if (batchActive && batchedVertices > 0) {
             flushCurrentBatch();
         }
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w) || !Float.isFinite(h)) {
+            GL11.glEnable(GL11.GL_SCISSOR_TEST);
+            GL11.glScissor(0, 0, 0, 0);
+            return;
+        }
         float ds = desktopScale(mc);
-        int x0 = Math.max(0, Math.min(mc.displayWidth, Math.round(x * ds)));
-        int x1 = Math.max(0, Math.min(mc.displayWidth, Math.round((x + w) * ds)));
-        int yBottom = Math.max(0, Math.min(mc.displayHeight, mc.displayHeight - Math.round((y + h) * ds)));
-        int yTop = Math.max(0, Math.min(mc.displayHeight, mc.displayHeight - Math.round(y * ds)));
+        int dispW = mc.displayWidth;
+        int dispH = mc.displayHeight;
+        int x0 = clamp(Math.round(x * ds), 0, dispW);
+        int x1 = clamp(Math.round((x + w) * ds), 0, dispW);
+        int yBottom = clamp(dispH - Math.round((y + h) * ds), 0, dispH);
+        int yTop = clamp(dispH - Math.round(y * ds), 0, dispH);
         int sw = Math.max(0, x1 - x0);
         int sh = Math.max(0, yTop - yBottom);
         GL11.glEnable(GL11.GL_SCISSOR_TEST);
         GL11.glScissor(x0, yBottom, sw, sh);
-    }
-
-    public static void updateScaleFactor(Minecraft mc) {
-        if (mc != null) {
-            ScaledResolution sr = new ScaledResolution(mc);
-            cachedScaleFactor = Math.max(1.0F, (float) sr.getScaleFactor());
-        }
     }
 
     public static void setScaleFactor(int scaleFactor) {
@@ -331,8 +418,12 @@ public final class NanoUiRenderer {
                         streamingVboId = OpenGlHelper.glGenBuffers();
                         if (streamingVboId > 0 && ringMode) {
                             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
-                            GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-                            ringWriteVert = 0;
+                            try {
+                                GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
+                                ringWriteVert = 0;
+                            } finally {
+                                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                            }
                         }
                     }
 
@@ -341,67 +432,85 @@ public final class NanoUiRenderer {
                             ringVaoId = GL30.glGenVertexArrays();
                             if (ringVaoId > 0) {
                                 GL30.glBindVertexArray(ringVaoId);
-                                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
-                                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-                                enableAndBindVboAttribs();
-                                GL30.glBindVertexArray(0);
+                                try {
+                                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
+                                    GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+                                    enableAndBindVboAttribs();
+                                } finally {
+                                    GL30.glBindVertexArray(0);
+                                }
                             }
                         }
 
                         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
-                        int baseVert = 0;
-                        if (ringMode && vertCount <= RING_CAPACITY_VERTS) {
-                            if (ringWriteVert + vertCount > RING_CAPACITY_VERTS) {
-                                // Orphaning du ring fixe : zéro stall GPU
-                                GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-                                ringWriteVert = 0;
-                            }
-                            baseVert = ringWriteVert;
-                            long byteOffset = (long) baseVert * VERTEX_STRIDE_BYTES;
-                            ByteBuffer mapped = GL30.glMapBufferRange(
-                                    GL15.GL_ARRAY_BUFFER,
-                                    byteOffset,
-                                    uploadBytes,
-                                    MAP_FLAGS_UNSYNC,
-                                    ringMappedScratch
-                            );
-                            boolean uploadedViaMap = false;
-                            if (mapped != null) {
-                                ringMappedScratch = mapped;
-                                boolean unmappedOk = false;
-                                try {
-                                    mapped.clear();
-                                    mapped.put(buf);
-                                } finally {
-                                    unmappedOk = GL15.glUnmapBuffer(GL15.GL_ARRAY_BUFFER);
+                        try {
+                            int baseVert = 0;
+                            if (ringMode && vertCount <= RING_CAPACITY_VERTS) {
+                                if (ringWriteVert + vertCount > RING_CAPACITY_VERTS) {
+                                    // Orphaning du ring fixe : zéro stall GPU
+                                    GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
+                                    ringWriteVert = 0;
                                 }
-                                uploadedViaMap = unmappedOk;
+                                baseVert = ringWriteVert;
+                                long byteOffset = (long) baseVert * VERTEX_STRIDE_BYTES;
+                                ByteBuffer mapped = GL30.glMapBufferRange(
+                                        GL15.GL_ARRAY_BUFFER,
+                                        byteOffset,
+                                        uploadBytes,
+                                        MAP_FLAGS_UNSYNC,
+                                        ringMappedScratch
+                                );
+                                boolean uploadedViaMap = false;
+                                if (mapped != null) {
+                                    ringMappedScratch = mapped;
+                                    boolean unmappedOk = false;
+                                    try {
+                                        if (mapped.capacity() >= uploadBytes) {
+                                            mapped.clear();
+                                            mapped.put(buf);
+                                            uploadedViaMap = true;
+                                        }
+                                    } finally {
+                                        unmappedOk = GL15.glUnmapBuffer(GL15.GL_ARRAY_BUFFER);
+                                    }
+                                    uploadedViaMap = uploadedViaMap && unmappedOk;
+                                }
+                                if (!uploadedViaMap) {
+                                    buf.position(0);
+                                    buf.limit(uploadBytes);
+                                    GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, byteOffset, buf);
+                                }
+                                ringWriteVert = baseVert + vertCount;
+                            } else {
+                                OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, buf, GL15.GL_STREAM_DRAW);
                             }
-                            if (!uploadedViaMap) {
-                                buf.position(0);
-                                buf.limit(uploadBytes);
-                                GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, byteOffset, buf);
-                            }
-                            ringWriteVert = baseVert + vertCount;
-                        } else {
-                            OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, buf, GL15.GL_STREAM_DRAW);
-                        }
 
-                        GL20.glUseProgram(programId);
-                        if (hasGL30 && ringVaoId > 0) {
-                            GL30.glBindVertexArray(ringVaoId);
-                            drawIndexedTriangles(ringMode, baseVert, indexCount);
-                            GL30.glBindVertexArray(0);
-                        } else {
-                            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-                            enableAndBindVboAttribs();
-                            drawIndexedTriangles(ringMode, baseVert, indexCount);
-                            disableAttribs();
-                            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+                            GL20.glUseProgram(programId);
+                            try {
+                                if (hasGL30 && ringVaoId > 0) {
+                                    GL30.glBindVertexArray(ringVaoId);
+                                    try {
+                                        drawIndexedTriangles(ringMode, baseVert, indexCount);
+                                    } finally {
+                                        GL30.glBindVertexArray(0);
+                                    }
+                                } else {
+                                    GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+                                    try {
+                                        enableAndBindVboAttribs();
+                                        drawIndexedTriangles(ringMode, baseVert, indexCount);
+                                    } finally {
+                                        disableAttribs();
+                                        GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+                                    }
+                                }
+                            } finally {
+                                GL20.glUseProgram(0);
+                            }
+                            drewIndexedVbo = true;
+                        } finally {
+                            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
                         }
-                        GL20.glUseProgram(0);
-                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-                        drewIndexedVbo = true;
                     }
                 } catch (Exception | LinkageError ignored) {
                     vboFailed = true;
@@ -493,8 +602,11 @@ public final class NanoUiRenderer {
         if (!batchActive) {
             return;
         }
-        flushCurrentBatch();
-        batchActive = false;
+        try {
+            flushCurrentBatch();
+        } finally {
+            batchActive = false;
+        }
     }
 
     private static boolean ensureShader() {
@@ -540,11 +652,16 @@ public final class NanoUiRenderer {
     }
 
     public static void drawShadow(float x, float y, float w, float h, float radiusGui, float spreadGui, int shadowArgb) {
-        if (w <= 0.0F || h <= 0.0F || ((shadowArgb >>> 24) & 0xFF) == 0 || !ensureShader()) {
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w) || !Float.isFinite(h)
+                || w <= 0.0F || h <= 0.0F
+                || ((shadowArgb >>> 24) & 0xFF) == 0
+                || !ensureShader()) {
             return;
         }
+        float safeRadius = Float.isFinite(radiusGui) ? Math.max(0.0F, radiusGui) : 0.0F;
+        float safeSpread = Float.isFinite(spreadGui) ? Math.max(0.0F, spreadGui) : 0.0F;
         float sf = cachedScaleFactor;
-        float padGui = spreadGui + 2.0F;
+        float padGui = safeSpread + 2.0F;
         float qx0 = x - padGui;
         float qy0 = y - padGui + 1.5F;
         float qx1 = x + w + padGui;
@@ -557,19 +674,22 @@ public final class NanoUiRenderer {
         if (autoFlush) {
             beginBatch();
         }
-        appendQuad(
-                qx0, qy0, qx1, qy1,
-                halfQuadWpx, halfQuadHpx,
-                w * sf * 0.5F, h * sf * 0.5F,
-                radiusGui * sf,
-                0.0F,
-                Math.max(2.0F, spreadGui * sf),
-                shadowArgb,
-                shadowArgb,
-                0
-        );
-        if (autoFlush) {
-            endBatch();
+        try {
+            appendQuad(
+                    qx0, qy0, qx1, qy1,
+                    halfQuadWpx, halfQuadHpx,
+                    w * sf * 0.5F, h * sf * 0.5F,
+                    safeRadius * sf,
+                    0.0F,
+                    Math.max(2.0F, safeSpread * sf),
+                    shadowArgb,
+                    shadowArgb,
+                    0
+            );
+        } finally {
+            if (autoFlush) {
+                endBatch();
+            }
         }
     }
 
@@ -597,16 +717,17 @@ public final class NanoUiRenderer {
             int borderArgb,
             float borderPhysPx
     ) {
-        if (w <= 0.0F || h <= 0.0F) {
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w) || !Float.isFinite(h)
+                || w <= 0.0F || h <= 0.0F) {
             return;
         }
-        if (((fillTopArgb >>> 24) == 0) && ((fillBottomArgb >>> 24) == 0) && ((borderArgb >>> 24) == 0 || borderPhysPx <= 0.0F)) {
+        float safeRadius = Float.isFinite(radiusGui) ? Math.max(0.0F, radiusGui) : 0.0F;
+        float safeBorder = Float.isFinite(borderPhysPx) ? Math.max(0.0F, borderPhysPx) : 0.0F;
+        if (((fillTopArgb >>> 24) == 0) && ((fillBottomArgb >>> 24) == 0) && ((borderArgb >>> 24) == 0 || safeBorder <= 0.0F)) {
             return;
         }
         if (!ensureShader()) {
-            WorldRenderer wr = GlUiBatchRenderer.beginBatch();
-            GlUiBatchRenderer.addRoundedCard(wr, x, y, w, h, fillTopArgb, borderArgb);
-            GlUiBatchRenderer.flushBatch();
+            drawRoundedCardFallback(x, y, w, h, fillTopArgb, fillBottomArgb, borderArgb, safeBorder);
             return;
         }
 
@@ -624,34 +745,46 @@ public final class NanoUiRenderer {
         if (autoFlush) {
             beginBatch();
         }
-        appendQuad(
-                qx0, qy0, qx1, qy1,
-                halfQuadWpx, halfQuadHpx,
-                w * sf * 0.5F, h * sf * 0.5F,
-                radiusGui * sf,
-                borderPhysPx,
-                1.0F,
-                fillTopArgb,
-                fillBottomArgb,
-                borderArgb
-        );
-        if (autoFlush) {
-            endBatch();
+        try {
+            appendQuad(
+                    qx0, qy0, qx1, qy1,
+                    halfQuadWpx, halfQuadHpx,
+                    w * sf * 0.5F, h * sf * 0.5F,
+                    safeRadius * sf,
+                    safeBorder,
+                    1.0F,
+                    fillTopArgb,
+                    fillBottomArgb,
+                    borderArgb
+            );
+        } finally {
+            if (autoFlush) {
+                endBatch();
+            }
         }
     }
 
     public static void drawCircle(float cx, float cy, float radiusGui, int fillArgb) {
+        if (!Float.isFinite(radiusGui) || radiusGui <= 0.0F) {
+            return;
+        }
         float d = radiusGui * 2.0F;
         drawRoundedRect(cx - radiusGui, cy - radiusGui, d, d, radiusGui, fillArgb, 0, 0.0F);
     }
 
     public static void drawRing(float cx, float cy, float radiusGui, float thicknessPhysPx, int strokeArgb) {
+        if (!Float.isFinite(radiusGui) || radiusGui <= 0.0F) {
+            return;
+        }
         float d = radiusGui * 2.0F;
         drawRoundedRect(cx - radiusGui, cy - radiusGui, d, d, radiusGui, 0x00000000, strokeArgb, thicknessPhysPx);
     }
 
     public static void drawLine(float x0, float y0, float x1, float y1, float thicknessGui, int argb) {
-        if (((argb >>> 24) & 0xFF) == 0) {
+        if (((argb >>> 24) & 0xFF) == 0
+                || !Float.isFinite(x0) || !Float.isFinite(y0)
+                || !Float.isFinite(x1) || !Float.isFinite(y1)
+                || !Float.isFinite(thicknessGui) || thicknessGui <= 0.0F) {
             return;
         }
         float dx = x1 - x0;
@@ -715,26 +848,29 @@ public final class NanoUiRenderer {
         if (autoFlush) {
             beginBatch();
         }
-        appendOrientedQuad(
-                vx0, vy0, vx1, vy1, vx2, vy2, vx3, vy3,
-                halfQuadWpx, halfQuadHpx,
-                halfBoxWpx, halfBoxHpx,
-                halfBoxHpx,
-                0.0F,
-                1.0F,
-                argb,
-                argb,
-                0
-        );
-        if (autoFlush) {
-            endBatch();
+        try {
+            appendOrientedQuad(
+                    vx0, vy0, vx1, vy1, vx2, vy2, vx3, vy3,
+                    halfQuadWpx, halfQuadHpx,
+                    halfBoxWpx, halfBoxHpx,
+                    halfBoxHpx,
+                    0.0F,
+                    1.0F,
+                    argb,
+                    argb,
+                    0
+            );
+        } finally {
+            if (autoFlush) {
+                endBatch();
+            }
         }
     }
 
-    private static void drawPillSwitch(
-            float x, float y, float w, float h, int idleBorderOff, float borderPx, float knobR, float knobInset,
-            boolean active, boolean hovered, float alphaFactor
-    ) {
+    /**
+     * Interrupteur pilule compact style Lunar Client (28x15 px en viewport Bureau).
+     */
+    public static void drawCompactSwitch(float x, float y, boolean active, boolean hovered, float alphaFactor) {
         int trackTop;
         int trackBot;
         int border;
@@ -747,43 +883,30 @@ public final class NanoUiRenderer {
         } else {
             trackTop = hovered ? 0xFF1A1E28 : 0xFF11141B;
             trackBot = hovered ? 0xFF141720 : 0xFF0C0E14;
-            border = hovered ? 0x55EAB354 : idleBorderOff;
+            border = hovered ? 0x55EAB354 : 0x2CFFFFFF;
             knob = hovered ? 0xFFD8DEE9 : 0xFF8C95A8;
         }
+        float w = 28.0F;
+        float h = 15.0F;
         drawRoundedGradient(
                 x, y, w, h, h * 0.5F,
-                scaleAlpha(trackTop, alphaFactor),
-                scaleAlpha(trackBot, alphaFactor),
-                scaleAlpha(border, alphaFactor),
-                borderPx
+                mulAlpha(trackTop, alphaFactor),
+                mulAlpha(trackBot, alphaFactor),
+                mulAlpha(border, alphaFactor),
+                1.0F
         );
-        float knobCx = active ? (x + w - knobInset) : (x + knobInset);
-        drawCircle(knobCx, y + h * 0.5F, knobR, scaleAlpha(knob, alphaFactor));
-    }
-
-    /**
-     * Interrupteur pilule or chaud style Launcher Singularity (36x19 px en viewport Bureau).
-     */
-    public static void drawLauncherSwitch(float x, float y, boolean active, boolean hovered, float alphaFactor) {
-        drawPillSwitch(x, y, 36.0F, 19.0F, 0x30FFFFFF, 1.1F, 6.6F, 9.6F, active, hovered, alphaFactor);
-    }
-
-    public static void drawToggleSwitch(float x, float y, boolean active, boolean hovered) {
-        drawLauncherSwitch(x, y, active, hovered, 1.0F);
-    }
-
-    /**
-     * Interrupteur pilule compact style Lunar Client (28x15 px en viewport Bureau).
-     */
-    public static void drawCompactSwitch(float x, float y, boolean active, boolean hovered, float alphaFactor) {
-        drawPillSwitch(x, y, 28.0F, 15.0F, 0x2CFFFFFF, 1.0F, 5.1F, 7.5F, active, hovered, alphaFactor);
+        float knobCx = active ? (x + w - 7.5F) : (x + 7.5F);
+        drawCircle(knobCx, y + h * 0.5F, 5.1F, mulAlpha(knob, alphaFactor));
     }
 
     public static void drawSlider(float x, float y, float w, float fraction, int accentArgb, boolean hovered) {
-        float clamped = fraction < 0.0F ? 0.0F : (fraction > 1.0F ? 1.0F : fraction);
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w) || w <= 0.0F) {
+            return;
+        }
+        float clamped = clamp01(fraction);
         float trackH = 6.0F;
         drawRoundedRect(x, y, w, trackH, 3.0F, 0xFF12151E, 0x28FFFFFF, 1.0F);
-        float fillW = Math.max(6.0F, w * clamped);
+        float fillW = Math.min(w, Math.max(6.0F, w * clamped));
         if (clamped > 0.005F) {
             drawRoundedRect(x, y, fillW, trackH, 3.0F, accentArgb, 0, 0.0F);
         }
@@ -811,7 +934,11 @@ public final class NanoUiRenderer {
      * Peut être appelé à l'intérieur ou en dehors d'un bloc beginBatch()/endBatch().
      */
     public static void drawBrandLogo(Minecraft mc, float cx, float cy, float size, float alphaFactor) {
-        if (size <= 0.0F || alphaFactor <= 0.004F) {
+        if (!Float.isFinite(cx) || !Float.isFinite(cy) || !Float.isFinite(size) || size <= 0.0F) {
+            return;
+        }
+        float a = clamp01(alphaFactor);
+        if (a <= 0.004F) {
             return;
         }
         if (batchActive) {
@@ -821,7 +948,6 @@ public final class NanoUiRenderer {
         if (client == null || client.getTextureManager() == null) {
             return;
         }
-        float a = Math.max(0.0F, Math.min(1.0F, alphaFactor));
         float half = size * 0.5F;
         double x0 = cx - half;
         double y0 = cy - half;
@@ -839,25 +965,32 @@ public final class NanoUiRenderer {
         );
         GlStateManager.color(1.0F, 1.0F, 1.0F, a);
 
-        client.getTextureManager().bindTexture(MASH_MARK_TEX);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+        boolean began = false;
+        try {
+            client.getTextureManager().bindTexture(MASH_MARK_TEX);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
 
-        Tessellator tess = Tessellator.getInstance();
-        WorldRenderer wr = tess.getWorldRenderer();
-        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX);
-        wr.pos(x0, y1, 0.0D).tex(0.0D, 1.0D).endVertex();
-        wr.pos(x1, y1, 0.0D).tex(1.0D, 1.0D).endVertex();
-        wr.pos(x1, y0, 0.0D).tex(1.0D, 0.0D).endVertex();
-        wr.pos(x0, y0, 0.0D).tex(0.0D, 0.0D).endVertex();
-        tess.draw();
-
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-        GlStateManager.enableAlpha();
-    }
-
-    public static void drawSingularityEmblem(float cx, float cy, float size, float alphaFactor) {
-        drawBrandLogo(Minecraft.getMinecraft(), cx, cy, size, alphaFactor);
+            Tessellator tess = Tessellator.getInstance();
+            WorldRenderer wr = tess.getWorldRenderer();
+            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX);
+            began = true;
+            wr.pos(x0, y1, 0.0D).tex(0.0D, 1.0D).endVertex();
+            wr.pos(x1, y1, 0.0D).tex(1.0D, 1.0D).endVertex();
+            wr.pos(x1, y0, 0.0D).tex(1.0D, 0.0D).endVertex();
+            wr.pos(x0, y0, 0.0D).tex(0.0D, 0.0D).endVertex();
+            tess.draw();
+            began = false;
+        } finally {
+            if (began) {
+                try {
+                    Tessellator.getInstance().getWorldRenderer().finishDrawing();
+                } catch (Exception ignored) {
+                }
+            }
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            GlStateManager.enableAlpha();
+        }
     }
 
     /**
@@ -1100,7 +1233,7 @@ public final class NanoUiRenderer {
     /**
      * Dessine l'icône vectorielle correspondant à une catégorie MashCategory.
      */
-    public static void drawCategoryIcon(dev.purefps.module.MashCategory cat, float cx, float cy, float size, int argb) {
+    public static void drawCategoryIcon(MashCategory cat, float cx, float cy, float size, int argb) {
         if (cat == null) {
             drawGridIcon(cx, cy, size, argb);
             return;
@@ -1130,13 +1263,128 @@ public final class NanoUiRenderer {
         }
     }
 
-    private static int scaleAlpha(int argb, float factor) {
-        if (factor >= 0.995F) {
-            return argb;
+    /**
+     * Fallback Tessellator 2D sans shader (chanfrein 2px + bordure hairline 1px) lorsque GLSL 1.20
+     * n'est pas disponible. Restaure toujours l'état OpenGL dans un bloc {@code finally}.
+     */
+    private static void drawRoundedCardFallback(
+            float x,
+            float y,
+            float w,
+            float h,
+            int fillTopArgb,
+            int fillBottomArgb,
+            int borderArgb,
+            float borderPhysPx
+    ) {
+        GlStateManager.enableBlend();
+        GlStateManager.disableTexture2D();
+        GlStateManager.disableAlpha();
+        GlStateManager.disableCull();
+        GlStateManager.tryBlendFuncSeparate(
+                GL11.GL_SRC_ALPHA,
+                GL11.GL_ONE_MINUS_SRC_ALPHA,
+                GL11.GL_ONE,
+                GL11.GL_ONE_MINUS_SRC_ALPHA
+        );
+        boolean began = false;
+        try {
+            Tessellator tess = Tessellator.getInstance();
+            WorldRenderer wr = tess.getWorldRenderer();
+            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
+            began = true;
+            addFallbackRoundedCard(
+                    wr,
+                    x,
+                    y,
+                    w,
+                    h,
+                    fillTopArgb,
+                    fillBottomArgb,
+                    borderPhysPx > 0.0F ? borderArgb : 0
+            );
+            tess.draw();
+            began = false;
+        } finally {
+            if (began) {
+                try {
+                    Tessellator.getInstance().getWorldRenderer().finishDrawing();
+                } catch (Exception ignored) {
+                }
+            }
+            GlStateManager.enableCull();
+            GlStateManager.enableAlpha();
+            GlStateManager.enableTexture2D();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         }
-        int a = (argb >>> 24) & 0xFF;
-        int na = Math.max(0, Math.min(255, Math.round(a * factor)));
-        return (na << 24) | (argb & 0x00FFFFFF);
+    }
+
+    private static void addFallbackRoundedCard(
+            WorldRenderer wr,
+            float x,
+            float y,
+            float w,
+            float h,
+            int fillTopArgb,
+            int fillBottomArgb,
+            int borderArgb
+    ) {
+        if (wr == null || w <= 0.0F || h <= 0.0F) {
+            return;
+        }
+        boolean hasFill = ((fillTopArgb >>> 24) != 0) || ((fillBottomArgb >>> 24) != 0);
+        if (w < 4.0F || h < 4.0F) {
+            if (hasFill) {
+                addFallbackQuad(wr, x, y, x + w, y + h, fillTopArgb, fillBottomArgb);
+            } else if ((borderArgb >>> 24) != 0) {
+                addFallbackQuad(wr, x, y, x + w, y + h, borderArgb, borderArgb);
+            }
+            return;
+        }
+        if (hasFill) {
+            // Corps central + bandes haut/bas (coins adoucis de 2px sans shader)
+            addFallbackQuad(wr, x + 2.0F, y + 1.0F, x + w - 2.0F, y + 2.0F, fillTopArgb, fillTopArgb);
+            addFallbackQuad(wr, x + 1.0F, y + 2.0F, x + w - 1.0F, y + h - 2.0F, fillTopArgb, fillBottomArgb);
+            addFallbackQuad(wr, x + 2.0F, y + h - 2.0F, x + w - 2.0F, y + h - 1.0F, fillBottomArgb, fillBottomArgb);
+        }
+        if ((borderArgb >>> 24) != 0) {
+            // Bordure hairline 1px
+            addFallbackQuad(wr, x + 2.0F, y, x + w - 2.0F, y + 1.0F, borderArgb, borderArgb);
+            addFallbackQuad(wr, x + 2.0F, y + h - 1.0F, x + w - 2.0F, y + h, borderArgb, borderArgb);
+            addFallbackQuad(wr, x, y + 2.0F, x + 1.0F, y + h - 2.0F, borderArgb, borderArgb);
+            addFallbackQuad(wr, x + w - 1.0F, y + 2.0F, x + w, y + h - 2.0F, borderArgb, borderArgb);
+            // Pixels diagonaux des 4 coins
+            addFallbackQuad(wr, x + 1.0F, y + 1.0F, x + 2.0F, y + 2.0F, borderArgb, borderArgb);
+            addFallbackQuad(wr, x + w - 2.0F, y + 1.0F, x + w - 1.0F, y + 2.0F, borderArgb, borderArgb);
+            addFallbackQuad(wr, x + 1.0F, y + h - 2.0F, x + 2.0F, y + h - 1.0F, borderArgb, borderArgb);
+            addFallbackQuad(wr, x + w - 2.0F, y + h - 2.0F, x + w - 1.0F, y + h - 1.0F, borderArgb, borderArgb);
+        }
+    }
+
+    private static void addFallbackQuad(
+            WorldRenderer wr,
+            float x1,
+            float y1,
+            float x2,
+            float y2,
+            int topArgb,
+            int bottomArgb
+    ) {
+        if (x2 <= x1 || y2 <= y1) {
+            return;
+        }
+        int ta = (topArgb >>> 24) & 0xFF;
+        int tr = (topArgb >>> 16) & 0xFF;
+        int tg = (topArgb >>> 8) & 0xFF;
+        int tb = topArgb & 0xFF;
+        int ba = (bottomArgb >>> 24) & 0xFF;
+        int br = (bottomArgb >>> 16) & 0xFF;
+        int bg = (bottomArgb >>> 8) & 0xFF;
+        int bb = bottomArgb & 0xFF;
+        wr.pos(x1, y2, 0.0D).color(br, bg, bb, ba).endVertex();
+        wr.pos(x2, y2, 0.0D).color(br, bg, bb, ba).endVertex();
+        wr.pos(x2, y1, 0.0D).color(tr, tg, tb, ta).endVertex();
+        wr.pos(x1, y1, 0.0D).color(tr, tg, tb, ta).endVertex();
     }
 
     private static void appendQuad(

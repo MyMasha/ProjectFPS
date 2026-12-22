@@ -53,7 +53,9 @@ public final class FastItemFrameRenderer {
                 buildInto(m);
             }
             if (this.vboId > 0 && this.vertCount > 0) {
-                drawStaticVbo(this.vboId, this.vaoId, this.vertCount);
+                FastItemModelCache.drawItemTrianglesVboOrVao(this.vboId, this.vaoId, 0, this.vertCount);
+            } else if (this.model == null) {
+                renderModelBrightnessColorSingleDraw(m, 1.0F, 1.0F, 1.0F, 1.0F);
             }
             GlStateManager.resetColor();
         }
@@ -61,27 +63,38 @@ public final class FastItemFrameRenderer {
         private void buildInto(IBakedModel m) {
             this.model = m;
             WorldRenderer wr = Tessellator.getInstance().getWorldRenderer();
+            int quadCount = 0;
+            ByteBuffer triBuf = null;
             wr.begin(GL11.GL_QUADS, DefaultVertexFormats.ITEM);
-            EnumFacing[] facings = WorldLookupCaches.FACINGS;
-            for (int i = 0; i < facings.length; i++) {
-                appendBrightnessQuads(wr, m.getFaceQuads(facings[i]), 1.0F, 1.0F, 1.0F, 1.0F);
-            }
-            appendBrightnessQuads(wr, m.getGeneralQuads(), 1.0F, 1.0F, 1.0F, 1.0F);
-            wr.finishDrawing();
+            try {
+                EnumFacing[] facings = WorldLookupCaches.FACINGS;
+                for (int i = 0; i < facings.length; i++) {
+                    appendBrightnessQuads(wr, m.getFaceQuads(facings[i]), 1.0F, 1.0F, 1.0F, 1.0F);
+                }
+                appendBrightnessQuads(wr, m.getGeneralQuads(), 1.0F, 1.0F, 1.0F, 1.0F);
+                wr.finishDrawing();
 
-            int quadVerts = wr.getVertexCount() & ~3;
-            if (quadVerts <= 0) {
+                int quadVerts = wr.getVertexCount() & ~3;
+                if (quadVerts > 0) {
+                    quadCount = quadVerts >> 2;
+                    long triBytes = (long) quadCount * 6L * VERTEX_STRIDE;
+                    if (triBytes > 0L && triBytes <= Integer.MAX_VALUE) {
+                        triBuf = ByteBuffer.allocateDirect((int) triBytes).order(ByteOrder.nativeOrder());
+                        FastItemModelCache.expandQuads28ToTriangles(wr.getByteBuffer(), quadCount, triBuf);
+                    }
+                }
+            } finally {
                 wr.reset();
+            }
+
+            if (triBuf == null || quadCount <= 0) {
                 return;
             }
-            int quadCount = quadVerts >> 2;
             int triVerts = quadCount * 6;
-            ByteBuffer triBuf = ByteBuffer.allocateDirect(triVerts * VERTEX_STRIDE).order(ByteOrder.nativeOrder());
-            FastItemModelCache.expandQuads28ToTriangles(wr.getByteBuffer(), quadCount, triBuf);
-            wr.reset();
 
             int vbo = OpenGlHelper.glGenBuffers();
             if (vbo <= 0) {
+                this.model = null;
                 return;
             }
             int vao = -1;
@@ -92,9 +105,12 @@ public final class FastItemFrameRenderer {
                     vao = GL30.glGenVertexArrays();
                     if (vao > 0) {
                         GL30.glBindVertexArray(vao);
-                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
-                        enableItemPointers();
-                        GL30.glBindVertexArray(0);
+                        try {
+                            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
+                            FastItemModelCache.enableAndBindItemPointers();
+                        } finally {
+                            GL30.glBindVertexArray(0);
+                        }
                     }
                 }
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
@@ -102,18 +118,19 @@ public final class FastItemFrameRenderer {
                 this.vaoId = vao;
                 this.vertCount = triVerts;
             } catch (Exception | LinkageError ignored) {
+                this.model = null;
                 if (vao > 0) {
                     try {
                         GL30.glBindVertexArray(0);
-                        GL30.glDeleteVertexArrays(vao);
                     } catch (Exception | LinkageError ignored2) {
                     }
+                    GlStateCache.deleteVaoSafe(vao);
                 }
                 try {
                     OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-                    OpenGlHelper.glDeleteBuffers(vbo);
                 } catch (Exception | LinkageError ignored2) {
                 }
+                GlStateCache.deleteBufferSafe(vbo);
             }
         }
 
@@ -162,8 +179,12 @@ public final class FastItemFrameRenderer {
     }
 
     public static MapData getCachedMapData(World world, ItemStack stack) {
-        if (world == null || stack == null) {
+        if (world == null || stack == null || Items.filled_map == null) {
             return null;
+        }
+        int meta = stack.getMetadata();
+        if (meta == Integer.MIN_VALUE) {
+            return Items.filled_map.getMapData(stack, world);
         }
         int worldId = System.identityHashCode(world);
         if (worldId != mapCacheWorldId) {
@@ -171,7 +192,6 @@ public final class FastItemFrameRenderer {
             Arrays.fill(MAP_VALUES, null);
             mapCacheWorldId = worldId;
         }
-        int meta = stack.getMetadata();
         int slot = (meta * 0x9E3779B9) & MAP_CACHE_MASK;
         for (int p = 0; p < 4; p++) {
             int idx = (slot + p) & MAP_CACHE_MASK;
@@ -221,35 +241,6 @@ public final class FastItemFrameRenderer {
         (isMapFrame ? MAP_SLOT : NORMAL_SLOT).render(model);
     }
 
-    private static void enableItemPointers() {
-        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-        GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-        GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
-        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
-        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE, 12L);
-        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 16L);
-        GL11.glNormalPointer(GL11.GL_BYTE, VERTEX_STRIDE, 24L);
-    }
-
-    private static void drawStaticVbo(int vbo, int vao, int vertCount) {
-        if (vao > 0) {
-            GL30.glBindVertexArray(vao);
-            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, vertCount);
-            GL30.glBindVertexArray(0);
-            return;
-        }
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
-        enableItemPointers();
-        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, vertCount);
-        GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
-        GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-        GL11.glDisableClientState(GL11.GL_COLOR_ARRAY);
-        GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-    }
-
     /**
      * Remplace les 26 appels begin()+draw() de Vanilla BlockModelRenderer.renderModelBrightnessColor
      * par UN SEUL begin() + draw() regroupant toutes les faces !
@@ -257,21 +248,31 @@ public final class FastItemFrameRenderer {
     public static void renderModelBrightnessColorSingleDraw(
             IBakedModel bakedModel, float brightness, float red, float green, float blue
     ) {
+        if (bakedModel == null) {
+            return;
+        }
         Tessellator tess = Tessellator.getInstance();
         WorldRenderer wr = tess.getWorldRenderer();
         wr.begin(GL11.GL_QUADS, DefaultVertexFormats.ITEM);
+        boolean completed = false;
+        try {
+            float tintedR = red * brightness;
+            float tintedG = green * brightness;
+            float tintedB = blue * brightness;
 
-        float tintedR = red * brightness;
-        float tintedG = green * brightness;
-        float tintedB = blue * brightness;
+            EnumFacing[] facings = WorldLookupCaches.FACINGS;
+            for (int i = 0; i < facings.length; i++) {
+                appendBrightnessQuads(wr, bakedModel.getFaceQuads(facings[i]), brightness, tintedR, tintedG, tintedB);
+            }
+            appendBrightnessQuads(wr, bakedModel.getGeneralQuads(), brightness, tintedR, tintedG, tintedB);
 
-        EnumFacing[] facings = WorldLookupCaches.FACINGS;
-        for (int i = 0; i < facings.length; i++) {
-            appendBrightnessQuads(wr, bakedModel.getFaceQuads(facings[i]), brightness, tintedR, tintedG, tintedB);
+            tess.draw();
+            completed = true;
+        } finally {
+            if (!completed) {
+                wr.reset();
+            }
         }
-        appendBrightnessQuads(wr, bakedModel.getGeneralQuads(), brightness, tintedR, tintedG, tintedB);
-
-        tess.draw();
     }
 
     private static void appendBrightnessQuads(
@@ -283,7 +284,14 @@ public final class FastItemFrameRenderer {
         }
         for (int i = 0, sz = quads.size(); i < sz; i++) {
             BakedQuad quad = quads.get(i);
-            wr.addVertexData(quad.getVertexData());
+            if (quad == null) {
+                continue;
+            }
+            int[] vd = quad.getVertexData();
+            if (vd == null || vd.length == 0) {
+                continue;
+            }
+            wr.addVertexData(vd);
             if (quad.hasTintIndex()) {
                 wr.putColorRGB_F4(tintedR, tintedG, tintedB);
             } else {

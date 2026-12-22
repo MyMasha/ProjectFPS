@@ -56,28 +56,59 @@ public enum PureFPSProfile {
     }
 
     public String getDescription() {
-        return PureFPSConfig.isEnglish() ? this.descriptionEn : this.descriptionFr;
+        return getDescription(PureFPSConfig.isEnglish());
     }
 
-    public static PureFPSProfile fromString(String raw) {
+    public String getDescription(boolean english) {
+        return english ? this.descriptionEn : this.descriptionFr;
+    }
+
+    public boolean isPreset() {
+        return this != CUSTOM;
+    }
+
+    /**
+     * Analyse strictement un nom ou alias de profil sans repli implicite.
+     * Retourne {@code null} si l'entrée est nulle, vide ou inconnue.
+     */
+    public static PureFPSProfile parseOrNull(String raw) {
         if (raw == null) {
-            return BALANCED;
+            return null;
         }
-        switch (raw.trim().toLowerCase(Locale.ENGLISH)) {
+        String normalized = raw.trim().toLowerCase(Locale.ROOT);
+        if (normalized.isEmpty()) {
+            return null;
+        }
+        switch (normalized) {
             case "fps":
             case "maxfps":
             case "performance":
             case "perf":
                 return FPS;
+            case "balanced":
+            case "equilibre":
+            case "\u00e9quilibr\u00e9":
+            case "equilibr\u00e9":
+            case "\u00e9quilibre":
+            case "default":
+                return BALANCED;
             case "quality":
             case "qualite":
+            case "qualit\u00e9":
             case "ultra":
             case "fancy":
                 return QUALITY;
             case "custom":
+            case "personnalise":
+            case "personnalis\u00e9":
                 return CUSTOM;
             default:
-                return BALANCED;
+                return null;
         }
+    }
+
+    public static PureFPSProfile fromString(String raw) {
+        PureFPSProfile parsed = parseOrNull(raw);
+        return parsed != null ? parsed : BALANCED;
     }
 }

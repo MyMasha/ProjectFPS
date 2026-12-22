@@ -4,10 +4,10 @@ import com.sun.jna.Library;
 import com.sun.jna.Native;
 import com.sun.jna.WString;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.PureFPSIo;
 import dev.purefps.module.MashFlags;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -38,9 +38,13 @@ public final class LowLatencyAudioConfigurator {
             System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
 
     private static final AtomicBoolean ENV_APPLIED = new AtomicBoolean(false);
+    private static final Object CONFIG_IO_LOCK = new Object();
+    private static final Object DEVICE_ENUM_LOCK = new Object();
+    private static final Object DEVICE_SWITCH_LOCK = new Object();
 
     // État O(1) zéro-boxing du limiteur de sons par tick client ({tickEpoch, count})
     private static final Object LIMITER_LOCK = new Object();
+    private static final int MAX_TRACKED_SOUNDS_PER_TICK = 512;
     private static int currentSoundTick = Integer.MIN_VALUE;
     private static int soundTickEpoch = 0;
     private static final Map<String, int[]> perTickSoundCounts = new HashMap<>(64);
@@ -48,8 +52,11 @@ public final class LowLatencyAudioConfigurator {
     public static final int ALC_DEFAULT_ALL_DEVICES_SPECIFIER = 0x1012;
     public static final int ALC_ALL_DEVICES_SPECIFIER = 0x1013;
 
+    private static final long DEVICE_CACHE_TTL_NS = 3_000_000_000L;
+    private static final int MAX_INI_DEVICE_NAME_LEN = 256;
+
     private static volatile List<String> cachedOutputDevices = Collections.emptyList();
-    private static volatile long lastDeviceEnumMs = 0L;
+    private static volatile long lastDeviceEnumNs = 0L;
 
     private LowLatencyAudioConfigurator() {
     }
@@ -68,40 +75,50 @@ public final class LowLatencyAudioConfigurator {
                 .append("sources = 256\n")
                 .append("slots = 4\n")
                 .append("cf_level = 0\n");
-        if (preferredDevice != null) {
-            String clean = preferredDevice.trim().replace("\r", "").replace("\n", "");
-            if (!clean.isEmpty()) {
-                sb.append("device = ").append(clean).append('\n');
-            }
+        String clean = sanitizeIniDeviceName(preferredDevice);
+        if (!clean.isEmpty()) {
+            sb.append("device = ").append(clean).append('\n');
         }
         return sb.toString();
     }
 
+    private static String sanitizeIniDeviceName(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(raw.length(), MAX_INI_DEVICE_NAME_LEN));
+        for (int i = 0; i < raw.length() && sb.length() < MAX_INI_DEVICE_NAME_LEN; i++) {
+            char c = raw.charAt(i);
+            if (c >= 0x20 && c != 0x7F) {
+                sb.append(c);
+            }
+        }
+        return sb.toString().trim();
+    }
+
     public static File ensureConfigFile(File mcDir) {
-        try {
-            File baseDir = mcDir != null ? mcDir : new File(".");
-            File cfgDir = new File(baseDir, "config");
-            if (!cfgDir.exists() && !cfgDir.mkdirs()) {
+        synchronized (CONFIG_IO_LOCK) {
+            try {
+                File baseDir = mcDir != null ? mcDir : new File(".");
+                File cfgDir = new File(baseDir, "config");
+                if (!cfgDir.exists() && !cfgDir.mkdirs()) {
+                    return null;
+                }
+                File iniFile = new File(cfgDir, ALSOFT_INI_FILENAME);
+                String expected = buildAlsoftIniContent(PureFPSConfig.audioOutputDevice);
+                if (iniFile.isFile()) {
+                    try {
+                        String existing = new String(Files.readAllBytes(iniFile.toPath()), StandardCharsets.UTF_8);
+                        if (expected.equals(existing)) {
+                            return iniFile;
+                        }
+                    } catch (Exception | LinkageError ignored) {
+                    }
+                }
+                return PureFPSIo.writeAtomicUtf8(iniFile, expected, true) ? iniFile : null;
+            } catch (Exception | LinkageError ignored) {
                 return null;
             }
-            File iniFile = new File(cfgDir, ALSOFT_INI_FILENAME);
-            String expected = buildAlsoftIniContent(PureFPSConfig.audioOutputDevice);
-            if (iniFile.isFile()) {
-                try {
-                    String existing = new String(Files.readAllBytes(iniFile.toPath()), StandardCharsets.UTF_8);
-                    if (expected.equals(existing)) {
-                        return iniFile;
-                    }
-                } catch (Exception | LinkageError ignored) {
-                }
-            }
-            try (FileOutputStream out = new FileOutputStream(iniFile, false)) {
-                out.write(expected.getBytes(StandardCharsets.UTF_8));
-                out.flush();
-            }
-            return iniFile;
-        } catch (Exception | LinkageError ignored) {
-            return null;
         }
     }
 
@@ -121,7 +138,7 @@ public final class LowLatencyAudioConfigurator {
             return;
         }
         try {
-            String prefDev = PureFPSConfig.audioOutputDevice != null ? PureFPSConfig.audioOutputDevice.trim() : "";
+            String prefDev = sanitizeIniDeviceName(PureFPSConfig.audioOutputDevice);
             Win32EnvBridge.setProcessEnv(absPath, prefDev);
             ENV_APPLIED.set(true);
         } catch (Exception | LinkageError ignored) {
@@ -133,66 +150,78 @@ public final class LowLatencyAudioConfigurator {
      * avec lecture de la liste double-null-terminée en mémoire native, et repli Java Sound AudioSystem.
      */
     public static List<String> listAvailableOutputDevices(boolean forceRefresh) {
-        long now = System.currentTimeMillis();
-        if (!forceRefresh && !cachedOutputDevices.isEmpty() && (now - lastDeviceEnumMs) < 3000L) {
-            return cachedOutputDevices;
+        long nowNs = System.nanoTime();
+        List<String> cached = cachedOutputDevices;
+        long lastNs = lastDeviceEnumNs;
+        if (!forceRefresh && !cached.isEmpty() && lastNs != 0L && (nowNs - lastNs) >= 0L && (nowNs - lastNs) < DEVICE_CACHE_TTL_NS) {
+            return cached;
         }
-        List<String> result = new ArrayList<>();
-        try {
-            if (org.lwjgl.openal.AL.isCreated()) {
-                readOpenAlMultiString(ALC_ALL_DEVICES_SPECIFIER, result);
-                readOpenAlMultiString(org.lwjgl.openal.ALC10.ALC_DEVICE_SPECIFIER, result);
-                tryAddAlcString(ALC_DEFAULT_ALL_DEVICES_SPECIFIER, result);
-                tryAddAlcString(org.lwjgl.openal.ALC10.ALC_DEFAULT_DEVICE_SPECIFIER, result);
+        synchronized (DEVICE_ENUM_LOCK) {
+            nowNs = System.nanoTime();
+            cached = cachedOutputDevices;
+            lastNs = lastDeviceEnumNs;
+            if (!forceRefresh && !cached.isEmpty() && lastNs != 0L && (nowNs - lastNs) >= 0L && (nowNs - lastNs) < DEVICE_CACHE_TTL_NS) {
+                return cached;
             }
-        } catch (Exception | LinkageError ignored) {
-        }
 
-        // Compléter / replier avec les périphériques de lecture Java Sound (WASAPI / DirectAudio)
-        try {
-            javax.sound.sampled.Mixer.Info[] mixers = javax.sound.sampled.AudioSystem.getMixerInfo();
-            if (mixers != null) {
-                for (javax.sound.sampled.Mixer.Info info : mixers) {
-                    if (info == null) continue;
-                    String name = info.getName();
-                    if (name == null) continue;
-                    String trim = name.trim();
-                    if (trim.isEmpty()
-                            || trim.startsWith("Port ")
-                            || trim.equalsIgnoreCase("Java Sound Audio Engine")
-                            || trim.equalsIgnoreCase("Primary Sound Driver")
-                            || trim.equalsIgnoreCase("Périphérique audio principal")) {
-                        continue;
-                    }
-                    String lowerTrim = trim.toLowerCase(Locale.ROOT);
-                    if (lowerTrim.contains("microphone") || lowerTrim.contains("capture")) {
-                        continue;
-                    }
-                    try {
-                        javax.sound.sampled.Mixer mixer = javax.sound.sampled.AudioSystem.getMixer(info);
-                        if (mixer != null && mixer.getSourceLineInfo().length > 0) {
-                            boolean alreadyCovered = false;
-                            for (String existing : result) {
-                                if (existing.equalsIgnoreCase(trim)
-                                        || existing.toLowerCase(Locale.ROOT).contains(lowerTrim)) {
-                                    alreadyCovered = true;
-                                    break;
+            List<String> result = new ArrayList<>();
+            try {
+                if (org.lwjgl.openal.AL.isCreated() && org.lwjgl.openal.AL.getContext() != null) {
+                    readOpenAlMultiString(ALC_ALL_DEVICES_SPECIFIER, result);
+                    readOpenAlMultiString(org.lwjgl.openal.ALC10.ALC_DEVICE_SPECIFIER, result);
+                    tryAddAlcString(ALC_DEFAULT_ALL_DEVICES_SPECIFIER, result);
+                    tryAddAlcString(org.lwjgl.openal.ALC10.ALC_DEFAULT_DEVICE_SPECIFIER, result);
+                }
+            } catch (Exception | LinkageError ignored) {
+            }
+
+            // Compléter / replier avec les périphériques de lecture Java Sound (WASAPI / DirectAudio)
+            try {
+                javax.sound.sampled.Mixer.Info[] mixers = javax.sound.sampled.AudioSystem.getMixerInfo();
+                if (mixers != null) {
+                    for (javax.sound.sampled.Mixer.Info info : mixers) {
+                        if (info == null) continue;
+                        String name = info.getName();
+                        if (name == null) continue;
+                        String trim = name.trim();
+                        if (trim.isEmpty()
+                                || trim.startsWith("Port ")
+                                || trim.equalsIgnoreCase("Java Sound Audio Engine")
+                                || trim.equalsIgnoreCase("Primary Sound Driver")
+                                || trim.equalsIgnoreCase("Périphérique audio principal")) {
+                            continue;
+                        }
+                        String lowerTrim = trim.toLowerCase(Locale.ROOT);
+                        if (lowerTrim.contains("microphone") || lowerTrim.contains("capture")) {
+                            continue;
+                        }
+                        try {
+                            javax.sound.sampled.Mixer mixer = javax.sound.sampled.AudioSystem.getMixer(info);
+                            javax.sound.sampled.Line.Info[] srcLines = mixer != null ? mixer.getSourceLineInfo() : null;
+                            if (srcLines != null && srcLines.length > 0) {
+                                boolean alreadyCovered = false;
+                                for (String existing : result) {
+                                    if (existing.equalsIgnoreCase(trim)
+                                            || existing.toLowerCase(Locale.ROOT).contains(lowerTrim)) {
+                                        alreadyCovered = true;
+                                        break;
+                                    }
+                                }
+                                if (!alreadyCovered) {
+                                    addUniqueDevice(result, trim);
                                 }
                             }
-                            if (!alreadyCovered) {
-                                addUniqueDevice(result, trim);
-                            }
+                        } catch (Exception | LinkageError ignored) {
                         }
-                    } catch (Exception | LinkageError ignored) {
                     }
                 }
+            } catch (Exception | LinkageError ignored) {
             }
-        } catch (Exception | LinkageError ignored) {
-        }
 
-        cachedOutputDevices = Collections.unmodifiableList(result);
-        lastDeviceEnumMs = now;
-        return cachedOutputDevices;
+            cachedOutputDevices = Collections.unmodifiableList(result);
+            lastDeviceEnumNs = System.nanoTime();
+            return cachedOutputDevices;
+        }
     }
 
     private static void tryAddAlcString(int pname, List<String> result) {
@@ -213,7 +242,7 @@ public final class LowLatencyAudioConfigurator {
                 if (addr != 0L) {
                     com.sun.jna.Pointer ptr = new com.sun.jna.Pointer(addr);
                     long offset = 0L;
-                    for (int i = 0; i < 32; i++) {
+                    for (int i = 0; i < 32 && offset < 16384L; i++) {
                         if (ptr.getByte(offset) == 0) {
                             break;
                         }
@@ -258,8 +287,7 @@ public final class LowLatencyAudioConfigurator {
     }
 
     private static void addUniqueDevice(List<String> list, String raw) {
-        if (raw == null) return;
-        String clean = raw.trim();
+        String clean = sanitizeIniDeviceName(raw);
         if (clean.isEmpty()) return;
         for (String existing : list) {
             if (existing.equalsIgnoreCase(clean)) {
@@ -273,7 +301,10 @@ public final class LowLatencyAudioConfigurator {
         if (rawDevice == null || rawDevice.trim().isEmpty()) {
             return PureFPSConfig.isEnglish() ? "System Default" : "Par défaut (Système)";
         }
-        String clean = rawDevice.trim();
+        String clean = sanitizeIniDeviceName(rawDevice);
+        if (clean.isEmpty()) {
+            return PureFPSConfig.isEnglish() ? "System Default" : "Par défaut (Système)";
+        }
         if (clean.startsWith("OpenAL Soft on ")) {
             clean = clean.substring("OpenAL Soft on ".length()).trim();
         }
@@ -345,67 +376,72 @@ public final class LowLatencyAudioConfigurator {
      * sélectionné dans PureFPSConfig.audioOutputDevice (et bascule le contexte ALC10 si nécessaire).
      */
     public static void ensureOpenALBoundToConfiguredDevice() {
-        String target = PureFPSConfig.audioOutputDevice != null ? PureFPSConfig.audioOutputDevice.trim() : "";
+        String target = sanitizeIniDeviceName(PureFPSConfig.audioOutputDevice);
         if (target.isEmpty()) {
             return;
         }
-        try {
-            if (!org.lwjgl.openal.AL.isCreated()) {
-                return;
-            }
-            org.lwjgl.openal.ALCdevice currentDev = org.lwjgl.openal.AL.getDevice();
-            String currentSpec = "";
+        synchronized (DEVICE_SWITCH_LOCK) {
             try {
-                currentSpec = org.lwjgl.openal.ALC10.alcGetString(currentDev, ALC_ALL_DEVICES_SPECIFIER);
-                if (currentSpec == null || currentSpec.isEmpty()) {
-                    currentSpec = org.lwjgl.openal.ALC10.alcGetString(currentDev, org.lwjgl.openal.ALC10.ALC_DEVICE_SPECIFIER);
+                if (!org.lwjgl.openal.AL.isCreated() || org.lwjgl.openal.AL.getContext() == null) {
+                    return;
+                }
+                org.lwjgl.openal.ALCdevice currentDev = org.lwjgl.openal.AL.getDevice();
+                if (currentDev == null) {
+                    return;
+                }
+                String currentSpec = "";
+                try {
+                    currentSpec = org.lwjgl.openal.ALC10.alcGetString(currentDev, ALC_ALL_DEVICES_SPECIFIER);
+                    if (currentSpec == null || currentSpec.isEmpty()) {
+                        currentSpec = org.lwjgl.openal.ALC10.alcGetString(currentDev, org.lwjgl.openal.ALC10.ALC_DEVICE_SPECIFIER);
+                    }
+                } catch (Exception | LinkageError ignored) {
+                }
+                if (currentSpec != null && (currentSpec.equalsIgnoreCase(target)
+                        || currentSpec.toLowerCase(Locale.ROOT).contains(target.toLowerCase(Locale.ROOT)))) {
+                    return;
+                }
+                org.lwjgl.openal.ALCdevice newDevice = org.lwjgl.openal.ALC10.alcOpenDevice(target);
+                if (newDevice == null && !target.startsWith("OpenAL Soft on ")) {
+                    newDevice = org.lwjgl.openal.ALC10.alcOpenDevice("OpenAL Soft on " + target);
+                }
+                if (newDevice == null || newDevice == currentDev) {
+                    return;
+                }
+                org.lwjgl.openal.ALCcontext newCtx = org.lwjgl.openal.ALC10.alcCreateContext(newDevice, (java.nio.IntBuffer) null);
+                if (newCtx == null) {
+                    destroyContextAndCloseDevice(null, newDevice);
+                    return;
+                }
+                org.lwjgl.openal.ALCcontext oldCtx = org.lwjgl.openal.AL.getContext();
+                MashAudioEngine.onOpenALUnloading();
+                if (org.lwjgl.openal.ALC10.alcMakeContextCurrent(newCtx) == org.lwjgl.openal.ALC10.ALC_TRUE) {
+                    boolean updatedLwjglHandles = false;
+                    try {
+                        java.lang.reflect.Field devField = org.lwjgl.openal.AL.class.getDeclaredField("device");
+                        devField.setAccessible(true);
+                        java.lang.reflect.Field ctxField = org.lwjgl.openal.AL.class.getDeclaredField("context");
+                        ctxField.setAccessible(true);
+                        devField.set(null, newDevice);
+                        ctxField.set(null, newCtx);
+                        updatedLwjglHandles = true;
+                    } catch (Exception | LinkageError ignored) {
+                    }
+                    if (updatedLwjglHandles) {
+                        destroyContextAndCloseDevice(oldCtx, currentDev);
+                    } else {
+                        // Échec mise à jour des champs statiques LWJGL : rétablir l'ancien contexte pour éviter un double-free au shutdown
+                        try {
+                            org.lwjgl.openal.ALC10.alcMakeContextCurrent(oldCtx);
+                        } catch (Exception | LinkageError ignored) {
+                        }
+                        destroyContextAndCloseDevice(newCtx, newDevice);
+                    }
+                } else {
+                    destroyContextAndCloseDevice(newCtx, newDevice);
                 }
             } catch (Exception | LinkageError ignored) {
             }
-            if (currentSpec != null && (currentSpec.equalsIgnoreCase(target)
-                    || currentSpec.toLowerCase(Locale.ROOT).contains(target.toLowerCase(Locale.ROOT)))) {
-                return;
-            }
-            org.lwjgl.openal.ALCdevice newDevice = org.lwjgl.openal.ALC10.alcOpenDevice(target);
-            if (newDevice == null && !target.startsWith("OpenAL Soft on ")) {
-                newDevice = org.lwjgl.openal.ALC10.alcOpenDevice("OpenAL Soft on " + target);
-            }
-            if (newDevice == null) {
-                return;
-            }
-            org.lwjgl.openal.ALCcontext newCtx = org.lwjgl.openal.ALC10.alcCreateContext(newDevice, (java.nio.IntBuffer) null);
-            if (newCtx == null) {
-                destroyContextAndCloseDevice(null, newDevice);
-                return;
-            }
-            org.lwjgl.openal.ALCcontext oldCtx = org.lwjgl.openal.AL.getContext();
-            MashAudioEngine.onOpenALUnloading();
-            if (org.lwjgl.openal.ALC10.alcMakeContextCurrent(newCtx) == org.lwjgl.openal.ALC10.ALC_TRUE) {
-                boolean updatedLwjglHandles = false;
-                try {
-                    java.lang.reflect.Field devField = org.lwjgl.openal.AL.class.getDeclaredField("device");
-                    devField.setAccessible(true);
-                    java.lang.reflect.Field ctxField = org.lwjgl.openal.AL.class.getDeclaredField("context");
-                    ctxField.setAccessible(true);
-                    devField.set(null, newDevice);
-                    ctxField.set(null, newCtx);
-                    updatedLwjglHandles = true;
-                } catch (Exception | LinkageError ignored) {
-                }
-                if (updatedLwjglHandles) {
-                    destroyContextAndCloseDevice(oldCtx, currentDev);
-                } else {
-                    // Échec mise à jour des champs statiques LWJGL : rétablir l'ancien contexte pour éviter un double-free au shutdown
-                    try {
-                        org.lwjgl.openal.ALC10.alcMakeContextCurrent(oldCtx);
-                    } catch (Exception | LinkageError ignored) {
-                    }
-                    destroyContextAndCloseDevice(newCtx, newDevice);
-                }
-            } else {
-                destroyContextAndCloseDevice(newCtx, newDevice);
-            }
-        } catch (Exception | LinkageError ignored) {
         }
     }
 
@@ -417,7 +453,7 @@ public final class LowLatencyAudioConfigurator {
         private static Win32KernelEnv kernelEnvLib;
         private static boolean kernelEnvFailed = false;
 
-        static void setProcessEnv(String absPath, String preferredDevice) {
+        static synchronized void setProcessEnv(String absPath, String preferredDevice) {
             if (kernelEnvFailed) {
                 return;
             }
@@ -444,7 +480,7 @@ public final class LowLatencyAudioConfigurator {
         if (playTime != currentSoundTick) {
             currentSoundTick = playTime;
             soundTickEpoch++;
-            if (perTickSoundCounts.size() > 256) {
+            if (soundTickEpoch == 0 || perTickSoundCounts.size() > 256) {
                 perTickSoundCounts.clear();
             }
         }
@@ -477,6 +513,9 @@ public final class LowLatencyAudioConfigurator {
             int epoch = soundTickEpoch;
             int[] state = perTickSoundCounts.get(soundLocation);
             if (state == null) {
+                if (perTickSoundCounts.size() >= MAX_TRACKED_SOUNDS_PER_TICK) {
+                    return false;
+                }
                 perTickSoundCounts.put(soundLocation, new int[]{epoch, 1});
                 return true;
             }
@@ -501,7 +540,8 @@ public final class LowLatencyAudioConfigurator {
     }
 
     /**
-     * Calcule le multiplicateur de volume des modules audio MashClient sans aucune allocation ni HashMap.get.
+     * Calcule le multiplicateur de volume des modules audio MashClient sans aucune allocation ni HashMap.get,
+     * strictement borné dans {@code [0.0f, 1.0f]} avec garde {@code NaN}/{@code ±Infinity}.
      */
     public static float computeModuleVolumeScale(String soundPath) {
         if (!PureFPSConfig.enabled || soundPath == null || soundPath.isEmpty()) {
@@ -523,7 +563,8 @@ public final class LowLatencyAudioConfigurator {
     }
 
     /**
-     * Calcule le multiplicateur de hauteur (pitch) pour pvp_sound_hit_confirm en O(1).
+     * Calcule le multiplicateur de hauteur (pitch) pour pvp_sound_hit_confirm en O(1),
+     * borné dans {@code [0.5f, 2.0f]} avec garde {@code NaN}/{@code ±Infinity}.
      */
     public static float computeModulePitchScale(String soundPath) {
         if (!PureFPSConfig.enabled || !dev.purefps.module.MashFlags.hitConfirmSoundEnabled
@@ -535,7 +576,7 @@ public final class LowLatencyAudioConfigurator {
                 || path.startsWith("game.player.hurt")
                 || path.startsWith("game.neutral.hurt")
                 || path.equals("random.bowhit")) {
-            return dev.purefps.module.MashFlags.hitConfirmPitch;
+            return clampPitch(dev.purefps.module.MashFlags.hitConfirmPitch);
         }
         return 1.0F;
     }
@@ -544,7 +585,29 @@ public final class LowLatencyAudioConfigurator {
         return s.startsWith("minecraft:") ? s.substring(10) : s;
     }
 
-    private static float clamp01(float v) {
-        return v < 0.0F ? 0.0F : (v > 1.0F ? 1.0F : v);
+    /**
+     * Borne un volume dans {@code [0.0f, 1.0f]} en rejetant {@code NaN} et {@code ±Infinity}.
+     */
+    public static float clamp01(float v) {
+        if (Float.isNaN(v) || v <= 0.0F) {
+            return 0.0F;
+        }
+        if (v == Float.POSITIVE_INFINITY || v >= 1.0F) {
+            return 1.0F;
+        }
+        return v;
+    }
+
+    private static float clampPitch(float v) {
+        if (Float.isNaN(v)) {
+            return 1.0F;
+        }
+        if (v == Float.NEGATIVE_INFINITY || v <= 0.5F) {
+            return 0.5F;
+        }
+        if (v == Float.POSITIVE_INFINITY || v >= 2.0F) {
+            return 2.0F;
+        }
+        return v;
     }
 }

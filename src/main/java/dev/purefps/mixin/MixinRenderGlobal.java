@@ -147,6 +147,8 @@ public class MixinRenderGlobal {
         this.purefps$settledYaw = Float.NaN;
         this.purefps$visCacheResult = null;
         PUREFPS_RENDER_INFOS.clear();
+        PUREFPS_BFS_QUEUE.clear();
+        PUREFPS_VIS_BITSET.clear();
         MenuUnloadManager.onWorldChangeOrUnload();
     }
 
@@ -181,6 +183,9 @@ public class MixinRenderGlobal {
      */
     @Overwrite
     private Set<EnumFacing> getVisibleFacings(BlockPos pos) {
+        if (pos == null) {
+            return PUREFPS_ALL_FACINGS;
+        }
         int px = pos.getX();
         int py = pos.getY();
         int pz = pos.getZ();
@@ -201,11 +206,12 @@ public class MixinRenderGlobal {
         } else {
             Chunk chunk = this.theWorld.getChunkFromChunkCoords(px >> 4, pz >> 4);
             ExtendedBlockStorage[] storages = (chunk != null && !chunk.isEmpty()) ? chunk.getBlockStorageArray() : null;
-            ExtendedBlockStorage storage = (storages != null) ? storages[py >> 4] : null;
-            if (storage == null || storage.isEmpty()) {
+            int sectionY = py >> 4;
+            ExtendedBlockStorage storage = (storages != null && sectionY >= 0 && sectionY < storages.length) ? storages[sectionY] : null;
+            char[] data = (storage != null && !storage.isEmpty()) ? storage.getData() : null;
+            if (data == null || data.length < 4096) {
                 result = PUREFPS_ALL_FACINGS;
             } else {
-                char[] data = storage.getData();
                 BitSet bits = PUREFPS_VIS_BITSET;
                 bits.clear();
                 int opaqueCount = 0;
@@ -241,11 +247,14 @@ public class MixinRenderGlobal {
     @Overwrite
     public int renderBlockLayer(EnumWorldBlockLayer blockLayerIn, double partialTicks, int pass, Entity entityIn) {
         RenderHelper.disableStandardItemLighting();
+        if (blockLayerIn == null) {
+            return 0;
+        }
 
         List<?> infos = this.renderInfos;
         int infoCount = infos != null ? infos.size() : 0;
 
-        if (blockLayerIn == EnumWorldBlockLayer.TRANSLUCENT) {
+        if (blockLayerIn == EnumWorldBlockLayer.TRANSLUCENT && entityIn != null && this.renderDispatcher != null) {
             double d0 = entityIn.posX - this.prevRenderSortX;
             double d1 = entityIn.posY - this.prevRenderSortY;
             double d2 = entityIn.posZ - this.prevRenderSortZ;
@@ -255,33 +264,48 @@ public class MixinRenderGlobal {
                 this.prevRenderSortZ = entityIn.posZ;
                 int resorted = 0;
                 for (int i = 0; i < infoCount; i++) {
-                    RenderChunk rc = ((MixinBridges.RenderInfoAccess) infos.get(i)).purefps$getRenderChunk();
-                    if (rc.getCompiledChunk().isLayerStarted(blockLayerIn) && resorted++ < 15) {
+                    Object infoObj = infos.get(i);
+                    if (infoObj == null) {
+                        continue;
+                    }
+                    RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
+                    CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
+                    if (cc != null && cc.isLayerStarted(blockLayerIn) && resorted++ < 15) {
                         this.renderDispatcher.updateTransparencyLater(rc);
                     }
                 }
             }
         }
 
-        if (infoCount == 0) {
+        ChunkRenderContainer container = this.renderContainer;
+        if (infoCount == 0 || container == null) {
             return 0;
         }
 
         int visibleCount = 0;
         boolean reverse = (blockLayerIn == EnumWorldBlockLayer.TRANSLUCENT);
-        ChunkRenderContainer container = this.renderContainer;
         if (reverse) {
             for (int i = infoCount - 1; i >= 0; i--) {
-                RenderChunk rc = ((MixinBridges.RenderInfoAccess) infos.get(i)).purefps$getRenderChunk();
-                if (!rc.getCompiledChunk().isLayerEmpty(blockLayerIn)) {
+                Object infoObj = infos.get(i);
+                if (infoObj == null) {
+                    continue;
+                }
+                RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
+                CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
+                if (cc != null && !cc.isLayerEmpty(blockLayerIn)) {
                     visibleCount++;
                     container.addRenderChunk(rc, blockLayerIn);
                 }
             }
         } else {
             for (int i = 0; i < infoCount; i++) {
-                RenderChunk rc = ((MixinBridges.RenderInfoAccess) infos.get(i)).purefps$getRenderChunk();
-                if (!rc.getCompiledChunk().isLayerEmpty(blockLayerIn)) {
+                Object infoObj = infos.get(i);
+                if (infoObj == null) {
+                    continue;
+                }
+                RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
+                CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
+                if (cc != null && !cc.isLayerEmpty(blockLayerIn)) {
                     visibleCount++;
                     container.addRenderChunk(rc, blockLayerIn);
                 }
@@ -292,9 +316,20 @@ public class MixinRenderGlobal {
             return 0;
         }
 
-        this.mc.mcProfiler.startSection(PUREFPS_LAYER_SECTION_NAMES[blockLayerIn.ordinal()]);
-        this.renderBlockLayer(blockLayerIn);
-        this.mc.mcProfiler.endSection();
+        int ord = blockLayerIn.ordinal();
+        String sectionName = (ord >= 0 && ord < PUREFPS_LAYER_SECTION_NAMES.length)
+                ? PUREFPS_LAYER_SECTION_NAMES[ord]
+                : blockLayerIn.name();
+        if (this.mc != null && this.mc.mcProfiler != null) {
+            this.mc.mcProfiler.startSection(sectionName);
+            try {
+                this.renderBlockLayer(blockLayerIn);
+            } finally {
+                this.mc.mcProfiler.endSection();
+            }
+        } else {
+            this.renderBlockLayer(blockLayerIn);
+        }
         return visibleCount;
     }
 
@@ -305,21 +340,27 @@ public class MixinRenderGlobal {
      */
     @Overwrite
     private void renderBlockLayer(EnumWorldBlockLayer blockLayerIn) {
+        if (blockLayerIn == null || this.mc == null || this.mc.entityRenderer == null || this.renderContainer == null) {
+            return;
+        }
         this.mc.entityRenderer.enableLightmap();
         boolean useVbo = OpenGlHelper.useVbo();
         boolean skipVao0States = useVbo && ChunkRegionManager.canSkipVao0ClientStates(blockLayerIn);
+        boolean enabledClientStates = false;
 
-        if (useVbo && !skipVao0States) {
-            ChunkRegionManager.enableBlockClientStates();
+        try {
+            if (useVbo && !skipVao0States) {
+                ChunkRegionManager.enableBlockClientStates();
+                enabledClientStates = true;
+            }
+
+            this.renderContainer.renderChunkLayer(blockLayerIn);
+        } finally {
+            if (enabledClientStates) {
+                ChunkRegionManager.disableBlockClientStates();
+            }
+            this.mc.entityRenderer.disableLightmap();
         }
-
-        this.renderContainer.renderChunkLayer(blockLayerIn);
-
-        if (useVbo && !skipVao0States) {
-            ChunkRegionManager.disableBlockClientStates();
-        }
-
-        this.mc.entityRenderer.disableLightmap();
     }
 
     /**
@@ -329,6 +370,9 @@ public class MixinRenderGlobal {
      */
     @Overwrite
     public void updateChunks(long finishTimeNano) {
+        if (this.renderDispatcher == null || this.chunksToUpdate == null) {
+            return;
+        }
         this.displayListEntitiesDirty |= this.renderDispatcher.runChunkUploads(finishTimeNano);
 
         if (PureFPSConfig.enabled && PureFPSConfig.smartChunkUpdates) {

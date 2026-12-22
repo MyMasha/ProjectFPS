@@ -54,43 +54,60 @@ public class MixinScreenShotHelper {
             return;
         }
         try {
-            boolean fboMode = OpenGlHelper.isFramebufferEnabled() && buffer != null;
+            if (gameDirectory == null) {
+                return;
+            }
+            boolean fboMode = OpenGlHelper.isFramebufferEnabled() && buffer != null && buffer.framebufferTexture > 0;
             int texW = fboMode ? buffer.framebufferTextureWidth : width;
             int texH = fboMode ? buffer.framebufferTextureHeight : height;
             int viewW = fboMode ? buffer.framebufferWidth : width;
             int viewH = fboMode ? buffer.framebufferHeight : height;
 
-            if (texW <= 0 || texH <= 0 || (long) texW * (long) texH > Integer.MAX_VALUE) {
+            long pixelCountLong = (long) texW * (long) texH;
+            if (texW <= 0 || texH <= 0 || viewW <= 0 || viewH <= 0 || pixelCountLong <= 0L || pixelCountLong > 67_108_864L) {
                 return;
             }
-            int totalPixels = texW * texH;
+            viewW = Math.min(viewW, texW);
+            viewH = Math.min(viewH, texH);
+
+            int totalPixels = (int) pixelCountLong;
             if (pixelBuffer == null || pixelBuffer.capacity() < totalPixels) {
                 pixelBuffer = BufferUtils.createIntBuffer(totalPixels);
             }
 
+            int[] rawCopy;
             GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 1);
             GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 1);
-            pixelBuffer.clear();
+            try {
+                pixelBuffer.clear();
 
-            if (fboMode) {
-                GlStateManager.bindTexture(buffer.framebufferTexture);
-                GL11.glGetTexImage(GL11.GL_TEXTURE_2D, 0, GL12.GL_BGRA, GL12.GL_UNSIGNED_INT_8_8_8_8_REV, pixelBuffer);
-            } else {
-                GL11.glReadPixels(0, 0, texW, texH, GL12.GL_BGRA, GL12.GL_UNSIGNED_INT_8_8_8_8_REV, pixelBuffer);
+                if (fboMode) {
+                    GlStateManager.bindTexture(buffer.framebufferTexture);
+                    GL11.glGetTexImage(GL11.GL_TEXTURE_2D, 0, GL12.GL_BGRA, GL12.GL_UNSIGNED_INT_8_8_8_8_REV, pixelBuffer);
+                } else {
+                    GL11.glReadPixels(0, 0, texW, texH, GL12.GL_BGRA, GL12.GL_UNSIGNED_INT_8_8_8_8_REV, pixelBuffer);
+                }
+
+                rawCopy = new int[totalPixels];
+                pixelBuffer.get(rawCopy);
+            } finally {
+                GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 4);
+                GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 4);
             }
-
-            int[] rawCopy = new int[totalPixels];
-            pixelBuffer.get(rawCopy);
 
             File screenshotsDir = new File(gameDirectory, "screenshots");
             File targetFile = AsyncScreenshotManager.allocateScreenshotFile(screenshotsDir, screenshotName);
+            if (targetFile == null) {
+                return;
+            }
             IChatComponent msg = AsyncScreenshotManager.submitAsyncEncode(
                     targetFile, rawCopy, texW, texH, viewW, viewH, fboMode
             );
             cir.setReturnValue(msg);
-        } catch (Exception | LinkageError t) {
+        } catch (Exception | LinkageError | OutOfMemoryError t) {
             logger.warn("Async screenshot capture failed", t);
-            cir.setReturnValue(new ChatComponentTranslation("screenshot.failure", t.getMessage()));
+            String errMsg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+            cir.setReturnValue(new ChatComponentTranslation("screenshot.failure", errMsg));
         }
     }
 }

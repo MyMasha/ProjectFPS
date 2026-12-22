@@ -21,13 +21,13 @@ import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pont TLS moderne pour Minecraft 1.8.9 (Java 8u51+ -> Java 8u442+) :
@@ -42,16 +42,27 @@ public final class ModernTlsTrustHelper {
 
     public static final String BUNDLED_ROOTS_RESOURCE = "/assets/purefps/certs/modern_roots.crt";
 
-    private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
+    private static final Object INSTALL_LOCK = new Object();
+    private static boolean installAttempted = false;
     private static volatile boolean active = false;
 
     private ModernTlsTrustHelper() {
     }
 
     public static boolean installModernRootTrustIfNeeded() {
-        if (!INSTALLED.compareAndSet(false, true)) {
-            return active;
+        if (active) {
+            return true;
         }
+        synchronized (INSTALL_LOCK) {
+            if (installAttempted) {
+                return active;
+            }
+            installAttempted = true;
+            return installInternal();
+        }
+    }
+
+    private static boolean installInternal() {
         try {
             try {
                 Security.setProperty("crypto.policy", "unlimited");
@@ -128,6 +139,9 @@ public final class ModernTlsTrustHelper {
             }
             CertificateFactory cf = CertificateFactory.getInstance("X.509");
             Collection<? extends Certificate> certs = cf.generateCertificates(in);
+            if (certs == null || certs.isEmpty()) {
+                return Collections.emptyList();
+            }
             List<X509Certificate> result = new ArrayList<X509Certificate>(certs.size());
             for (Certificate cert : certs) {
                 if (cert instanceof X509Certificate) {
@@ -171,6 +185,10 @@ public final class ModernTlsTrustHelper {
 
     private static SSLContext createBestTlsContext() throws Exception {
         try {
+            return SSLContext.getInstance("TLSv1.3");
+        } catch (Exception | LinkageError ignored) {
+        }
+        try {
             return SSLContext.getInstance("TLSv1.2");
         } catch (Exception | LinkageError ignored) {
             return SSLContext.getInstance("TLS");
@@ -190,14 +208,25 @@ public final class ModernTlsTrustHelper {
         private final X509Certificate[] acceptedIssuers;
 
         CompositeX509TrustManager(List<X509TrustManager> managers) {
-            this.delegates = managers.toArray(new X509TrustManager[0]);
+            List<X509TrustManager> cleanDelegates = new ArrayList<X509TrustManager>();
             Set<X509Certificate> merged = new LinkedHashSet<X509Certificate>();
-            for (X509TrustManager delegate : this.delegates) {
-                X509Certificate[] issuers = delegate.getAcceptedIssuers();
-                if (issuers != null) {
-                    merged.addAll(Arrays.asList(issuers));
+            if (managers != null) {
+                for (X509TrustManager delegate : managers) {
+                    if (delegate == null) {
+                        continue;
+                    }
+                    cleanDelegates.add(delegate);
+                    X509Certificate[] issuers = delegate.getAcceptedIssuers();
+                    if (issuers != null) {
+                        for (X509Certificate issuer : issuers) {
+                            if (issuer != null) {
+                                merged.add(issuer);
+                            }
+                        }
+                    }
                 }
             }
+            this.delegates = cleanDelegates.toArray(new X509TrustManager[0]);
             this.acceptedIssuers = merged.toArray(new X509Certificate[0]);
         }
 
@@ -293,7 +322,7 @@ public final class ModernTlsTrustHelper {
         private final SSLSocketFactory delegate;
 
         ModernProtocolSSLSocketFactory(SSLSocketFactory delegate) {
-            this.delegate = delegate;
+            this.delegate = Objects.requireNonNull(delegate, "delegate");
         }
 
         private static Socket enableModernTls(Socket socket) {
@@ -311,12 +340,15 @@ public final class ModernTlsTrustHelper {
                             idx12 = i;
                         }
                     }
-                    if (idx13 >= 0 && idx12 >= 0) {
-                        ssl.setEnabledProtocols(idx13 < idx12 ? PROTO_13_12 : PROTO_12_13);
-                    } else if (idx13 >= 0) {
-                        ssl.setEnabledProtocols(PROTO_13);
-                    } else if (idx12 >= 0) {
-                        ssl.setEnabledProtocols(PROTO_12);
+                    try {
+                        if (idx13 >= 0 && idx12 >= 0) {
+                            ssl.setEnabledProtocols((idx13 < idx12 ? PROTO_13_12 : PROTO_12_13).clone());
+                        } else if (idx13 >= 0) {
+                            ssl.setEnabledProtocols(PROTO_13.clone());
+                        } else if (idx12 >= 0) {
+                            ssl.setEnabledProtocols(PROTO_12.clone());
+                        }
+                    } catch (IllegalArgumentException ignored) {
                     }
                 }
             }

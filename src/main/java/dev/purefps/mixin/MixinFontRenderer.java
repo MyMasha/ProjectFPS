@@ -220,6 +220,9 @@ public abstract class MixinFontRenderer {
      */
     @Overwrite
     protected float renderDefaultChar(int ch, boolean italic) {
+        if (this.charWidth == null || ch < 0 || ch >= this.charWidth.length) {
+            return 0.0F;
+        }
         int col = (ch & 15) * 8;
         int row = (ch >>> 4) * 8;
         float italicOff = italic ? 1.0F : 0.0F;
@@ -272,6 +275,9 @@ public abstract class MixinFontRenderer {
      */
     @Overwrite
     protected float renderUnicodeChar(char ch, boolean italic) {
+        if (this.glyphWidth == null || ch >= this.glyphWidth.length) {
+            return 0.0F;
+        }
         byte packedBounds = this.glyphWidth[ch];
         if (packedBounds == 0) {
             return 0.0F;
@@ -374,13 +380,16 @@ public abstract class MixinFontRenderer {
         Tessellator tess = Tessellator.getInstance();
         WorldRenderer wr = tess.getWorldRenderer();
         GlStateManager.disableTexture2D();
-        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION);
-        wr.pos((double) x0, (double) y1, 0.0D).endVertex();
-        wr.pos((double) x1, (double) y1, 0.0D).endVertex();
-        wr.pos((double) x1, (double) y0, 0.0D).endVertex();
-        wr.pos((double) x0, (double) y0, 0.0D).endVertex();
-        tess.draw();
-        GlStateManager.enableTexture2D();
+        try {
+            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION);
+            wr.pos((double) x0, (double) y1, 0.0D).endVertex();
+            wr.pos((double) x1, (double) y1, 0.0D).endVertex();
+            wr.pos((double) x1, (double) y0, 0.0D).endVertex();
+            wr.pos((double) x0, (double) y0, 0.0D).endVertex();
+            tess.draw();
+        } finally {
+            GlStateManager.enableTexture2D();
+        }
     }
 
     /**
@@ -393,6 +402,9 @@ public abstract class MixinFontRenderer {
             return 0;
         }
         text = FastFontCaches.applyNickHider(text);
+        if (text == null) {
+            return 0;
+        }
         Minecraft mc = Minecraft.getMinecraft();
         final boolean useCache = PureFPSConfig.enabled
                 && PureFPSConfig.fastFontRenderer
@@ -488,6 +500,9 @@ public abstract class MixinFontRenderer {
             )
     )
     private String purefps$avoidToLowerCaseAllocation(String text, Locale locale) {
+        if (text == null) {
+            return "";
+        }
         return (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) ? text : text.toLowerCase(locale);
     }
 
@@ -501,8 +516,9 @@ public abstract class MixinFontRenderer {
             )
     )
     private int purefps$fastFormatCodeIndex(String formatAlphabet, int ch) {
-        return (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer)
-                ? FastFontCaches.lookupFormatIndex(ch)
-                : formatAlphabet.indexOf(ch);
+        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) {
+            return FastFontCaches.lookupFormatIndex(ch);
+        }
+        return formatAlphabet != null ? formatAlphabet.indexOf(ch) : -1;
     }
 }

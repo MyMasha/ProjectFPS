@@ -77,7 +77,7 @@ public abstract class MixinBlockModelRenderer {
             )
     )
     private BlockPos purefps$stdPooledOffset(BlockPos base, EnumFacing facing) {
-        return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache)
+        return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache && base != null && facing != null)
                 ? RenderContexts.offsetStandardPos(base, facing)
                 : base.offset(facing);
     }
@@ -90,14 +90,14 @@ public abstract class MixinBlockModelRenderer {
             )
     )
     private boolean purefps$stdSideAndIslandCoreVisible(Block block, IBlockAccess access, BlockPos offsetPos, EnumFacing side) {
-        if (!block.shouldSideBeRendered(access, offsetPos, side)) {
+        if (block == null || !block.shouldSideBeRendered(access, offsetPos, side)) {
             return false;
         }
-        if (!PureFPSConfig.enabled) {
+        if (!PureFPSConfig.enabled || offsetPos == null) {
             return true;
         }
         IslandCoreCuller.Context ctx = IslandCoreCuller.currentContext();
-        return !ctx.active || ctx.isNeighborExteriorReachable(offsetPos.getX(), offsetPos.getY(), offsetPos.getZ());
+        return ctx == null || !ctx.active || ctx.isNeighborExteriorReachable(offsetPos.getX(), offsetPos.getY(), offsetPos.getZ());
     }
 
     @SuppressWarnings("unchecked")
@@ -110,6 +110,9 @@ public abstract class MixinBlockModelRenderer {
             )
     )
     private Iterator<BakedQuad> purefps$stdMarkSmartAnimations(List<BakedQuad> listQuads) {
+        if (listQuads == null) {
+            return java.util.Collections.emptyIterator();
+        }
         if (PureFPSConfig.enabled && PureFPSConfig.smartAnimations) {
             SmartAnimations.markQuadsVisible(listQuads);
         }
@@ -124,7 +127,7 @@ public abstract class MixinBlockModelRenderer {
             )
     )
     private BlockPos purefps$stdQuadsPooledOffset(BlockPos base, EnumFacing facing) {
-        return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache)
+        return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache && base != null && facing != null)
                 ? RenderContexts.offsetStandardPos(base, facing)
                 : base.offset(facing);
     }
@@ -147,7 +150,7 @@ public abstract class MixinBlockModelRenderer {
             )
     )
     private BlockPos purefps$aoPooledOffset(BlockPos base, EnumFacing facing) {
-        return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocSmoothLighting)
+        return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocSmoothLighting && base != null && facing != null)
                 ? RenderContexts.offsetAoPos(base, facing)
                 : base.offset(facing);
     }
@@ -171,14 +174,14 @@ public abstract class MixinBlockModelRenderer {
             )
     )
     private boolean purefps$aoSideAndIslandCoreVisible(Block block, IBlockAccess access, BlockPos offsetPos, EnumFacing side) {
-        if (!block.shouldSideBeRendered(access, offsetPos, side)) {
+        if (block == null || !block.shouldSideBeRendered(access, offsetPos, side)) {
             return false;
         }
-        if (!PureFPSConfig.enabled) {
+        if (!PureFPSConfig.enabled || offsetPos == null) {
             return true;
         }
         IslandCoreCuller.Context ctx = IslandCoreCuller.currentContext();
-        return !ctx.active || ctx.isNeighborExteriorReachable(offsetPos.getX(), offsetPos.getY(), offsetPos.getZ());
+        return ctx == null || !ctx.active || ctx.isNeighborExteriorReachable(offsetPos.getX(), offsetPos.getY(), offsetPos.getZ());
     }
 
     @SuppressWarnings("unchecked")
@@ -191,6 +194,9 @@ public abstract class MixinBlockModelRenderer {
             )
     )
     private Iterator<BakedQuad> purefps$aoMarkSmartAnimations(List<BakedQuad> listQuads) {
+        if (listQuads == null) {
+            return java.util.Collections.emptyIterator();
+        }
         if (PureFPSConfig.enabled && PureFPSConfig.smartAnimations) {
             SmartAnimations.markQuadsVisible(listQuads);
         }

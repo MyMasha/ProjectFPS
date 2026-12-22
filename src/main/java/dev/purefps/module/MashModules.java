@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.PureFPSIo;
 import net.minecraft.client.Minecraft;
@@ -12,7 +13,6 @@ import org.lwjgl.input.Keyboard;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -36,6 +36,7 @@ public final class MashModules {
     private static final Map<String, MashModule> BY_ID = new LinkedHashMap<>(256);
     private static volatile MashModule[] enabledHudModules = new MashModule[0];
 
+    private static final int MAX_MODULES_JSON_BYTES = 4 * 1024 * 1024;
     private static final Object FILE_IO_LOCK = new Object();
     private static final ExecutorService IO_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "MashClient-ModulesIO");
@@ -160,7 +161,32 @@ public final class MashModules {
 
     public static MashModule getById(String id) {
         ensureRegistered();
+        if (id == null || id.isEmpty()) {
+            return null;
+        }
         return BY_ID.get(id);
+    }
+
+    public static List<MashModule> getByCategory(MashCategory category) {
+        ensureRegistered();
+        if (category == null || category == MashCategory.ALL) {
+            return UNMODIFIABLE_ALL;
+        }
+        if (category == MashCategory.HUD) {
+            return UNMODIFIABLE_HUD;
+        }
+        List<MashModule> out = new ArrayList<>(36);
+        for (int i = 0; i < ALL_MODULES.size(); i++) {
+            MashModule m = ALL_MODULES.get(i);
+            if (m.getCategory() == category) {
+                out.add(m);
+            }
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    public static List<MashModule> search(String rawQuery) {
+        return filter(MashCategory.ALL, false, false, rawQuery);
     }
 
     public static int getActiveCount() {
@@ -192,7 +218,7 @@ public final class MashModules {
                     out.add(m);
                 }
             }
-            return out;
+            return Collections.unmodifiableList(out);
         }
 
         final class Scored {
@@ -230,7 +256,7 @@ public final class MashModules {
         for (int i = 0; i < scoredList.size(); i++) {
             out.add(scoredList.get(i).module);
         }
-        return out;
+        return Collections.unmodifiableList(out);
     }
 
     public static void markDirty() {
@@ -252,6 +278,34 @@ public final class MashModules {
     static void onSettingMutated() {
         if (suppressCallbacks) {
             return;
+        }
+        pushEngineSettingsToPureConfig();
+        syncRuntimeFlags();
+        dirty = true;
+    }
+
+    static void onModuleReset(MashModule module) {
+        if (suppressCallbacks) {
+            return;
+        }
+        pushModuleToPureConfig(module);
+        pushEngineSettingsToPureConfig();
+        syncRuntimeFlags();
+        dirty = true;
+    }
+
+    public static void resetAllToDefaults() {
+        ensureRegistered();
+        suppressCallbacks = true;
+        try {
+            for (int i = 0; i < ALL_MODULES.size(); i++) {
+                ALL_MODULES.get(i).resetDefaultsSilent();
+            }
+        } finally {
+            suppressCallbacks = false;
+        }
+        for (int i = 0; i < ALL_MODULES.size(); i++) {
+            pushModuleToPureConfig(ALL_MODULES.get(i));
         }
         pushEngineSettingsToPureConfig();
         syncRuntimeFlags();
@@ -282,6 +336,9 @@ public final class MashModules {
     }
 
     private static void applyModulesFromRoot(JsonObject root) {
+        if (root == null) {
+            return;
+        }
         JsonElement modsEl = root.get("modules");
         if (modsEl != null && modsEl.isJsonObject()) {
             JsonObject modsObj = modsEl.getAsJsonObject();
@@ -289,7 +346,10 @@ public final class MashModules {
                 MashModule m = ALL_MODULES.get(i);
                 JsonElement el = modsObj.get(m.getId());
                 if (el != null && el.isJsonObject()) {
-                    m.fromJson(el.getAsJsonObject());
+                    try {
+                        m.fromJson(el.getAsJsonObject());
+                    } catch (Exception | LinkageError ignored) {
+                    }
                 }
             }
         }
@@ -304,14 +364,24 @@ public final class MashModules {
         }
         suppressCallbacks = true;
         String loadedVersion = "";
-        try (InputStreamReader reader = new InputStreamReader(new FileInputStream(modulesFile), StandardCharsets.UTF_8)) {
-            JsonElement rootEl = new JsonParser().parse(reader);
-            if (rootEl != null && rootEl.isJsonObject()) {
-                JsonObject root = rootEl.getAsJsonObject();
-                if (root.has("version") && root.get("version").isJsonPrimitive()) {
-                    loadedVersion = root.get("version").getAsString();
+        try {
+            byte[] rawBytes;
+            synchronized (FILE_IO_LOCK) {
+                try (FileInputStream fis = new FileInputStream(modulesFile)) {
+                    rawBytes = PureFPSIo.readAllBytesBounded(fis, MAX_MODULES_JSON_BYTES);
                 }
-                applyModulesFromRoot(root);
+            }
+            if (rawBytes != null && rawBytes.length > 0) {
+                String jsonText = new String(rawBytes, StandardCharsets.UTF_8);
+                JsonElement rootEl = new JsonParser().parse(jsonText);
+                if (rootEl != null && rootEl.isJsonObject()) {
+                    JsonObject root = rootEl.getAsJsonObject();
+                    JsonElement verEl = root.get("version");
+                    if (verEl != null && verEl.isJsonPrimitive()) {
+                        loadedVersion = verEl.getAsString();
+                    }
+                    applyModulesFromRoot(root);
+                }
             }
         } catch (Exception | LinkageError ignored) {
         } finally {
@@ -374,6 +444,7 @@ public final class MashModules {
             if (parsed != null && parsed.isJsonObject()) {
                 applyModulesFromRoot(parsed.getAsJsonObject());
             }
+        } catch (Exception | LinkageError ignored) {
         } finally {
             suppressCallbacks = false;
         }
@@ -696,7 +767,7 @@ public final class MashModules {
         MashFlags.nickHiderEnabled = isOn("hyp_nick_hider");
         int nickIdx = modeIdx("hyp_nick_hider", "alias", 0);
         String[] aliases = PureFPSConfig.isEnglish() ? NICK_ALIASES_EN : NICK_ALIASES_FR;
-        MashFlags.nickReplacement = aliases[Math.max(0, Math.min(aliases.length - 1, nickIdx))];
+        MashFlags.nickReplacement = aliases[NanoUiRenderer.clamp(nickIdx, 0, aliases.length - 1)];
 
         MashFlags.uhcGoldScale = isOn("hyp_uhc_overlay");
         MashFlags.uhcGoldScaleFactor = num("hyp_uhc_overlay", "scale", 1.35F);
@@ -712,16 +783,16 @@ public final class MashModules {
         MashFlags.menuCursorClickPulse = bool("vis_custom_pointer", "click_pulse", false);
 
         MashFlags.capeCullEnabled = isOn("vis_cape_physics");
-        float capeDist = num("vis_cape_physics", "cull_dist", 48.0F);
-        MashFlags.capeMaxDistSq = (double) (capeDist * capeDist);
+        double capeDist = num("vis_cape_physics", "cull_dist", 48.0F);
+        MashFlags.capeMaxDistSq = capeDist * capeDist;
 
         MashFlags.armorGlintLimitEnabled = isOn("vis_armor_glint_toggle");
-        float glintDist = num("vis_armor_glint_toggle", "dist", 20.0F);
-        MashFlags.armorGlintMaxDistSq = (double) (glintDist * glintDist);
+        double glintDist = num("vis_armor_glint_toggle", "dist", 20.0F);
+        MashFlags.armorGlintMaxDistSq = glintDist * glintDist;
 
         MashFlags.signTextLimitEnabled = isOn("vis_bed_hide_plates");
-        float signDist = num("vis_bed_hide_plates", "read_dist", 24.0F);
-        MashFlags.signTextMaxDistSq = (double) (signDist * signDist);
+        double signDist = num("vis_bed_hide_plates", "read_dist", 24.0F);
+        MashFlags.signTextMaxDistSq = signDist * signDist;
 
         MashFlags.itemSpinCustom = isOn("vis_item_physics");
         MashFlags.itemSpinSpeed = num("vis_item_physics", "spin_speed", 1.0F);
@@ -729,8 +800,8 @@ public final class MashModules {
         MashFlags.tabPingGoodMs = isOn("hyp_levelhead_tab") ? Math.round(num("hyp_levelhead_tab", "good_ms", 55.0F)) : 65;
         MashFlags.tabPingRedMs = isOn("hyp_tablist_ping_sort_col") ? Math.round(num("hyp_tablist_ping_sort_col", "red_ms", 150.0F)) : 220;
 
-        float playerDetail = num("eng_player_opt", "detail_dist", 32.0F);
-        MashFlags.playerDetailDistSq = (double) (playerDetail * playerDetail);
+        double playerDetail = num("eng_player_opt", "detail_dist", 32.0F);
+        MashFlags.playerDetailDistSq = playerDetail * playerDetail;
 
         MashFlags.nametagShowOwnInF5 = isOn("vis_nametags") && bool("vis_nametags", "own_tag_f5", true);
         PureFPSConfig.transparentNametags = isOn("vis_nametags") && bool("vis_nametags", "transparent_bg", false);
@@ -743,17 +814,16 @@ public final class MashModules {
         MashFlags.soundLimiterEnabled = isOn("wld_sound_limiter");
         MashFlags.soundLimiterMaxSame = Math.max(2, Math.round(num("wld_sound_limiter", "max_same", 6.0F)));
         MashFlags.footstepVolEnabled = isOn("wld_footstep_vol");
-        MashFlags.footstepVolScale = clamp01Flag(num("wld_footstep_vol", "gain", 100.0F) * 0.01F);
+        MashFlags.footstepVolScale = NanoUiRenderer.clamp01(num("wld_footstep_vol", "gain", 100.0F) * 0.01F);
         MashFlags.portalSoundMuteEnabled = isOn("wld_portal_sound_mute");
-        MashFlags.portalSoundVolScale = clamp01Flag(num("wld_portal_sound_mute", "vol", 15.0F) * 0.01F);
+        MashFlags.portalSoundVolScale = NanoUiRenderer.clamp01(num("wld_portal_sound_mute", "vol", 15.0F) * 0.01F);
         MashFlags.witherDragonMuteEnabled = isOn("wld_wither_dragon_mute");
-        MashFlags.witherDragonVolScale = clamp01Flag(num("wld_wither_dragon_mute", "vol", 35.0F) * 0.01F);
+        MashFlags.witherDragonVolScale = NanoUiRenderer.clamp01(num("wld_wither_dragon_mute", "vol", 35.0F) * 0.01F);
         MashFlags.mysteryDustMuteEnabled = isOn("hyp_mystery_dust_mute");
-        MashFlags.mysteryDustVolScale = clamp01Flag(num("hyp_mystery_dust_mute", "vol", 25.0F) * 0.01F);
+        MashFlags.mysteryDustVolScale = NanoUiRenderer.clamp01(num("hyp_mystery_dust_mute", "vol", 25.0F) * 0.01F);
         MashFlags.hitConfirmSoundEnabled = isOn("pvp_sound_hit_confirm");
-        float hitPitch = num("pvp_sound_hit_confirm", "pitch", 1.0F);
-        MashFlags.hitConfirmPitch = hitPitch < 0.5F ? 0.5F : (hitPitch > 2.0F ? 2.0F : hitPitch);
-        MashFlags.muteUnfocusedBgVol = Math.max(0.0F, Math.min(0.5F, num("wld_mute_unfocused", "bg_vol", 0.0F) * 0.01F));
+        MashFlags.hitConfirmPitch = NanoUiRenderer.clamp(num("pvp_sound_hit_confirm", "pitch", 1.0F), 0.5F, 2.0F);
+        MashFlags.muteUnfocusedBgVol = NanoUiRenderer.clamp(num("wld_mute_unfocused", "bg_vol", 0.0F) * 0.01F, 0.0F, 0.5F);
         MashFlags.bowChargeRadius = num("pvp_bow_charge_tint", "radius", 10.0F);
         MashFlags.hudComboResetMs = num("hud_combo", "reset_sec", 4.0F) * 1000.0F;
         MashFlags.hudMouseStrokerEnabled = isOn("hud_mouse_stroker");
@@ -765,17 +835,19 @@ public final class MashModules {
     private static final String[] NICK_ALIASES_EN = {"MashPlayer", "You", "Mash", "Player"};
     private static final String[] NICK_ALIASES_FR = {"MashPlayer", "Vous", "Mash", "Joueur"};
 
-    private static float clamp01Flag(float v) {
-        return v < 0.0F ? 0.0F : (v > 1.0F ? 1.0F : v);
-    }
-
     private static MashSetting findSetting(String modId, String settingId) {
+        if (modId == null || settingId == null) {
+            return null;
+        }
         if (!registered) ensureRegistered();
         MashModule m = BY_ID.get(modId);
         return m != null ? m.findSetting(settingId) : null;
     }
 
     public static boolean isOn(String modId) {
+        if (modId == null) {
+            return false;
+        }
         if (!registered) ensureRegistered();
         MashModule m = BY_ID.get(modId);
         return m != null && m.isEnabled();

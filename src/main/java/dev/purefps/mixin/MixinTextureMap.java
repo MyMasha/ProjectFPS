@@ -35,7 +35,7 @@ public abstract class MixinTextureMap extends AbstractTexture {
     @Overwrite
     public void updateAnimations() {
         List<TextureAtlasSprite> list = this.listAnimatedSprites;
-        int n = list.size();
+        int n = list != null ? list.size() : 0;
         boolean isBlocksAtlas = "textures".equals(this.basePath);
 
         if (n == 0) {
@@ -65,6 +65,9 @@ public abstract class MixinTextureMap extends AbstractTexture {
             int skipped = 0;
             for (int i = 0; i < n; i++) {
                 TextureAtlasSprite sprite = list.get(i);
+                if (sprite == null) {
+                    continue;
+                }
                 if (SmartAnimations.shouldAnimateThisTick(sprite)) {
                     sprite.updateAnimation();
                 } else {
@@ -76,7 +79,10 @@ public abstract class MixinTextureMap extends AbstractTexture {
         }
 
         for (int i = 0; i < n; i++) {
-            list.get(i).updateAnimation();
+            TextureAtlasSprite sprite = list.get(i);
+            if (sprite != null) {
+                sprite.updateAnimation();
+            }
         }
     }
 }

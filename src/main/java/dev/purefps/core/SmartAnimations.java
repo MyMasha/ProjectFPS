@@ -60,6 +60,16 @@ public final class SmartAnimations {
 
     public static void syncAnimatedSprites(List<TextureAtlasSprite> sprites) {
         if (sprites == null || sprites.isEmpty()) {
+            if (indexedCount != 0 || indexedFirst != null) {
+                uvAnimGrid = new byte[UV_GRID_DIM * UV_GRID_DIM];
+                waterMask0 = 0L;
+                waterMask1 = 0L;
+                lavaMask0 = 0L;
+                lavaMask1 = 0L;
+                hasSpecialDynamicSprites = false;
+                indexedCount = 0;
+                indexedFirst = null;
+            }
             return;
         }
         TextureAtlasSprite first = sprites.get(0);
@@ -99,11 +109,18 @@ public final class SmartAnimations {
                 }
             }
 
+            float minU = sp.getMinU();
+            float maxU = sp.getMaxU();
+            float minV = sp.getMinV();
+            float maxV = sp.getMaxV();
+            if (!Float.isFinite(minU) || !Float.isFinite(maxU) || !Float.isFinite(minV) || !Float.isFinite(maxV)) {
+                continue;
+            }
             byte encoded = (byte) (bitIdx + 1); // 1..128 (interprété non signé & 0xFF)
-            int x0 = clampGrid((int) Math.floor(sp.getMinU() * UV_GRID_DIM));
-            int x1 = clampGrid((int) Math.floor(Math.max(sp.getMinU(), sp.getMaxU() - 1e-5F) * UV_GRID_DIM));
-            int y0 = clampGrid((int) Math.floor(sp.getMinV() * UV_GRID_DIM));
-            int y1 = clampGrid((int) Math.floor(Math.max(sp.getMinV(), sp.getMaxV() - 1e-5F) * UV_GRID_DIM));
+            int x0 = PureFPSMath.clampInt((int) Math.floor(minU * UV_GRID_DIM), 0, UV_GRID_MASK);
+            int x1 = PureFPSMath.clampInt((int) Math.floor(Math.max(minU, maxU - 1e-5F) * UV_GRID_DIM), 0, UV_GRID_MASK);
+            int y0 = PureFPSMath.clampInt((int) Math.floor(minV * UV_GRID_DIM), 0, UV_GRID_MASK);
+            int y1 = PureFPSMath.clampInt((int) Math.floor(Math.max(minV, maxV - 1e-5F) * UV_GRID_DIM), 0, UV_GRID_MASK);
             for (int gy = y0; gy <= y1; gy++) {
                 int row = gy << 7;
                 for (int gx = x0; gx <= x1; gx++) {
@@ -120,10 +137,6 @@ public final class SmartAnimations {
         hasSpecialDynamicSprites = special;
         indexedCount = sprites.size();
         indexedFirst = first;
-    }
-
-    private static int clampGrid(int v) {
-        return v < 0 ? 0 : (v > UV_GRID_MASK ? UV_GRID_MASK : v);
     }
 
     public static void beginChunkBuild() {
@@ -150,20 +163,6 @@ public final class SmartAnimations {
         st.building = false;
         st.mask0 = 0L;
         st.mask1 = 0L;
-    }
-
-    public static void markSpriteVisible(TextureAtlasSprite sprite) {
-        if (sprite instanceof MixinBridges.AnimatedSpriteAccess) {
-            int idx = ((MixinBridges.AnimatedSpriteAccess) sprite).purefps$getAnimIndex();
-            if (idx >= 0 && idx < MAX_BITS) {
-                if (idx < 64) {
-                    accumulatedMask0 |= (1L << idx);
-                } else {
-                    accumulatedMask1 |= (1L << (idx - 64));
-                }
-                hasFreshFrameData = true;
-            }
-        }
     }
 
     private static void mergeMasksIntoCurrent(BuildState st, long m0, long m1) {
@@ -207,7 +206,7 @@ public final class SmartAnimations {
      * Agrège les bitmasks d'un BakedModel d'item lors du rendu mis en cache (FastItemModelCache).
      */
     public static void collectQuadsMask(List<BakedQuad> quads, long[] outMasks) {
-        if (quads == null || quads.isEmpty()) {
+        if (quads == null || quads.isEmpty() || outMasks == null || outMasks.length < 2) {
             return;
         }
         byte[] grid = uvAnimGrid;
@@ -222,8 +221,11 @@ public final class SmartAnimations {
             if (vd != null && vd.length >= 26) {
                 float u = 0.5F * (Float.intBitsToFloat(vd[4]) + Float.intBitsToFloat(vd[18]));
                 float v = 0.5F * (Float.intBitsToFloat(vd[5]) + Float.intBitsToFloat(vd[19]));
-                int gx = clampGrid((int) Math.floor(u * UV_GRID_DIM));
-                int gy = clampGrid((int) Math.floor(v * UV_GRID_DIM));
+                if (!Float.isFinite(u) || !Float.isFinite(v)) {
+                    continue;
+                }
+                int gx = PureFPSMath.clampInt((int) Math.floor(u * UV_GRID_DIM), 0, UV_GRID_MASK);
+                int gy = PureFPSMath.clampInt((int) Math.floor(v * UV_GRID_DIM), 0, UV_GRID_MASK);
                 int encoded = grid[(gy << 7) | gx] & 0xFF;
                 if (encoded != 0) {
                     int bitIdx = encoded - 1;
@@ -323,7 +325,7 @@ public final class SmartAnimations {
         }
         if (sprite instanceof MixinBridges.AnimatedSpriteAccess) {
             int bitIdx = ((MixinBridges.AnimatedSpriteAccess) sprite).purefps$getAnimIndex();
-            if (bitIdx >= 0 && !isBitActive(bitIdx)) {
+            if (bitIdx >= 0 && bitIdx < MAX_BITS && !isBitActive(bitIdx)) {
                 return false;
             }
         }

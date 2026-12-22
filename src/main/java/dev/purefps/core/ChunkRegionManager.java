@@ -114,8 +114,13 @@ public final class ChunkRegionManager {
         final int[] writeByteOff = new int[FACE_BUCKET_COUNT];
 
         byte[] ensureBuckets(int quadCount) {
+            if (quadCount <= 0) {
+                return buckets;
+            }
             if (buckets.length < quadCount) {
-                buckets = new byte[Math.max(quadCount, buckets.length << 1)];
+                long doubled = (long) buckets.length << 1;
+                int newCap = (int) Math.min(Math.max((long) quadCount, doubled), (long) (Integer.MAX_VALUE - 8));
+                buckets = new byte[newCap];
             }
             return buckets;
         }
@@ -171,6 +176,9 @@ public final class ChunkRegionManager {
     }
 
     public static void fillStaticAntiSeamMatrix(FloatBuffer dst) {
+        if (dst == null || dst.capacity() < 16) {
+            return;
+        }
         dst.clear();
         dst.put(STATIC_ANTI_SEAM_MATRIX, 0, 16);
         dst.flip();
@@ -239,10 +247,6 @@ public final class ChunkRegionManager {
                 && hasGL30Vao
                 && !indirectRingFailed
                 && PureFPSConfig.hardwareRegionVao;
-    }
-
-    public static boolean isHardwareVaoEnabled() {
-        return hasGL30Vao && PureFPSConfig.hardwareRegionVao;
     }
 
     public static boolean canSkipVao0ClientStates(EnumWorldBlockLayer layer) {
@@ -314,7 +318,7 @@ public final class ChunkRegionManager {
     }
 
     public static void scheduleArenaSlotFree(RegionLayerArena arena, int firstVertex, int allocVertices) {
-        if (arena == null || arena.vboId < 0 || firstVertex < 0 || allocVertices <= 0) {
+        if (arena == null || arena.vboId <= 0 || firstVertex < 0 || allocVertices <= 0) {
             return;
         }
         DEFERRED_FREES.addLast(new DeferredSlotFree(arena, firstVertex, allocVertices, currentFrameIndex + DEFERRED_FREE_FRAMES));
@@ -329,17 +333,21 @@ public final class ChunkRegionManager {
     static void drainDeferredFrees(long frameIndex, long nowMs) {
         while (!DEFERRED_FREES.isEmpty()) {
             DeferredSlotFree head = DEFERRED_FREES.peekFirst();
+            if (head == null) {
+                DEFERRED_FREES.pollFirst();
+                continue;
+            }
             if (head.retireFrame > frameIndex) {
                 break;
             }
             DEFERRED_FREES.pollFirst();
-            if (head.arena != null && head.arena.vboId >= 0) {
+            if (head.arena != null && head.arena.vboId > 0) {
                 head.arena.allocator.free(head.firstVertex, head.allocVertices);
                 head.arena.markFreeCheck(nowMs);
             }
         }
 
-        if (!ARENAS.isEmpty() && (nowMs - lastArenaPruneMs) >= 1000L) {
+        if (!ARENAS.isEmpty() && (nowMs - lastArenaPruneMs >= 1000L || nowMs < lastArenaPruneMs)) {
             lastArenaPruneMs = nowMs;
             Iterator<Map.Entry<Long, RegionLayerArena>> it = ARENAS.entrySet().iterator();
             while (it.hasNext()) {
@@ -349,7 +357,7 @@ public final class ChunkRegionManager {
                     continue;
                 }
                 if (arena.allocator.getLiveAllocations() == 0) {
-                    if (arena.emptySinceMs == 0L) {
+                    if (arena.emptySinceMs == 0L || nowMs < arena.emptySinceMs) {
                         arena.emptySinceMs = nowMs;
                     } else if ((nowMs - arena.emptySinceMs) >= EMPTY_ARENA_GRACE_MS) {
                         arena.destroy();
@@ -368,16 +376,15 @@ public final class ChunkRegionManager {
         DEFERRED_FREES.addLast(new DeferredSlotFree(arena, firstVert, allocVerts, currentFrame + DEFERRED_FREE_FRAMES));
     }
 
-    static int getPendingDeferredFreeCountForTest() {
-        return DEFERRED_FREES.size();
-    }
-
     static void clearDeferredFreesForTest() {
         DEFERRED_FREES.clear();
         currentFrameIndex = 0L;
     }
 
     public static ByteBuffer acquireWorkerTriBuffer(int requiredBytes) {
+        if (requiredBytes <= 0) {
+            return ByteBuffer.allocateDirect(0).order(ByteOrder.nativeOrder());
+        }
         for (int i = 0; i < BUCKET_MAX.length; i++) {
             if (requiredBytes <= BUCKET_MAX[i]) {
                 ByteBuffer b = pollBucket(POOLS[i], POOL_COUNTS[i], requiredBytes);
@@ -387,10 +394,20 @@ public final class ChunkRegionManager {
         return ByteBuffer.allocateDirect(requiredBytes).order(ByteOrder.nativeOrder());
     }
 
+    private static void decrementNonNegative(AtomicInteger count) {
+        int c;
+        do {
+            c = count.get();
+            if (c <= 0) {
+                return;
+            }
+        } while (!count.compareAndSet(c, c - 1));
+    }
+
     private static ByteBuffer pollBucket(ConcurrentLinkedQueue<ByteBuffer> queue, AtomicInteger count, int requiredBytes) {
         ByteBuffer candidate = queue.poll();
         if (candidate != null) {
-            count.decrementAndGet();
+            decrementNonNegative(count);
             if (candidate.capacity() >= requiredBytes) {
                 candidate.clear();
                 return candidate;
@@ -400,16 +417,16 @@ public final class ChunkRegionManager {
     }
 
     public static void releaseWorkerTriBuffer(ByteBuffer buf) {
-        if (buf == null) {
+        if (buf == null || !buf.isDirect() || buf.isReadOnly()) {
             return;
         }
         int cap = buf.capacity();
-        if (cap > BUCKET_MAX[BUCKET_MAX.length - 1]) {
+        if (cap < BUCKET_MAX[0] || cap > BUCKET_MAX[BUCKET_MAX.length - 1]) {
             return;
         }
         buf.clear();
-        for (int i = 0; i < BUCKET_MAX.length; i++) {
-            if (cap <= BUCKET_MAX[i]) {
+        for (int i = BUCKET_MAX.length - 1; i >= 0; i--) {
+            if (cap >= BUCKET_MAX[i]) {
                 offerBucket(POOLS[i], POOL_COUNTS[i], buf);
                 return;
             }
@@ -423,7 +440,7 @@ public final class ChunkRegionManager {
         if (count.incrementAndGet() <= MAX_PER_BUCKET) {
             queue.offer(buf);
         } else {
-            count.decrementAndGet();
+            decrementNonNegative(count);
         }
     }
 
@@ -449,6 +466,9 @@ public final class ChunkRegionManager {
      * 0=DOWN(-Y), 1=UP(+Y), 2=NORTH(-Z), 3=SOUTH(+Z), 4=WEST(-X), 5=EAST(+X), 6=UNASSIGNED (diagonales/pentes).
      */
     public static int classifyQuadFace(ByteBuffer srcBytes, int quadByteOffset) {
+        if (srcBytes == null || quadByteOffset < 0 || quadByteOffset > srcBytes.capacity() - 112) {
+            return FACE_UNASSIGNED;
+        }
         float x0 = srcBytes.getFloat(quadByteOffset);
         float y0 = srcBytes.getFloat(quadByteOffset + 4);
         float z0 = srcBytes.getFloat(quadByteOffset + 8);
@@ -469,7 +489,7 @@ public final class ChunkRegionManager {
         float ny2 = ny * ny;
         float nz2 = nz * nz;
         float lenSq = nx2 + ny2 + nz2;
-        if (lenSq < 1.0E-8F) {
+        if (!(lenSq >= 1.0E-8F) || Float.isInfinite(lenSq)) {
             return FACE_UNASSIGNED;
         }
         float axisThreshold = lenSq * 0.998F;
@@ -571,14 +591,29 @@ public final class ChunkRegionManager {
             int[] outFaceStarts,
             int[] outFaceCounts
     ) {
-        int quadCount = quadVertexCount >> 2;
-        int requiredBytes = quadCount * (RegionLayerArena.VERTEX_STRIDE_BYTES * 4);
+        if (srcBytes == null || dstBytes == null || outFaceStarts == null || outFaceCounts == null
+                || outFaceStarts.length < FACE_BUCKET_COUNT || outFaceCounts.length < FACE_BUCKET_COUNT
+                || quadVertexCount < 4) {
+            if (dstBytes != null) {
+                dstBytes.clear();
+                dstBytes.limit(0);
+            }
+            return;
+        }
+        int quadCount = quadVertexCount >>> 2;
+        long requiredBytesLong = (long) quadCount * (RegionLayerArena.VERTEX_STRIDE_BYTES * 4L);
+        if (requiredBytesLong <= 0L || requiredBytesLong > srcBytes.capacity() || requiredBytesLong > dstBytes.capacity()) {
+            dstBytes.clear();
+            dstBytes.limit(0);
+            return;
+        }
+        int requiredBytes = (int) requiredBytesLong;
         WorkerScratch scratch = WORKER_SCRATCH.get();
 
         int prevPos = srcBytes.position();
         int prevLimit = srcBytes.limit();
         try {
-            if (prevLimit < requiredBytes && srcBytes.capacity() >= requiredBytes) {
+            if (prevLimit < requiredBytes) {
                 srcBytes.limit(requiredBytes);
             }
             srcBytes.position(0);
@@ -594,6 +629,9 @@ public final class ChunkRegionManager {
             int srcOff = 0;
             for (int q = 0; q < quadCount; q++) {
                 int b = buckets[q] & 7;
+                if (b >= FACE_BUCKET_COUNT) {
+                    b = FACE_UNASSIGNED;
+                }
                 int dstOff = writeByteOff[b];
                 for (int v = 0; v < 4; v++) {
                     int so = srcOff + v * 28;
@@ -631,16 +669,35 @@ public final class ChunkRegionManager {
             int[] outFaceStarts,
             int[] outFaceCounts
     ) {
-        int quadCount = quadVertexCount >> 2;
-        int triVertexCount = quadCount * 6;
-        int requiredSrcBytes = quadCount * (RegionLayerArena.VERTEX_STRIDE_BYTES * 4);
-        int requiredDstBytes = triVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (srcBytes == null || dstBytes == null || outFaceStarts == null || outFaceCounts == null
+                || outFaceStarts.length < FACE_BUCKET_COUNT || outFaceCounts.length < FACE_BUCKET_COUNT
+                || quadVertexCount < 4) {
+            if (dstBytes != null) {
+                dstBytes.clear();
+                dstBytes.limit(0);
+            }
+            return 0;
+        }
+        int quadCount = quadVertexCount >>> 2;
+        long triVertexCountLong = (long) quadCount * 6L;
+        long requiredSrcBytesLong = (long) quadCount * (RegionLayerArena.VERTEX_STRIDE_BYTES * 4L);
+        long requiredDstBytesLong = triVertexCountLong * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (triVertexCountLong <= 0L || triVertexCountLong > Integer.MAX_VALUE
+                || requiredSrcBytesLong <= 0L || requiredSrcBytesLong > srcBytes.capacity()
+                || requiredDstBytesLong <= 0L || requiredDstBytesLong > dstBytes.capacity()) {
+            dstBytes.clear();
+            dstBytes.limit(0);
+            return 0;
+        }
+        int triVertexCount = (int) triVertexCountLong;
+        int requiredSrcBytes = (int) requiredSrcBytesLong;
+        int requiredDstBytes = (int) requiredDstBytesLong;
         WorkerScratch scratch = WORKER_SCRATCH.get();
 
         int prevPos = srcBytes.position();
         int prevLimit = srcBytes.limit();
         try {
-            if (prevLimit < requiredSrcBytes && srcBytes.capacity() >= requiredSrcBytes) {
+            if (prevLimit < requiredSrcBytes) {
                 srcBytes.limit(requiredSrcBytes);
             }
             srcBytes.position(0);
@@ -656,6 +713,9 @@ public final class ChunkRegionManager {
             int srcOff = 0;
             for (int q = 0; q < quadCount; q++) {
                 int b = buckets[q] & 7;
+                if (b >= FACE_BUCKET_COUNT) {
+                    b = FACE_UNASSIGNED;
+                }
                 int dstOff = writeByteOff[b];
                 writeQuadAsTriangles(srcBytes, srcOff, dstBytes, dstOff, biasX, biasY, biasZ);
                 writeByteOff[b] = dstOff + 168;
@@ -682,60 +742,60 @@ public final class ChunkRegionManager {
             int posZ,
             boolean indexedQuads
     ) {
-        if (srcBytes == null) {
+        if (srcBytes == null || srcBytes.limit() <= 0) {
             return null;
         }
         int quadVertexCount = (srcBytes.limit() / RegionLayerArena.VERTEX_STRIDE_BYTES) & ~3;
         if (quadVertexCount <= 0) {
             return null;
         }
-        int outVerts = indexedQuads ? quadVertexCount : ((quadVertexCount >> 2) * 6);
+        long outVertsLong = indexedQuads ? (long) quadVertexCount : ((long) (quadVertexCount >>> 2) * 6L);
+        long outBytesLong = outVertsLong * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (outVertsLong <= 0L || outVertsLong > Integer.MAX_VALUE || outBytesLong <= 0L || outBytesLong > Integer.MAX_VALUE) {
+            return null;
+        }
+        int outVerts = (int) outVertsLong;
         float localX = (float) (posX & 255);
         float localY = (float) posY;
         float localZ = (float) (posZ & 255);
 
-        ByteBuffer dst = acquireWorkerTriBuffer(outVerts * RegionLayerArena.VERTEX_STRIDE_BYTES);
-        int[] faceStarts = new int[FACE_BUCKET_COUNT];
-        int[] faceCounts = new int[FACE_BUCKET_COUNT];
-        if (indexedQuads) {
-            partitionAndTransformQuads(srcBytes, quadVertexCount, localX, localY, localZ, dst, faceStarts, faceCounts);
-        } else {
-            partitionAndTransformQuadsToTriangles(srcBytes, quadVertexCount, localX, localY, localZ, dst, faceStarts, faceCounts);
+        ByteBuffer dst = acquireWorkerTriBuffer((int) outBytesLong);
+        try {
+            int[] faceStarts = new int[FACE_BUCKET_COUNT];
+            int[] faceCounts = new int[FACE_BUCKET_COUNT];
+            if (indexedQuads) {
+                partitionAndTransformQuads(srcBytes, quadVertexCount, localX, localY, localZ, dst, faceStarts, faceCounts);
+            } else {
+                partitionAndTransformQuadsToTriangles(srcBytes, quadVertexCount, localX, localY, localZ, dst, faceStarts, faceCounts);
+            }
+            return new PrebakedChunk(dst, outVerts, indexedQuads, faceStarts, faceCounts);
+        } catch (RuntimeException | Error t) {
+            releaseWorkerTriBuffer(dst);
+            throw t;
         }
-        return new PrebakedChunk(dst, outVerts, indexedQuads, faceStarts, faceCounts);
-    }
-
-    /**
-     * Exécuté sur ChunkRenderWorker (Tier-1 Indirect) : transforme 4 sommets/quad en coordonnées régionales (-33 % volume).
-     */
-    public static ByteBuffer bakeChunkToRegionQuads(ByteBuffer srcBytes, int posX, int posY, int posZ) {
-        if (srcBytes == null) {
-            return null;
-        }
-        int quadVertexCount = (srcBytes.limit() / RegionLayerArena.VERTEX_STRIDE_BYTES) & ~3;
-        if (quadVertexCount <= 0) {
-            return null;
-        }
-        ByteBuffer dst = acquireWorkerTriBuffer(quadVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES);
-        transformBlockVertices(srcBytes, quadVertexCount, (float) (posX & 255), (float) posY, (float) (posZ & 255), dst);
-        return dst;
     }
 
     /**
      * Exécuté sur ChunkRenderWorker (Tier-2 Fallback) : convertit les quads en triangles régionaux hors thread OpenGL.
      */
     public static ByteBuffer bakeChunkToRegionTriangles(ByteBuffer srcBytes, int posX, int posY, int posZ) {
-        if (srcBytes == null) {
+        if (srcBytes == null || srcBytes.limit() <= 0) {
             return null;
         }
         int quadVertexCount = srcBytes.limit() / RegionLayerArena.VERTEX_STRIDE_BYTES;
-        int triVertexCount = (quadVertexCount >> 2) * 6;
-        if (triVertexCount <= 0) {
+        long triVertexCountLong = (long) (quadVertexCount >>> 2) * 6L;
+        long outBytesLong = triVertexCountLong * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (triVertexCountLong <= 0L || triVertexCountLong > Integer.MAX_VALUE || outBytesLong <= 0L || outBytesLong > Integer.MAX_VALUE) {
             return null;
         }
-        ByteBuffer dst = acquireWorkerTriBuffer(triVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES);
-        transformBlockQuadsToTriangles(srcBytes, quadVertexCount, (float) (posX & 255), (float) posY, (float) (posZ & 255), dst);
-        return dst;
+        ByteBuffer dst = acquireWorkerTriBuffer((int) outBytesLong);
+        try {
+            transformBlockQuadsToTriangles(srcBytes, quadVertexCount, (float) (posX & 255), (float) posY, (float) (posZ & 255), dst);
+            return dst;
+        } catch (RuntimeException | Error t) {
+            releaseWorkerTriBuffer(dst);
+            throw t;
+        }
     }
 
     public static void setPendingPrebakedUpload(
@@ -806,10 +866,11 @@ public final class ChunkRegionManager {
             return;
         }
         if (backingByteBuf != null && !backingByteBuf.isReadOnly()) {
-            int requiredBytes = vertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
-            if (requiredBytes > backingByteBuf.capacity()) {
+            long requiredBytesLong = (long) vertexCount * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
+            if (requiredBytesLong <= 0L || requiredBytesLong > backingByteBuf.capacity()) {
                 return;
             }
+            int requiredBytes = (int) requiredBytesLong;
             int prevPos = backingByteBuf.position();
             int prevLimit = backingByteBuf.limit();
             try {
@@ -821,6 +882,9 @@ public final class ChunkRegionManager {
                     backingByteBuf.putFloat(byteOff + 4, backingByteBuf.getFloat(byteOff + 4) * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
                     backingByteBuf.putFloat(byteOff + 8, backingByteBuf.getFloat(byteOff + 8) * ANTI_SEAM_SCALE + ANTI_SEAM_BIAS);
                 }
+                if (WORKER_BAKED_BUFFERS.size() > 4096) {
+                    WORKER_BAKED_BUFFERS.clear();
+                }
                 WORKER_BAKED_BUFFERS.add(backingByteBuf);
             } finally {
                 backingByteBuf.position(0);
@@ -828,10 +892,11 @@ public final class ChunkRegionManager {
                 backingByteBuf.position(prevPos);
             }
         } else if (floatBuf != null && !floatBuf.isReadOnly()) {
-            int requiredFloats = vertexCount * 7;
-            if (requiredFloats > floatBuf.capacity()) {
+            long requiredFloatsLong = (long) vertexCount * 7L;
+            if (requiredFloatsLong <= 0L || requiredFloatsLong > floatBuf.capacity()) {
                 return;
             }
+            int requiredFloats = (int) requiredFloatsLong;
             int prevPos = floatBuf.position();
             int prevLimit = floatBuf.limit();
             try {
@@ -856,20 +921,45 @@ public final class ChunkRegionManager {
     }
 
     private static void ensureStagingCapacity(int requiredBytes) {
-        if (stagingBuffer.capacity() < requiredBytes) {
-            int newCap = Math.max(stagingBuffer.capacity() << 1, requiredBytes);
-            stagingBuffer = ByteBuffer.allocateDirect(newCap).order(ByteOrder.nativeOrder());
+        if (requiredBytes <= 0 || stagingBuffer.capacity() >= requiredBytes) {
+            return;
         }
+        long doubled = (long) stagingBuffer.capacity() << 1;
+        int newCap = (int) Math.min(Math.max(doubled, (long) requiredBytes), (long) Integer.MAX_VALUE);
+        stagingBuffer = ByteBuffer.allocateDirect(newCap).order(ByteOrder.nativeOrder());
     }
 
     public static ByteBuffer prepareChunkAntiSeamBuffer(ByteBuffer srcBytes, int vertexCount) {
-        ensureStagingCapacity(vertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES);
+        if (srcBytes == null || vertexCount <= 0) {
+            stagingBuffer.clear();
+            stagingBuffer.limit(0);
+            return stagingBuffer;
+        }
+        long requiredBytesLong = (long) vertexCount * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (requiredBytesLong <= 0L || requiredBytesLong > Integer.MAX_VALUE) {
+            stagingBuffer.clear();
+            stagingBuffer.limit(0);
+            return stagingBuffer;
+        }
+        ensureStagingCapacity((int) requiredBytesLong);
         transformBlockVertices(srcBytes, vertexCount, 0.0F, 0.0F, 0.0F, stagingBuffer);
         return stagingBuffer;
     }
 
     public static ByteBuffer prepareChunkTrianglesBuffer(ByteBuffer srcBytes, int quadVertexCount) {
-        ensureStagingCapacity(((quadVertexCount >> 2) * 6) * RegionLayerArena.VERTEX_STRIDE_BYTES);
+        if (srcBytes == null || quadVertexCount < 4) {
+            stagingBuffer.clear();
+            stagingBuffer.limit(0);
+            return stagingBuffer;
+        }
+        long triVertsLong = (long) (quadVertexCount >>> 2) * 6L;
+        long requiredBytesLong = triVertsLong * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (requiredBytesLong <= 0L || requiredBytesLong > Integer.MAX_VALUE) {
+            stagingBuffer.clear();
+            stagingBuffer.limit(0);
+            return stagingBuffer;
+        }
+        ensureStagingCapacity((int) requiredBytesLong);
         transformBlockQuadsToTriangles(srcBytes, quadVertexCount, 0.0F, 0.0F, 0.0F, stagingBuffer);
         return stagingBuffer;
     }
@@ -882,27 +972,44 @@ public final class ChunkRegionManager {
             float localOffsetZ,
             ByteBuffer dstBytes
     ) {
-        int requiredBytes = vertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (srcBytes == null || dstBytes == null || vertexCount <= 0) {
+            if (dstBytes != null) {
+                dstBytes.clear();
+                dstBytes.limit(0);
+            }
+            return;
+        }
+        long requiredBytesLong = (long) vertexCount * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (requiredBytesLong <= 0L || requiredBytesLong > srcBytes.capacity() || requiredBytesLong > dstBytes.capacity()) {
+            dstBytes.clear();
+            dstBytes.limit(0);
+            return;
+        }
+        int requiredBytes = (int) requiredBytesLong;
         int prevPos = srcBytes.position();
         int prevLimit = srcBytes.limit();
-        if (prevLimit < requiredBytes) {
-            srcBytes.limit(requiredBytes);
-        }
-        srcBytes.position(0);
-        dstBytes.clear();
+        try {
+            if (prevLimit < requiredBytes) {
+                srcBytes.limit(requiredBytes);
+            }
+            srcBytes.position(0);
+            dstBytes.clear();
 
-        for (int v = 0, byteOff = 0; v < vertexCount; v++, byteOff += RegionLayerArena.VERTEX_STRIDE_BYTES) {
-            dstBytes.putFloat(byteOff, srcBytes.getFloat(byteOff) + localOffsetX);
-            dstBytes.putFloat(byteOff + 4, srcBytes.getFloat(byteOff + 4) + localOffsetY);
-            dstBytes.putFloat(byteOff + 8, srcBytes.getFloat(byteOff + 8) + localOffsetZ);
-            dstBytes.putLong(byteOff + 12, srcBytes.getLong(byteOff + 12));
-            dstBytes.putLong(byteOff + 20, srcBytes.getLong(byteOff + 20));
-        }
+            for (int v = 0, byteOff = 0; v < vertexCount; v++, byteOff += RegionLayerArena.VERTEX_STRIDE_BYTES) {
+                dstBytes.putFloat(byteOff, srcBytes.getFloat(byteOff) + localOffsetX);
+                dstBytes.putFloat(byteOff + 4, srcBytes.getFloat(byteOff + 4) + localOffsetY);
+                dstBytes.putFloat(byteOff + 8, srcBytes.getFloat(byteOff + 8) + localOffsetZ);
+                dstBytes.putLong(byteOff + 12, srcBytes.getLong(byteOff + 12));
+                dstBytes.putLong(byteOff + 20, srcBytes.getLong(byteOff + 20));
+            }
 
-        srcBytes.limit(prevLimit);
-        srcBytes.position(prevPos);
-        dstBytes.position(0);
-        dstBytes.limit(requiredBytes);
+            dstBytes.position(0);
+            dstBytes.limit(requiredBytes);
+        } finally {
+            srcBytes.position(0);
+            srcBytes.limit(prevLimit);
+            srcBytes.position(prevPos);
+        }
     }
 
     public static void transformBlockVertices(
@@ -913,31 +1020,48 @@ public final class ChunkRegionManager {
             float localOffsetZ,
             ByteBuffer dstBytes
     ) {
-        int requiredBytes = vertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (srcBytes == null || dstBytes == null || vertexCount <= 0) {
+            if (dstBytes != null) {
+                dstBytes.clear();
+                dstBytes.limit(0);
+            }
+            return;
+        }
+        long requiredBytesLong = (long) vertexCount * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (requiredBytesLong <= 0L || requiredBytesLong > srcBytes.capacity() || requiredBytesLong > dstBytes.capacity()) {
+            dstBytes.clear();
+            dstBytes.limit(0);
+            return;
+        }
+        int requiredBytes = (int) requiredBytesLong;
         int prevPos = srcBytes.position();
         int prevLimit = srcBytes.limit();
-        if (prevLimit < requiredBytes) {
-            srcBytes.limit(requiredBytes);
+        try {
+            if (prevLimit < requiredBytes) {
+                srcBytes.limit(requiredBytes);
+            }
+            srcBytes.position(0);
+            dstBytes.clear();
+
+            float biasX = ANTI_SEAM_BIAS + localOffsetX;
+            float biasY = ANTI_SEAM_BIAS + localOffsetY;
+            float biasZ = ANTI_SEAM_BIAS + localOffsetZ;
+
+            for (int v = 0, byteOff = 0; v < vertexCount; v++, byteOff += RegionLayerArena.VERTEX_STRIDE_BYTES) {
+                dstBytes.putFloat(byteOff, srcBytes.getFloat(byteOff) * ANTI_SEAM_SCALE + biasX);
+                dstBytes.putFloat(byteOff + 4, srcBytes.getFloat(byteOff + 4) * ANTI_SEAM_SCALE + biasY);
+                dstBytes.putFloat(byteOff + 8, srcBytes.getFloat(byteOff + 8) * ANTI_SEAM_SCALE + biasZ);
+                dstBytes.putLong(byteOff + 12, srcBytes.getLong(byteOff + 12));
+                dstBytes.putLong(byteOff + 20, srcBytes.getLong(byteOff + 20));
+            }
+
+            dstBytes.position(0);
+            dstBytes.limit(requiredBytes);
+        } finally {
+            srcBytes.position(0);
+            srcBytes.limit(prevLimit);
+            srcBytes.position(prevPos);
         }
-        srcBytes.position(0);
-        dstBytes.clear();
-
-        float biasX = ANTI_SEAM_BIAS + localOffsetX;
-        float biasY = ANTI_SEAM_BIAS + localOffsetY;
-        float biasZ = ANTI_SEAM_BIAS + localOffsetZ;
-
-        for (int v = 0, byteOff = 0; v < vertexCount; v++, byteOff += RegionLayerArena.VERTEX_STRIDE_BYTES) {
-            dstBytes.putFloat(byteOff, srcBytes.getFloat(byteOff) * ANTI_SEAM_SCALE + biasX);
-            dstBytes.putFloat(byteOff + 4, srcBytes.getFloat(byteOff + 4) * ANTI_SEAM_SCALE + biasY);
-            dstBytes.putFloat(byteOff + 8, srcBytes.getFloat(byteOff + 8) * ANTI_SEAM_SCALE + biasZ);
-            dstBytes.putLong(byteOff + 12, srcBytes.getLong(byteOff + 12));
-            dstBytes.putLong(byteOff + 20, srcBytes.getLong(byteOff + 20));
-        }
-
-        srcBytes.limit(prevLimit);
-        srcBytes.position(prevPos);
-        dstBytes.position(0);
-        dstBytes.limit(requiredBytes);
     }
 
     public static int transformBlockQuadsToTriangles(
@@ -948,32 +1072,53 @@ public final class ChunkRegionManager {
             float localOffsetZ,
             ByteBuffer dstBytes
     ) {
-        int quadCount = quadVertexCount >> 2;
-        int triVertexCount = quadCount * 6;
-        int requiredSrcBytes = quadCount * (RegionLayerArena.VERTEX_STRIDE_BYTES * 4);
-        int requiredDstBytes = triVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (srcBytes == null || dstBytes == null || quadVertexCount < 4) {
+            if (dstBytes != null) {
+                dstBytes.clear();
+                dstBytes.limit(0);
+            }
+            return 0;
+        }
+        int quadCount = quadVertexCount >>> 2;
+        long triVertexCountLong = (long) quadCount * 6L;
+        long requiredSrcBytesLong = (long) quadCount * (RegionLayerArena.VERTEX_STRIDE_BYTES * 4L);
+        long requiredDstBytesLong = triVertexCountLong * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (triVertexCountLong <= 0L || triVertexCountLong > Integer.MAX_VALUE
+                || requiredSrcBytesLong <= 0L || requiredSrcBytesLong > srcBytes.capacity()
+                || requiredDstBytesLong <= 0L || requiredDstBytesLong > dstBytes.capacity()) {
+            dstBytes.clear();
+            dstBytes.limit(0);
+            return 0;
+        }
+        int triVertexCount = (int) triVertexCountLong;
+        int requiredSrcBytes = (int) requiredSrcBytesLong;
+        int requiredDstBytes = (int) requiredDstBytesLong;
 
         int prevPos = srcBytes.position();
         int prevLimit = srcBytes.limit();
-        if (prevLimit < requiredSrcBytes) {
-            srcBytes.limit(requiredSrcBytes);
+        try {
+            if (prevLimit < requiredSrcBytes) {
+                srcBytes.limit(requiredSrcBytes);
+            }
+            srcBytes.position(0);
+            dstBytes.clear();
+
+            float biasX = ANTI_SEAM_BIAS + localOffsetX;
+            float biasY = ANTI_SEAM_BIAS + localOffsetY;
+            float biasZ = ANTI_SEAM_BIAS + localOffsetZ;
+
+            for (int q = 0, srcOff = 0, dstOff = 0; q < quadCount; q++, srcOff += 112, dstOff += 168) {
+                writeQuadAsTriangles(srcBytes, srcOff, dstBytes, dstOff, biasX, biasY, biasZ);
+            }
+
+            dstBytes.position(0);
+            dstBytes.limit(requiredDstBytes);
+            return triVertexCount;
+        } finally {
+            srcBytes.position(0);
+            srcBytes.limit(prevLimit);
+            srcBytes.position(prevPos);
         }
-        srcBytes.position(0);
-        dstBytes.clear();
-
-        float biasX = ANTI_SEAM_BIAS + localOffsetX;
-        float biasY = ANTI_SEAM_BIAS + localOffsetY;
-        float biasZ = ANTI_SEAM_BIAS + localOffsetZ;
-
-        for (int q = 0, srcOff = 0, dstOff = 0; q < quadCount; q++, srcOff += 112, dstOff += 168) {
-            writeQuadAsTriangles(srcBytes, srcOff, dstBytes, dstOff, biasX, biasY, biasZ);
-        }
-
-        srcBytes.limit(prevLimit);
-        srcBytes.position(prevPos);
-        dstBytes.position(0);
-        dstBytes.limit(requiredDstBytes);
-        return triVertexCount;
     }
 
     /**
@@ -981,21 +1126,33 @@ public final class ChunkRegionManager {
      * Découpe proprement toute section > 65 536 sommets pour rester 100 % compatible avec QuadIndexBuffer uint16.
      */
     public static int encodeIndirectCommands(int[] firstVerts, int[] vertCounts, int batchCount, ByteBuffer dst) {
+        if (dst == null) {
+            return 0;
+        }
         dst.clear();
+        if (firstVerts == null || vertCounts == null || batchCount <= 0) {
+            dst.limit(0);
+            return 0;
+        }
+        int safeCount = Math.min(batchCount, Math.min(firstVerts.length, vertCounts.length));
         int cap = dst.capacity();
         int emitted = 0;
         int off = 0;
-        for (int i = 0; i < batchCount; i++) {
+        for (int i = 0; i < safeCount; i++) {
             int base = firstVerts[i];
-            int rem = vertCounts[i] & ~3;
+            int vc = vertCounts[i];
+            if (base < 0 || vc <= 0) {
+                continue;
+            }
+            int rem = vc & ~3;
             while (rem > 0) {
-                if (off + INDIRECT_CMD_BYTES > cap) {
+                if (off > cap - INDIRECT_CMD_BYTES) {
                     break;
                 }
                 int sliceVerts = rem > QuadIndexBuffer.MAX_USHORT_VERTICES
                         ? QuadIndexBuffer.MAX_USHORT_VERTICES
                         : rem;
-                int indexCount = (sliceVerts >> 2) * 6;
+                int indexCount = (sliceVerts >>> 2) * 6;
                 dst.putInt(off, indexCount);      // count
                 dst.putInt(off + 4, 1);           // instanceCount
                 dst.putInt(off + 8, 0);           // firstIndex (toujours 0 dans QuadIndexBuffer)
@@ -1003,6 +1160,9 @@ public final class ChunkRegionManager {
                 dst.putInt(off + 16, 0);          // baseInstance
                 off += INDIRECT_CMD_BYTES;
                 emitted++;
+                if ((long) base + (long) sliceVerts > Integer.MAX_VALUE) {
+                    break;
+                }
                 base += sliceVerts;
                 rem -= sliceVerts;
             }
@@ -1013,6 +1173,9 @@ public final class ChunkRegionManager {
     }
 
     private static void uploadToArenaZeroStall(int arenaVboId, long dstByteOffset, ByteBuffer uploadBuf) {
+        if (arenaVboId <= 0 || dstByteOffset < 0L || uploadBuf == null) {
+            return;
+        }
         int byteLen = uploadBuf.remaining();
         if (byteLen <= 0) {
             return;
@@ -1023,21 +1186,30 @@ public final class ChunkRegionManager {
             }
             if (uploadStagingVboId > 0) {
                 // Orphaning du staging VBO + copie GPU->GPU : zéro stall implicite sur arenaVboId !
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, uploadStagingVboId);
-                GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, uploadBuf, GL15.GL_STREAM_DRAW);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                try {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, uploadStagingVboId);
+                    GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, uploadBuf, GL15.GL_STREAM_DRAW);
+                } finally {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                }
 
-                GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, uploadStagingVboId);
-                GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, arenaVboId);
-                GL31.glCopyBufferSubData(GL31.GL_COPY_READ_BUFFER, GL31.GL_COPY_WRITE_BUFFER, 0L, dstByteOffset, byteLen);
-                GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, 0);
-                GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, 0);
+                try {
+                    GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, uploadStagingVboId);
+                    GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, arenaVboId);
+                    GL31.glCopyBufferSubData(GL31.GL_COPY_READ_BUFFER, GL31.GL_COPY_WRITE_BUFFER, 0L, dstByteOffset, byteLen);
+                } finally {
+                    GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, 0);
+                    GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, 0);
+                }
                 return;
             }
         }
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
-        GL15.glBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, dstByteOffset, uploadBuf);
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+        try {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
+            GL15.glBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, dstByteOffset, uploadBuf);
+        } finally {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+        }
     }
 
     /**
@@ -1076,9 +1248,16 @@ public final class ChunkRegionManager {
         }
 
         boolean indexedMode = arena.indexedQuads;
-        int storedVertexCount = indexedMode ? quadVertexCount : ((quadVertexCount >> 2) * 6);
-        fvb.purefps$setVertexCount(storedVertexCount);
-        fvb.purefps$setIndexedArenaChunk(indexedMode);
+        long storedVertexCountLong = indexedMode ? (long) quadVertexCount : ((long) (quadVertexCount >>> 2) * 6L);
+        long requiredBytesLong = storedVertexCountLong * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
+        if (storedVertexCountLong <= 0L || storedVertexCountLong > Integer.MAX_VALUE
+                || requiredBytesLong <= 0L || requiredBytesLong > Integer.MAX_VALUE) {
+            fvb.purefps$setVertexCount(0);
+            fvb.purefps$setIndexedArenaChunk(false);
+            fvb.purefps$releaseArenaSlot();
+            return;
+        }
+        int storedVertexCount = (int) storedVertexCountLong;
 
         float localX = (float) (posX - arena.originX);
         float localY = (float) posY;
@@ -1090,8 +1269,7 @@ public final class ChunkRegionManager {
         CONSUMED_FACE_RANGES[0] = null;
         CONSUMED_FACE_RANGES[1] = null;
         if (uploadBuf == null) {
-            int requiredBytes = storedVertexCount * RegionLayerArena.VERTEX_STRIDE_BYTES;
-            ensureStagingCapacity(requiredBytes);
+            ensureStagingCapacity((int) requiredBytesLong);
             faceStarts = new int[FACE_BUCKET_COUNT];
             faceCounts = new int[FACE_BUCKET_COUNT];
             if (indexedMode) {
@@ -1111,9 +1289,12 @@ public final class ChunkRegionManager {
         int newFirst = arena.allocator.allocate(alignedVerts);
         int requiredCap = arena.allocator.getHighWaterMark();
         boolean useVao = hasGL30Vao && PureFPSConfig.hardwareRegionVao;
-        arena.ensureCapacity(requiredCap, prevHwm, hasGL31Copy, useVao);
+        if (newFirst >= 0) {
+            arena.ensureCapacity(requiredCap, prevHwm, hasGL31Copy, useVao);
+        }
 
-        if (arena.vboId < 0 || newFirst < 0 || (long) newFirst + storedVertexCount > (long) arena.capacityVertices) {
+        if (arena.vboId <= 0 || newFirst < 0 || alignedVerts <= 0
+                || (long) newFirst + (long) alignedVerts > (long) arena.capacityVertices) {
             if (newFirst >= 0 && alignedVerts > 0) {
                 arena.allocator.free(newFirst, alignedVerts);
             }
@@ -1124,7 +1305,7 @@ public final class ChunkRegionManager {
         }
 
         // Diffère la libération de l'ancien slot de 3 frames (zéro hazard mémoire GPU)
-        if (prevArena != null && prevArena.vboId >= 0 && prevFirst >= 0 && prevAlloc > 0) {
+        if (prevArena != null && prevArena.vboId > 0 && prevFirst >= 0 && prevAlloc > 0) {
             scheduleArenaSlotFree(prevArena, prevFirst, prevAlloc);
         }
 
@@ -1134,58 +1315,103 @@ public final class ChunkRegionManager {
                 uploadBuf
         );
 
+        fvb.purefps$setVertexCount(storedVertexCount);
+        fvb.purefps$setIndexedArenaChunk(indexedMode);
         fvb.purefps$setArenaSlot(arena, newFirst, alignedVerts);
         fvb.purefps$setFaceRanges(faceStarts, faceCounts);
     }
 
     private static long uploadIndirectCommandsToRing(ByteBuffer cmdBytes, int cmdCount) {
-        if (indirectRingVboId <= 0) {
-            indirectRingVboId = OpenGlHelper.glGenBuffers();
+        if (cmdBytes == null || cmdCount <= 0) {
+            return -1L;
+        }
+        long byteLenLong = (long) cmdCount * (long) INDIRECT_CMD_BYTES;
+        if (byteLenLong <= 0L || byteLenLong > Integer.MAX_VALUE || cmdBytes.remaining() < (int) byteLenLong) {
+            return -1L;
+        }
+        int byteLen = (int) byteLenLong;
+
+        boolean bound = false;
+        boolean newlyAllocated = false;
+        try {
             if (indirectRingVboId <= 0) {
-                indirectRingFailed = true;
-                return -1L;
-            }
-            GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, indirectRingVboId);
-            GL15.glBufferData(GL40.GL_DRAW_INDIRECT_BUFFER, INDIRECT_RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-            indirectRingWriteCmd = 0;
-        } else {
-            GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, indirectRingVboId);
-        }
-
-        int byteLen = cmdCount * INDIRECT_CMD_BYTES;
-        if (cmdCount > INDIRECT_RING_CAPACITY_CMDS) {
-            GL15.glBufferData(GL40.GL_DRAW_INDIRECT_BUFFER, cmdBytes, GL15.GL_STREAM_DRAW);
-            indirectRingWriteCmd = 0;
-            return 0L;
-        }
-        if (indirectRingWriteCmd + cmdCount > INDIRECT_RING_CAPACITY_CMDS) {
-            GL15.glBufferData(GL40.GL_DRAW_INDIRECT_BUFFER, INDIRECT_RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-            indirectRingWriteCmd = 0;
-        }
-        long byteOffset = (long) indirectRingWriteCmd * INDIRECT_CMD_BYTES;
-        indirectRingWriteCmd += cmdCount;
-
-        if (hasGL30Vao) {
-            ByteBuffer mapped = GL30.glMapBufferRange(
-                    GL40.GL_DRAW_INDIRECT_BUFFER,
-                    byteOffset,
-                    byteLen,
-                    MAP_FLAGS_UNSYNC,
-                    indirectMappedScratch
-            );
-            if (mapped != null) {
-                indirectMappedScratch = mapped;
-                try {
-                    mapped.clear();
-                    mapped.put(cmdBytes);
-                } finally {
-                    GL15.glUnmapBuffer(GL40.GL_DRAW_INDIRECT_BUFFER);
+                int gen = OpenGlHelper.glGenBuffers();
+                if (gen <= 0) {
+                    indirectRingFailed = true;
+                    return -1L;
                 }
-                return byteOffset;
+                indirectRingVboId = gen;
+                newlyAllocated = true;
+                GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, indirectRingVboId);
+                bound = true;
+                GL15.glBufferData(GL40.GL_DRAW_INDIRECT_BUFFER, INDIRECT_RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
+                indirectRingWriteCmd = 0;
+            } else {
+                GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, indirectRingVboId);
+                bound = true;
             }
+
+            if (cmdCount > INDIRECT_RING_CAPACITY_CMDS) {
+                GL15.glBufferData(GL40.GL_DRAW_INDIRECT_BUFFER, cmdBytes, GL15.GL_STREAM_DRAW);
+                indirectRingWriteCmd = 0;
+                return 0L;
+            }
+            if (indirectRingWriteCmd > INDIRECT_RING_CAPACITY_CMDS - cmdCount) {
+                GL15.glBufferData(GL40.GL_DRAW_INDIRECT_BUFFER, INDIRECT_RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
+                indirectRingWriteCmd = 0;
+            }
+            long byteOffset = (long) indirectRingWriteCmd * (long) INDIRECT_CMD_BYTES;
+            indirectRingWriteCmd += cmdCount;
+
+            if (hasGL30Vao) {
+                int savedPos = cmdBytes.position();
+                ByteBuffer mapped = GL30.glMapBufferRange(
+                        GL40.GL_DRAW_INDIRECT_BUFFER,
+                        byteOffset,
+                        byteLen,
+                        MAP_FLAGS_UNSYNC,
+                        indirectMappedScratch
+                );
+                if (mapped != null) {
+                    indirectMappedScratch = mapped;
+                    boolean unmappedOk = false;
+                    try {
+                        if (mapped.capacity() >= cmdBytes.remaining()) {
+                            mapped.clear();
+                            mapped.put(cmdBytes);
+                            unmappedOk = true;
+                        }
+                    } finally {
+                        boolean glOk = GL15.glUnmapBuffer(GL40.GL_DRAW_INDIRECT_BUFFER);
+                        if (!glOk) {
+                            unmappedOk = false;
+                        }
+                    }
+                    if (unmappedOk) {
+                        return byteOffset;
+                    }
+                    cmdBytes.position(savedPos);
+                }
+            }
+            GL15.glBufferSubData(GL40.GL_DRAW_INDIRECT_BUFFER, byteOffset, cmdBytes);
+            return byteOffset;
+        } catch (RuntimeException | Error t) {
+            if (bound) {
+                try {
+                    GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, 0);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            if (newlyAllocated) {
+                indirectRingVboId = GlStateCache.deleteBufferSafe(indirectRingVboId);
+                indirectRingWriteCmd = 0;
+            }
+            indirectRingFailed = true;
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return -1L;
         }
-        GL15.glBufferSubData(GL40.GL_DRAW_INDIRECT_BUFFER, byteOffset, cmdBytes);
-        return byteOffset;
     }
 
     public static void renderLayer(
@@ -1195,6 +1421,9 @@ public final class ChunkRegionManager {
             double viewY,
             double viewZ
     ) {
+        if (layer == null || renderChunks == null) {
+            return;
+        }
         int count = renderChunks.size();
         if (count == 0) {
             return;
@@ -1213,6 +1442,9 @@ public final class ChunkRegionManager {
             ACTIVE_BATCH_ARENAS.clear();
             for (int i = 0; i < count; i++) {
                 RenderChunk rc = renderChunks.get(i);
+                if (rc == null) {
+                    continue;
+                }
                 if (trackAnims) {
                     SmartAnimations.markCompiledChunkVisible(rc.getCompiledChunk());
                 }
@@ -1227,13 +1459,16 @@ public final class ChunkRegionManager {
                 }
                 RegionLayerArena arena = fvb.purefps$getArena();
                 int firstVert = fvb.purefps$getArenaFirstVertex();
-                if (arena != null && arena.vboId >= 0 && firstVert >= 0) {
+                if (arena != null && arena.vboId > 0 && firstVert >= 0) {
                     boolean wasEmpty = (arena.batchSize == 0);
                     // Wave 4.1 : 6-Direction Face-Plane Culling (-45 % sommets Vertex Shader sans perte visuelle)
                     int[] faceStarts = fvb.purefps$getFaceStarts();
                     int[] faceCounts = fvb.purefps$getFaceCounts();
                     BlockPos bp = rc.getPosition();
-                    if (faceStarts != null && faceCounts != null && bp != null) {
+                    if (faceStarts != null && faceCounts != null
+                            && faceStarts.length >= FACE_BUCKET_COUNT
+                            && faceCounts.length >= FACE_BUCKET_COUNT
+                            && bp != null) {
                         int minX = bp.getX(), minY = bp.getY(), minZ = bp.getZ();
                         // Marge 0.05D pour compenser l'échelle anti-couture 1.0005 autour du centre de section
                         if (faceCounts[0] > 0 && viewY < (double) (minY + 16) + 0.05D) arena.addDrawCommand(firstVert + faceStarts[0], faceCounts[0]);
@@ -1261,6 +1496,7 @@ public final class ChunkRegionManager {
                 boolean anyVaoBound = false;
                 boolean vaoCurrentlyBound = false;
                 boolean indirectBufferBound = false;
+                boolean arrayBufferBound = false;
                 OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
 
                 GlStateManager.pushMatrix();
@@ -1268,17 +1504,17 @@ public final class ChunkRegionManager {
                     float prevTx = 0.0F;
                     float prevTy = 0.0F;
                     float prevTz = 0.0F;
+                    final float ty = (float) (-viewY);
 
                     for (int a = 0; a < arenaCount; a++) {
                         RegionLayerArena arena = ACTIVE_BATCH_ARENAS.get(a);
                         int n = arena.batchSize;
                         arena.batchSize = 0;
-                        if (n <= 0 || arena.vboId < 0) {
+                        if (n <= 0 || arena.vboId <= 0) {
                             continue;
                         }
 
                         float tx = (float) ((double) arena.originX - viewX);
-                        float ty = (float) (-viewY);
                         float tz = (float) ((double) arena.originZ - viewZ);
                         float dx = tx - prevTx;
                         float dy = ty - prevTy;
@@ -1304,59 +1540,70 @@ public final class ChunkRegionManager {
                                 vao0StatesEnabledHere = true;
                             }
                             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arena.vboId);
+                            arrayBufferBound = true;
                             setupBlockArrayPointers();
                         }
 
                         if (arena.indexedQuads && vaoCurrentlyBound && (hasGL43Indirect || hasArbIndirect) && !indirectRingFailed) {
-                            int neededCmds = 0;
+                            long neededCmdsLong = 0L;
                             for (int k = 0; k < n; k++) {
                                 int vc = arena.batchCount[k] & ~3;
                                 if (vc > 0) {
-                                    neededCmds += (vc + QuadIndexBuffer.MAX_USHORT_VERTICES - 1) / QuadIndexBuffer.MAX_USHORT_VERTICES;
+                                    neededCmdsLong += ((long) vc + QuadIndexBuffer.MAX_USHORT_VERTICES - 1L) / QuadIndexBuffer.MAX_USHORT_VERTICES;
                                 }
                             }
-                            int maxCmdBytes = Math.max(neededCmds, n) * INDIRECT_CMD_BYTES;
-                            if (indirectCmdScratch.capacity() < maxCmdBytes) {
-                                indirectCmdScratch = ByteBuffer.allocateDirect(Math.max(indirectCmdScratch.capacity() << 1, maxCmdBytes))
-                                        .order(ByteOrder.nativeOrder());
-                            }
-                            int emitted = encodeIndirectCommands(arena.batchFirst, arena.batchCount, n, indirectCmdScratch);
-                            if (emitted > 0) {
-                                long byteOffset = uploadIndirectCommandsToRing(indirectCmdScratch, emitted);
-                                if (byteOffset >= 0L) {
-                                    indirectBufferBound = true;
-                                    if (hasGL43Indirect) {
-                                        GL43.glMultiDrawElementsIndirect(GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_SHORT, byteOffset, emitted, 0);
-                                    } else {
-                                        ARBMultiDrawIndirect.glMultiDrawElementsIndirect(GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_SHORT, byteOffset, emitted, 0);
+                            long maxCmdBytesLong = Math.max(neededCmdsLong, (long) n) * (long) INDIRECT_CMD_BYTES;
+                            if (maxCmdBytesLong > 0L && maxCmdBytesLong <= Integer.MAX_VALUE) {
+                                int maxCmdBytes = (int) maxCmdBytesLong;
+                                if (indirectCmdScratch.capacity() < maxCmdBytes) {
+                                    long doubled = (long) indirectCmdScratch.capacity() << 1;
+                                    int newCap = (int) Math.min(Math.max(doubled, maxCmdBytesLong), (long) Integer.MAX_VALUE);
+                                    indirectCmdScratch = ByteBuffer.allocateDirect(newCap).order(ByteOrder.nativeOrder());
+                                }
+                                int emitted = encodeIndirectCommands(arena.batchFirst, arena.batchCount, n, indirectCmdScratch);
+                                if (emitted > 0) {
+                                    long byteOffset = uploadIndirectCommandsToRing(indirectCmdScratch, emitted);
+                                    if (byteOffset >= 0L) {
+                                        indirectBufferBound = true;
+                                        if (hasGL43Indirect) {
+                                            GL43.glMultiDrawElementsIndirect(GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_SHORT, byteOffset, emitted, 0);
+                                        } else {
+                                            ARBMultiDrawIndirect.glMultiDrawElementsIndirect(GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_SHORT, byteOffset, emitted, 0);
+                                        }
                                     }
                                 }
                             }
                         } else if (arena.indexedQuads) {
                             // Repli sécurisé si VAO indisponible sur une arène indexée
                             int eboId = QuadIndexBuffer.ensureIndexBufferReady(QuadIndexBuffer.MAX_USHORT_VERTICES);
-                            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-                            for (int k = 0; k < n; k++) {
-                                int base = arena.batchFirst[k];
-                                int rem = arena.batchCount[k] & ~3;
-                                while (rem > 0) {
-                                    int slice = Math.min(rem, QuadIndexBuffer.MAX_USHORT_VERTICES);
-                                    GL32.glDrawElementsBaseVertex(
-                                            GL11.GL_TRIANGLES, (slice >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L, base
-                                    );
-                                    base += slice;
-                                    rem -= slice;
+                            if (eboId > 0) {
+                                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+                                try {
+                                    for (int k = 0; k < n; k++) {
+                                        int base = arena.batchFirst[k];
+                                        int rem = arena.batchCount[k] & ~3;
+                                        while (rem > 0) {
+                                            int slice = Math.min(rem, QuadIndexBuffer.MAX_USHORT_VERTICES);
+                                            GL32.glDrawElementsBaseVertex(
+                                                    GL11.GL_TRIANGLES, (slice >>> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L, base
+                                            );
+                                            base += slice;
+                                            rem -= slice;
+                                        }
+                                    }
+                                } finally {
+                                    if (!vaoCurrentlyBound) {
+                                        GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+                                    }
                                 }
-                            }
-                            if (!vaoCurrentlyBound) {
-                                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
                             }
                         } else {
                             if (n == 1) {
                                 GL11.glDrawArrays(GL11.GL_TRIANGLES, arena.batchFirst[0], arena.batchCount[0]);
                             } else {
                                 if (multiFirstBuf.capacity() < n) {
-                                    int newCap = Math.max(multiFirstBuf.capacity() << 1, n);
+                                    long doubled = (long) multiFirstBuf.capacity() << 1;
+                                    int newCap = (int) Math.min(Math.max(doubled, (long) n), (long) (Integer.MAX_VALUE >> 2));
                                     multiFirstBuf = BufferUtils.createIntBuffer(newCap);
                                     multiCountBuf = BufferUtils.createIntBuffer(newCap);
                                 }
@@ -1384,6 +1631,9 @@ public final class ChunkRegionManager {
                     if (anyVaoBound) {
                         GL30.glBindVertexArray(0);
                     }
+                    if (arrayBufferBound) {
+                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                    }
                     GlStateManager.popMatrix();
                     ACTIVE_BATCH_ARENAS.clear();
                 }
@@ -1409,6 +1659,7 @@ public final class ChunkRegionManager {
         boolean indexChecked = false;
         int ushortEbo = -1;
         int boundEbo = -1;
+        boolean fallbackVboBound = false;
 
         GlStateManager.pushMatrix();
         int fallbackDrawn = 0;
@@ -1421,6 +1672,9 @@ public final class ChunkRegionManager {
 
             for (int i = 0; i < count; i++) {
                 RenderChunk rc = renderChunks.get(i);
+                if (rc == null) {
+                    continue;
+                }
                 if (!useMultiDraw && trackAnims) {
                     SmartAnimations.markCompiledChunkVisible(rc.getCompiledChunk());
                 }
@@ -1429,12 +1683,12 @@ public final class ChunkRegionManager {
                     continue;
                 }
                 MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
-                if (useMultiDraw && fvb.purefps$getArena() != null && fvb.purefps$getArena().vboId >= 0) {
+                if (useMultiDraw && fvb.purefps$getArena() != null && fvb.purefps$getArena().vboId > 0) {
                     continue;
                 }
                 int vCount = fvb.purefps$getVertexCount();
                 int glBuf = fvb.purefps$getGlBufferId();
-                if (vCount <= 0 || glBuf < 0) {
+                if (vCount <= 0 || glBuf <= 0) {
                     continue;
                 }
 
@@ -1456,6 +1710,7 @@ public final class ChunkRegionManager {
                 }
 
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, glBuf);
+                fallbackVboBound = true;
                 GL11.glVertexPointer(3, GL11.GL_FLOAT, 28, 0L);
                 GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, 28, 12L);
                 if (!onLightmapUnit) {
@@ -1493,10 +1748,13 @@ public final class ChunkRegionManager {
                             }
                             indexChecked = true;
                         }
+                        int neededEbo = -1;
                         if (indexSupported && (vCount & 3) == 0) {
-                            int neededEbo = vCount <= QuadIndexBuffer.MAX_USHORT_VERTICES
+                            neededEbo = vCount <= QuadIndexBuffer.MAX_USHORT_VERTICES
                                     ? ushortEbo
                                     : QuadIndexBuffer.ensureIndexBufferReady(vCount);
+                        }
+                        if (neededEbo > 0) {
                             if (neededEbo != boundEbo) {
                                 boundEbo = neededEbo;
                                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, boundEbo);
@@ -1515,8 +1773,11 @@ public final class ChunkRegionManager {
                 fallbackDrawn++;
             }
         } finally {
-            if (boundEbo >= 0) {
+            if (boundEbo > 0) {
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+            }
+            if (fallbackVboBound) {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             }
             if (onLightmapUnit) {
                 OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
@@ -1548,8 +1809,16 @@ public final class ChunkRegionManager {
     public static void clearAll() {
         clearPendingPrebakedUpload();
         PENDING_EMPTY_LAYER_CHUNKS.clear();
+        WORKER_BAKED_BUFFERS.clear();
         DEFERRED_FREES.clear();
         ACTIVE_BATCH_ARENAS.clear();
+        currentFrameIndex = 0L;
+        lastArenaPruneMs = 0L;
+        for (int i = 0; i < POOLS.length; i++) {
+            while (POOLS[i].poll() != null) {
+                decrementNonNegative(POOL_COUNTS[i]);
+            }
+        }
         if (!ARENAS.isEmpty()) {
             for (RegionLayerArena arena : ARENAS.values()) {
                 if (arena != null) {
@@ -1559,10 +1828,9 @@ public final class ChunkRegionManager {
             ARENAS.clear();
         }
         uploadStagingVboId = GlStateCache.deleteBufferSafe(uploadStagingVboId);
-        if (indirectRingVboId > 0) {
-            indirectRingVboId = GlStateCache.deleteBufferSafe(indirectRingVboId);
-            indirectMappedScratch = null;
-            indirectRingWriteCmd = 0;
-        }
+        indirectRingVboId = GlStateCache.deleteBufferSafe(indirectRingVboId);
+        indirectMappedScratch = null;
+        indirectRingWriteCmd = 0;
+        QuadIndexBuffer.releaseLargeIndexBuffer();
     }
 }

@@ -100,6 +100,9 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> {
             float partialTicks,
             boolean combineTextures
     ) {
+        if (entity == null) {
+            return false;
+        }
         if (PureFPSConfig.enabled
                 && !combineTextures
                 && entity.hurtTime <= 0
@@ -115,7 +118,7 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> {
             at = @At(value = "INVOKE", target = "Ljava/nio/FloatBuffer;flip()Ljava/nio/Buffer;", remap = false)
     )
     private void purefps$applyCustomHitColor(T entitylivingbaseIn, float partialTicks, boolean combineTextures, CallbackInfoReturnable<Boolean> cir) {
-        if (!PureFPSConfig.enabled || !MashFlags.hitColorEnabled || this.brightnessBuffer == null) {
+        if (!PureFPSConfig.enabled || !MashFlags.hitColorEnabled || this.brightnessBuffer == null || entitylivingbaseIn == null) {
             return;
         }
         if (entitylivingbaseIn.hurtTime > 0 || entitylivingbaseIn.deathTime > 0) {
@@ -156,6 +159,9 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> {
             float headPitch,
             float scale
     ) {
+        if (model == null) {
+            return;
+        }
         if (PureFPSConfig.enabled
                 && dev.purefps.core.EntityModelBatcher.isBatchableLivingModel(model)
                 && dev.purefps.core.EntityModelBatcher.isSupported()) {
@@ -172,7 +178,7 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> {
 
     @Inject(method = "canRenderName(Lnet/minecraft/entity/EntityLivingBase;)Z", at = @At("HEAD"), cancellable = true)
     private void purefps$showOwnNametagInF5(T entity, CallbackInfoReturnable<Boolean> cir) {
-        if (PureFPSConfig.enabled && MashFlags.nametagShowOwnInF5) {
+        if (PureFPSConfig.enabled && MashFlags.nametagShowOwnInF5 && entity != null) {
             Minecraft mc = Minecraft.getMinecraft();
             if (mc != null && entity == mc.thePlayer && mc.gameSettings != null
                     && mc.gameSettings.thirdPersonView > 0 && !mc.gameSettings.hideGUI && !entity.isSneaking()) {

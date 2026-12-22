@@ -1,5 +1,6 @@
 package dev.purefps.client;
 
+import dev.purefps.client.audio.LowLatencyAudioConfigurator;
 import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.SeamlessLaunchTransition;
@@ -22,14 +23,17 @@ import net.minecraftforge.client.event.GuiScreenEvent;
 import net.minecraftforge.client.event.MouseEvent;
 import net.minecraftforge.client.event.RenderGameOverlayEvent;
 import net.minecraftforge.event.entity.player.AttackEntityEvent;
+import net.minecraftforge.event.world.WorldEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.InputEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
+import net.minecraftforge.fml.common.network.FMLNetworkEvent;
 import org.lwjgl.input.Keyboard;
 import org.lwjgl.input.Mouse;
 import org.lwjgl.opengl.Display;
 
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pont d'événements client MashClient :
@@ -42,14 +46,27 @@ import java.util.Locale;
  *   en respectant les règles de votre serveur, à vos risques sur Hypixel)
  * - File d'attente différée AutoGG (respecte le délai configuré et se limite aux serveurs *.hypixel.net)
  * - Reconnexion rapide en 1 clic sur l'écran GuiDisconnected + mémorisation du dernier serveur
+ * - Réinitialisation complète des états transitoires à la déconnexion / déchargement de monde
  */
 public final class ClientEventBridge {
 
     private static final int RECONNECT_BTN_ID = 9450;
 
-    private static volatile String pendingAutoGgMessage = null;
-    private static volatile long pendingAutoGgSendAtMs = 0L;
+    private static final String HYPIXEL_ROOT_DOMAIN = "hypixel.net";
+    private static final String HYPIXEL_SUBDOMAIN_SUFFIX = ".hypixel.net";
+    private static final int MAX_DNS_HOST_LENGTH = 253;
+    private static final int MAX_DNS_LABEL_LENGTH = 63;
 
+    private static final float MIN_AUTOGG_DELAY_S = 0.5F;
+    private static final float DEFAULT_AUTOGG_DELAY_S = 1.2F;
+    private static final float MAX_AUTOGG_DELAY_S = 3.0F;
+    private static final int MAX_AUTOGG_PHRASE_LEN = 64;
+
+    private static final Object AUTO_GG_LOCK = new Object();
+    private static String pendingAutoGgMessage = null;
+    private static long pendingAutoGgSendAtMs = 0L;
+
+    private final AtomicBoolean pendingDisconnectReset = new AtomicBoolean(false);
     private final ToggleHold sprintHold = new ToggleHold();
     private final ToggleHold sneakHold = new ToggleHold();
     private int savedThirdPersonBeforeFreelook = 0;
@@ -78,57 +95,269 @@ public final class ClientEventBridge {
                 lastHeldKey = 0;
             }
         }
+
+        void reset() {
+            if (heldByToggle && lastHeldKey != 0) {
+                try {
+                    KeyBinding.setKeyBindState(lastHeldKey, false);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            heldByToggle = false;
+            lastHeldKey = 0;
+        }
     }
 
     /**
-     * Vérifie que l'adresse serveur correspond à un hôte Hypixel officiel (`hypixel.net` ou `*.hypixel.net`).
+     * Vérifie strictement que l'adresse serveur correspond à un hôte Hypixel officiel
+     * ({@code hypixel.net} ou {@code <label>(.<label>)*.hypixel.net}), avec port optionnel valide
+     * ({@code :1}..{@code :65535}) et point final DNS optionnel unique.
+     * Rejette tout caractère de contrôle, userinfo ({@code @}), chemin ({@code /}), doubles points ({@code ..})
+     * ou label DNS invalide selon RFC 1123.
      */
     public static boolean isHypixelServerAddress(String rawServerIp) {
-        if (rawServerIp == null) {
+        if (rawServerIp == null || rawServerIp.isEmpty()) {
             return false;
         }
-        String host = rawServerIp.trim().toLowerCase(Locale.ROOT);
-        int colon = host.indexOf(':');
+        int rawLen = rawServerIp.length();
+        for (int i = 0; i < rawLen; i++) {
+            char c = rawServerIp.charAt(i);
+            if (c < 0x20 || c >= 0x7F) {
+                return false;
+            }
+        }
+
+        int start = 0;
+        int end = rawLen;
+        while (start < end && rawServerIp.charAt(start) == ' ') {
+            start++;
+        }
+        while (end > start && rawServerIp.charAt(end - 1) == ' ') {
+            end--;
+        }
+        if (start >= end) {
+            return false;
+        }
+
+        int colon = -1;
+        for (int i = start; i < end; i++) {
+            char c = rawServerIp.charAt(i);
+            if (c == ' ') {
+                return false;
+            }
+            if (c == ':') {
+                if (colon >= 0) {
+                    return false;
+                }
+                colon = i;
+            }
+        }
+
+        int hostEnd = end;
         if (colon >= 0) {
-            host = host.substring(0, colon);
+            int portStart = colon + 1;
+            int portLen = end - portStart;
+            if (portLen <= 0 || portLen > 5 || rawServerIp.charAt(portStart) == '0') {
+                return false;
+            }
+            int port = 0;
+            for (int i = portStart; i < end; i++) {
+                char c = rawServerIp.charAt(i);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+                port = port * 10 + (c - '0');
+            }
+            if (port < 1 || port > 65535) {
+                return false;
+            }
+            hostEnd = colon;
         }
-        while (host.endsWith(".")) {
-            host = host.substring(0, host.length() - 1);
+
+        // Point final DNS FQDN optionnel unique (ex: "MC.HYPIXEL.NET.")
+        if (hostEnd > start && rawServerIp.charAt(hostEnd - 1) == '.') {
+            hostEnd--;
         }
-        return "hypixel.net".equals(host) || host.endsWith(".hypixel.net");
+
+        int hostLen = hostEnd - start;
+        if (hostLen < HYPIXEL_ROOT_DOMAIN.length() || hostLen > MAX_DNS_HOST_LENGTH) {
+            return false;
+        }
+
+        String host = rawServerIp.substring(start, hostEnd).toLowerCase(Locale.ROOT);
+        if (host.charAt(0) == '.' || host.charAt(hostLen - 1) == '.') {
+            return false;
+        }
+        if (!HYPIXEL_ROOT_DOMAIN.equals(host) && !host.endsWith(HYPIXEL_SUBDOMAIN_SUFFIX)) {
+            return false;
+        }
+
+        int labelLen = 0;
+        char prevChar = 0;
+        for (int i = 0; i < hostLen; i++) {
+            char c = host.charAt(i);
+            if (c == '.') {
+                if (labelLen == 0 || labelLen > MAX_DNS_LABEL_LENGTH || prevChar == '-') {
+                    return false;
+                }
+                labelLen = 0;
+            } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+                if (labelLen == 0 && c == '-') {
+                    return false;
+                }
+                labelLen++;
+                if (labelLen > MAX_DNS_LABEL_LENGTH) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            prevChar = c;
+        }
+        return labelLen > 0 && labelLen <= MAX_DNS_LABEL_LENGTH && prevChar != '-';
     }
 
     /**
-     * Planifie l'envoi différé d'un message AutoGG après le délai configuré (`delay_s` en secondes).
+     * Planifie l'envoi différé d'un message AutoGG après le délai configuré (`delay_s` en secondes),
+     * avec garde stricte contre {@code NaN}, {@code ±Infinity}, valeurs négatives/démesurées et overflow.
      */
     public static void scheduleAutoGg(String phrase, float delaySeconds, long nowMs) {
-        if (phrase == null || phrase.trim().isEmpty()) {
+        if (phrase == null) {
             return;
         }
-        float clampedDelay = Math.max(0.5F, Math.min(3.0F, delaySeconds));
-        pendingAutoGgMessage = "/ac " + phrase.trim();
-        pendingAutoGgSendAtMs = nowMs + (long) (clampedDelay * 1000.0F);
+        StringBuilder clean = new StringBuilder(Math.min(phrase.length(), MAX_AUTOGG_PHRASE_LEN));
+        for (int i = 0; i < phrase.length() && clean.length() < MAX_AUTOGG_PHRASE_LEN; i++) {
+            char c = phrase.charAt(i);
+            if (c >= 0x20 && c != 0x7F) {
+                clean.append(c);
+            }
+        }
+        String trimmed = clean.toString().trim();
+        if (trimmed.isEmpty()) {
+            return;
+        }
+
+        float clampedDelay;
+        if (Float.isNaN(delaySeconds)) {
+            clampedDelay = DEFAULT_AUTOGG_DELAY_S;
+        } else if (delaySeconds == Float.POSITIVE_INFINITY || delaySeconds > MAX_AUTOGG_DELAY_S) {
+            clampedDelay = MAX_AUTOGG_DELAY_S;
+        } else if (delaySeconds == Float.NEGATIVE_INFINITY || delaySeconds < MIN_AUTOGG_DELAY_S) {
+            clampedDelay = MIN_AUTOGG_DELAY_S;
+        } else {
+            clampedDelay = delaySeconds;
+        }
+
+        long delayMs = (long) (clampedDelay * 1000.0F);
+        long sendAtMs = (nowMs > Long.MAX_VALUE - delayMs) ? Long.MAX_VALUE : (nowMs + delayMs);
+        synchronized (AUTO_GG_LOCK) {
+            pendingAutoGgMessage = "/ac " + trimmed;
+            pendingAutoGgSendAtMs = sendAtMs;
+        }
     }
 
     public static void clearPendingAutoGg() {
-        pendingAutoGgMessage = null;
-        pendingAutoGgSendAtMs = 0L;
+        synchronized (AUTO_GG_LOCK) {
+            pendingAutoGgMessage = null;
+            pendingAutoGgSendAtMs = 0L;
+        }
+    }
+
+    private static String pollDueAutoGg(long nowMs) {
+        synchronized (AUTO_GG_LOCK) {
+            String msg = pendingAutoGgMessage;
+            if (msg != null && nowMs >= pendingAutoGgSendAtMs) {
+                pendingAutoGgMessage = null;
+                pendingAutoGgSendAtMs = 0L;
+                return msg;
+            }
+            return null;
+        }
     }
 
     public static String pollDueAutoGgForTest(long nowMs) {
-        String msg = pendingAutoGgMessage;
-        if (msg != null && nowMs >= pendingAutoGgSendAtMs) {
-            pendingAutoGgMessage = null;
-            pendingAutoGgSendAtMs = 0L;
-            return msg;
-        }
-        return null;
+        return pollDueAutoGg(nowMs);
     }
 
     private static String resolveLastServerDisplayName() {
-        return (PureFPSConfig.lastServerName != null && !PureFPSConfig.lastServerName.isEmpty())
-                ? PureFPSConfig.lastServerName
-                : PureFPSConfig.lastServerIp;
+        String name = PureFPSConfig.lastServerName;
+        if (name != null && !name.isEmpty()) {
+            return name;
+        }
+        String ip = PureFPSConfig.lastServerIp;
+        return ip != null ? ip : "";
+    }
+
+    private void resetTransientSessionState(Minecraft mc, boolean isDisconnect) {
+        pendingDisconnectReset.set(false);
+        clearPendingAutoGg();
+        ZoomController.reset(mc);
+
+        if (mc != null && mc.gameSettings != null) {
+            if (MashFlags.freelookActive) {
+                mc.gameSettings.thirdPersonView = savedThirdPersonBeforeFreelook;
+            } else if (MashFlags.snaplookActive) {
+                mc.gameSettings.thirdPersonView = savedThirdPersonBeforeSnaplook;
+            }
+        }
+        MashFlags.freelookActive = false;
+        MashFlags.snaplookActive = false;
+        MashFlags.freelookYaw = 0.0F;
+        MashFlags.freelookPitch = 0.0F;
+        savedThirdPersonBeforeFreelook = 0;
+        savedThirdPersonBeforeSnaplook = 0;
+
+        MashFlags.sneakerActive = false;
+        sprintHold.reset();
+        sneakHold.reset();
+
+        CpsTracker.reset();
+        LowLatencyAudioConfigurator.resetLimiterState();
+        MashAudioEngine.stopAmbient();
+        MashHudRenderer.clearWorldRefs();
+        saveDebounceTicks = 0;
+
+        if (isDisconnect) {
+            MashModules.saveAsyncIfDirty();
+            PureFPSConfig.saveIfDirty();
+        }
+    }
+
+    @SubscribeEvent
+    public void onClientDisconnect(FMLNetworkEvent.ClientDisconnectionFromServerEvent event) {
+        // Exécuté sur le thread Netty IO : nettoyer immédiatement les états thread-safe,
+        // puis exécuter la restauration complète (Zoom/KeyBindings/OpenAL) sur le thread client.
+        clearPendingAutoGg();
+        CpsTracker.reset();
+        LowLatencyAudioConfigurator.resetLimiterState();
+        MashFlags.sneakerActive = false;
+        pendingDisconnectReset.set(true);
+
+        try {
+            final Minecraft mc = Minecraft.getMinecraft();
+            if (mc != null) {
+                mc.addScheduledTask(new Runnable() {
+                    @Override
+                    public void run() {
+                        resetTransientSessionState(mc, true);
+                    }
+                });
+            }
+        } catch (Exception | LinkageError ignored) {
+        }
+    }
+
+    @SubscribeEvent
+    public void onWorldUnload(WorldEvent.Unload event) {
+        if (event == null || (event.world != null && !event.world.isRemote)) {
+            return;
+        }
+        Minecraft mc = null;
+        try {
+            mc = Minecraft.getMinecraft();
+        } catch (Exception | LinkageError ignored) {
+        }
+        resetTransientSessionState(mc, false);
     }
 
     @SubscribeEvent
@@ -150,7 +379,8 @@ public final class ClientEventBridge {
         if (!PureFPSConfig.enabled || !(event.gui instanceof GuiDisconnected) || !MashModules.isOn("wld_server_reconnect")) {
             return;
         }
-        if (PureFPSConfig.lastServerIp == null || PureFPSConfig.lastServerIp.trim().isEmpty() || event.buttonList == null) {
+        String lastIp = PureFPSConfig.lastServerIp;
+        if (lastIp == null || lastIp.trim().isEmpty() || event.buttonList == null) {
             return;
         }
         int baseY = event.gui.height / 2 + 24;
@@ -180,11 +410,12 @@ public final class ClientEventBridge {
         if (!PureFPSConfig.enabled || !(event.gui instanceof GuiDisconnected) || event.button == null) {
             return;
         }
-        if (event.button.id == RECONNECT_BTN_ID && PureFPSConfig.lastServerIp != null && !PureFPSConfig.lastServerIp.isEmpty()) {
+        String lastIp = PureFPSConfig.lastServerIp;
+        if (event.button.id == RECONNECT_BTN_ID && lastIp != null && !lastIp.isEmpty()) {
             event.setCanceled(true);
             Minecraft mc = Minecraft.getMinecraft();
             if (mc != null) {
-                ServerData data = new ServerData(resolveLastServerDisplayName(), PureFPSConfig.lastServerIp, false);
+                ServerData data = new ServerData(resolveLastServerDisplayName(), lastIp, false);
                 mc.displayGuiScreen(new GuiConnecting(new GuiMultiplayer(new GuiMainMenu()), mc, data));
             }
         }
@@ -224,11 +455,10 @@ public final class ClientEventBridge {
     @SubscribeEvent
     public void onMouseInput(MouseEvent event) {
         if (event.buttonstate && event.button >= 0) {
-            long now = System.currentTimeMillis();
             if (event.button == 0) {
-                CpsTracker.recordLeftClick(now);
+                CpsTracker.recordLeftClick();
             } else if (event.button == 1) {
-                CpsTracker.recordRightClick(now);
+                CpsTracker.recordRightClick();
             }
             Minecraft mc = Minecraft.getMinecraft();
             if (mc != null && mc.currentScreen == null && PureFPSConfig.enabled && mc.gameSettings != null) {
@@ -290,11 +520,15 @@ public final class ClientEventBridge {
 
     public static boolean isKeybindPhysicallyDown(int code) {
         if (code == 0) return false;
-        if (code <= -85) {
-            int btn = code + 100;
-            return btn >= 0 && btn < 16 && Mouse.isCreated() && btn < Mouse.getButtonCount() && Mouse.isButtonDown(btn);
+        try {
+            if (code <= -85) {
+                int btn = code + 100;
+                return btn >= 0 && btn < 16 && Mouse.isCreated() && btn < Mouse.getButtonCount() && Mouse.isButtonDown(btn);
+            }
+            return code > 0 && code < 256 && Keyboard.isCreated() && Keyboard.isKeyDown(code);
+        } catch (Exception | LinkageError ignored) {
+            return false;
         }
-        return code > 0 && code < 256 && Keyboard.isCreated() && Keyboard.isKeyDown(code);
     }
 
     /**
@@ -400,15 +634,18 @@ public final class ClientEventBridge {
             return;
         }
 
+        if (pendingDisconnectReset.compareAndSet(true, false)) {
+            resetTransientSessionState(mc, true);
+        }
+
         MashHudRenderer.onClientTick(mc);
 
         // Envoi différé AutoGG après le délai configuré (delay_s), uniquement si toujours connecté sur Hypixel
-        String queuedGg = pendingAutoGgMessage;
-        if (queuedGg != null) {
-            if (mc.thePlayer == null || mc.theWorld == null) {
-                clearPendingAutoGg();
-            } else if (System.currentTimeMillis() >= pendingAutoGgSendAtMs) {
-                clearPendingAutoGg();
+        if (mc.thePlayer == null || mc.theWorld == null) {
+            clearPendingAutoGg();
+        } else {
+            String queuedGg = pollDueAutoGg(System.currentTimeMillis());
+            if (queuedGg != null) {
                 ServerData curSd = mc.getCurrentServerData();
                 if (curSd != null && isHypixelServerAddress(curSd.serverIP)) {
                     mc.thePlayer.sendChatMessage(queuedGg);
@@ -437,6 +674,7 @@ public final class ClientEventBridge {
         sprintHold.update(sprintKey, activeInWorld && MashFlags.toggleSprintEnabled && PureFPSConfig.sprintToggledActive && sprintKey != 0);
 
         int sneakKey = mc.gameSettings.keyBindSneak.getKeyCode();
-        sneakHold.update(sneakKey, activeInWorld && MashFlags.toggleSneakEnabled && MashFlags.sneakerActive && sneakKey != 0 && !mc.thePlayer.capabilities.isFlying);
+        boolean notFlying = mc.thePlayer != null && (mc.thePlayer.capabilities == null || !mc.thePlayer.capabilities.isFlying);
+        sneakHold.update(sneakKey, activeInWorld && MashFlags.toggleSneakEnabled && MashFlags.sneakerActive && sneakKey != 0 && notFlying);
     }
 }

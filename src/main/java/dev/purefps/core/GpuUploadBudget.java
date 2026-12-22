@@ -1,5 +1,7 @@
 package dev.purefps.core;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * Régulateur de budget GPU/CPU par frame pour éliminer 100 % des micro-freezes sur Hypixel :
  * 1. Lisse l'upload OpenGL synchrone des skins de joueurs (ThreadDownloadImageData) à 1 par frame en jeu
@@ -12,31 +14,37 @@ public final class GpuUploadBudget {
     private static final int MAX_MENU_SKIN_UPLOADS_PER_FRAME = 4;
     private static final int MAX_RAYMARCHES_PER_FRAME = 16;
 
-    private static int skinUploadsThisFrame = 0;
-    private static int raymarchesThisFrame = 0;
+    private static final AtomicInteger SKIN_UPLOADS_THIS_FRAME = new AtomicInteger(0);
+    private static final AtomicInteger RAYMARCHES_THIS_FRAME = new AtomicInteger(0);
 
     private GpuUploadBudget() {
     }
 
     public static void resetFrame() {
-        skinUploadsThisFrame = 0;
-        raymarchesThisFrame = 0;
+        SKIN_UPLOADS_THIS_FRAME.set(0);
+        RAYMARCHES_THIS_FRAME.set(0);
+    }
+
+    private static boolean tryAcquire(AtomicInteger counter, int limit) {
+        if (limit <= 0) {
+            return false;
+        }
+        int cur;
+        do {
+            cur = counter.get();
+            if (cur >= limit) {
+                return false;
+            }
+        } while (!counter.compareAndSet(cur, cur + 1));
+        return true;
     }
 
     public static boolean tryAcquireSkinUpload(boolean inWorld) {
         int limit = inWorld ? MAX_IN_WORLD_SKIN_UPLOADS_PER_FRAME : MAX_MENU_SKIN_UPLOADS_PER_FRAME;
-        if (skinUploadsThisFrame >= limit) {
-            return false;
-        }
-        skinUploadsThisFrame++;
-        return true;
+        return tryAcquire(SKIN_UPLOADS_THIS_FRAME, limit);
     }
 
     public static boolean tryAcquireRaymarch() {
-        if (raymarchesThisFrame >= MAX_RAYMARCHES_PER_FRAME) {
-            return false;
-        }
-        raymarchesThisFrame++;
-        return true;
+        return tryAcquire(RAYMARCHES_THIS_FRAME, MAX_RAYMARCHES_PER_FRAME);
     }
 }

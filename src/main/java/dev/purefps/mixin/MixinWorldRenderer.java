@@ -52,6 +52,17 @@ public class MixinWorldRenderer {
     @Inject(method = "sortVertexData", at = @At("HEAD"), cancellable = true)
     private void purefps$fastSortVertexData(float x, float y, float z, CallbackInfo ci) {
         if (PureFPSConfig.enabled && PureFPSConfig.fastWorldVertexSort) {
+            if (this.vertexCount <= 0) {
+                ci.cancel();
+                return;
+            }
+            if (this.rawIntBuffer == null || this.rawFloatBuffer == null || this.vertexFormat == null) {
+                return;
+            }
+            int intSize = this.vertexFormat.getIntegerSize();
+            if (intSize <= 0) {
+                return;
+            }
             float camX = (float) ((double) x + this.xOffset);
             float camY = (float) ((double) y + this.yOffset);
             float camZ = (float) ((double) z + this.zOffset);
@@ -59,7 +70,7 @@ public class MixinWorldRenderer {
                     this.rawIntBuffer,
                     this.rawFloatBuffer,
                     this.vertexCount,
-                    this.vertexFormat.getIntegerSize(),
+                    intSize,
                     camX,
                     camY,
                     camZ

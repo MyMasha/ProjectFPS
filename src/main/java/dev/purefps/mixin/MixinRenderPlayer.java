@@ -46,13 +46,15 @@ public abstract class MixinRenderPlayer extends RendererLivingEntity<AbstractCli
                 : dev.purefps.module.MashFlags.playerDetailDistSq;
         if (distSq > wearCutoffSq) {
             ModelPlayer mp = this.getMainModel();
-            mp.bipedBodyWear.showModel = false;
-            mp.bipedLeftLegwear.showModel = false;
-            mp.bipedRightLegwear.showModel = false;
-            mp.bipedLeftArmwear.showModel = false;
-            mp.bipedRightArmwear.showModel = false;
-            if (distSq > wearCutoffSq * 1.5D) {
-                mp.bipedHeadwear.showModel = false;
+            if (mp != null) {
+                if (mp.bipedBodyWear != null) mp.bipedBodyWear.showModel = false;
+                if (mp.bipedLeftLegwear != null) mp.bipedLeftLegwear.showModel = false;
+                if (mp.bipedRightLegwear != null) mp.bipedRightLegwear.showModel = false;
+                if (mp.bipedLeftArmwear != null) mp.bipedLeftArmwear.showModel = false;
+                if (mp.bipedRightArmwear != null) mp.bipedRightArmwear.showModel = false;
+                if (distSq > wearCutoffSq * 1.5D && mp.bipedHeadwear != null) {
+                    mp.bipedHeadwear.showModel = false;
+                }
             }
         }
     }

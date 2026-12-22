@@ -78,42 +78,53 @@ public abstract class MixinRenderItem {
         if (!PureFPSConfig.enabled || !PureFPSConfig.fastItemRender) {
             return;
         }
-        if (stack != null && entityToRenderFor != null) {
+        if (stack != null && entityToRenderFor != null && this.itemModelMesher != null) {
             IBakedModel model = this.itemModelMesher.getItemModel(stack);
             if (entityToRenderFor instanceof EntityPlayer) {
                 EntityPlayer player = (EntityPlayer) entityToRenderFor;
                 Item item = stack.getItem();
+                net.minecraft.client.resources.model.ModelManager modelManager = this.itemModelMesher.getModelManager();
                 if (item == Items.fishing_rod && player.fishEntity != null) {
-                    if (this.purefps$cachedCastRodModel == null) {
-                        this.purefps$cachedCastRodModel = this.itemModelMesher.getModelManager().getModel(FastItemModelCache.CAST_ROD_LOC);
+                    if (this.purefps$cachedCastRodModel == null && modelManager != null) {
+                        this.purefps$cachedCastRodModel = modelManager.getModel(FastItemModelCache.CAST_ROD_LOC);
                     }
-                    model = this.purefps$cachedCastRodModel;
+                    if (this.purefps$cachedCastRodModel != null) {
+                        model = this.purefps$cachedCastRodModel;
+                    }
                 } else if (item == Items.bow && player.getItemInUse() != null) {
                     int pullTicks = stack.getMaxItemUseDuration() - player.getItemInUseCount();
                     if (pullTicks >= 18) {
-                        if (this.purefps$cachedBowPull2 == null) {
-                            this.purefps$cachedBowPull2 = this.itemModelMesher.getModelManager().getModel(FastItemModelCache.BOW_PULL_2_LOC);
+                        if (this.purefps$cachedBowPull2 == null && modelManager != null) {
+                            this.purefps$cachedBowPull2 = modelManager.getModel(FastItemModelCache.BOW_PULL_2_LOC);
                         }
-                        model = this.purefps$cachedBowPull2;
+                        if (this.purefps$cachedBowPull2 != null) {
+                            model = this.purefps$cachedBowPull2;
+                        }
                     } else if (pullTicks > 13) {
-                        if (this.purefps$cachedBowPull1 == null) {
-                            this.purefps$cachedBowPull1 = this.itemModelMesher.getModelManager().getModel(FastItemModelCache.BOW_PULL_1_LOC);
+                        if (this.purefps$cachedBowPull1 == null && modelManager != null) {
+                            this.purefps$cachedBowPull1 = modelManager.getModel(FastItemModelCache.BOW_PULL_1_LOC);
                         }
-                        model = this.purefps$cachedBowPull1;
+                        if (this.purefps$cachedBowPull1 != null) {
+                            model = this.purefps$cachedBowPull1;
+                        }
                     } else if (pullTicks > 0) {
-                        if (this.purefps$cachedBowPull0 == null) {
-                            this.purefps$cachedBowPull0 = this.itemModelMesher.getModelManager().getModel(FastItemModelCache.BOW_PULL_0_LOC);
+                        if (this.purefps$cachedBowPull0 == null && modelManager != null) {
+                            this.purefps$cachedBowPull0 = modelManager.getModel(FastItemModelCache.BOW_PULL_0_LOC);
                         }
-                        model = this.purefps$cachedBowPull0;
+                        if (this.purefps$cachedBowPull0 != null) {
+                            model = this.purefps$cachedBowPull0;
+                        }
                     }
-                } else if (item != null) {
+                } else if (item != null && modelManager != null) {
                     ModelResourceLocation loc = item.getModel(stack, player, player.getItemInUseCount());
                     if (loc != null) {
-                        model = this.itemModelMesher.getModelManager().getModel(loc);
+                        model = modelManager.getModel(loc);
                     }
                 }
             }
-            this.renderItemModelTransform(stack, model, cameraTransformType);
+            if (model != null) {
+                this.renderItemModelTransform(stack, model, cameraTransformType);
+            }
         }
         ci.cancel();
     }

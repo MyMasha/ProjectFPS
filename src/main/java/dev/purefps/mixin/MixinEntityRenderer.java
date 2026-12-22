@@ -100,7 +100,7 @@ public class MixinEntityRenderer {
 
             if (MashFlags.pvpFovDynamic && this.mc.thePlayer != null) {
                 EntityPlayerSP p = this.mc.thePlayer;
-                if (p.capabilities.isFlying) {
+                if (p.capabilities != null && p.capabilities.isFlying) {
                     targetMult *= MashFlags.pvpFovFlyMult;
                 }
                 if (p.isSprinting()) {
@@ -114,16 +114,22 @@ public class MixinEntityRenderer {
                     targetMult *= 0.88F;
                 }
                 if (p.isUsingItem() && p.getItemInUse() != null && p.getItemInUse().getItem() instanceof ItemBow) {
-                    float pull = Math.min(1.0F, p.getItemInUseDuration() / 20.0F);
+                    float pull = Math.min(1.0F, Math.max(0.0F, p.getItemInUseDuration() / 20.0F));
                     pull = pull * pull;
                     targetMult *= (1.0F - pull * (1.0F - MashFlags.pvpFovBowZoom));
                 }
+            }
+            if (Float.isNaN(targetMult) || Float.isInfinite(targetMult) || targetMult <= 0.0F) {
+                targetMult = 1.0F;
             }
 
             long now = System.nanoTime();
             float dt = this.purefps$lastFovNano == 0L ? 0.016F : (now - this.purefps$lastFovNano) * 1.0e-9F;
             this.purefps$lastFovNano = now;
             if (dt < 0.0F || dt > 0.1F) dt = 0.016F;
+            if (Float.isNaN(this.purefps$smoothedPvpMult) || Float.isInfinite(this.purefps$smoothedPvpMult)) {
+                this.purefps$smoothedPvpMult = 1.0F;
+            }
             this.purefps$smoothedPvpMult += (targetMult - this.purefps$smoothedPvpMult) * (1.0F - (float) Math.exp(-16.0F * dt));
 
             fov = base * (MashFlags.pvpFovDynamic ? this.purefps$smoothedPvpMult : 1.0F);
@@ -131,13 +137,16 @@ public class MixinEntityRenderer {
             Entity view = this.mc.getRenderViewEntity();
             if (view != null && this.mc.theWorld != null) {
                 Block block = ActiveRenderInfo.getBlockAtEntityViewpoint(this.mc.theWorld, view, partialTicks);
-                if (block.getMaterial() == Material.water) {
+                if (block != null && block.getMaterial() == Material.water) {
                     fov = fov * 60.0F / 70.0F;
                 }
             }
         }
 
         float finalFov = ZoomController.applyFov(this.mc, fov);
+        if (Float.isNaN(finalFov) || Float.isInfinite(finalFov) || finalFov <= 0.0F) {
+            finalFov = cir.getReturnValueF();
+        }
         this.purefps$cachedFrameFov = finalFov;
         this.purefps$cachedFrameFovValid = true;
         if (finalFov != cir.getReturnValueF()) {
@@ -176,7 +185,7 @@ public class MixinEntityRenderer {
             MashFlags.freelookYaw += yawDelta * 0.15F;
             float sign = MashFlags.freelookInvertY ? 1.0F : -1.0F;
             MashFlags.freelookPitch = MathHelper.clamp_float(MashFlags.freelookPitch + pitchDelta * 0.15F * sign, -90.0F, 90.0F);
-        } else {
+        } else if (player != null) {
             player.setAngles(yawDelta, pitchDelta);
         }
     }
@@ -240,6 +249,26 @@ public class MixinEntityRenderer {
     @Inject(method = "updateCameraAndRender", at = @At("HEAD"))
     private void purefps$syncFullbrightChange(float partialTicks, long nanoTime, CallbackInfo ci) {
         this.purefps$cachedFrameFovValid = false;
+        if (this.purefps$overrodeGamma) {
+            this.purefps$overrodeGamma = false;
+            if (this.mc != null && this.mc.gameSettings != null) {
+                this.mc.gameSettings.gammaSetting = this.purefps$savedGamma;
+            }
+        }
+        if (this.purefps$swappedFreelookAngles) {
+            this.purefps$swappedFreelookAngles = false;
+            if (this.mc != null && this.mc.thePlayer != null) {
+                EntityPlayerSP p = this.mc.thePlayer;
+                p.rotationYaw = this.purefps$realYaw;
+                p.prevRotationYaw = this.purefps$realPrevYaw;
+                p.rotationPitch = this.purefps$realPitch;
+                p.prevRotationPitch = this.purefps$realPrevPitch;
+            }
+        }
+        if (this.mc == null || this.mc.theWorld == null) {
+            this.purefps$lastLightmapWorld = null;
+            this.purefps$fullbrightLightmapBaked = false;
+        }
         boolean fb = PureFPSConfig.enabled && PureFPSConfig.fullbright;
         float strength = MashFlags.fullbrightStrength;
         if (fb != this.purefps$lastFullbrightState || Math.abs(strength - this.purefps$lastFullbrightStrength) > 0.5F) {
@@ -284,6 +313,7 @@ public class MixinEntityRenderer {
             this.purefps$fullbrightLightmapBaked = true;
         } else {
             this.purefps$fullbrightLightmapBaked = false;
+            this.purefps$lastLightmapWorld = null;
         }
     }
 

@@ -18,21 +18,27 @@ import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.lang.ref.SoftReference;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pipeline asynchrone de captures d'écran F2 (0 ms de gel en PvP) :
  * - Convertit et inverse verticalement les pixels OpenGL en une seule passe System.arraycopy vers DataBufferInt.
- * - Encode le PNG sur un thread dédié en arrière-plan.
+ * - Encode le PNG sur un thread dédié en arrière-plan (file bornée, zéro saturation mémoire).
  * - Ajoute les actions cliquables [Ouvrir] et [Copier] dans le chat pour coller directement dans Discord (Ctrl+V).
  */
 public final class AsyncScreenshotManager {
@@ -40,25 +46,40 @@ public final class AsyncScreenshotManager {
     private static final String CHAT_PREFIX = "\u00a76[MashClient] ";
     private static final SimpleDateFormat TIMESTAMP_FORMAT = new SimpleDateFormat("yyyy-MM-dd_HH.mm.ss", Locale.ROOT);
     private static final int MAX_CACHED_RECORDS = 8;
+    private static final int MAX_IMAGE_DIM = 16384;
+    private static final long MAX_IMAGE_PIXELS = 64L * 1024L * 1024L;
     private static final long MAX_CLIPBOARD_PNG_BYTES = 32L * 1024L * 1024L;
 
-    private static final ExecutorService SCREENSHOT_IO = newDaemonExecutor("MashClient-ScreenshotIO");
-    private static final ExecutorService CLIPBOARD_IO = newDaemonExecutor("MashClient-ClipboardIO");
+    private static final ExecutorService SCREENSHOT_IO = newBoundedDaemonExecutor("MashClient-ScreenshotIO", 6);
+    private static final ExecutorService CLIPBOARD_IO = newBoundedDaemonExecutor("MashClient-ClipboardIO", 2);
 
     private static final AtomicBoolean CLIPBOARD_BUSY = new AtomicBoolean(false);
 
-    private static ExecutorService newDaemonExecutor(final String threadName) {
-        return Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, threadName);
-            t.setDaemon(true);
-            return t;
-        });
+    private static ExecutorService newBoundedDaemonExecutor(final String threadName, int queueCapacity) {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                1,
+                1,
+                30L,
+                TimeUnit.SECONDS,
+                new ArrayBlockingQueue<Runnable>(queueCapacity),
+                new ThreadFactory() {
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, threadName);
+                        t.setDaemon(true);
+                        return t;
+                    }
+                },
+                new ThreadPoolExecutor.AbortPolicy()
+        );
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
     }
 
     private static final class Record {
         final File file;
         final CountDownLatch ready = new CountDownLatch(1);
-        volatile BufferedImage cachedImage;
+        volatile SoftReference<BufferedImage> cachedImage;
 
         Record(File file) {
             this.file = file;
@@ -75,12 +96,20 @@ public final class AsyncScreenshotManager {
     private AsyncScreenshotManager() {
     }
 
+    public static void shutdown() {
+        SCREENSHOT_IO.shutdown();
+        CLIPBOARD_IO.shutdown();
+        synchronized (AsyncScreenshotManager.class) {
+            RECENT_RECORDS.clear();
+        }
+    }
+
     public static String sanitizeScreenshotFileName(String rawName) {
         if (rawName == null) {
             return null;
         }
         String trimmed = rawName.trim();
-        if (trimmed.isEmpty() || trimmed.length() > 160) {
+        if (trimmed.length() <= 4 || trimmed.length() > 160 || trimmed.startsWith(".")) {
             return null;
         }
         if (trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains(":") || trimmed.contains("..")) {
@@ -88,7 +117,8 @@ public final class AsyncScreenshotManager {
         }
         for (int i = 0; i < trimmed.length(); i++) {
             char c = trimmed.charAt(i);
-            if (c < 0x20 || c == 0x7F) {
+            if (c < 0x20 || c == 0x7F
+                    || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') {
                 return null;
             }
         }
@@ -99,37 +129,44 @@ public final class AsyncScreenshotManager {
     }
 
     private static boolean isConfinedInDirectory(File baseDir, File candidate) {
+        if (baseDir == null || candidate == null) {
+            return false;
+        }
         try {
+            Path candPath = candidate.toPath();
+            if (Files.isSymbolicLink(candPath)) {
+                return false;
+            }
             File canonBase = baseDir.getCanonicalFile();
             File canonCandidate = candidate.getCanonicalFile();
             File parent = canonCandidate.getParentFile();
             return parent != null && parent.equals(canonBase);
-        } catch (IOException ex) {
+        } catch (IOException | SecurityException ex) {
             return false;
         }
     }
 
     public static synchronized File allocateScreenshotFile(File screenshotsDir, String customName) {
-        if (!screenshotsDir.exists()) {
+        File dir = (screenshotsDir != null) ? screenshotsDir : new File("screenshots");
+        if (!dir.exists()) {
             //noinspection ResultOfMethodCallIgnored
-            screenshotsDir.mkdirs();
+            dir.mkdirs();
         }
         String safeCustom = sanitizeScreenshotFileName(customName);
         if (safeCustom != null) {
-            File candidate = new File(screenshotsDir, safeCustom);
-            if (isConfinedInDirectory(screenshotsDir, candidate)) {
+            File candidate = new File(dir, safeCustom);
+            if (isConfinedInDirectory(dir, candidate)) {
                 return candidate;
             }
         }
         String base = TIMESTAMP_FORMAT.format(new Date());
-        int idx = 1;
-        while (true) {
-            File candidate = new File(screenshotsDir, base + (idx == 1 ? "" : "_" + idx) + ".png");
+        for (int idx = 1; idx <= 10_000; idx++) {
+            File candidate = new File(dir, base + (idx == 1 ? "" : "_" + idx) + ".png");
             if (!candidate.exists() && !RECENT_RECORDS.containsKey(candidate.getName())) {
                 return candidate;
             }
-            idx++;
         }
+        return new File(dir, base + "_" + System.nanoTime() + ".png");
     }
 
     public static IChatComponent submitAsyncEncode(
@@ -141,21 +178,49 @@ public final class AsyncScreenshotManager {
             final int viewHeight,
             final boolean fboMode
     ) {
+        if (targetFile == null) {
+            boolean en = PureFPSConfig.isEnglish();
+            return new ChatComponentText(CHAT_PREFIX + (en ? "\u00a7cScreenshot failed" : "\u00a7cÉchec de la capture"));
+        }
         final Record rec = new Record(targetFile);
         synchronized (AsyncScreenshotManager.class) {
             RECENT_RECORDS.put(targetFile.getName(), rec);
         }
 
-        SCREENSHOT_IO.execute(() -> {
-            try {
-                BufferedImage img = buildFlippedRgbImage(rawPixels, texWidth, texHeight, viewWidth, viewHeight, fboMode);
-                rec.cachedImage = img;
-                ImageIO.write(img, "png", targetFile);
-            } catch (Exception | LinkageError ignored) {
-            } finally {
-                rec.ready.countDown();
-            }
-        });
+        try {
+            SCREENSHOT_IO.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Path targetPath = targetFile.toPath();
+                        if (Files.isSymbolicLink(targetPath)) {
+                            return;
+                        }
+                        final BufferedImage img = buildFlippedRgbImage(
+                                rawPixels, texWidth, texHeight, viewWidth, viewHeight, fboMode
+                        );
+                        rec.cachedImage = new SoftReference<BufferedImage>(img);
+                        PureFPSIo.writeAtomic(targetFile, new PureFPSIo.OutputWriter() {
+                            @Override
+                            public void write(OutputStream out) throws IOException {
+                                if (!ImageIO.write(img, "png", out)) {
+                                    throw new IOException("No PNG ImageIO writer available");
+                                }
+                            }
+                        }, true);
+                    } catch (Exception | LinkageError ignored) {
+                    } finally {
+                        rec.ready.countDown();
+                    }
+                }
+            });
+        } catch (RuntimeException rejected) {
+            rec.ready.countDown();
+            boolean en = PureFPSConfig.isEnglish();
+            return new ChatComponentText(CHAT_PREFIX + (en
+                    ? "\u00a7eScreenshot queue busy, please wait..."
+                    : "\u00a7eFile de captures saturée, patientez..."));
+        }
 
         return buildInteractiveChatMessage(targetFile);
     }
@@ -169,8 +234,11 @@ public final class AsyncScreenshotManager {
             boolean fboMode
     ) {
         // Inversion verticale directe en 1 seule passe (OpenGL ligne 0 = bas -> BufferedImage ligne 0 = haut)
-        int outW = Math.max(1, fboMode ? viewWidth : texWidth);
-        int outH = Math.max(1, fboMode ? viewHeight : texHeight);
+        int outW = Math.min(MAX_IMAGE_DIM, Math.max(1, fboMode ? viewWidth : texWidth));
+        int outH = Math.min(MAX_IMAGE_DIM, Math.max(1, fboMode ? viewHeight : texHeight));
+        if ((long) outW * (long) outH > MAX_IMAGE_PIXELS) {
+            outH = (int) Math.max(1L, MAX_IMAGE_PIXELS / outW);
+        }
         BufferedImage image = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB);
         if (rawPixels == null || texWidth <= 0 || texHeight <= 0) {
             return image;
@@ -212,6 +280,9 @@ public final class AsyncScreenshotManager {
 
     public static IChatComponent buildInteractiveChatMessage(File targetFile) {
         boolean en = PureFPSConfig.isEnglish();
+        if (targetFile == null) {
+            return new ChatComponentText(CHAT_PREFIX + (en ? "\u00a7cScreenshot unavailable" : "\u00a7cCapture indisponible"));
+        }
         String fileName = targetFile.getName();
         String absPath = targetFile.getAbsolutePath();
         ChatComponentText root = new ChatComponentText(CHAT_PREFIX + (en ? "\u00a7fScreenshot: " : "\u00a7fCapture : "));
@@ -232,58 +303,71 @@ public final class AsyncScreenshotManager {
         if (cleanName == null || !CLIPBOARD_BUSY.compareAndSet(false, true)) {
             return;
         }
-        CLIPBOARD_IO.execute(() -> {
-            boolean en = PureFPSConfig.isEnglish();
-            try {
-                Record rec;
-                synchronized (AsyncScreenshotManager.class) {
-                    rec = RECENT_RECORDS.get(cleanName);
-                }
-                BufferedImage img = null;
-                File diskFile = null;
-                if (rec != null) {
-                    rec.ready.await(3, TimeUnit.SECONDS);
-                    img = rec.cachedImage;
-                    diskFile = rec.file;
-                }
-                if (img == null) {
-                    Minecraft mc = Minecraft.getMinecraft();
-                    File baseDir = mc != null ? mc.mcDataDir : new File(".");
-                    File screenshotsDir = new File(baseDir, "screenshots");
-                    if (diskFile == null) {
-                        diskFile = new File(screenshotsDir, cleanName);
+        try {
+            CLIPBOARD_IO.execute(new Runnable() {
+                @Override
+                public void run() {
+                    boolean en = PureFPSConfig.isEnglish();
+                    try {
+                        Record rec;
+                        synchronized (AsyncScreenshotManager.class) {
+                            rec = RECENT_RECORDS.get(cleanName);
+                        }
+                        BufferedImage img = null;
+                        File diskFile = null;
+                        if (rec != null) {
+                            rec.ready.await(3, TimeUnit.SECONDS);
+                            SoftReference<BufferedImage> ref = rec.cachedImage;
+                            img = (ref != null) ? ref.get() : null;
+                            diskFile = rec.file;
+                        }
+                        if (img == null) {
+                            Minecraft mc = Minecraft.getMinecraft();
+                            File baseDir = (mc != null && mc.mcDataDir != null) ? mc.mcDataDir : new File(".");
+                            File screenshotsDir = new File(baseDir, "screenshots");
+                            if (diskFile == null) {
+                                diskFile = new File(screenshotsDir, cleanName);
+                            }
+                            if (isConfinedInDirectory(screenshotsDir, diskFile)
+                                    && PureFPSIo.isSafeRegularFile(diskFile)
+                                    && diskFile.length() > 0L
+                                    && diskFile.length() <= MAX_CLIPBOARD_PNG_BYTES) {
+                                img = ImageIO.read(diskFile);
+                            }
+                        }
+                        if (img == null) {
+                            postClientChat(CHAT_PREFIX + (en ? "\u00a7cScreenshot not found: " : "\u00a7cCapture introuvable : ") + cleanName);
+                            return;
+                        }
+                        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new ImageTransferable(img), null);
+                        postClientChat(CHAT_PREFIX + (en
+                                ? "\u00a7aScreenshot copied to clipboard! (Ctrl+V)"
+                                : "\u00a7aCapture copiée dans le presse-papiers ! (Ctrl+V)"));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    } catch (Exception | LinkageError t) {
+                        postClientChat(CHAT_PREFIX + (en
+                                ? "\u00a7cFailed to copy screenshot: "
+                                : "\u00a7cImpossible de copier la capture : ") + t.getClass().getSimpleName());
+                    } finally {
+                        CLIPBOARD_BUSY.set(false);
                     }
-                    if (isConfinedInDirectory(screenshotsDir, diskFile)
-                            && diskFile.isFile()
-                            && diskFile.length() > 0L
-                            && diskFile.length() <= MAX_CLIPBOARD_PNG_BYTES) {
-                        img = ImageIO.read(diskFile);
-                    }
                 }
-                if (img == null) {
-                    postClientChat(CHAT_PREFIX + (en ? "\u00a7cScreenshot not found: " : "\u00a7cCapture introuvable : ") + cleanName);
-                    return;
-                }
-                Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new ImageTransferable(img), null);
-                postClientChat(CHAT_PREFIX + (en
-                        ? "\u00a7aScreenshot copied to clipboard! (Ctrl+V)"
-                        : "\u00a7aCapture copiée dans le presse-papiers ! (Ctrl+V)"));
-            } catch (Exception | LinkageError t) {
-                postClientChat(CHAT_PREFIX + (en
-                        ? "\u00a7cFailed to copy screenshot: "
-                        : "\u00a7cImpossible de copier la capture : ") + t.getClass().getSimpleName());
-            } finally {
-                CLIPBOARD_BUSY.set(false);
-            }
-        });
+            });
+        } catch (RuntimeException ex) {
+            CLIPBOARD_BUSY.set(false);
+        }
     }
 
     private static void postClientChat(final String message) {
-        Minecraft mc = Minecraft.getMinecraft();
+        final Minecraft mc = Minecraft.getMinecraft();
         if (mc != null) {
-            mc.addScheduledTask(() -> {
-                if (mc.ingameGUI != null && mc.ingameGUI.getChatGUI() != null) {
-                    mc.ingameGUI.getChatGUI().printChatMessage(new ChatComponentText(message));
+            mc.addScheduledTask(new Runnable() {
+                @Override
+                public void run() {
+                    if (mc.ingameGUI != null && mc.ingameGUI.getChatGUI() != null) {
+                        mc.ingameGUI.getChatGUI().printChatMessage(new ChatComponentText(message));
+                    }
                 }
             });
         }

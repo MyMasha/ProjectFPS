@@ -56,20 +56,26 @@ public final class RenderContexts {
             return -1.0D;
         }
         if (entity == currentLivingEntity) {
-            return currentLivingIsSelf ? -1.0D : currentLivingDistSq;
+            if (currentLivingIsSelf) {
+                return -1.0D;
+            }
+            double cached = currentLivingDistSq;
+            return Double.isNaN(cached) ? -1.0D : cached;
         }
         Minecraft mc = Minecraft.getMinecraft();
         Entity viewer = mc != null ? mc.getRenderViewEntity() : null;
         if (viewer == null || viewer == entity) {
             return -1.0D;
         }
-        return viewer.getDistanceSqToEntity(entity);
+        double distSq = viewer.getDistanceSqToEntity(entity);
+        return Double.isNaN(distSq) ? -1.0D : distSq;
     }
 
     public static void clearLivingRefs() {
         currentLivingEntity = null;
         currentLivingDistSq = -1.0D;
         currentLivingIsSelf = false;
+        skipGlintForCurrentItem = false;
     }
 
     public static BlockModel getBlockModel() {
@@ -97,6 +103,12 @@ public final class RenderContexts {
     }
 
     private static BlockPos setOffset(BlockPos.MutableBlockPos mp, BlockPos base, EnumFacing facing) {
+        if (base == null) {
+            return null;
+        }
+        if (facing == null) {
+            return mp.set(base.getX(), base.getY(), base.getZ());
+        }
         return mp.set(
                 base.getX() + facing.getFrontOffsetX(),
                 base.getY() + facing.getFrontOffsetY(),
@@ -106,5 +118,9 @@ public final class RenderContexts {
 
     public static BlockPos.MutableBlockPos[] getAoFaceRing() {
         return BLOCK_MODEL_LOCAL.get().aoFaceRing;
+    }
+
+    public static void clearCurrentThread() {
+        BLOCK_MODEL_LOCAL.remove();
     }
 }

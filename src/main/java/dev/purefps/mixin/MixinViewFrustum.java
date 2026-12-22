@@ -44,21 +44,32 @@ public abstract class MixinViewFrustum {
     public void updateChunkPositions(double viewEntityX, double viewEntityZ) {
         int baseX = MathHelper.floor_double(viewEntityX) - 8;
         int baseZ = MathHelper.floor_double(viewEntityZ) - 8;
-        int spanX = this.countChunksX * 16;
         int cxCount = this.countChunksX;
         int cyCount = this.countChunksY;
         int czCount = this.countChunksZ;
         RenderChunk[] chunks = this.renderChunks;
+        if (chunks == null || cxCount <= 0 || cyCount <= 0 || czCount <= 0) {
+            return;
+        }
+        int spanX = cxCount * 16;
+        int spanZ = czCount * 16;
         boolean shifted = false;
 
         for (int lx = 0; lx < cxCount; ++lx) {
             int worldX = this.func_178157_a(baseX, spanX, lx);
             for (int lz = 0; lz < czCount; ++lz) {
-                int worldZ = this.func_178157_a(baseZ, spanX, lz);
+                int worldZ = this.func_178157_a(baseZ, spanZ, lz);
                 int zBaseIdx = lz * cyCount;
                 for (int ly = 0; ly < cyCount; ++ly) {
+                    int idx = (zBaseIdx + ly) * cxCount + lx;
+                    if (idx < 0 || idx >= chunks.length) {
+                        continue;
+                    }
+                    RenderChunk rc = chunks[idx];
+                    if (rc == null) {
+                        continue;
+                    }
                     int worldY = ly << 4;
-                    RenderChunk rc = chunks[(zBaseIdx + ly) * cxCount + lx];
                     BlockPos cur = rc.getPosition();
                     if (PureFPSConfig.enabled && cur != null
                             && cur.getX() == worldX && cur.getY() == worldY && cur.getZ() == worldZ) {

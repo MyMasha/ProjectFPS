@@ -13,6 +13,64 @@ static CUSTOM_PROFILES_LOCK: Mutex<()> = Mutex::new(());
 const MAX_MIGRATION_COPY_DEPTH: usize = 16;
 const MAX_IMPORT_PROFILE_BYTES: u64 = 1024 * 1024;
 
+/// Version de schéma alignée sur la version du crate (`Cargo.toml`).
+pub const CONFIG_SCHEMA_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const MIN_RAM_MB: u32 = 2048;
+pub const MAX_RAM_MB: u32 = 65536;
+pub const DEFAULT_RAM_MB: u32 = 3072;
+pub const DEFAULT_MC_PORT: u16 = 25565;
+
+pub const MIN_GAME_WIDTH: u32 = 640;
+pub const MIN_GAME_HEIGHT: u32 = 480;
+pub const MAX_GAME_WIDTH: u32 = 7680;
+pub const MAX_GAME_HEIGHT: u32 = 4320;
+pub const DEFAULT_GAME_WIDTH: u32 = 1920;
+pub const DEFAULT_GAME_HEIGHT: u32 = 1080;
+
+pub const MAX_CUSTOM_SERVERS: usize = 64;
+pub const MAX_CUSTOM_PROFILES: usize = 128;
+pub const MAX_PROFILE_NAME_LEN: usize = 64;
+pub const MAX_OFFLINE_USERNAME_LEN: usize = 16;
+
+pub fn clamp_ram_mb(ram_mb: u32) -> u32 {
+    ram_mb.clamp(MIN_RAM_MB, MAX_RAM_MB)
+}
+
+/// Normalise et borne une résolution d'écran/fenêtre Minecraft (`640x480` .. `7680x4320`).
+pub fn sanitize_resolution(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (DEFAULT_GAME_WIDTH, DEFAULT_GAME_HEIGHT);
+    }
+    (
+        width.clamp(MIN_GAME_WIDTH, MAX_GAME_WIDTH),
+        height.clamp(MIN_GAME_HEIGHT, MAX_GAME_HEIGHT),
+    )
+}
+
+/// Valide et normalise un pseudo Minecraft hors-ligne (`[A-Za-z0-9_]{1,16}`).
+pub fn sanitize_offline_username(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(MAX_OFFLINE_USERNAME_LEN)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Valide et normalise un nom de profil personnalisé (sans caractères de contrôle, max 64 caractères).
+pub fn sanitize_profile_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(|c: char| c.is_control() || c.is_whitespace());
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PROFILE_NAME_LEN)
+        .collect();
+    let clean = clean.trim().to_owned();
+    (!clean.is_empty()).then_some(clean)
+}
+
 fn lock_unpoisoned(m: &Mutex<()>) -> MutexGuard<'_, ()> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -106,23 +164,44 @@ pub fn builtin_quick_servers() -> Vec<QuickServerEntry> {
     ]
 }
 
-fn strip_scheme_ascii_ignore_case<'a>(s: &'a str, scheme: &str) -> Option<&'a str> {
-    if s.len() >= scheme.len()
-        && s.is_char_boundary(scheme.len())
-        && s[..scheme.len()].eq_ignore_ascii_case(scheme)
+fn parse_strict_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty()
+        || port_str.len() > 5
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
     {
-        Some(&s[scheme.len()..])
-    } else {
-        None
+        return None;
     }
+    port_str.parse::<u16>().ok().filter(|&p| p >= 1)
+}
+
+fn is_valid_server_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('-')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
 }
 
 /// Valide et normalise une adresse de serveur Minecraft (`host` ou `host:port`) :
-/// rejette les caractères de contrôle (`\r`, `\n`), espaces, schémas/chemins et préfixes `-` (anti-injection CLI).
+/// rejette les caractères de contrôle (`\r`, `\n`), espaces, schémas/chemins, ports hors `[1..=65535]`
+/// et préfixes `-` (anti-injection CLI).
 pub fn sanitize_server_address(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let without_scheme = strip_scheme_ascii_ignore_case(trimmed, "https://")
-        .or_else(|| strip_scheme_ascii_ignore_case(trimmed, "http://"))
+    let without_scheme = crate::fs_utils::strip_prefix_ci(trimmed, "https://")
+        .or_else(|| crate::fs_utils::strip_prefix_ci(trimmed, "http://"))
         .unwrap_or(trimmed);
     let clean = without_scheme.trim_end_matches('/');
     if clean.is_empty()
@@ -134,23 +213,18 @@ pub fn sanitize_server_address(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let (host, port) = split_server_host_port(clean);
-    if host.is_empty()
-        || host.starts_with('-')
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-        || port == 0
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
-        return None;
-    }
-    if clean.contains(':') {
+
+    if let Some((host, port_str)) = clean.split_once(':') {
+        if port_str.contains(':') || !is_valid_server_host(host) {
+            return None;
+        }
+        let port = parse_strict_port(port_str)?;
         Some(format!("{host}:{port}"))
     } else {
-        Some(host)
+        if !is_valid_server_host(clean) {
+            return None;
+        }
+        Some(clean.to_owned())
     }
 }
 
@@ -167,16 +241,37 @@ pub fn sanitize_server_name(raw: &str, fallback: &str) -> String {
     }
 }
 
+pub fn sanitize_server_id(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        fallback.to_owned()
+    } else {
+        clean
+    }
+}
+
+pub fn sanitize_quick_server_entry(entry: &QuickServerEntry) -> Option<QuickServerEntry> {
+    let address = sanitize_server_address(&entry.address)?;
+    let name = sanitize_server_name(&entry.name, &address);
+    let id = sanitize_server_id(&entry.id, "custom");
+    Some(QuickServerEntry { id, name, address })
+}
+
 pub fn split_server_host_port(address: &str) -> (String, u16) {
     let trimmed = address.trim();
     if let Some((host, port_str)) = trimmed.rsplit_once(':') {
         if !host.is_empty() && !host.contains(':') {
-            if let Ok(port) = port_str.parse::<u16>() {
+            if let Some(port) = parse_strict_port(port_str) {
                 return (host.to_owned(), port);
             }
         }
     }
-    (trimmed.to_owned(), 25565)
+    (trimmed.to_owned(), DEFAULT_MC_PORT)
 }
 
 fn default_github_repo() -> String {
@@ -385,7 +480,7 @@ impl Default for LauncherPrefs {
             detect_minecraft_189_dirs(&appdata, &local_appdata);
 
         Self {
-            ram_mb: 3072,
+            ram_mb: DEFAULT_RAM_MB,
             offline_username: "MashPlayer".to_owned(),
             quick_join_hypixel: false,
             launch_mode: LaunchMode::DirectMicrosoft,
@@ -400,6 +495,38 @@ impl Default for LauncherPrefs {
             custom_servers: Vec::new(),
             language: default_language(),
         }
+    }
+}
+
+impl LauncherPrefs {
+    /// Normalise et borne l'ensemble des préférences (RAM, langue, pseudo, repo GitHub, serveurs).
+    pub fn sanitize(&mut self) {
+        self.ram_mb = clamp_ram_mb(self.ram_mb);
+        self.language = normalize_language(&self.language);
+        self.offline_username = sanitize_offline_username(&self.offline_username)
+            .unwrap_or_else(|| "MashPlayer".to_owned());
+        self.github_repo = crate::updater::sanitize_repo(&self.github_repo)
+            .unwrap_or_else(|_| default_github_repo());
+        self.selected_server = self
+            .selected_server
+            .as_ref()
+            .and_then(sanitize_quick_server_entry);
+
+        let mut cleaned_servers = Vec::with_capacity(self.custom_servers.len().min(MAX_CUSTOM_SERVERS));
+        for srv in &self.custom_servers {
+            if cleaned_servers.len() >= MAX_CUSTOM_SERVERS {
+                break;
+            }
+            if let Some(clean) = sanitize_quick_server_entry(srv) {
+                if !cleaned_servers
+                    .iter()
+                    .any(|existing: &QuickServerEntry| existing.id == clean.id)
+                {
+                    cleaned_servers.push(clean);
+                }
+            }
+        }
+        self.custom_servers = cleaned_servers;
     }
 }
 
@@ -478,7 +605,7 @@ fn default_client_name() -> String {
 }
 
 fn default_bundle_version() -> String {
-    "1.0.0".to_owned()
+    CONFIG_SCHEMA_VERSION.to_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -771,7 +898,7 @@ macro_rules! impl_pure_settings_generated {
                 map.insert("language", Cow::Owned(normalize_language(&self.language)));
                 $(map.insert($ub_prop, b_str(self.$ub_field));)*
                 $(map.insert($eb_prop, b_str(self.$eb_field));)*
-                $(map.insert($ei_prop, Cow::Owned(self.$ei_field.to_string()));)*
+                $(map.insert($ei_prop, Cow::Owned(self.$ei_field.clamp($ei_min, $ei_max).to_string()));)*
             }
         }
     };
@@ -806,7 +933,10 @@ impl PureClientSettings {
             PureProfile::Fps => (true, true, 36, 48, 32, 250),
             PureProfile::Balanced => (true, false, 48, 64, 48, 1000),
             PureProfile::Quality => (false, false, 96, 128, 128, 4000),
-            PureProfile::Custom => unreachable!(),
+            PureProfile::Custom => {
+                self.active_profile = PureProfile::Custom;
+                return;
+            }
         };
         self.smart_animations = opt;
         self.limit_distant_glint = opt;
@@ -862,8 +992,10 @@ impl PureClientSettings {
             .collect();
         self.populate_properties_map(&mut map);
 
-        let mut out = String::with_capacity(map.len() * 32 + 40);
-        out.push_str("# MashClient 1.0.0 Configuration\n");
+        let mut out = String::with_capacity(map.len() * 32 + 48);
+        out.push_str("# MashClient ");
+        out.push_str(CONFIG_SCHEMA_VERSION);
+        out.push_str(" Configuration\n");
         for (k, v) in &map {
             let is_valid_key_char =
                 |c: char| !c.is_control() && !matches!(c, '=' | ':' | '#' | '!' | '\r' | '\n');
@@ -957,7 +1089,7 @@ impl PureClientSettings {
 }
 
 pub fn empty_modules_json() -> serde_json::Value {
-    serde_json::json!({ "client": "MashClient", "version": "1.0.0", "modules": {} })
+    serde_json::json!({ "client": "MashClient", "version": CONFIG_SCHEMA_VERSION, "modules": {} })
 }
 
 fn normalize_modules_root(
@@ -968,7 +1100,10 @@ fn normalize_modules_root(
     }
     let obj = root.as_object_mut()?;
     obj.insert("client".to_owned(), serde_json::Value::String("MashClient".to_owned()));
-    obj.insert("version".to_owned(), serde_json::Value::String("1.0.0".to_owned()));
+    obj.insert(
+        "version".to_owned(),
+        serde_json::Value::String(CONFIG_SCHEMA_VERSION.to_owned()),
+    );
     if !obj.get("modules").is_some_and(serde_json::Value::is_object) {
         obj.insert("modules".to_owned(), serde_json::json!({}));
     }
@@ -1000,17 +1135,14 @@ pub fn save_modules_json(game_dir: &str, data: &serde_json::Value) -> Result<(),
 fn ensure_mod_obj<'a>(
     mods_map: &'a mut serde_json::Map<String, serde_json::Value>,
     mod_id: &str,
-) -> &'a mut serde_json::Map<String, serde_json::Value> {
+) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
     let entry = mods_map
         .entry(mod_id.to_owned())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     if !entry.is_object() {
         *entry = serde_json::Value::Object(serde_json::Map::new());
     }
-    match entry {
-        serde_json::Value::Object(map) => map,
-        _ => unreachable!(),
-    }
+    entry.as_object_mut()
 }
 
 fn set_mod_enabled_in_map(
@@ -1018,7 +1150,9 @@ fn set_mod_enabled_in_map(
     mod_id: &str,
     enabled: bool,
 ) {
-    ensure_mod_obj(mods_map, mod_id).insert("enabled".to_owned(), serde_json::Value::Bool(enabled));
+    if let Some(m) = ensure_mod_obj(mods_map, mod_id) {
+        m.insert("enabled".to_owned(), serde_json::Value::Bool(enabled));
+    }
 }
 
 fn set_mod_setting_in_map(
@@ -1027,7 +1161,9 @@ fn set_mod_setting_in_map(
     setting_key: &str,
     val: serde_json::Value,
 ) {
-    let m = ensure_mod_obj(mods_map, mod_id);
+    let Some(m) = ensure_mod_obj(mods_map, mod_id) else {
+        return;
+    };
     if !m.get("settings").is_some_and(serde_json::Value::is_object) {
         m.insert("settings".to_owned(), serde_json::json!({}));
     }
@@ -1285,11 +1421,7 @@ pub fn load_launcher_prefs() -> LauncherPrefs {
         .ok()
         .and_then(|s| serde_json::from_str::<LauncherPrefs>(&s).ok())
         .unwrap_or_default();
-    prefs.ram_mb = prefs.ram_mb.clamp(2048, 65536);
-    prefs.language = normalize_language(&prefs.language);
-    if crate::updater::sanitize_repo(&prefs.github_repo).is_err() {
-        prefs.github_repo = default_github_repo();
-    }
+    prefs.sanitize();
 
     if prefs.quick_join_hypixel && prefs.selected_server.is_none() {
         prefs.selected_server = builtin_quick_servers().into_iter().next();
@@ -1355,7 +1487,9 @@ pub fn load_launcher_prefs() -> LauncherPrefs {
 pub fn save_launcher_prefs(prefs: &LauncherPrefs) -> Result<(), String> {
     let dir = app_storage_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let json = serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?;
+    let mut sanitized = prefs.clone();
+    sanitized.sanitize();
+    let json = serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())?;
     write_file_atomic(&dir.join("launcher.json"), &json, false)
 }
 
@@ -1656,18 +1790,22 @@ pub fn public_account_views(store: &AccountStore) -> Vec<PublicAccountView> {
         .collect()
 }
 
-pub fn load_microsoft_account() -> Option<MicrosoftAccount> {
-    let store = load_account_store();
+pub fn load_microsoft_account_in_dir(dir: &Path) -> Option<MicrosoftAccount> {
+    let store = load_account_store_in_dir(dir);
     if let Some(ref act) = store.active_uuid {
         if let Some(pos) = store
             .accounts
             .iter()
             .position(|a| uuids_equal(&a.uuid, act))
         {
-            return Some(store.accounts.into_iter().nth(pos).unwrap());
+            return store.accounts.into_iter().nth(pos);
         }
     }
     store.accounts.into_iter().next()
+}
+
+pub fn load_microsoft_account() -> Option<MicrosoftAccount> {
+    load_microsoft_account_in_dir(&app_storage_dir())
 }
 
 pub fn upsert_microsoft_account_in_dir(dir: &Path, acc: &MicrosoftAccount) -> Result<(), String> {
@@ -1767,10 +1905,15 @@ fn slugify_profile_id(name: &str) -> String {
 }
 
 fn load_custom_profiles_in_dir_unlocked(dir: &Path) -> Vec<CustomProfile> {
-    std::fs::read_to_string(dir.join("custom_profiles.json"))
+    let mut list = std::fs::read_to_string(dir.join("custom_profiles.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<CustomProfile>>(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for profile in &mut list {
+        profile.settings.sanitize_bounds();
+        let _ = normalize_modules_root(&mut profile.modules);
+    }
+    list
 }
 
 fn save_custom_profiles_in_dir_unlocked(dir: &Path, list: &[CustomProfile]) -> Result<(), String> {
@@ -1794,27 +1937,27 @@ pub fn save_custom_profile_entry_in_dir(
     settings: &PureClientSettings,
     modules: &serde_json::Value,
 ) -> Result<CustomProfile, String> {
-    let clean_name = name.trim();
-    if clean_name.is_empty() {
+    let Some(clean_name) = sanitize_profile_name(name) else {
         return Err("Veuillez saisir un nom de profil.".to_owned());
-    }
+    };
     let _guard = lock_unpoisoned(&CUSTOM_PROFILES_LOCK);
     let mut list = load_custom_profiles_in_dir_unlocked(dir);
     let mut saved_settings = settings.clone();
     saved_settings.sanitize_bounds();
     saved_settings.active_profile = PureProfile::Custom;
 
-    let normalized_mods = if modules.is_object() {
+    let mut normalized_mods = if modules.is_object() {
         modules.clone()
     } else {
         empty_modules_json()
     };
+    let _ = normalize_modules_root(&mut normalized_mods);
 
     if let Some(existing) = list
         .iter_mut()
-        .find(|p| p.name.eq_ignore_ascii_case(clean_name))
+        .find(|p| p.name.eq_ignore_ascii_case(&clean_name))
     {
-        existing.name = clean_name.to_owned();
+        existing.name = clean_name;
         existing.settings = saved_settings;
         existing.modules = normalized_mods;
         let updated = existing.clone();
@@ -1822,7 +1965,13 @@ pub fn save_custom_profile_entry_in_dir(
         return Ok(updated);
     }
 
-    let base_id = slugify_profile_id(clean_name);
+    if list.len() >= MAX_CUSTOM_PROFILES {
+        return Err(format!(
+            "Limite maximale de {MAX_CUSTOM_PROFILES} profils personnalisés atteinte."
+        ));
+    }
+
+    let base_id = slugify_profile_id(&clean_name);
     let mut candidate_id = base_id.clone();
     let mut suffix = 2u32;
     while list.iter().any(|p| p.id == candidate_id) {
@@ -1832,7 +1981,7 @@ pub fn save_custom_profile_entry_in_dir(
 
     let created = CustomProfile {
         id: candidate_id,
-        name: clean_name.to_owned(),
+        name: clean_name,
         settings: saved_settings,
         modules: normalized_mods,
     };
@@ -1863,21 +2012,21 @@ pub fn export_profile_bundle_to_path(
     settings: &PureClientSettings,
     modules: &serde_json::Value,
 ) -> Result<(), String> {
-    let trimmed_name = name.trim();
+    let mut clean_settings = settings.clone();
+    clean_settings.sanitize_bounds();
+    let mut clean_modules = if modules.is_object() {
+        modules.clone()
+    } else {
+        empty_modules_json()
+    };
+    let _ = normalize_modules_root(&mut clean_modules);
+
     let bundle = ExportedProfileBundle {
         client: "MashClient".to_owned(),
-        version: "1.0.0".to_owned(),
-        name: if trimmed_name.is_empty() {
-            "Profil MashClient".to_owned()
-        } else {
-            trimmed_name.to_owned()
-        },
-        settings: settings.clone(),
-        modules: if modules.is_object() {
-            modules.clone()
-        } else {
-            empty_modules_json()
-        },
+        version: CONFIG_SCHEMA_VERSION.to_owned(),
+        name: sanitize_profile_name(name).unwrap_or_else(|| "Profil MashClient".to_owned()),
+        settings: clean_settings,
+        modules: clean_modules,
     };
     let json = serde_json::to_string_pretty(&bundle)
         .map_err(|e| format!("Sérialisation du profil impossible: {e}"))?;
@@ -1904,7 +2053,8 @@ pub fn import_profile_bundle_from_path_in_dir(
     if meta.len() > MAX_IMPORT_PROFILE_BYTES {
         return Err("Fichier profil trop volumineux (limite maximale : 1 Mo).".to_owned());
     }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_IMPORT_PROFILE_BYTES as usize));
+    let initial_cap = usize::try_from(meta.len().min(MAX_IMPORT_PROFILE_BYTES)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
     file.take(MAX_IMPORT_PROFILE_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Impossible de lire le fichier profil : {e}"))?;
@@ -1916,13 +2066,13 @@ pub fn import_profile_bundle_from_path_in_dir(
     let mut bundle: ExportedProfileBundle = serde_json::from_str(&raw)
         .map_err(|e| format!("Format JSON de profil MashClient invalide : {e}"))?;
     bundle.settings.sanitize_bounds();
-    let name = if bundle.name.trim().is_empty() {
-        path.file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Profil importé".to_owned())
-    } else {
-        bundle.name
-    };
+    let _ = normalize_modules_root(&mut bundle.modules);
+    let name = sanitize_profile_name(&bundle.name)
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| sanitize_profile_name(&s.to_string_lossy()))
+        })
+        .unwrap_or_else(|| "Profil importé".to_owned());
     save_custom_profile_entry_in_dir(storage_dir, &name, &bundle.settings, &bundle.modules)
 }
 
@@ -1979,15 +2129,18 @@ pub fn prepare_seamless_launch_files(game_dir: &str) {
     let _ = std::fs::remove_file(cfg_dir.join(".purefps_menu_ready"));
     let _ = write_file_atomic(&cfg_dir.join(".purefps_handoff"), "SINGULARITY_HANDOFF\n", false);
 
-    const SPLASH_BLACK: &str = "\
-# MashClient 4.5.1 — NVIDIA Threaded GL (No SharedDrawable)\n\
-enabled=false\n\
-background=0x000000\n\
-font=0x000000\n\
-barBackground=0x000000\n\
-barBorder=0x000000\n\
-bar=0x000000\n\
-rotate=false\n";
+    const SPLASH_BLACK: &str = concat!(
+        "# MashClient ",
+        env!("CARGO_PKG_VERSION"),
+        " — NVIDIA Threaded GL (No SharedDrawable)\n",
+        "enabled=false\n",
+        "background=0x000000\n",
+        "font=0x000000\n",
+        "barBackground=0x000000\n",
+        "barBorder=0x000000\n",
+        "bar=0x000000\n",
+        "rotate=false\n"
+    );
     let _ = write_file_atomic(&cfg_dir.join("splash.properties"), SPLASH_BLACK, false);
 }
 
@@ -2079,7 +2232,7 @@ mod tests {
 
         save_all_client_configs(&dir_str, &cfg, &mods).unwrap();
         let reloaded_mods = load_modules_json(&dir_str);
-        assert_eq!(reloaded_mods["version"], "1.0.0");
+        assert_eq!(reloaded_mods["version"], CONFIG_SCHEMA_VERSION);
         assert_eq!(
             reloaded_mods["modules"]["eng_item_frame_opt"]["enabled"],
             false
@@ -2281,6 +2434,142 @@ mod tests {
         migrate_legacy_game_dir_contents(&src, &dst, false);
         assert!(dst.join("options.txt").is_file());
         assert!(!dst.join("mods").join("fabric-1.21.jar").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_ram_resolution_language_and_username_bounds() {
+        assert_eq!(clamp_ram_mb(0), MIN_RAM_MB);
+        assert_eq!(clamp_ram_mb(512), MIN_RAM_MB);
+        assert_eq!(clamp_ram_mb(4096), 4096);
+        assert_eq!(clamp_ram_mb(u32::MAX), MAX_RAM_MB);
+
+        assert_eq!(sanitize_resolution(0, 1080), (DEFAULT_GAME_WIDTH, DEFAULT_GAME_HEIGHT));
+        assert_eq!(sanitize_resolution(1920, 0), (DEFAULT_GAME_WIDTH, DEFAULT_GAME_HEIGHT));
+        assert_eq!(sanitize_resolution(320, 200), (MIN_GAME_WIDTH, MIN_GAME_HEIGHT));
+        assert_eq!(sanitize_resolution(1920, 1080), (1920, 1080));
+        assert_eq!(sanitize_resolution(20_000, 12_000), (MAX_GAME_WIDTH, MAX_GAME_HEIGHT));
+
+        assert_eq!(normalize_language("fr"), "fr");
+        assert_eq!(normalize_language("FR-fr"), "fr");
+        assert_eq!(normalize_language("  fr_CA "), "fr");
+        assert_eq!(normalize_language("en-US"), "en");
+        assert_eq!(normalize_language("de"), "en");
+        assert_eq!(normalize_language(""), "en");
+
+        assert_eq!(sanitize_offline_username("  Steve_123  "), Some("Steve_123".to_owned()));
+        assert_eq!(
+            sanitize_offline_username("VeryLongPlayerName123456"),
+            Some("VeryLongPlayerNa".to_owned())
+        );
+        assert_eq!(sanitize_offline_username("!!!"), None);
+        assert_eq!(sanitize_offline_username("   "), None);
+    }
+
+    #[test]
+    fn test_server_address_and_port_edge_cases() {
+        assert_eq!(
+            sanitize_server_address("mc.hypixel.net:25565"),
+            Some("mc.hypixel.net:25565".to_owned())
+        );
+        assert_eq!(
+            sanitize_server_address("play.example.com:1"),
+            Some("play.example.com:1".to_owned())
+        );
+        assert_eq!(
+            sanitize_server_address("play.example.com:65535"),
+            Some("play.example.com:65535".to_owned())
+        );
+        // Invalid ports and injection attempts must be rejected
+        assert!(sanitize_server_address("mc.hypixel.net:0").is_none());
+        assert!(sanitize_server_address("mc.hypixel.net:65536").is_none());
+        assert!(sanitize_server_address("mc.hypixel.net:+25565").is_none());
+        assert!(sanitize_server_address("mc.hypixel.net:abc").is_none());
+        assert!(sanitize_server_address("mc.hypixel.net:").is_none());
+        assert!(sanitize_server_address("mc.hypixel.net:25565:25565").is_none());
+        assert!(sanitize_server_address("mc.-bad.net").is_none());
+        assert!(sanitize_server_address("mc.bad-.net").is_none());
+        assert!(sanitize_server_address(".leading.net").is_none());
+        assert!(sanitize_server_address("trailing.net.").is_none());
+
+        assert_eq!(split_server_host_port("mc.hypixel.net:25565"), ("mc.hypixel.net".to_owned(), 25565));
+        assert_eq!(split_server_host_port("mc.hypixel.net:0"), ("mc.hypixel.net:0".to_owned(), DEFAULT_MC_PORT));
+        assert_eq!(split_server_host_port("mc.hypixel.net:+443"), ("mc.hypixel.net:+443".to_owned(), DEFAULT_MC_PORT));
+        assert_eq!(split_server_host_port("eu.minemen.club"), ("eu.minemen.club".to_owned(), DEFAULT_MC_PORT));
+    }
+
+    #[test]
+    fn test_launcher_prefs_sanitize_and_profile_edge_cases() {
+        let mut prefs = LauncherPrefs {
+            ram_mb: 128,
+            offline_username: "###".to_owned(),
+            github_repo: "not a valid repo!!!".to_owned(),
+            language: "FR_FR".to_owned(),
+            selected_server: Some(QuickServerEntry {
+                id: "bad".to_owned(),
+                name: "Bad".to_owned(),
+                address: "-Xmx4G".to_owned(),
+            }),
+            custom_servers: vec![
+                QuickServerEntry {
+                    id: "dup".to_owned(),
+                    name: "Hypixel\nInjected".to_owned(),
+                    address: "https://mc.hypixel.net/".to_owned(),
+                },
+                QuickServerEntry {
+                    id: "dup".to_owned(),
+                    name: "Duplicate".to_owned(),
+                    address: "eu.minemen.club".to_owned(),
+                },
+                QuickServerEntry {
+                    id: "invalid_port".to_owned(),
+                    name: "Broken".to_owned(),
+                    address: "mc.hypixel.net:0".to_owned(),
+                },
+            ],
+            ..LauncherPrefs::default()
+        };
+
+        prefs.sanitize();
+        assert_eq!(prefs.ram_mb, MIN_RAM_MB);
+        assert_eq!(prefs.offline_username, "MashPlayer");
+        assert_eq!(prefs.github_repo, "MyMasha/ProjectFPS");
+        assert_eq!(prefs.language, "fr");
+        assert!(prefs.selected_server.is_none());
+        assert_eq!(prefs.custom_servers.len(), 1);
+        assert_eq!(prefs.custom_servers[0].address, "mc.hypixel.net");
+        assert!(!prefs.custom_servers[0].name.contains('\n'));
+
+        assert!(sanitize_profile_name("   \n\t  ").is_none());
+        let long_name = "A".repeat(120);
+        assert_eq!(
+            sanitize_profile_name(&long_name).unwrap().len(),
+            MAX_PROFILE_NAME_LEN
+        );
+    }
+
+    #[test]
+    fn test_load_microsoft_account_in_dir_and_schema_version_consistency() {
+        let tmp = std::env::temp_dir().join("mashclient_active_acc_edge_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        assert!(load_microsoft_account_in_dir(&tmp).is_none());
+
+        let acc = MicrosoftAccount {
+            username: "ActivePlayer".into(),
+            uuid: "11112222333344445555666677778888".into(),
+            access_token: "tok".into(),
+            refresh_token: "ref".into(),
+            obtained_epoch_secs: 42,
+        };
+        upsert_microsoft_account_in_dir(&tmp, &acc).unwrap();
+        let loaded = load_microsoft_account_in_dir(&tmp).unwrap();
+        assert_eq!(loaded.username, "ActivePlayer");
+
+        assert_eq!(CONFIG_SCHEMA_VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(empty_modules_json()["version"], env!("CARGO_PKG_VERSION"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

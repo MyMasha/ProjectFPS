@@ -31,13 +31,16 @@ public class MixinAmbientOcclusionFace {
             )
     )
     private BlockPos purefps$pooledOffset(BlockPos base, EnumFacing facing) {
-        if (!PureFPSConfig.enabled || !PureFPSConfig.zeroAllocSmoothLighting) {
-            return base.offset(facing);
+        if (!PureFPSConfig.enabled || !PureFPSConfig.zeroAllocSmoothLighting || base == null || facing == null) {
+            return base != null && facing != null ? base.offset(facing) : base;
         }
         BlockPos.MutableBlockPos[] ring = this.purefps$aoRing;
         if (ring == null) {
             ring = RenderContexts.getAoFaceRing();
             this.purefps$aoRing = ring;
+        }
+        if (ring == null || ring.length <= RenderContexts.AO_RING_MASK) {
+            return base.offset(facing);
         }
         int idx = this.purefps$aoRingIdx;
         this.purefps$aoRingIdx = (idx + 1) & RenderContexts.AO_RING_MASK;

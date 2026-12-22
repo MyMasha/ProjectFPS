@@ -74,20 +74,24 @@ public abstract class MixinEffectRenderer {
             return;
         }
         ci.cancel();
-        if (effect == null) {
+        if (effect == null || this.fxLayers == null) {
             return;
         }
         int layer = effect.getFXLayer();
         int alphaIdx = effect.getAlpha() != 1.0F ? 0 : 1;
+        if (layer < 0 || layer >= this.fxLayers.length || layer >= this.purefps$ringCursors.length
+                || this.fxLayers[layer] == null || alphaIdx >= this.fxLayers[layer].length) {
+            return;
+        }
         List<EntityFX> list = this.fxLayers[layer][alphaIdx];
         int cap = PureFPSConfig.maxParticlesPerLayer;
-        if (cap <= 0) {
+        if (list == null || cap <= 0) {
             return;
         }
         int size = list.size();
         if (size >= cap) {
             int cursor = this.purefps$ringCursors[layer][alphaIdx];
-            if (cursor >= size) {
+            if (cursor < 0 || cursor >= size) {
                 cursor = 0;
             }
             list.set(cursor, effect);
@@ -103,6 +107,9 @@ public abstract class MixinEffectRenderer {
             return;
         }
         ci.cancel();
+        if (list == null) {
+            return;
+        }
         int size = list.size();
         if (size == 0) {
             return;
@@ -144,14 +151,18 @@ public abstract class MixinEffectRenderer {
             return;
         }
         ci.cancel();
-        if (entityIn == null) {
+        if (entityIn == null || this.fxLayers == null || this.renderer == null) {
             return;
         }
 
+        int layerLimit = Math.min(3, this.fxLayers.length);
         boolean anyParticles = false;
-        for (int i = 0; i < 3 && !anyParticles; i++) {
-            if (!this.fxLayers[i][0].isEmpty() || !this.fxLayers[i][1].isEmpty()) {
-                anyParticles = true;
+        for (int i = 0; i < layerLimit && !anyParticles; i++) {
+            List<EntityFX>[] sub = this.fxLayers[i];
+            if (sub != null && sub.length >= 2) {
+                if ((sub[0] != null && !sub[0].isEmpty()) || (sub[1] != null && !sub[1].isEmpty())) {
+                    anyParticles = true;
+                }
             }
         }
         if (!anyParticles) {
@@ -171,9 +182,16 @@ public abstract class MixinEffectRenderer {
         boolean glStateOpened = false;
 
         try {
-            for (int layer = 0; layer < 3; ++layer) {
+            for (int layer = 0; layer < layerLimit; ++layer) {
+                List<EntityFX>[] sub = this.fxLayers[layer];
+                if (sub == null || sub.length < 2) {
+                    continue;
+                }
                 for (int alphaIdx = 0; alphaIdx < 2; ++alphaIdx) {
-                    List<EntityFX> list = this.fxLayers[layer][alphaIdx];
+                    List<EntityFX> list = sub[alphaIdx];
+                    if (list == null) {
+                        continue;
+                    }
                     int size = list.size();
                     if (size == 0) {
                         continue;
@@ -216,6 +234,14 @@ public abstract class MixinEffectRenderer {
                         try {
                             entityfx.renderParticle(worldrenderer, entityIn, partialTicks, rotX, rotXZ, rotZ, rotYZ, rotXY);
                         } catch (Exception | LinkageError throwable) {
+                            if (layerStarted && worldrenderer != null) {
+                                try {
+                                    worldrenderer.finishDrawing();
+                                    worldrenderer.reset();
+                                } catch (Exception ignored) {
+                                }
+                                layerStarted = false;
+                            }
                             CrashReport report = CrashReport.makeCrashReport(throwable, "Rendering Particle");
                             report.makeCategory("Particle being rendered");
                             throw new ReportedException(report);
@@ -238,8 +264,11 @@ public abstract class MixinEffectRenderer {
 
     @Inject(method = "renderLitParticles", at = @At("HEAD"), cancellable = true)
     private void purefps$skipEmptyLitParticles(Entity entityIn, float partialTick, CallbackInfo ci) {
-        if (this.fxLayers[3][0].isEmpty() && this.fxLayers[3][1].isEmpty()) {
-            ci.cancel();
+        if (this.fxLayers != null && this.fxLayers.length > 3 && this.fxLayers[3] != null && this.fxLayers[3].length >= 2) {
+            if ((this.fxLayers[3][0] == null || this.fxLayers[3][0].isEmpty())
+                    && (this.fxLayers[3][1] == null || this.fxLayers[3][1].isEmpty())) {
+                ci.cancel();
+            }
         }
     }
 
@@ -253,6 +282,9 @@ public abstract class MixinEffectRenderer {
             return;
         }
         Block block = state.getBlock();
+        if (block == null) {
+            return;
+        }
         if (!block.isAir(this.worldObj, pos) && !block.addDestroyEffects(this.worldObj, pos, (EffectRenderer) (Object) this)) {
             state = block.getActualState(state, this.worldObj, pos);
             int bx = pos.getX();

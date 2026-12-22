@@ -45,12 +45,17 @@ public class MixinTileEntitySign implements MixinBridges.SignTextCacheAccess {
                 return "";
             }
             List<IChatComponent> fallback = GuiUtilRenderComponents.splitText(rawComponent, 90, fontRenderer, false, true);
-            return (fallback != null && !fallback.isEmpty()) ? fallback.get(0).getFormattedText() : "";
+            IChatComponent first = (fallback != null && !fallback.isEmpty()) ? fallback.get(0) : null;
+            String text = first != null ? first.getFormattedText() : "";
+            return text != null ? text : "";
         }
         if (rawComponent == null) {
             this.purefps$lastRaw[index] = null;
             this.purefps$cachedFormatted[index] = "";
             this.purefps$cachedHalfWidths[index] = 0;
+            return "";
+        }
+        if (fontRenderer == null) {
             return "";
         }
         if (this.purefps$lastFont != fontRenderer) {
@@ -61,7 +66,11 @@ public class MixinTileEntitySign implements MixinBridges.SignTextCacheAccess {
             return this.purefps$cachedFormatted[index];
         }
         List<IChatComponent> list = GuiUtilRenderComponents.splitText(rawComponent, 90, fontRenderer, false, true);
-        String formatted = (list != null && !list.isEmpty()) ? list.get(0).getFormattedText() : "";
+        IChatComponent first = (list != null && !list.isEmpty()) ? list.get(0) : null;
+        String formatted = first != null ? first.getFormattedText() : "";
+        if (formatted == null) {
+            formatted = "";
+        }
         this.purefps$lastRaw[index] = rawComponent;
         this.purefps$cachedFormatted[index] = formatted;
         this.purefps$cachedHalfWidths[index] = formatted.isEmpty() ? 0 : (fontRenderer.getStringWidth(formatted) / 2);

@@ -14,8 +14,9 @@ public final class RegionCachePool {
     public static final int REGION_SIZE = 8000;
 
     private static final class ThreadBuffers {
-        boolean active;
-        boolean inUse;
+        int depth;
+        boolean lightsInUse;
+        boolean statesInUse;
         final int[] combinedLights = new int[REGION_SIZE];
         final IBlockState[] blockStates = new IBlockState[REGION_SIZE];
     }
@@ -27,42 +28,55 @@ public final class RegionCachePool {
 
     public static void beginPooledBuild() {
         ThreadBuffers tb = BUFFERS.get();
-        tb.active = true;
-        tb.inUse = false;
+        tb.depth++;
+        if (tb.depth == 1) {
+            tb.lightsInUse = false;
+            tb.statesInUse = false;
+        }
     }
 
     public static boolean isPoolActiveOnCurrentThread() {
         ThreadBuffers tb = BUFFERS.get();
-        return tb.active && !tb.inUse;
+        return tb.depth > 0 && !tb.lightsInUse && !tb.statesInUse;
     }
 
     public static int[] acquireLights() {
         ThreadBuffers tb = BUFFERS.get();
-        if (!tb.active || tb.inUse) {
+        if (tb.depth <= 0 || tb.lightsInUse) {
             int[] fallback = new int[REGION_SIZE];
             Arrays.fill(fallback, -1);
             return fallback;
         }
+        tb.lightsInUse = true;
         Arrays.fill(tb.combinedLights, -1);
         return tb.combinedLights;
     }
 
     public static IBlockState[] acquireStates() {
         ThreadBuffers tb = BUFFERS.get();
-        if (!tb.active || tb.inUse) {
+        if (tb.depth <= 0 || tb.statesInUse) {
             return new IBlockState[REGION_SIZE];
         }
-        tb.inUse = true;
+        tb.statesInUse = true;
         Arrays.fill(tb.blockStates, null);
         return tb.blockStates;
     }
 
     public static void endPooledBuild() {
         ThreadBuffers tb = BUFFERS.get();
-        if (tb.inUse) {
-            Arrays.fill(tb.blockStates, null);
-            tb.inUse = false;
+        if (tb.depth > 0) {
+            tb.depth--;
         }
-        tb.active = false;
+        if (tb.depth == 0) {
+            if (tb.statesInUse) {
+                Arrays.fill(tb.blockStates, null);
+                tb.statesInUse = false;
+            }
+            tb.lightsInUse = false;
+        }
+    }
+
+    public static void clearCurrentThread() {
+        BUFFERS.remove();
     }
 }

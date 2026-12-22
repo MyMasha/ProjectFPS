@@ -158,7 +158,7 @@ public abstract class MixinRenderChunk {
             return;
         }
         EnumWorldBlockLayer[] layers = WorldLookupCaches.BLOCK_LAYERS;
-        int limit = Math.min(3, this.vertexBuffers.length);
+        int limit = Math.min(3, Math.min(this.vertexBuffers.length, layers.length));
         for (int i = 0; i < limit; i++) {
             if (compiledChunkIn == null || compiledChunkIn == CompiledChunk.DUMMY || compiledChunkIn.isLayerEmpty(layers[i])) {
                 purefps$releaseVbSlot(this.vertexBuffers[i]);
@@ -184,7 +184,7 @@ public abstract class MixinRenderChunk {
     public void rebuildChunk(float x, float y, float z, ChunkCompileTaskGenerator generator) {
         CompiledChunk compiledchunk = new CompiledChunk();
         BlockPos basePos = this.position;
-        if (basePos == null || this.world == null) {
+        if (basePos == null || this.world == null || generator == null) {
             return;
         }
 
@@ -204,7 +204,7 @@ public abstract class MixinRenderChunk {
                     earlyEmpty = true;
                 } else {
                     ExtendedBlockStorage[] storages = centerChunk.getBlockStorageArray();
-                    if (storages == null || storages[subY] == null || storages[subY].isEmpty()) {
+                    if (storages == null || subY >= storages.length || storages[subY] == null || storages[subY].isEmpty()) {
                         earlyEmpty = true;
                     }
                 }
@@ -250,7 +250,7 @@ public abstract class MixinRenderChunk {
             }
 
             HashSet<TileEntity> globalTileEntities = null;
-            if (!regionCache.extendedLevelsInChunkCache()) {
+            if (regionCache != null && !regionCache.extendedLevelsInChunkCache()) {
                 ++renderChunksUpdated;
                 IslandCoreCuller.Context coreCtx = (PureFPSConfig.enabled && PureFPSConfig.islandCoreCulling)
                         ? IslandCoreCuller.analyzeWorldSubchunk(regionCache, bx0, by0, bz0, x, y, z)
@@ -263,18 +263,25 @@ public abstract class MixinRenderChunk {
                     compiledchunk.setVisibility(IslandCoreCuller.allOpaqueVisibility());
                     IslandCoreCuller.clearCurrentThread();
                 } else {
+                    RegionRenderCacheBuilder builder = generator.getRegionRenderCacheBuilder();
+                    Minecraft mc = Minecraft.getMinecraft();
+                    BlockRendererDispatcher blockDispatcher = mc != null ? mc.getBlockRendererDispatcher() : null;
+                    if (builder == null || blockDispatcher == null) {
+                        compiledchunk.setVisibility(IslandCoreCuller.allOpenVisibility());
+                        IslandCoreCuller.clearCurrentThread();
+                        this.purefps$syncGlobalTileEntities(null);
+                        return;
+                    }
                     boolean reuseOpaqueForVis = (coreCtx != null);
                     VisGraph visGraph = reuseOpaqueForVis ? null : new VisGraph();
                     int layerUsedMask = 0;
                     EnumWorldBlockLayer[] layers = WorldLookupCaches.BLOCK_LAYERS;
-                    RegionRenderCacheBuilder builder = generator.getRegionRenderCacheBuilder();
                     WorldRenderer wr0 = builder.getWorldRendererByLayerId(0);
                     WorldRenderer wr1 = builder.getWorldRendererByLayerId(1);
                     WorldRenderer wr2 = builder.getWorldRendererByLayerId(2);
                     WorldRenderer wr3 = builder.getWorldRendererByLayerId(3);
                     EnumWorldBlockLayer lastForgeLayer = null;
 
-                    BlockRendererDispatcher blockDispatcher = Minecraft.getMinecraft().getBlockRendererDispatcher();
                     BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
 
                     boolean trackAnims = PureFPSConfig.enabled && PureFPSConfig.smartAnimations;
@@ -305,7 +312,13 @@ public abstract class MixinRenderChunk {
                                         mpos.set(bx0 + lx, wy, wz);
                                         state = regionCache.getBlockState(mpos);
                                     }
+                                    if (state == null) {
+                                        continue;
+                                    }
                                     Block block = state.getBlock();
+                                    if (block == null) {
+                                        continue;
+                                    }
 
                                     if (visGraph != null && block.isOpaqueCube()) {
                                         visGraph.func_178606_a(mpos);
@@ -313,15 +326,17 @@ public abstract class MixinRenderChunk {
 
                                     if (block.hasTileEntity(state)) {
                                         TileEntity te = regionCache.getTileEntity(new BlockPos(mpos));
-                                        TileEntitySpecialRenderer<TileEntity> tesr =
-                                                TileEntityRendererDispatcher.instance.getSpecialRenderer(te);
-                                        if (te != null && tesr != null) {
-                                            compiledchunk.addTileEntity(te);
-                                            if (tesr.forceTileEntityRender()) {
-                                                if (globalTileEntities == null) {
-                                                    globalTileEntities = Sets.newHashSet();
+                                        if (te != null && TileEntityRendererDispatcher.instance != null) {
+                                            TileEntitySpecialRenderer<TileEntity> tesr =
+                                                    TileEntityRendererDispatcher.instance.getSpecialRenderer(te);
+                                            if (tesr != null) {
+                                                compiledchunk.addTileEntity(te);
+                                                if (tesr.forceTileEntityRender()) {
+                                                    if (globalTileEntities == null) {
+                                                        globalTileEntities = Sets.newHashSet();
+                                                    }
+                                                    globalTileEntities.add(te);
                                                 }
-                                                globalTileEntities.add(te);
                                             }
                                         }
                                     } else if (coreCtx != null && !coreCtx.isBlockVisibleFromExterior(lx, ly, lz)) {
@@ -408,7 +423,9 @@ public abstract class MixinRenderChunk {
                 if (globalTileEntities != null) {
                     this.setTileEntities.addAll(globalTileEntities);
                 }
-                this.renderGlobal.updateTileEntities(removed, added);
+                if (this.renderGlobal != null) {
+                    this.renderGlobal.updateTileEntities(removed, added);
+                }
             }
         } finally {
             this.lockCompileTask.unlock();

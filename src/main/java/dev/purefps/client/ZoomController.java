@@ -1,10 +1,9 @@
 package dev.purefps.client;
 
+import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.module.MashFlags;
 import net.minecraft.client.Minecraft;
-import org.lwjgl.input.Keyboard;
-import org.lwjgl.input.Mouse;
 
 /**
  * Contrôleur de Zoom Optique Pro MashClient 4.0 :
@@ -12,17 +11,28 @@ import org.lwjgl.input.Mouse;
  * - Choix explicite d'utiliser la molette pour zoomer (MashFlags.zoomScrollEnabled = true)
  *   OU de laisser la molette changer de slot dans la barre rapide normalement (= false) !
  * - Facteur initial, zoom max, vitesse d'animation, caméra cinématique et sensibilité souris dédiée.
+ * - Protégé contre NaN/Infinity/division par zéro avec réinitialisation propre ({@link #reset()}) à la déconnexion.
  */
 public final class ZoomController {
 
-    private static boolean zooming = false;
+    private static final float DEFAULT_FOV = 70.0F;
+    private static final float MIN_DIVISOR = 1.25F;
+    private static final float DEFAULT_DIVISOR = 4.0F;
+    private static final float MAX_DIVISOR_CAP = 64.0F;
+    private static final float MIN_MULTIPLIER = 1.0F / MAX_DIVISOR_CAP;
+    private static final float MIN_SCROLL_STEP = 1.05F;
+    private static final float MAX_SCROLL_STEP = 4.0F;
+    private static final float MIN_TRANSITION_SPEED = 4.0F;
+    private static final float MAX_TRANSITION_SPEED = 120.0F;
+
+    private static volatile boolean zooming = false;
     private static boolean savedSmoothCamera = false;
     private static boolean appliedSmoothCamera = false;
     private static float savedMouseSensitivity = 0.5F;
     private static boolean appliedSensitivity = false;
 
-    private static float targetDivisor = 4.0F;
-    private static float currentMultiplier = 1.0F;
+    private static float targetDivisor = DEFAULT_DIVISOR;
+    private static volatile float currentMultiplier = 1.0F;
     private static long lastNano = 0L;
 
     private ZoomController() {
@@ -36,107 +46,149 @@ public final class ZoomController {
         return zooming && MashFlags.zoomScrollEnabled;
     }
 
+    /**
+     * Réinitialise immédiatement l'état du zoom et restaure la caméra cinématique et la sensibilité souris
+     * (appelé lors de la déconnexion serveur ou du déchargement de monde).
+     */
+    public static void reset() {
+        Minecraft mc = null;
+        try {
+            mc = Minecraft.getMinecraft();
+        } catch (Exception | LinkageError ignored) {
+        }
+        reset(mc);
+    }
+
+    public static void reset(Minecraft mc) {
+        restoreCameraSettings(mc);
+        zooming = false;
+        appliedSmoothCamera = false;
+        appliedSensitivity = false;
+        targetDivisor = DEFAULT_DIVISOR;
+        currentMultiplier = 1.0F;
+        lastNano = 0L;
+    }
+
+    private static void restoreCameraSettings(Minecraft mc) {
+        if (mc == null || mc.gameSettings == null) {
+            return;
+        }
+        if (appliedSmoothCamera) {
+            mc.gameSettings.smoothCamera = savedSmoothCamera;
+            appliedSmoothCamera = false;
+        }
+        if (appliedSensitivity) {
+            mc.gameSettings.mouseSensitivity = sanitizeFinite(savedMouseSensitivity, 0.5F);
+            appliedSensitivity = false;
+        }
+    }
+
     public static void onMouseScroll(int dwheel) {
         if (!zooming || !MashFlags.zoomScrollEnabled || dwheel == 0) {
             return;
         }
-        float step = Math.max(1.05F, MashFlags.zoomScrollStep);
-        float maxDiv = Math.max(2.0F, MashFlags.zoomMaxDivisor);
-        if (dwheel > 0) {
-            targetDivisor = Math.min(maxDiv, targetDivisor * step);
-        } else {
-            targetDivisor = Math.max(1.25F, targetDivisor / step);
-        }
-    }
-
-    private static boolean isKeybindHeld(int keyCode) {
-        if (keyCode == 0) {
-            return false;
-        }
-        if (keyCode <= -85) {
-            int btn = keyCode + 100;
-            return btn >= 0 && btn < 16 && Mouse.isCreated() && btn < Mouse.getButtonCount() && Mouse.isButtonDown(btn);
-        }
-        return keyCode > 0 && keyCode < 256 && Keyboard.isCreated() && Keyboard.isKeyDown(keyCode);
+        float step = sanitizeRange(MashFlags.zoomScrollStep, MIN_SCROLL_STEP, MAX_SCROLL_STEP, 1.18F);
+        float maxDiv = sanitizeRange(MashFlags.zoomMaxDivisor, 2.0F, MAX_DIVISOR_CAP, 18.0F);
+        float curDiv = sanitizeRange(targetDivisor, MIN_DIVISOR, maxDiv, DEFAULT_DIVISOR);
+        float nextDiv = dwheel > 0 ? (curDiv * step) : (curDiv / step);
+        targetDivisor = sanitizeRange(nextDiv, MIN_DIVISOR, maxDiv, curDiv);
     }
 
     public static float applyFov(Minecraft mc, float baseFov) {
+        float safeBaseFov = sanitizeFinite(baseFov, DEFAULT_FOV);
         boolean holdZoom = PureFPSConfig.enabled
                 && MashFlags.zoomEnabled
                 && mc != null
                 && mc.currentScreen == null
-                && isKeybindHeld(MashFlags.zoomKeyCode);
+                && ClientEventBridge.isKeybindPhysicallyDown(MashFlags.zoomKeyCode);
 
-        if (!holdZoom && !zooming && currentMultiplier == 1.0F) {
-            if ((appliedSmoothCamera || appliedSensitivity) && mc != null && mc.gameSettings != null) {
-                if (appliedSmoothCamera) {
-                    mc.gameSettings.smoothCamera = savedSmoothCamera;
-                    appliedSmoothCamera = false;
-                }
-                if (appliedSensitivity) {
-                    mc.gameSettings.mouseSensitivity = savedMouseSensitivity;
-                    appliedSensitivity = false;
-                }
+        float mult = currentMultiplier;
+        if (!Float.isFinite(mult) || mult < MIN_MULTIPLIER || mult > 1.0F) {
+            mult = 1.0F;
+            currentMultiplier = 1.0F;
+        }
+
+        if (!holdZoom && !zooming && mult == 1.0F) {
+            if (appliedSmoothCamera || appliedSensitivity) {
+                restoreCameraSettings(mc);
             }
-            return baseFov;
+            return safeBaseFov;
         }
 
         if (holdZoom && !zooming) {
             zooming = true;
-            targetDivisor = Math.max(1.25F, MashFlags.zoomInitialDivisor);
+            float maxDiv = sanitizeRange(MashFlags.zoomMaxDivisor, 2.0F, MAX_DIVISOR_CAP, 18.0F);
+            targetDivisor = sanitizeRange(MashFlags.zoomInitialDivisor, MIN_DIVISOR, maxDiv, DEFAULT_DIVISOR);
             if (mc.gameSettings != null) {
                 if (MashFlags.zoomSmoothCamera && !appliedSmoothCamera) {
                     savedSmoothCamera = mc.gameSettings.smoothCamera;
                     mc.gameSettings.smoothCamera = true;
                     appliedSmoothCamera = true;
                 }
-                if (MashFlags.zoomSensitivityPct < 99.0F && !appliedSensitivity) {
-                    savedMouseSensitivity = mc.gameSettings.mouseSensitivity;
-                    mc.gameSettings.mouseSensitivity = savedMouseSensitivity * (MashFlags.zoomSensitivityPct * 0.01F);
+                float sensPct = sanitizeRange(MashFlags.zoomSensitivityPct, 1.0F, 100.0F, 65.0F);
+                if (sensPct < 99.0F && !appliedSensitivity) {
+                    savedMouseSensitivity = sanitizeFinite(mc.gameSettings.mouseSensitivity, 0.5F);
+                    float scaled = savedMouseSensitivity * (sensPct * 0.01F);
+                    mc.gameSettings.mouseSensitivity = sanitizeFinite(scaled, savedMouseSensitivity);
                     appliedSensitivity = true;
                 }
             }
         } else if (!holdZoom && zooming) {
             zooming = false;
-            if (mc != null && mc.gameSettings != null) {
-                if (appliedSmoothCamera) {
-                    mc.gameSettings.smoothCamera = savedSmoothCamera;
-                    appliedSmoothCamera = false;
-                }
-                if (appliedSensitivity) {
-                    mc.gameSettings.mouseSensitivity = savedMouseSensitivity;
-                    appliedSensitivity = false;
-                }
-            }
+            restoreCameraSettings(mc);
+        } else if (!zooming && (appliedSmoothCamera || appliedSensitivity)) {
+            restoreCameraSettings(mc);
         }
 
-        float desired = zooming ? (1.0F / Math.max(1.0F, targetDivisor)) : 1.0F;
+        float safeDivisor = sanitizeRange(targetDivisor, MIN_DIVISOR, MAX_DIVISOR_CAP, DEFAULT_DIVISOR);
+        float desired = zooming ? (1.0F / safeDivisor) : 1.0F;
         if (!MashFlags.zoomSmoothTransition) {
             currentMultiplier = desired;
             lastNano = System.nanoTime();
-            return baseFov * currentMultiplier;
+            float instant = safeBaseFov * desired;
+            return Float.isFinite(instant) && instant > 0.0F ? instant : safeBaseFov;
         }
 
         long now = System.nanoTime();
         float dt = lastNano == 0L ? 0.016F : (float) (now - lastNano) * 1.0e-9F;
         lastNano = now;
-        if (dt < 0.0F || dt > 0.1F) {
+        if (!Float.isFinite(dt) || dt <= 0.0F || dt > 0.1F) {
             dt = 0.016F;
         }
 
-        float diff = desired - currentMultiplier;
-        if (Math.abs(diff) < 0.0012F) {
-            currentMultiplier = desired;
+        float diff = desired - mult;
+        if (!Float.isFinite(diff) || Math.abs(diff) < 0.0012F) {
+            mult = desired;
         } else {
-            float spd = Math.max(4.0F, MashFlags.zoomTransitionSpeed);
-            float alpha = 1.0F - (float) Math.exp(-spd * dt);
-            currentMultiplier += diff * alpha;
+            float spd = sanitizeRange(MashFlags.zoomTransitionSpeed, MIN_TRANSITION_SPEED, MAX_TRANSITION_SPEED, 18.0F);
+            float alpha = NanoUiRenderer.clamp01(1.0F - (float) Math.exp((double) (-spd * dt)));
+            mult = sanitizeRange(mult + diff * alpha, MIN_MULTIPLIER, 1.0F, desired);
         }
+        currentMultiplier = mult;
 
-        return baseFov * currentMultiplier;
+        float result = safeBaseFov * mult;
+        return Float.isFinite(result) && result > 0.0F ? result : safeBaseFov;
     }
 
     public static float getCurrentMultiplier() {
-        return currentMultiplier;
+        float m = currentMultiplier;
+        return Float.isFinite(m) && m >= MIN_MULTIPLIER && m <= 1.0F ? m : 1.0F;
+    }
+
+    private static float sanitizeFinite(float value, float fallback) {
+        return Float.isFinite(value) ? value : fallback;
+    }
+
+    private static float sanitizeRange(float value, float min, float max, float fallback) {
+        if (Float.isNaN(value)) {
+            return fallback;
+        }
+        if (value == Float.NEGATIVE_INFINITY || value < min) {
+            return min;
+        }
+        if (value == Float.POSITIVE_INFINITY || value > max) {
+            return max;
+        }
+        return value;
     }
 }

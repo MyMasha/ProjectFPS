@@ -98,22 +98,26 @@ public abstract class MixinRenderItemFrame extends Render<EntityItemFrame> {
             return;
         }
         ci.cancel();
+        if (entity == null || this.mc == null || this.renderManager == null || this.renderManager.renderEngine == null) {
+            return;
+        }
 
         double distSq = x * x + y * y + z * z;
         ItemStack displayed = entity.getDisplayedItem();
         boolean isFilledMap = displayed != null && displayed.getItem() == Items.filled_map;
         boolean isAnyMap = isFilledMap || (displayed != null && displayed.getItem() instanceof ItemMap);
 
-        int maxDist = PureFPSConfig.maxItemFrameDistance;
+        int maxDist = Math.max(0, PureFPSConfig.maxItemFrameDistance);
         double maxDistSq;
         if (displayed == null) {
-            int emptyCap = Math.min(maxDist, 28);
-            maxDistSq = (double) (emptyCap * emptyCap);
+            double emptyCap = (double) Math.min(maxDist, 28);
+            maxDistSq = emptyCap * emptyCap;
         } else if (isAnyMap) {
-            int mapCap = Math.max(maxDist, 64);
-            maxDistSq = (double) (mapCap * mapCap);
+            double mapCap = (double) Math.max(maxDist, 64);
+            maxDistSq = mapCap * mapCap;
         } else {
-            maxDistSq = (double) (maxDist * maxDist);
+            double cap = (double) maxDist;
+            maxDistSq = cap * cap;
         }
 
         if (distSq > maxDistSq) {
@@ -136,21 +140,27 @@ public abstract class MixinRenderItemFrame extends Render<EntityItemFrame> {
             this.renderManager.renderEngine.bindTexture(TextureMap.locationBlocksTexture);
 
             BlockRendererDispatcher brd = this.mc.getBlockRendererDispatcher();
-            int gen = FastItemFrameRenderer.getReloadGeneration();
-            if (gen != this.purefps$cachedModelGen || this.purefps$cachedNormalModel == null || this.purefps$cachedMapModel == null) {
-                ModelManager modelManager = brd.getBlockModelShapes().getModelManager();
-                this.purefps$cachedNormalModel = modelManager.getModel(this.itemFrameModel);
-                this.purefps$cachedMapModel = modelManager.getModel(this.mapModel);
-                this.purefps$cachedModelGen = gen;
-            }
-            IBakedModel frameBakedModel = isFilledMap ? this.purefps$cachedMapModel : this.purefps$cachedNormalModel;
+            if (brd != null) {
+                int gen = FastItemFrameRenderer.getReloadGeneration();
+                if (gen != this.purefps$cachedModelGen || this.purefps$cachedNormalModel == null || this.purefps$cachedMapModel == null) {
+                    ModelManager modelManager = brd.getBlockModelShapes().getModelManager();
+                    if (modelManager != null) {
+                        this.purefps$cachedNormalModel = modelManager.getModel(this.itemFrameModel);
+                        this.purefps$cachedMapModel = modelManager.getModel(this.mapModel);
+                        this.purefps$cachedModelGen = gen;
+                    }
+                }
+                IBakedModel frameBakedModel = isFilledMap ? this.purefps$cachedMapModel : this.purefps$cachedNormalModel;
 
-            GlStateManager.pushMatrix();
-            try {
-                GlStateManager.translate(-0.5F, -0.5F, -0.5F);
-                FastItemFrameRenderer.renderFrameBorderCached(brd.getBlockModelRenderer(), frameBakedModel, isFilledMap);
-            } finally {
-                GlStateManager.popMatrix();
+                if (frameBakedModel != null) {
+                    GlStateManager.pushMatrix();
+                    try {
+                        GlStateManager.translate(-0.5F, -0.5F, -0.5F);
+                        FastItemFrameRenderer.renderFrameBorderCached(brd.getBlockModelRenderer(), frameBakedModel, isFilledMap);
+                    } finally {
+                        GlStateManager.popMatrix();
+                    }
+                }
             }
 
             if (displayed != null) {
@@ -183,53 +193,55 @@ public abstract class MixinRenderItemFrame extends Render<EntityItemFrame> {
 
         GlStateManager.pushMatrix();
         GlStateManager.disableLighting();
-
-        int rot = itemFrame.getRotation();
-        boolean isMap = item instanceof ItemMap;
-        if (isMap) {
-            rot = (rot % 4) * 2;
-        }
-        if (rot != 0) {
-            GlStateManager.rotate((float) rot * 45.0F, 0.0F, 0.0F, 1.0F);
-        }
-
-        boolean canceled = false;
-        if (itemFrame.ticksExisted < 2) {
-            RenderItemInFrameEvent event = new RenderItemInFrameEvent(itemFrame, (RenderItemFrame) (Object) this);
-            canceled = MinecraftForge.EVENT_BUS.post(event);
-        }
-        if (!canceled) {
+        try {
+            int rot = itemFrame.getRotation();
+            boolean isMap = item instanceof ItemMap;
             if (isMap) {
-                this.renderManager.renderEngine.bindTexture(mapBackgroundTextures);
-                GlStateManager.rotate(180.0F, 0.0F, 0.0F, 1.0F);
-                float f = 0.0078125F;
-                GlStateManager.scale(f, f, f);
-                GlStateManager.translate(-64.0F, -64.0F, -1.0F);
-                MapData mapdata = FastItemFrameRenderer.getCachedMapData(itemFrame.worldObj, stack);
-                if (mapdata != null) {
-                    this.mc.entityRenderer.getMapItemRenderer().renderMap(mapdata, true);
-                }
-            } else if (distSq <= 1296.0D) {
-                GlStateManager.scale(0.5F, 0.5F, 0.5F);
-                if (!this.itemRenderer.shouldRenderItemIn3D(stack) || item instanceof ItemSkull) {
-                    GlStateManager.rotate(180.0F, 0.0F, 1.0F, 0.0F);
-                }
+                rot = (rot % 4) * 2;
+            }
+            if (rot != 0) {
+                GlStateManager.rotate((float) rot * 45.0F, 0.0F, 0.0F, 1.0F);
+            }
 
-                boolean prevSkipGlint = RenderContexts.skipGlintForCurrentItem;
-                if (distSq > 256.0D && PureFPSConfig.limitDistantGlint) {
-                    RenderContexts.skipGlintForCurrentItem = true;
-                }
-                RenderHelper.enableStandardItemLighting();
-                try {
-                    this.itemRenderer.renderItem(stack, ItemCameraTransforms.TransformType.FIXED);
-                } finally {
-                    RenderHelper.disableStandardItemLighting();
-                    RenderContexts.skipGlintForCurrentItem = prevSkipGlint;
+            boolean canceled = false;
+            if (itemFrame.ticksExisted < 2) {
+                RenderItemInFrameEvent event = new RenderItemInFrameEvent(itemFrame, (RenderItemFrame) (Object) this);
+                canceled = MinecraftForge.EVENT_BUS.post(event);
+            }
+            if (!canceled) {
+                if (isMap) {
+                    this.renderManager.renderEngine.bindTexture(mapBackgroundTextures);
+                    GlStateManager.rotate(180.0F, 0.0F, 0.0F, 1.0F);
+                    float f = 0.0078125F;
+                    GlStateManager.scale(f, f, f);
+                    GlStateManager.translate(-64.0F, -64.0F, -1.0F);
+                    MapData mapdata = FastItemFrameRenderer.getCachedMapData(itemFrame.worldObj, stack);
+                    if (mapdata != null && this.mc != null && this.mc.entityRenderer != null
+                            && this.mc.entityRenderer.getMapItemRenderer() != null) {
+                        this.mc.entityRenderer.getMapItemRenderer().renderMap(mapdata, true);
+                    }
+                } else if (distSq <= 1296.0D && this.itemRenderer != null) {
+                    GlStateManager.scale(0.5F, 0.5F, 0.5F);
+                    if (!this.itemRenderer.shouldRenderItemIn3D(stack) || item instanceof ItemSkull) {
+                        GlStateManager.rotate(180.0F, 0.0F, 1.0F, 0.0F);
+                    }
+
+                    boolean prevSkipGlint = RenderContexts.skipGlintForCurrentItem;
+                    if (distSq > 256.0D && PureFPSConfig.limitDistantGlint) {
+                        RenderContexts.skipGlintForCurrentItem = true;
+                    }
+                    RenderHelper.enableStandardItemLighting();
+                    try {
+                        this.itemRenderer.renderItem(stack, ItemCameraTransforms.TransformType.FIXED);
+                    } finally {
+                        RenderHelper.disableStandardItemLighting();
+                        RenderContexts.skipGlintForCurrentItem = prevSkipGlint;
+                    }
                 }
             }
+        } finally {
+            GlStateManager.enableLighting();
+            GlStateManager.popMatrix();
         }
-
-        GlStateManager.enableLighting();
-        GlStateManager.popMatrix();
     }
 }

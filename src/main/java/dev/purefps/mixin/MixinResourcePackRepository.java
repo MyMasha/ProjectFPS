@@ -26,9 +26,14 @@ public class MixinResourcePackRepository {
             )
     )
     private File[] purefps$scanSubfoldersForPacks(File rootDir, FileFilter filter) {
-        if (!PureFPSConfig.enabled) {
-            return rootDir.listFiles(filter);
+        if (rootDir == null) {
+            return new File[0];
         }
-        return ResourcePackBrowserHelper.collectPackFilesRecursively(rootDir, filter);
+        if (!PureFPSConfig.enabled) {
+            File[] listed = rootDir.listFiles(filter);
+            return listed != null ? listed : new File[0];
+        }
+        File[] collected = ResourcePackBrowserHelper.collectPackFilesRecursively(rootDir, filter);
+        return collected != null ? collected : new File[0];
     }
 }

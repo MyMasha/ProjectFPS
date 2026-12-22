@@ -1,10 +1,56 @@
-//! Interfaces système natives Windows pour MashClient :
-//! 1. Boîtes de dialogue fichiers natives (`comdlg32.dll` — `GetOpenFileNameW` / `GetSaveFileNameW`)
-//!    pour l'importation multi-sélection `.jar` et l'import/export de profils `.json`
-//! 2. Icône de la zone de notification (`Shell_NotifyIconW` System Tray) et garde d'instance unique
+//! Interfaces système natives pour MashClient :
+//! 1. Contrats extensibles (`PlatformUiBackend`, `TrayController`, `InstanceLock`) découplant les dialogues
+//!    natifs, la zone de notification et le verrou d'instance unique des façades publiques.
+//! 2. Boîtes de dialogue fichiers natives :
+//!    - Windows : `comdlg32.dll` (`GetOpenFileNameW` / `GetSaveFileNameW`)
+//!    - Linux/Unix : `zenity` puis repli `kdialog` (sans shell, arguments protégés par `--` / `--clé=valeur`)
+//! 3. Icône de la zone de notification (`Shell_NotifyIconW` System Tray) et garde d'instance unique
 //!    (`Local\MashClient_SingleInstance_Mutex`), avec menu contextuel natif et nettoyage garanti `NIM_DELETE`.
 
 use std::path::PathBuf;
+
+/// Contrat extensible pour les boîtes de dialogue fichiers natives de la plateforme.
+pub trait PlatformUiBackend: Send + Sync {
+    fn pick_jar_files_dialog(&self) -> Vec<PathBuf>;
+    fn pick_open_json_dialog(&self) -> Option<PathBuf>;
+    fn pick_save_json_dialog(&self, default_name: &str) -> Option<PathBuf>;
+}
+
+/// Contrat extensible pour le contrôle de l'icône de zone de notification (System Tray).
+pub trait TrayController {
+    fn set_game_running_mode(&self, running: bool);
+    fn shutdown(&mut self);
+}
+
+/// Contrat extensible pour un verrou d'instance unique libérable explicitement (ex. avant auto-redémarrage).
+pub trait InstanceLock {
+    fn release(&mut self);
+}
+
+/// Implémentation native du backend UI (Win32 sous Windows, `zenity`/`kdialog` sous Linux/Unix).
+pub struct NativeUiBackend;
+
+static NATIVE_UI_BACKEND: NativeUiBackend = NativeUiBackend;
+
+/// Retourne l'instance statique du backend UI natif via son contrat `PlatformUiBackend`.
+#[inline]
+pub fn native_ui_backend() -> &'static impl PlatformUiBackend {
+    &NATIVE_UI_BACKEND
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn utf16_to_path_buf(units: &[u16]) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        PathBuf::from(OsString::from_wide(units))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(String::from_utf16_lossy(units))
+    }
+}
 
 /// Décode un tampon UTF-16 `OPENFILENAMEW` en mode fichier unique (s'arrête au premier `\0`),
 /// évitant toute lecture de résidus du nom par défaut pré-rempli si l'utilisateur choisit un chemin plus court.
@@ -14,7 +60,7 @@ pub fn parse_ofn_single_buffer(buf: &[u16]) -> Option<PathBuf> {
     if end == 0 {
         return None;
     }
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+    Some(utf16_to_path_buf(&buf[..end]))
 }
 
 /// Décode un tampon UTF-16 `OPENFILENAMEW` (`OFN_EXPLORER | OFN_ALLOWMULTISELECT`) :
@@ -26,20 +72,99 @@ pub fn parse_ofn_multiselect_buffer(buf: &[u16]) -> Vec<PathBuf> {
     let Some(first) = slices.next() else {
         return Vec::new();
     };
-    let first_path = PathBuf::from(String::from_utf16_lossy(first));
+    let first_path = utf16_to_path_buf(first);
     let mut rest = slices.peekable();
     if rest.peek().is_none() {
         return vec![first_path];
     }
-    rest.map(|name| first_path.join(String::from_utf16_lossy(name)))
+    rest.map(|name| first_path.join(utf16_to_path_buf(name)))
         .collect()
+}
+
+/// Assainit un nom de fichier proposé pour une boîte de dialogue "Enregistrer sous" :
+/// retire tout caractère de contrôle, séparateur de chemin, caractère interdit Windows ou préfixe `-`/`.`
+/// susceptible d'être interprété comme option CLI ou traversée de répertoire.
+pub fn sanitize_dialog_filename(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(180));
+    let mut char_count = 0usize;
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        {
+            continue;
+        }
+        if char_count >= 180 {
+            break;
+        }
+        out.push(ch);
+        char_count += 1;
+    }
+    let cleaned = out.trim().trim_start_matches(['.', '-']).trim();
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+/// Parse une sortie texte d'un dialogue natif Unix (`zenity`/`kdialog`) en chemin unique sécurisé.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn parse_single_dialog_path(stdout: &str) -> Option<PathBuf> {
+    stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .find(|l| !l.is_empty())
+        .filter(|l| !l.chars().any(char::is_control))
+        .map(PathBuf::from)
+}
+
+/// Parse une sortie texte multi-lignes d'un dialogue natif Unix (`zenity`/`kdialog`) en liste de chemins.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn parse_line_delimited_paths(stdout: &str) -> Vec<PathBuf> {
+    stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty() && !l.chars().any(char::is_control))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Sélectionne dans un buffer `.ico` valide l'entrée correspondant idéalement à `preferred_dim` (ex. 32 px),
+/// ou à défaut la première entrée valide, en vérifiant l'en-tête ICO et les bornes sans overflow.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn select_ico_entry(ico: &[u8], preferred_dim: u8) -> Option<(usize, usize)> {
+    if ico.len() < 22 {
+        return None;
+    }
+    // En-tête ICONDIR : idReserved == 0, idType == 1 (icône)
+    if ico[0] != 0 || ico[1] != 0 || u16::from_le_bytes([ico[2], ico[3]]) != 1 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut chosen: Option<(usize, usize)> = None;
+    for entry in ico[6..].as_chunks::<16>().0.iter().take(count) {
+        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        if size > 0 && offset.checked_add(size).is_some_and(|end| end <= ico.len()) {
+            if entry[0] == preferred_dim {
+                return Some((offset, size));
+            }
+            if chosen.is_none() {
+                chosen = Some((offset, size));
+            }
+        }
+    }
+    chosen
 }
 
 #[cfg(windows)]
 #[allow(clippy::upper_case_acronyms)]
 mod win32_dlg {
-    use super::{parse_ofn_multiselect_buffer, parse_ofn_single_buffer};
-    use crate::platform::{copy_utf16_bounded, encode_wide_null};
+    use super::{parse_ofn_multiselect_buffer, parse_ofn_single_buffer, sanitize_dialog_filename};
+    use crate::platform::{copy_utf16_bounded, encode_wide_filter, encode_wide_null};
     use core::ffi::c_void;
     use std::path::PathBuf;
 
@@ -122,15 +247,19 @@ mod win32_dlg {
 
     fn run_file_dialog(
         save: bool,
-        filter_raw: &str,
+        filters: &[(&str, &str)],
         title: &str,
         def_ext: Option<&str>,
         initial_file: Option<&str>,
         buf_len: usize,
         flags: u32,
     ) -> Option<Vec<u16>> {
+        if buf_len < 2 {
+            return None;
+        }
+        let max_file = u32::try_from(buf_len).ok()?;
         let _com = ComStaGuard::enter();
-        let filter: Vec<u16> = filter_raw.encode_utf16().collect();
+        let filter = encode_wide_filter(filters);
         let title_w = encode_wide_null(title);
         let def_ext_w = def_ext.map(encode_wide_null);
         let mut file_buf = vec![0u16; buf_len];
@@ -146,7 +275,7 @@ mod win32_dlg {
             ofn.lpstr_filter = filter.as_ptr();
             ofn.n_filter_index = 1;
             ofn.lpstr_file = file_buf.as_mut_ptr();
-            ofn.n_max_file = file_buf.len() as u32;
+            ofn.n_max_file = max_file;
             ofn.lpstr_title = title_w.as_ptr();
             if let Some(ref ext) = def_ext_w {
                 ofn.lpstr_def_ext = ext.as_ptr();
@@ -165,7 +294,10 @@ mod win32_dlg {
     pub fn open_jar_files() -> Vec<PathBuf> {
         run_file_dialog(
             false,
-            "Mods Minecraft 1.8.9 (*.jar)\0*.jar\0Tous les fichiers (*.*)\0*.*\0\0",
+            &[
+                ("Mods Minecraft 1.8.9 (*.jar)", "*.jar"),
+                ("Tous les fichiers (*.*)", "*.*"),
+            ],
             "Importer des mods Minecraft 1.8.9 (.jar)",
             None,
             None,
@@ -183,7 +315,10 @@ mod win32_dlg {
     pub fn open_json_profile() -> Option<PathBuf> {
         run_file_dialog(
             false,
-            "Profil MashClient (*.json)\0*.json\0Tous les fichiers (*.*)\0*.*\0\0",
+            &[
+                ("Profil MashClient (*.json)", "*.json"),
+                ("Tous les fichiers (*.*)", "*.*"),
+            ],
             "Importer un profil MashClient (.json)",
             None,
             None,
@@ -194,12 +329,13 @@ mod win32_dlg {
     }
 
     pub fn save_json_profile(default_name: &str) -> Option<PathBuf> {
+        let safe_name = sanitize_dialog_filename(default_name, "MashClient_Profil.json");
         run_file_dialog(
             true,
-            "Profil MashClient (*.json)\0*.json\0\0",
+            &[("Profil MashClient (*.json)", "*.json")],
             "Exporter le profil MashClient (.json)",
             Some("json"),
-            Some(default_name),
+            Some(&safe_name),
             4096,
             OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         )
@@ -207,39 +343,201 @@ mod win32_dlg {
     }
 }
 
-#[cfg(windows)]
-pub fn pick_jar_files_dialog() -> Vec<PathBuf> {
-    win32_dlg::open_jar_files()
-}
-
 #[cfg(not(windows))]
+mod unix_dlg {
+    use super::{
+        parse_line_delimited_paths, parse_single_dialog_path, sanitize_dialog_filename,
+    };
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    enum DialogExec {
+        Selected(String),
+        Cancelled,
+        Unavailable,
+    }
+
+    fn has_graphical_session() -> bool {
+        ["WAYLAND_DISPLAY", "DISPLAY"].into_iter().any(|var| {
+            std::env::var_os(var).is_some_and(|val| !val.is_empty())
+        })
+    }
+
+    fn run_dialog_tool(program: &str, args: &[&str]) -> DialogExec {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                DialogExec::Selected(String::from_utf8_lossy(&out.stdout).into_owned())
+            }
+            Ok(_) => DialogExec::Cancelled,
+            Err(_) => DialogExec::Unavailable,
+        }
+    }
+
+    pub fn open_jar_files() -> Vec<PathBuf> {
+        if !has_graphical_session() {
+            return Vec::new();
+        }
+        match run_dialog_tool(
+            "zenity",
+            &[
+                "--file-selection",
+                "--multiple",
+                "--separator=\n",
+                "--title=Importer des mods Minecraft 1.8.9 (.jar)",
+                "--file-filter=Mods Minecraft 1.8.9 (*.jar) | *.jar",
+                "--file-filter=Tous les fichiers (*.*) | *",
+            ],
+        ) {
+            DialogExec::Selected(out) => return parse_line_delimited_paths(&out),
+            DialogExec::Cancelled => return Vec::new(),
+            DialogExec::Unavailable => {}
+        }
+
+        match run_dialog_tool(
+            "kdialog",
+            &[
+                "--title=Importer des mods Minecraft 1.8.9 (.jar)",
+                "--getopenfilename",
+                "--multiple",
+                "--separate-output",
+                "--",
+                ".",
+                "*.jar|Mods Minecraft 1.8.9 (*.jar)",
+            ],
+        ) {
+            DialogExec::Selected(out) => parse_line_delimited_paths(&out),
+            DialogExec::Cancelled | DialogExec::Unavailable => Vec::new(),
+        }
+    }
+
+    pub fn open_json_profile() -> Option<PathBuf> {
+        if !has_graphical_session() {
+            return None;
+        }
+        match run_dialog_tool(
+            "zenity",
+            &[
+                "--file-selection",
+                "--title=Importer un profil MashClient (.json)",
+                "--file-filter=Profil MashClient (*.json) | *.json",
+                "--file-filter=Tous les fichiers (*.*) | *",
+            ],
+        ) {
+            DialogExec::Selected(out) => return parse_single_dialog_path(&out),
+            DialogExec::Cancelled => return None,
+            DialogExec::Unavailable => {}
+        }
+
+        match run_dialog_tool(
+            "kdialog",
+            &[
+                "--title=Importer un profil MashClient (.json)",
+                "--getopenfilename",
+                "--",
+                ".",
+                "*.json|Profil MashClient (*.json)",
+            ],
+        ) {
+            DialogExec::Selected(out) => parse_single_dialog_path(&out),
+            DialogExec::Cancelled | DialogExec::Unavailable => None,
+        }
+    }
+
+    pub fn save_json_profile(default_name: &str) -> Option<PathBuf> {
+        if !has_graphical_session() {
+            return None;
+        }
+        let safe_name = sanitize_dialog_filename(default_name, "MashClient_Profil.json");
+        let filename_arg = format!("--filename={safe_name}");
+        match run_dialog_tool(
+            "zenity",
+            &[
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Exporter le profil MashClient (.json)",
+                &filename_arg,
+                "--file-filter=Profil MashClient (*.json) | *.json",
+            ],
+        ) {
+            DialogExec::Selected(out) => return parse_single_dialog_path(&out),
+            DialogExec::Cancelled => return None,
+            DialogExec::Unavailable => {}
+        }
+
+        let start_path = format!("./{safe_name}");
+        match run_dialog_tool(
+            "kdialog",
+            &[
+                "--title=Exporter le profil MashClient (.json)",
+                "--getsavefilename",
+                "--",
+                &start_path,
+                "*.json|Profil MashClient (*.json)",
+            ],
+        ) {
+            DialogExec::Selected(out) => parse_single_dialog_path(&out),
+            DialogExec::Cancelled | DialogExec::Unavailable => None,
+        }
+    }
+}
+
+impl PlatformUiBackend for NativeUiBackend {
+    fn pick_jar_files_dialog(&self) -> Vec<PathBuf> {
+        #[cfg(windows)]
+        {
+            win32_dlg::open_jar_files()
+        }
+        #[cfg(not(windows))]
+        {
+            unix_dlg::open_jar_files()
+        }
+    }
+
+    fn pick_open_json_dialog(&self) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            win32_dlg::open_json_profile()
+        }
+        #[cfg(not(windows))]
+        {
+            unix_dlg::open_json_profile()
+        }
+    }
+
+    fn pick_save_json_dialog(&self, default_name: &str) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            win32_dlg::save_json_profile(default_name)
+        }
+        #[cfg(not(windows))]
+        {
+            unix_dlg::save_json_profile(default_name)
+        }
+    }
+}
+
 pub fn pick_jar_files_dialog() -> Vec<PathBuf> {
-    Vec::new()
+    native_ui_backend().pick_jar_files_dialog()
 }
 
-#[cfg(windows)]
 pub fn pick_open_json_dialog() -> Option<PathBuf> {
-    win32_dlg::open_json_profile()
+    native_ui_backend().pick_open_json_dialog()
 }
 
-#[cfg(not(windows))]
-pub fn pick_open_json_dialog() -> Option<PathBuf> {
-    None
-}
-
-#[cfg(windows)]
 pub fn pick_save_json_dialog(default_name: &str) -> Option<PathBuf> {
-    win32_dlg::save_json_profile(default_name)
-}
-
-#[cfg(not(windows))]
-pub fn pick_save_json_dialog(_default_name: &str) -> Option<PathBuf> {
-    None
+    native_ui_backend().pick_save_json_dialog(default_name)
 }
 
 #[cfg(windows)]
 #[allow(clippy::upper_case_acronyms)]
 mod tray_imp {
+    use super::{select_ico_entry, InstanceLock, TrayController};
     use crate::platform::{copy_utf16_bounded, encode_wide_null};
     use crate::AppEvent;
     use core::ffi::c_void;
@@ -536,6 +834,12 @@ mod tray_imp {
 
         /// Libère explicitement le mutex juste avant un auto-redémarrage suite à une mise à jour.
         pub fn release(&mut self) {
+            <Self as InstanceLock>::release(self);
+        }
+    }
+
+    impl InstanceLock for SingleInstanceGuard {
+        fn release(&mut self) {
             if self.handle_bits != 0 {
                 unsafe {
                     let _ = CloseHandle(self.handle_bits as HANDLE);
@@ -547,7 +851,7 @@ mod tray_imp {
 
     impl Drop for SingleInstanceGuard {
         fn drop(&mut self) {
-            self.release();
+            <Self as InstanceLock>::release(self);
         }
     }
 
@@ -564,39 +868,19 @@ mod tray_imp {
             return (embedded_res, true);
         }
 
-        if EMBEDDED_ICO.len() >= 22 {
-            let count = u16::from_le_bytes([EMBEDDED_ICO[4], EMBEDDED_ICO[5]]) as usize;
-            let mut chosen = (0usize, 0usize);
-            for entry in EMBEDDED_ICO[6..].as_chunks::<16>().0.iter().take(count) {
-                let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
-                let offset =
-                    u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
-                if size > 0
-                    && offset
-                        .checked_add(size)
-                        .is_some_and(|end| end <= EMBEDDED_ICO.len())
-                    && (entry[0] == 32 || chosen.1 == 0)
-                {
-                    chosen = (offset, size);
-                    if entry[0] == 32 {
-                        break;
-                    }
-                }
-            }
-            if let Ok(res_size) = u32::try_from(chosen.1) {
-                if res_size > 0 {
-                    let icon = CreateIconFromResourceEx(
-                        EMBEDDED_ICO[chosen.0..].as_ptr(),
-                        res_size,
-                        1,
-                        0x0003_0000,
-                        32,
-                        32,
-                        0,
-                    );
-                    if !icon.is_null() {
-                        return (icon, true);
-                    }
+        if let Some((offset, size)) = select_ico_entry(EMBEDDED_ICO, 32) {
+            if let Ok(res_size) = u32::try_from(size) {
+                let icon = CreateIconFromResourceEx(
+                    EMBEDDED_ICO[offset..].as_ptr(),
+                    res_size,
+                    1,
+                    0x0003_0000,
+                    32,
+                    32,
+                    0,
+                );
+                if !icon.is_null() {
+                    return (icon, true);
                 }
             }
         }
@@ -771,7 +1055,9 @@ mod tray_imp {
     impl SystemTray {
         pub fn new(proxy: EventLoopProxy<AppEvent>) -> Self {
             let (tx, rx) = mpsc::channel::<usize>();
-            let worker = std::thread::spawn(move || unsafe {
+            let worker = match std::thread::Builder::new()
+                .name("mashclient-tray".to_owned())
+                .spawn(move || unsafe {
                 let h_instance = GetModuleHandleW(null());
                 let class_name = encode_wide_null(TRAY_HOST_CLASS);
                 let win_title = encode_wide_null(TRAY_HOST_TITLE);
@@ -845,9 +1131,17 @@ mod tray_imp {
                 if boxed.owns_icon && !boxed.h_icon.is_null() {
                     let _ = DestroyIcon(boxed.h_icon);
                 }
-            });
+            }) {
+                Ok(handle) => handle,
+                Err(_) => {
+                    return Self {
+                        hwnd_bits: 0,
+                        worker: None,
+                    };
+                }
+            };
 
-            let hwnd_bits = rx.recv().unwrap_or(0);
+            let hwnd_bits = rx.recv_timeout(Duration::from_secs(5)).unwrap_or(0);
             Self {
                 hwnd_bits,
                 worker: Some(worker),
@@ -855,6 +1149,18 @@ mod tray_imp {
         }
 
         pub fn set_game_running_mode(&self, running: bool) {
+            <Self as TrayController>::set_game_running_mode(self, running);
+        }
+
+        /// Retire immédiatement l'icône de la zone de notification et ferme le thread Win32 associé.
+        /// Idempotent : peut être appelé depuis `Event::LoopDestroyed` puis `Drop`.
+        pub fn shutdown(&mut self) {
+            <Self as TrayController>::shutdown(self);
+        }
+    }
+
+    impl TrayController for SystemTray {
+        fn set_game_running_mode(&self, running: bool) {
             if self.hwnd_bits != 0 {
                 let msg = if running {
                     WM_TRAY_SET_GAME_RUNNING
@@ -867,9 +1173,7 @@ mod tray_imp {
             }
         }
 
-        /// Retire immédiatement l'icône de la zone de notification et ferme le thread Win32 associé.
-        /// Idempotent : peut être appelé depuis `Event::LoopDestroyed` puis `Drop`.
-        pub fn shutdown(&mut self) {
+        fn shutdown(&mut self) {
             if self.hwnd_bits != 0 {
                 unsafe {
                     let _ = PostMessageW(self.hwnd_bits as HWND, WM_TRAY_SHUTDOWN, 0, 0);
@@ -884,13 +1188,14 @@ mod tray_imp {
 
     impl Drop for SystemTray {
         fn drop(&mut self) {
-            self.shutdown();
+            <Self as TrayController>::shutdown(self);
         }
     }
 }
 
 #[cfg(not(windows))]
 mod tray_imp {
+    use super::{InstanceLock, TrayController};
     use crate::AppEvent;
     use tao::event_loop::EventLoopProxy;
 
@@ -901,7 +1206,13 @@ mod tray_imp {
             Some(Self)
         }
 
-        pub fn release(&mut self) {}
+        pub fn release(&mut self) {
+            <Self as InstanceLock>::release(self);
+        }
+    }
+
+    impl InstanceLock for SingleInstanceGuard {
+        fn release(&mut self) {}
     }
 
     pub struct SystemTray;
@@ -911,9 +1222,19 @@ mod tray_imp {
             Self
         }
 
-        pub fn set_game_running_mode(&self, _running: bool) {}
+        pub fn set_game_running_mode(&self, running: bool) {
+            <Self as TrayController>::set_game_running_mode(self, running);
+        }
 
-        pub fn shutdown(&mut self) {}
+        pub fn shutdown(&mut self) {
+            <Self as TrayController>::shutdown(self);
+        }
+    }
+
+    impl TrayController for SystemTray {
+        fn set_game_running_mode(&self, _running: bool) {}
+
+        fn shutdown(&mut self) {}
     }
 }
 
@@ -949,6 +1270,11 @@ mod tests {
                 PathBuf::from(r"C:\Mods").join("ReplayMod.jar"),
             ]
         );
+
+        assert!(parse_ofn_multiselect_buffer(&[]).is_empty());
+        assert!(parse_ofn_multiselect_buffer(&[0, 0]).is_empty());
+        assert_eq!(parse_ofn_single_buffer(&[]), None);
+        assert_eq!(parse_ofn_single_buffer(&[0, b'a' as u16]), None);
     }
 
     #[test]
@@ -969,5 +1295,109 @@ mod tests {
         let mut buf = vec![0u16; 8];
         copy_utf16_bounded(&mut buf, "aaa\u{1F600}", 4);
         assert_eq!(parse_ofn_single_buffer(&buf), Some(PathBuf::from("aaa")));
+    }
+
+    #[test]
+    fn test_sanitize_dialog_filename_blocks_injection_and_traversal() {
+        assert_eq!(
+            sanitize_dialog_filename("--exec=evil.json", "fallback.json"),
+            "exec=evil.json"
+        );
+        assert_eq!(
+            sanitize_dialog_filename("../../etc/passwd", "fallback.json"),
+            "etcpasswd"
+        );
+        assert_eq!(
+            sanitize_dialog_filename("..---///\0\n\r", "fallback.json"),
+            "fallback.json"
+        );
+        assert_eq!(
+            sanitize_dialog_filename("PvP:Pro*Profile?.json", "fallback.json"),
+            "PvPProProfile.json"
+        );
+        let long_name = format!("{}.json", "é".repeat(250));
+        let sanitized = sanitize_dialog_filename(&long_name, "fallback.json");
+        assert!(sanitized.chars().count() <= 180);
+    }
+
+    #[test]
+    fn test_parse_unix_dialog_outputs() {
+        assert_eq!(
+            parse_single_dialog_path("/home/player/profile.json\r\n"),
+            Some(PathBuf::from("/home/player/profile.json"))
+        );
+        assert_eq!(parse_single_dialog_path("\n\r\n"), None);
+        assert_eq!(parse_single_dialog_path("/tmp/bad\x07file.json\n"), None);
+
+        let paths = parse_line_delimited_paths(
+            "/mods/a.jar\n\n/mods/b.jar\r\n/mods/bad\x1b.jar\n/mods/c.jar\n",
+        );
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/mods/a.jar"),
+                PathBuf::from("/mods/b.jar"),
+                PathBuf::from("/mods/c.jar"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_select_ico_entry_valid_and_malformed() {
+        // En-tête ICO minimal valide avec 2 entrées : 16x16 (offset 38, size 4) et 32x32 (offset 42, size 6)
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&[0, 0, 1, 0, 2, 0]);
+        // Entrée 0 : 16x16
+        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&4u32.to_le_bytes());
+        ico.extend_from_slice(&38u32.to_le_bytes());
+        // Entrée 1 : 32x32
+        ico.extend_from_slice(&[32, 32, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&6u32.to_le_bytes());
+        ico.extend_from_slice(&42u32.to_le_bytes());
+        ico.extend_from_slice(&[0u8; 10]);
+
+        assert_eq!(select_ico_entry(&ico, 32), Some((42, 6)));
+        assert_eq!(select_ico_entry(&ico, 48), Some((38, 4)));
+
+        // Type invalide (curseur = 2 au lieu d'icône = 1)
+        let mut bad_type = ico.clone();
+        bad_type[2] = 2;
+        assert_eq!(select_ico_entry(&bad_type, 32), None);
+
+        // Overflow offset + size
+        let mut overflow = vec![0, 0, 1, 0, 1, 0];
+        overflow.extend_from_slice(&[32, 32, 0, 0, 1, 0, 32, 0]);
+        overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(select_ico_entry(&overflow, 32), None);
+        assert_eq!(select_ico_entry(&[0u8; 10], 32), None);
+    }
+
+    #[test]
+    fn test_platform_ui_backend_trait_extensibility() {
+        struct MockUiBackend;
+        impl PlatformUiBackend for MockUiBackend {
+            fn pick_jar_files_dialog(&self) -> Vec<PathBuf> {
+                vec![PathBuf::from("mock.jar")]
+            }
+            fn pick_open_json_dialog(&self) -> Option<PathBuf> {
+                Some(PathBuf::from("in.json"))
+            }
+            fn pick_save_json_dialog(&self, default_name: &str) -> Option<PathBuf> {
+                Some(PathBuf::from(sanitize_dialog_filename(
+                    default_name,
+                    "default.json",
+                )))
+            }
+        }
+
+        let backend: &dyn PlatformUiBackend = &MockUiBackend;
+        assert_eq!(backend.pick_jar_files_dialog(), vec![PathBuf::from("mock.jar")]);
+        assert_eq!(backend.pick_open_json_dialog(), Some(PathBuf::from("in.json")));
+        assert_eq!(
+            backend.pick_save_json_dialog("--bad.json"),
+            Some(PathBuf::from("bad.json"))
+        );
     }
 }

@@ -48,6 +48,9 @@ public final class IslandCoreCuller {
             if (!this.active) {
                 return true;
             }
+            if ((lx | ly | lz) < 0 || lx > 15 || ly > 15 || lz > 15) {
+                return true;
+            }
             int idx = packLocal(lx, ly, lz);
             return (this.visibleBlockMask[idx >>> 6] & (1L << (idx & 63))) != 0L;
         }
@@ -110,6 +113,9 @@ public final class IslandCoreCuller {
     }
 
     public static boolean isFaceVisible(int blockX, int blockY, int blockZ, EnumFacing face) {
+        if (face == null) {
+            return true;
+        }
         Context ctx = LOCAL_CTX.get();
         if (!ctx.active) {
             return true;
@@ -139,9 +145,15 @@ public final class IslandCoreCuller {
         ctx.baseY = baseY;
         ctx.baseZ = baseZ;
 
-        boolean cameraNear = camX >= (baseX - 2.0F) && camX <= (baseX + 18.0F)
+        if (regionCache == null) {
+            ctx.emptySubchunk = true;
+            return ctx;
+        }
+
+        boolean cameraNear = !Float.isFinite(camX) || !Float.isFinite(camY) || !Float.isFinite(camZ)
+                || (camX >= (baseX - 2.0F) && camX <= (baseX + 18.0F)
                 && camY >= (baseY - 2.0F) && camY <= (baseY + 18.0F)
-                && camZ >= (baseZ - 2.0F) && camZ <= (baseZ + 18.0F);
+                && camZ >= (baseZ - 2.0F) && camZ <= (baseZ + 18.0F));
 
         Arrays.fill(ctx.nonAirBits, 0L);
         Arrays.fill(ctx.opaqueBits, 0L);
@@ -163,8 +175,11 @@ public final class IslandCoreCuller {
                     int wx = baseX + lx;
                     mpos.set(wx, wy, wz);
                     IBlockState state = regionCache.getBlockState(mpos);
+                    if (state == null) {
+                        continue;
+                    }
                     Block block = state.getBlock();
-                    if (block.getRenderType() == -1 && !block.hasTileEntity(state)) {
+                    if (block == null || (block.getRenderType() == -1 && !block.hasTileEntity(state))) {
                         continue;
                     }
                     nonAirCount++;
@@ -252,6 +267,15 @@ public final class IslandCoreCuller {
             boolean hasTileEntities,
             Context out
     ) {
+        if (out == null) {
+            return;
+        }
+        if (opaqueBits == null || opaqueBits.length < 64
+                || outwardOpenBoundaryBits == null || outwardOpenBoundaryBits.length < 64) {
+            out.active = false;
+            out.fullyBuried = false;
+            return;
+        }
         out.hasTileEntities = hasTileEntities;
         if (out.opaqueBits != opaqueBits) {
             System.arraycopy(opaqueBits, 0, out.opaqueBits, 0, 64);
@@ -327,6 +351,9 @@ public final class IslandCoreCuller {
      * Dilate bit-à-bit en 64 opérations long : dst[w] |= cur | X±1 | Z±1 | Y±1 (strictement identique à la boucle 4 096).
      */
     public static void dilate6NeighborsBitParallel(long[] src, long[] dst) {
+        if (src == null || dst == null || src.length < 64 || dst.length < 64) {
+            return;
+        }
         for (int w = 0; w < 64; w++) {
             long cur = src[w];
             long dilated = cur
@@ -356,14 +383,21 @@ public final class IslandCoreCuller {
         long mask = 1L << (neighborIdx & 63);
         if ((out.exteriorReachableBits[word] & mask) == 0L && (out.opaqueBits[word] & mask) == 0L) {
             out.exteriorReachableBits[word] |= mask;
-            queue[tail++] = neighborIdx;
+            if (tail < queue.length) {
+                queue[tail++] = neighborIdx;
+            }
         }
         return tail;
     }
 
     private static boolean isWorldBlockOpaque(IBlockAccess access, BlockPos.MutableBlockPos mpos, int x, int y, int z) {
         mpos.set(x, y, z);
-        return access.getBlockState(mpos).getBlock().isOpaqueCube();
+        IBlockState state = access.getBlockState(mpos);
+        if (state == null) {
+            return false;
+        }
+        Block block = state.getBlock();
+        return block != null && block.isOpaqueCube();
     }
 
     private static boolean getBit(long[] bits, int idx) {

@@ -147,7 +147,10 @@ public final class FastFontCaches {
                 cacheSlot = (h ^ (h >>> 6)) & NICK_CACHE_MASK;
                 String cachedKey = NICK_CACHE_KEYS[cacheSlot];
                 if (cachedKey != null && (cachedKey == text || (cachedKey.length() == len && cachedKey.equals(text)))) {
-                    return NICK_CACHE_VALS[cacheSlot];
+                    String cachedVal = NICK_CACHE_VALS[cacheSlot];
+                    if (cachedVal != null) {
+                        return cachedVal;
+                    }
                 }
             }
         }
@@ -236,9 +239,10 @@ public final class FastFontCaches {
             }
             int h = text.hashCode();
             int base = ((h ^ (h >>> 11)) & MASK) & ~1;
-            if (keys[base] != null) {
+            String existing = keys[base];
+            if (existing != null && existing != text && !(existing.length() == text.length() && existing.equals(text))) {
                 int slot1 = base | 1;
-                keys[slot1] = keys[base];
+                keys[slot1] = existing;
                 widths[slot1] = widths[base];
             }
             keys[base] = text;
@@ -247,6 +251,7 @@ public final class FastFontCaches {
 
         public void clear() {
             Arrays.fill(keys, null);
+            Arrays.fill(widths, 0);
         }
     }
 }

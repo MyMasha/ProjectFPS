@@ -25,6 +25,9 @@ public abstract class MixinArmorStandRenderer extends RendererLivingEntity {
 
     @Override
     public void doRender(EntityLivingBase entity, double x, double y, double z, float entityYaw, float partialTicks) {
+        if (entity == null) {
+            return;
+        }
         if (PureFPSConfig.enabled && PureFPSConfig.fastArmorStands
                 && entity.isInvisible() && !this.renderOutlines
                 && entity instanceof EntityArmorStand

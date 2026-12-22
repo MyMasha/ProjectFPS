@@ -47,7 +47,7 @@ public class MixinGuiPlayerTabOverlay {
 
     @Inject(method = "renderPlayerlist", at = @At("HEAD"))
     private void purefps$beginTabTextBatch(int width, Scoreboard scoreboardIn, ScoreObjective scoreObjectiveIn, CallbackInfo ci) {
-        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) {
+        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer && !this.purefps$tabBatchActive) {
             FastFontBatcher.beginOuterBatch();
             this.purefps$tabBatchActive = true;
         }
@@ -60,6 +60,7 @@ public class MixinGuiPlayerTabOverlay {
             GlStateManager.enableBlend();
             GlStateManager.enableTexture2D();
             FastFontBatcher.endOuterBatch();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         }
     }
 
@@ -69,17 +70,18 @@ public class MixinGuiPlayerTabOverlay {
             return;
         }
         int ping = info.getResponseTime();
-        if (ping <= 1 && this.mc.thePlayer != null
+        java.util.UUID playerUuid = this.mc.thePlayer != null ? this.mc.thePlayer.getUniqueID() : null;
+        if (ping <= 1 && playerUuid != null
                 && info.getGameProfile() != null
-                && this.mc.thePlayer.getUniqueID().equals(info.getGameProfile().getId())) {
+                && playerUuid.equals(info.getGameProfile().getId())) {
             ping = dev.purefps.core.RealPingEstimator.resolveEffectivePing(this.mc, ping);
         }
         if (ping <= 0) {
             return;
         }
-        int goodMs = Math.max(15, MashFlags.tabPingGoodMs);
-        int redMs = Math.max(goodMs + 30, MashFlags.tabPingRedMs);
-        int midMs = (goodMs + redMs) / 2;
+        int goodMs = Math.max(15, Math.min(5000, MashFlags.tabPingGoodMs));
+        int redMs = Math.max(goodMs + 30, Math.min(10000, MashFlags.tabPingRedMs));
+        int midMs = goodMs + (redMs - goodMs) / 2;
         int color;
         if (ping < goodMs) {
             color = 0x34D399; // Émeraude
@@ -105,11 +107,14 @@ public class MixinGuiPlayerTabOverlay {
             }
         } else {
             GlStateManager.pushMatrix();
-            GlStateManager.translate(rightEdge - textW, y + 1.5F, 100.0F);
-            GlStateManager.scale(scale, scale, 1.0F);
-            this.mc.fontRendererObj.drawStringWithShadow(txt, 0.0F, 0.0F, color);
-            GlStateManager.popMatrix();
-            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            try {
+                GlStateManager.translate(rightEdge - textW, y + 1.5F, 100.0F);
+                GlStateManager.scale(scale, scale, 1.0F);
+                this.mc.fontRendererObj.drawStringWithShadow(txt, 0.0F, 0.0F, color);
+            } finally {
+                GlStateManager.popMatrix();
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            }
         }
         ci.cancel();
     }

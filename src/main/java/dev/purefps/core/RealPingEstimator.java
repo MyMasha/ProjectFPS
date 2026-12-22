@@ -124,18 +124,19 @@ public final class RealPingEstimator {
             if (Display.isCreated()) {
                 windowActive = Display.isActive();
             }
-        } catch (Throwable ignored) {
+        } catch (Exception | LinkageError ignored) {
         }
 
         long now = System.currentTimeMillis();
         long backoffMs = consecutiveFailures >= 3 ? 25_000L : PROBE_INTERVAL_MS;
-        if (windowActive && now - lastProbeStartMs >= backoffMs && PROBE_IN_FLIGHT.compareAndSet(false, true)) {
+        long elapsedSinceProbe = now - lastProbeStartMs;
+        if (windowActive && (elapsedSinceProbe >= backoffMs || elapsedSinceProbe < 0L) && PROBE_IN_FLIGHT.compareAndSet(false, true)) {
             lastProbeStartMs = now;
             final String targetIp = ip;
             PROBE_EXECUTOR.execute(() -> {
                 try {
                     ServerAddress addr = ServerAddress.fromString(targetIp);
-                    String host = addr != null ? addr.getIP() : targetIp;
+                    String host = (addr != null && addr.getIP() != null) ? addr.getIP() : targetIp;
                     int port = addr != null ? addr.getPort() : 25565;
                     int measured = measureServerPingMs(host, port, SOCKET_TIMEOUT_MS);
                     if (targetIp.equals(activeServerIp)) {
@@ -176,7 +177,7 @@ public final class RealPingEstimator {
             if (sampleCount == 1) {
                 estimatedPingMs = SAMPLE_RING[0];
             } else if (sampleCount == 2) {
-                estimatedPingMs = (SAMPLE_RING[0] + SAMPLE_RING[1]) / 2;
+                estimatedPingMs = (SAMPLE_RING[0] + SAMPLE_RING[1]) >>> 1;
             } else {
                 int a = SAMPLE_RING[0];
                 int b = SAMPLE_RING[1];
@@ -194,7 +195,7 @@ public final class RealPingEstimator {
         if (entry != null
                 && port == entry.port
                 && host.equals(entry.host)
-                && (now - entry.resolvedAtMs) < DNS_CACHE_TTL_MS) {
+                && Math.abs(now - entry.resolvedAtMs) < DNS_CACHE_TTL_MS) {
             return entry.endpoint;
         }
         InetSocketAddress fresh = new InetSocketAddress(host, port);
@@ -211,20 +212,21 @@ public final class RealPingEstimator {
      * avec repli automatique sur le RTT de handshake TCP SYN/ACK si le serveur refuse le statut SLP.
      */
     public static int measureServerPingMs(String host, int port, int timeoutMs) {
-        if (host == null || host.isEmpty() || port <= 0 || port > 65535) {
+        if (host == null || host.isEmpty() || host.length() > 255 || port <= 0 || port > 65535) {
             return -1;
         }
+        int safeTimeoutMs = (timeoutMs <= 0) ? SOCKET_TIMEOUT_MS : Math.min(timeoutMs, 10_000);
         int tcpConnectMs = -1;
         try (Socket socket = new Socket()) {
             socket.setTcpNoDelay(true);
-            socket.setSoTimeout(timeoutMs);
+            socket.setSoTimeout(safeTimeoutMs);
             InetSocketAddress endpoint = resolveEndpointCached(host, port);
             if (endpoint.isUnresolved()) {
                 return -1;
             }
 
             long tConnStart = System.nanoTime();
-            socket.connect(endpoint, timeoutMs);
+            socket.connect(endpoint, safeTimeoutMs);
             long connElapsedMs = Math.max(1L, Math.round((System.nanoTime() - tConnStart) / 1_000_000.0D));
             if (connElapsedMs <= MAX_VALID_PING_MS) {
                 tcpConnectMs = (int) connElapsedMs;
@@ -301,6 +303,9 @@ public final class RealPingEstimator {
     }
 
     public static void writeVarInt(ByteArrayOutputStream out, int value) {
+        if (out == null) {
+            return;
+        }
         int v = value;
         while ((v & ~0x7F) != 0) {
             out.write((v & 0x7F) | 0x80);
@@ -310,6 +315,9 @@ public final class RealPingEstimator {
     }
 
     public static int readVarInt(DataInputStream in) throws IOException {
+        if (in == null) {
+            throw new IOException("Null DataInputStream");
+        }
         int result = 0;
         int numRead = 0;
         while (true) {
@@ -319,11 +327,11 @@ public final class RealPingEstimator {
             }
             result |= (read & 0x7F) << (7 * numRead);
             numRead++;
-            if (numRead > 5) {
-                throw new IOException("VarInt too big");
-            }
             if ((read & 0x80) == 0) {
                 return result;
+            }
+            if (numRead >= 5) {
+                throw new IOException("VarInt too big");
             }
         }
     }

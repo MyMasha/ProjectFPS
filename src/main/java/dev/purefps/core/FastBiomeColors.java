@@ -39,6 +39,7 @@ public final class FastBiomeColors {
         // Fallback hors-chunk / Y > 64
         final long[] keys = new long[CACHE_SIZE];
         final int[] colors = new int[CACHE_SIZE];
+        boolean hasAccess = false;
         int lastAccessId = 0;
 
         final BiomeGenBase[] waterBiomes = new BiomeGenBase[8];
@@ -49,10 +50,9 @@ public final class FastBiomeColors {
             Arrays.fill(colColorCache, -1);
         }
 
-        void resetForChunk(int baseX, int baseZ) {
-            this.chunkGridActive = true;
-            this.chunkBaseX = baseX;
-            this.chunkBaseZ = baseZ;
+        void resetAll() {
+            this.chunkGridActive = false;
+            this.hasAccess = false;
             this.lastAccessId = 0;
             Arrays.fill(this.biomeGrid, null);
             Arrays.fill(this.colColorCache, -1);
@@ -60,9 +60,17 @@ public final class FastBiomeColors {
             Arrays.fill(this.waterBiomes, null);
         }
 
+        void resetForChunk(int baseX, int baseZ) {
+            resetAll();
+            this.chunkGridActive = true;
+            this.chunkBaseX = baseX;
+            this.chunkBaseZ = baseZ;
+        }
+
         void ensureAccess(IBlockAccess access) {
             int id = System.identityHashCode(access);
-            if (id != lastAccessId) {
+            if (!hasAccess || id != lastAccessId) {
+                hasAccess = true;
                 lastAccessId = id;
                 Arrays.fill(keys, Long.MIN_VALUE);
                 Arrays.fill(waterBiomes, null);
@@ -93,6 +101,9 @@ public final class FastBiomeColors {
         }
 
         int resolveWaterMultiplier(BiomeGenBase biome) {
+            if (biome == null) {
+                return 0xFFFFFF;
+            }
             int slot = biome.biomeID & 7;
             if (waterBiomes[slot] == biome) {
                 return waterColors[slot];
@@ -110,9 +121,7 @@ public final class FastBiomeColors {
     }
 
     public static void onChunkRebuildStart() {
-        ThreadState st = STATE.get();
-        st.chunkGridActive = false;
-        st.lastAccessId = 0;
+        STATE.get().resetAll();
     }
 
     public static void onChunkRebuildStart(int chunkBaseX, int chunkBaseZ) {
@@ -122,6 +131,9 @@ public final class FastBiomeColors {
     public static int getBlendedColor(IBlockAccess access, BlockPos pos, int mode) {
         if (access == null || pos == null) {
             return 0xFFFFFF;
+        }
+        if (mode < MODE_GRASS || mode > MODE_WATER) {
+            mode = MODE_WATER;
         }
         ThreadState st = STATE.get();
         st.ensureAccess(access);
@@ -146,13 +158,15 @@ public final class FastBiomeColors {
         }
 
         final int effectiveY = flatY ? 0 : cy;
-        long key = 0L;
+        long key = Long.MIN_VALUE;
         int hashIdx = 0;
         if (directColSlot < 0) {
             key = packKey(cx, effectiveY, cz, mode);
-            hashIdx = mixHash(key) & CACHE_MASK;
-            if (st.keys[hashIdx] == key) {
-                return st.colors[hashIdx];
+            if (key != Long.MIN_VALUE) {
+                hashIdx = PureFPSMath.mixHash64(key) & CACHE_MASK;
+                if (st.keys[hashIdx] == key) {
+                    return st.colors[hashIdx];
+                }
             }
         }
 
@@ -170,7 +184,9 @@ public final class FastBiomeColors {
                     biome = BiomeGenBase.plains;
                 }
                 int c;
-                if (mode == MODE_GRASS) {
+                if (biome == null) {
+                    c = 0xFFFFFF;
+                } else if (mode == MODE_GRASS) {
                     mpos.set(x, cy, z);
                     c = biome.getGrassColorAtPos(mpos);
                 } else if (mode == MODE_FOLIAGE) {
@@ -188,7 +204,7 @@ public final class FastBiomeColors {
         int blended = ((rSum / 9 & 0xFF) << 16) | ((gSum / 9 & 0xFF) << 8) | (bSum / 9 & 0xFF);
         if (directColSlot >= 0) {
             st.colColorCache[directColSlot] = blended;
-        } else {
+        } else if (key != Long.MIN_VALUE) {
             st.keys[hashIdx] = key;
             st.colors[hashIdx] = blended;
         }
@@ -213,9 +229,10 @@ public final class FastBiomeColors {
                 if (biome == null) {
                     biome = BiomeGenBase.plains;
                 }
-                int c = (mode == MODE_GRASS)
+                int c = (biome == null) ? 0xFFFFFF
+                        : ((mode == MODE_GRASS)
                         ? biome.getGrassColorAtPos(mpos)
-                        : (mode == MODE_FOLIAGE ? biome.getFoliageColorAtPos(mpos) : biome.getWaterColorMultiplier());
+                        : (mode == MODE_FOLIAGE ? biome.getFoliageColorAtPos(mpos) : biome.getWaterColorMultiplier()));
                 rSum += (c & 0xFF0000) >> 16;
                 gSum += (c & 0x00FF00) >> 8;
                 bSum += (c & 0x0000FF);
@@ -229,12 +246,5 @@ public final class FastBiomeColors {
         long lz = ((long) z & 0x3FFFFFFL) << 12;
         long ly = ((long) y & 0x3FFL) << 2;
         return lx | lz | ly | (mode & 3L);
-    }
-
-    private static int mixHash(long k) {
-        k ^= (k >>> 33);
-        k *= 0xff51afd7ed558ccdL;
-        k ^= (k >>> 33);
-        return (int) k;
     }
 }

@@ -40,7 +40,7 @@ public final class EntityModelBatcher {
     private static final int RING_CAPACITY_BYTES = RING_CAPACITY_VERTS * VERTEX_STRIDE;
     private static final int MAP_FLAGS = GL30.GL_MAP_WRITE_BIT | GL30.GL_MAP_UNSYNCHRONIZED_BIT;
 
-    private static final int MAX_STACK_DEPTH = 24;
+    private static final int MAX_STACK_DEPTH = 32;
     private static final float DEG_TO_RAD = 0.017453292519943295F;
 
     /**
@@ -137,8 +137,11 @@ public final class EntityModelBatcher {
         batchDepth--;
         if (batchDepth == 0) {
             capturing = false;
-            flush();
-            resetStack();
+            try {
+                flush();
+            } finally {
+                resetStack();
+            }
         }
     }
 
@@ -174,7 +177,8 @@ public final class EntityModelBatcher {
     }
 
     public static void onTranslate(float x, float y, float z) {
-        if (x == 0.0F && y == 0.0F && z == 0.0F) {
+        if ((x == 0.0F && y == 0.0F && z == 0.0F)
+                || !Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
             return;
         }
         int o = stackTop * 16;
@@ -185,6 +189,9 @@ public final class EntityModelBatcher {
     }
 
     public static void onScale(float x, float y, float z) {
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
+            return;
+        }
         int o = stackTop * 16;
         STACK[o] *= x;     STACK[o + 1] *= x;  STACK[o + 2] *= x;  STACK[o + 3] *= x;
         STACK[o + 4] *= y; STACK[o + 5] *= y;  STACK[o + 6] *= y;  STACK[o + 7] *= y;
@@ -192,7 +199,9 @@ public final class EntityModelBatcher {
     }
 
     public static void onRotateDegrees(float angleDeg, float ax, float ay, float az) {
-        if (angleDeg == 0.0F) {
+        if (angleDeg == 0.0F
+                || !Float.isFinite(angleDeg)
+                || !Float.isFinite(ax) || !Float.isFinite(ay) || !Float.isFinite(az)) {
             return;
         }
         float rad = angleDeg * DEG_TO_RAD;
@@ -208,11 +217,11 @@ public final class EntityModelBatcher {
             rotateRadiansX(rad);
             return;
         }
-        float lenSq = ax * ax + ay * ay + az * az;
-        if (lenSq < 1e-10F) {
+        double lenSq = (double) ax * (double) ax + (double) ay * (double) ay + (double) az * (double) az;
+        if (!Double.isFinite(lenSq) || lenSq < 1e-10D) {
             return;
         }
-        float invLen = 1.0F / (float) Math.sqrt(lenSq);
+        float invLen = (float) (1.0D / Math.sqrt(lenSq));
         float x = ax * invLen;
         float y = ay * invLen;
         float z = az * invLen;
@@ -228,7 +237,7 @@ public final class EntityModelBatcher {
     }
 
     public static void rotateRadiansX(float rad) {
-        if (rad == 0.0F) {
+        if (rad == 0.0F || !Float.isFinite(rad)) {
             return;
         }
         float c = (float) Math.cos(rad);
@@ -243,7 +252,7 @@ public final class EntityModelBatcher {
     }
 
     public static void rotateRadiansY(float rad) {
-        if (rad == 0.0F) {
+        if (rad == 0.0F || !Float.isFinite(rad)) {
             return;
         }
         float c = (float) Math.cos(rad);
@@ -258,7 +267,7 @@ public final class EntityModelBatcher {
     }
 
     public static void rotateRadiansZ(float rad) {
-        if (rad == 0.0F) {
+        if (rad == 0.0F || !Float.isFinite(rad)) {
             return;
         }
         float c = (float) Math.cos(rad);
@@ -335,7 +344,7 @@ public final class EntityModelBatcher {
     }
 
     private static void emitCubesInternal(List<ModelBox> cubes, float scale, boolean applyMatrix) {
-        if (cubes == null || cubes.isEmpty()) {
+        if (cubes == null || cubes.isEmpty() || !Float.isFinite(scale)) {
             return;
         }
         float m00 = 1.0F, m10 = 0.0F, m20 = 0.0F;
@@ -407,12 +416,16 @@ public final class EntityModelBatcher {
                     ny = tny;
                     nz = tnz;
                 }
-                float nLenSq = nx * nx + ny * ny + nz * nz;
-                if (nLenSq > 1e-12F) {
-                    float invN = 1.0F / (float) Math.sqrt(nLenSq);
+                double nLenSq = (double) nx * (double) nx + (double) ny * (double) ny + (double) nz * (double) nz;
+                if (Double.isFinite(nLenSq) && nLenSq > 1e-12D) {
+                    float invN = (float) (1.0D / Math.sqrt(nLenSq));
                     nx *= invN;
                     ny *= invN;
                     nz *= invN;
+                } else if (!Double.isFinite(nLenSq)) {
+                    nx = 0.0F;
+                    ny = 1.0F;
+                    nz = 0.0F;
                 }
 
                 float lx0 = (float) v0.xCoord * scale, ly0 = (float) v0.yCoord * scale, lz0 = (float) v0.zCoord * scale;
@@ -450,6 +463,9 @@ public final class EntityModelBatcher {
     ) {
         int off = writeByteOffset;
         ByteBuffer b = CPU_BUF;
+        if (off < 0 || off + 192 > b.capacity()) {
+            return;
+        }
         if (off + 192 > b.limit()) {
             b.clear();
         }
@@ -522,27 +538,38 @@ public final class EntityModelBatcher {
             glFailed = true;
             return false;
         }
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-        GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-        ringWriteVert = 0;
+        try {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
+            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
+            ringWriteVert = 0;
 
-        if (vaoSupported) {
-            ringVaoId = GL30.glGenVertexArrays();
-            if (ringVaoId > 0) {
-                GL30.glBindVertexArray(ringVaoId);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-                OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-                GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-                GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
-                GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
-                GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 12L);
-                GL11.glNormalPointer(GL11.GL_FLOAT, VERTEX_STRIDE, 20L);
-                GL30.glBindVertexArray(0);
+            if (vaoSupported) {
+                ringVaoId = GL30.glGenVertexArrays();
+                if (ringVaoId > 0) {
+                    GL30.glBindVertexArray(ringVaoId);
+                    try {
+                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
+                        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+                        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                        GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
+                        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
+                        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 12L);
+                        GL11.glNormalPointer(GL11.GL_FLOAT, VERTEX_STRIDE, 20L);
+                    } finally {
+                        GL30.glBindVertexArray(0);
+                    }
+                }
             }
+            return true;
+        } catch (Exception | LinkageError ignored) {
+            ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
+            ringVboId = GlStateCache.deleteBufferSafe(ringVboId);
+            glFailed = true;
+            return false;
+        } finally {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-        return true;
     }
 
     public static void flush() {
@@ -581,12 +608,14 @@ public final class EntityModelBatcher {
                 if (mapped != null) {
                     mappedScratch = mapped;
                     try {
-                        mapped.clear();
-                        mapped.put(CPU_BUF);
+                        if (mapped.capacity() >= byteLen) {
+                            mapped.clear();
+                            mapped.put(CPU_BUF);
+                            uploaded = true;
+                        }
                     } finally {
                         GL15.glUnmapBuffer(OpenGlHelper.GL_ARRAY_BUFFER);
                     }
-                    uploaded = true;
                 }
             }
             if (!uploaded) {

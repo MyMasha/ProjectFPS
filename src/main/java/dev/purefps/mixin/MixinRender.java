@@ -40,6 +40,9 @@ public abstract class MixinRender<T extends Entity> {
      */
     @Overwrite
     public boolean shouldRender(T livingEntity, ICamera camera, double camX, double camY, double camZ) {
+        if (livingEntity == null || camera == null) {
+            return false;
+        }
         if (!livingEntity.isInRangeToRender3d(camX, camY, camZ)) {
             return false;
         }
@@ -47,7 +50,7 @@ public abstract class MixinRender<T extends Entity> {
             return true;
         }
         AxisAlignedBB bb = livingEntity.getEntityBoundingBox();
-        if (bb.hasNaN() || bb.getAverageEdgeLength() == 0.0D) {
+        if (bb == null || bb.hasNaN() || bb.getAverageEdgeLength() == 0.0D) {
             if (PureFPSConfig.enabled && camera instanceof MixinBridges.FastFrustumAccess) {
                 return ((MixinBridges.FastFrustumAccess) camera).purefps$isSphereOrBoxInFrustum(
                         livingEntity.posX - 2.0D, livingEntity.posY - 2.0D, livingEntity.posZ - 2.0D,
@@ -68,6 +71,9 @@ public abstract class MixinRender<T extends Entity> {
      */
     @Overwrite
     public void doRender(T entity, double x, double y, double z, float entityYaw, float partialTicks) {
+        if (entity == null) {
+            return;
+        }
         if (PureFPSConfig.enabled && PureFPSConfig.nametagDistanceCulling) {
             double maxDist = PureFPSConfig.maxNametagDistance;
             if ((x * x + y * y + z * z) > maxDist * maxDist) {

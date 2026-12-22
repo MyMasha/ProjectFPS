@@ -30,53 +30,64 @@ public final class FastNametagRenderer {
             RenderManager renderManager,
             FontRenderer fontRenderer
     ) {
-        if (entity == null || str == null || str.isEmpty() || fontRenderer == null || renderManager == null || renderManager.livingPlayer == null) {
+        if (entity == null || str == null || str.isEmpty() || fontRenderer == null
+                || renderManager == null || renderManager.livingPlayer == null
+                || maxDistance <= 0
+                || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
             return;
         }
         double distSq = entity.getDistanceSqToEntity(renderManager.livingPlayer);
-        if (distSq > (double) maxDistance * (double) maxDistance) {
+        if (!Double.isFinite(distSq) || distSq > (double) maxDistance * (double) maxDistance) {
             return;
         }
 
         GlStateManager.pushMatrix();
-        GlStateManager.translate((float) x, (float) y + entity.height + 0.5F, (float) z);
-        GlStateManager.rotate(-renderManager.playerViewY, 0.0F, 1.0F, 0.0F);
-        GlStateManager.rotate(renderManager.playerViewX, 1.0F, 0.0F, 0.0F);
-        GlStateManager.scale(-NAMETAG_SCALE, -NAMETAG_SCALE, NAMETAG_SCALE);
-        GlStateManager.disableLighting();
+        try {
+            GlStateManager.translate((float) x, (float) y + entity.height + 0.5F, (float) z);
+            GlStateManager.rotate(-renderManager.playerViewY, 0.0F, 1.0F, 0.0F);
+            GlStateManager.rotate(renderManager.playerViewX, 1.0F, 0.0F, 0.0F);
+            GlStateManager.scale(-NAMETAG_SCALE, -NAMETAG_SCALE, NAMETAG_SCALE);
+            GlStateManager.disableLighting();
 
-        boolean sneaking = entity.isSneaking();
-        int yOffset = "deadmau5".equals(str) ? -10 : 0;
-        int halfWidth = fontRenderer.getStringWidth(str) >> 1;
+            boolean sneaking = entity.isSneaking();
+            int yOffset = "deadmau5".equals(str) ? -10 : 0;
+            int halfWidth = fontRenderer.getStringWidth(str) >> 1;
 
-        GlStateManager.enableBlend();
-        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 771);
+            GlStateManager.enableBlend();
+            GlStateManager.tryBlendFuncSeparate(770, 771, 1, 771);
 
-        if (!PureFPSConfig.transparentNametags) {
-            // Garder le test de profondeur actif sur le fond sombre pour éviter qu'il traverse les murs
+            if (!PureFPSConfig.transparentNametags) {
+                // Garder le test de profondeur actif sur le fond sombre pour éviter qu'il traverse les murs
+                GlStateManager.enableDepth();
+                GlStateManager.depthMask(false);
+                GlStateManager.disableTexture2D();
+                try {
+                    Tessellator tessellator = Tessellator.getInstance();
+                    WorldRenderer wr = tessellator.getWorldRenderer();
+                    wr.begin(7, DefaultVertexFormats.POSITION_COLOR);
+                    wr.pos(-halfWidth - 1, -1 + yOffset, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                    wr.pos(-halfWidth - 1, 8 + yOffset, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                    wr.pos(halfWidth + 1, 8 + yOffset, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                    wr.pos(halfWidth + 1, -1 + yOffset, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                    tessellator.draw();
+                } finally {
+                    GlStateManager.enableTexture2D();
+                }
+            }
+
+            // Passe unique de texte avec test de profondeur actif (économise 50 % des appels FontRenderer sur les hologrammes)
             GlStateManager.enableDepth();
-            GlStateManager.depthMask(false);
-            GlStateManager.disableTexture2D();
-            Tessellator tessellator = Tessellator.getInstance();
-            WorldRenderer wr = tessellator.getWorldRenderer();
-            wr.begin(7, DefaultVertexFormats.POSITION_COLOR);
-            wr.pos(-halfWidth - 1, -1 + yOffset, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
-            wr.pos(-halfWidth - 1, 8 + yOffset, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
-            wr.pos(halfWidth + 1, 8 + yOffset, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
-            wr.pos(halfWidth + 1, -1 + yOffset, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
-            tessellator.draw();
+            GlStateManager.depthMask(true);
+            int textColor = sneaking ? 0x20FFFFFF : -1;
+            fontRenderer.drawString(str, -halfWidth, yOffset, textColor);
+        } finally {
+            GlStateManager.enableDepth();
+            GlStateManager.depthMask(true);
             GlStateManager.enableTexture2D();
+            GlStateManager.enableLighting();
+            GlStateManager.disableBlend();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            GlStateManager.popMatrix();
         }
-
-        // Passe unique de texte avec test de profondeur actif (économise 50 % des appels FontRenderer sur les hologrammes)
-        GlStateManager.enableDepth();
-        GlStateManager.depthMask(true);
-        int textColor = sneaking ? 0x20FFFFFF : -1;
-        fontRenderer.drawString(str, -halfWidth, yOffset, textColor);
-
-        GlStateManager.enableLighting();
-        GlStateManager.disableBlend();
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-        GlStateManager.popMatrix();
     }
 }

@@ -101,8 +101,8 @@ public final class MashFlags {
     public static boolean chatTransparent = false;
     public static boolean chatTimestamps = false;
     public static boolean nickHiderEnabled = false;
-    public static String nickReplacement = "MashPlayer";
-    public static boolean muteUnfocusedAudio = false;
+    public static volatile String nickReplacement = "MashPlayer";
+    public static volatile boolean muteUnfocusedAudio = false;
     public static boolean uhcGoldScale = false;
     public static float uhcGoldScaleFactor = 1.35F;
 
@@ -139,23 +139,29 @@ public final class MashFlags {
     public static boolean hypChatTabsFilter = true;
 
     // Audio & HUD hot-path flags (élimine MashModules.isOn/num par son / par tick / par frame)
-    public static boolean soundLimiterEnabled = true;
-    public static int soundLimiterMaxSame = 6;
-    public static boolean footstepVolEnabled = true;
-    public static float footstepVolScale = 1.0F;
-    public static boolean portalSoundMuteEnabled = false;
-    public static float portalSoundVolScale = 0.15F;
-    public static boolean witherDragonMuteEnabled = true;
-    public static float witherDragonVolScale = 0.35F;
-    public static boolean mysteryDustMuteEnabled = false;
-    public static float mysteryDustVolScale = 0.25F;
-    public static boolean hitConfirmSoundEnabled = false;
-    public static float hitConfirmPitch = 1.0F;
-    public static float muteUnfocusedBgVol = 0.0F;
+    public static volatile boolean soundLimiterEnabled = true;
+    public static volatile int soundLimiterMaxSame = 6;
+    public static volatile boolean footstepVolEnabled = true;
+    public static volatile float footstepVolScale = 1.0F;
+    public static volatile boolean portalSoundMuteEnabled = false;
+    public static volatile float portalSoundVolScale = 0.15F;
+    public static volatile boolean witherDragonMuteEnabled = true;
+    public static volatile float witherDragonVolScale = 0.35F;
+    public static volatile boolean mysteryDustMuteEnabled = false;
+    public static volatile float mysteryDustVolScale = 0.25F;
+    public static volatile boolean hitConfirmSoundEnabled = false;
+    public static volatile float hitConfirmPitch = 1.0F;
+    public static volatile float muteUnfocusedBgVol = 0.0F;
     public static float bowChargeRadius = 10.0F;
     public static float hudComboResetMs = 4000.0F;
     public static boolean hudMouseStrokerEnabled = false;
 
     private MashFlags() {
+    }
+
+    public static void resetTransientCameraState() {
+        freelookActive = false;
+        snaplookActive = false;
+        sneakerActive = false;
     }
 }

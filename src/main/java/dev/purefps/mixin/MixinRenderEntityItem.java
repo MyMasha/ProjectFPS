@@ -49,7 +49,7 @@ public class MixinRenderEntityItem {
                         || it == net.minecraft.init.Items.gold_ingot
                         || it == net.minecraft.init.Items.gold_nugget) {
                     float sc = dev.purefps.module.MashFlags.uhcGoldScaleFactor;
-                    if (Math.abs(sc - 1.0F) > 0.01F) {
+                    if (!Float.isNaN(sc) && sc > 0.05F && sc <= 10.0F && Math.abs(sc - 1.0F) > 0.01F) {
                         GlStateManager.pushMatrix();
                         GlStateManager.translate(x, y, z);
                         GlStateManager.scale(sc, sc, sc);
@@ -78,7 +78,7 @@ public class MixinRenderEntityItem {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/texture/ITextureObject;setBlurMipmap(ZZ)V")
     )
     private void purefps$skipItemTexParamBlur(net.minecraft.client.renderer.texture.ITextureObject tex, boolean blur, boolean mipmap) {
-        if (!PureFPSConfig.enabled || !PureFPSConfig.fastItemRender) {
+        if (tex != null && (!PureFPSConfig.enabled || !PureFPSConfig.fastItemRender)) {
             tex.setBlurMipmap(blur, mipmap);
         }
     }
@@ -88,7 +88,7 @@ public class MixinRenderEntityItem {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/texture/ITextureObject;restoreLastBlurMipmap()V")
     )
     private void purefps$skipItemTexParamRestore(net.minecraft.client.renderer.texture.ITextureObject tex) {
-        if (!PureFPSConfig.enabled || !PureFPSConfig.fastItemRender) {
+        if (tex != null && (!PureFPSConfig.enabled || !PureFPSConfig.fastItemRender)) {
             tex.restoreLastBlurMipmap();
         }
     }
@@ -139,6 +139,9 @@ public class MixinRenderEntityItem {
             float spinMult = (PureFPSConfig.enabled && dev.purefps.module.MashFlags.itemSpinCustom)
                     ? dev.purefps.module.MashFlags.itemSpinSpeed
                     : 1.0F;
+            if (Float.isNaN(spinMult) || Float.isInfinite(spinMult)) {
+                spinMult = 1.0F;
+            }
             GlStateManager.rotate(angle * spinMult, x, y, z);
         }
     }

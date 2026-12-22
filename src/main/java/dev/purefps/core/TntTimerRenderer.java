@@ -22,6 +22,7 @@ import org.lwjgl.opengl.GL11;
 public final class TntTimerRenderer {
 
     private static final double MAX_RENDER_DIST_SQ = 64.0D * 64.0D;
+    private static final float LABEL_SCALE = 0.02666667F;
 
     // LUT pré-allouée "0.00s" .. "4.00s" (401 entrées) : 0 StringBuilder / 0 String par frame par TNT
     private static final String[] TIME_LUT = new String[401];
@@ -41,7 +42,7 @@ public final class TntTimerRenderer {
 
     private static boolean isBedWars52(int fuseTicks, int ticksExisted, int fuseMode, boolean detectedBedWars) {
         return (fuseMode == 2)
-                || (fuseMode == 0 && detectedBedWars && (fuseTicks + ticksExisted) >= 68);
+                || (fuseMode == 0 && detectedBedWars && ((long) fuseTicks + (long) ticksExisted) >= 68L);
     }
 
     public static float computeRemainingSeconds(
@@ -51,10 +52,11 @@ public final class TntTimerRenderer {
             int fuseMode,
             boolean detectedBedWars
     ) {
+        float pt = Float.isFinite(partialTicks) ? partialTicks : 0.0F;
         float effectiveTicks = isBedWars52(fuseTicks, ticksExisted, fuseMode, detectedBedWars)
-                ? ((float) (fuseTicks - 28) - partialTicks)
-                : ((float) fuseTicks - partialTicks);
-        return effectiveTicks <= 0.0F ? 0.0F : effectiveTicks / 20.0F;
+                ? ((float) (fuseTicks - 28) - pt)
+                : ((float) fuseTicks - pt);
+        return (!Float.isFinite(effectiveTicks) || effectiveTicks <= 0.0F) ? 0.0F : effectiveTicks / 20.0F;
     }
 
     public static float resolveMaxFuseSeconds(int fuseTicks, int ticksExisted, int fuseMode, boolean detectedBedWars) {
@@ -65,7 +67,9 @@ public final class TntTimerRenderer {
         if (!dynamicColor) {
             return 0xFFF4F6FA;
         }
-        float ratio = maxSec > 0.01F ? (remainingSec / maxSec) : 0.0F;
+        float ratio = (Float.isFinite(remainingSec) && Float.isFinite(maxSec) && maxSec > 0.01F)
+                ? (remainingSec / maxSec)
+                : 0.0F;
         if (ratio > 0.62F) {
             return 0xFF34D399; // Vert émeraude
         }
@@ -79,6 +83,9 @@ public final class TntTimerRenderer {
     }
 
     public static String formatSeconds(float seconds) {
+        if (!Float.isFinite(seconds) || seconds <= 0.0F) {
+            return TIME_LUT[0];
+        }
         int centis = Math.max(0, Math.round(seconds * 100.0F));
         if (centis < TIME_LUT.length) {
             return TIME_LUT[centis];
@@ -98,7 +105,8 @@ public final class TntTimerRenderer {
         if (!PureFPSConfig.enabled || !MashFlags.tntTimerEnabled || entity == null) {
             return;
         }
-        if (x * x + y * y + z * z > MAX_RENDER_DIST_SQ) {
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+                || (x * x + y * y + z * z) > MAX_RENDER_DIST_SQ) {
             return;
         }
         Minecraft mc = Minecraft.getMinecraft();
@@ -118,50 +126,57 @@ public final class TntTimerRenderer {
         float viewSign = (mc.gameSettings != null && mc.gameSettings.thirdPersonView == 2) ? -1.0F : 1.0F;
 
         GlStateManager.pushMatrix();
-        GlStateManager.translate((float) x, (float) y + entity.height + 0.52F, (float) z);
-        GL11.glNormal3f(0.0F, 1.0F, 0.0F);
-        GlStateManager.rotate(-rm.playerViewY, 0.0F, 1.0F, 0.0F);
-        GlStateManager.rotate(rm.playerViewX * viewSign, 1.0F, 0.0F, 0.0F);
-        float scale = 0.02666667F;
-        GlStateManager.scale(-scale, -scale, scale);
+        try {
+            GlStateManager.translate((float) x, (float) y + entity.height + 0.52F, (float) z);
+            GL11.glNormal3f(0.0F, 1.0F, 0.0F);
+            GlStateManager.rotate(-rm.playerViewY, 0.0F, 1.0F, 0.0F);
+            GlStateManager.rotate(rm.playerViewX * viewSign, 1.0F, 0.0F, 0.0F);
+            GlStateManager.scale(-LABEL_SCALE, -LABEL_SCALE, LABEL_SCALE);
 
-        GlStateManager.disableLighting();
-        GlStateManager.depthMask(false);
-        GlStateManager.disableDepth();
-        GlStateManager.enableBlend();
-        GlStateManager.tryBlendFuncSeparate(
-                GL11.GL_SRC_ALPHA,
-                GL11.GL_ONE_MINUS_SRC_ALPHA,
-                GL11.GL_ONE,
-                GL11.GL_ONE_MINUS_SRC_ALPHA
-        );
+            GlStateManager.disableLighting();
+            GlStateManager.depthMask(false);
+            GlStateManager.disableDepth();
+            GlStateManager.enableBlend();
+            GlStateManager.tryBlendFuncSeparate(
+                    GL11.GL_SRC_ALPHA,
+                    GL11.GL_ONE_MINUS_SRC_ALPHA,
+                    GL11.GL_ONE,
+                    GL11.GL_ONE_MINUS_SRC_ALPHA
+            );
 
-        int halfW = fr.getStringWidth(label) / 2;
-        GlStateManager.disableTexture2D();
-        Tessellator tess = Tessellator.getInstance();
-        WorldRenderer wr = tess.getWorldRenderer();
-        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
-        wr.pos(-halfW - 3, -2, 0.0D).color(8, 10, 16, 140).endVertex();
-        wr.pos(-halfW - 3, 9, 0.0D).color(8, 10, 16, 140).endVertex();
-        wr.pos(halfW + 3, 9, 0.0D).color(8, 10, 16, 140).endVertex();
-        wr.pos(halfW + 3, -2, 0.0D).color(8, 10, 16, 140).endVertex();
-        tess.draw();
-        GlStateManager.enableTexture2D();
+            int halfW = fr.getStringWidth(label) / 2;
+            GlStateManager.disableTexture2D();
+            try {
+                Tessellator tess = Tessellator.getInstance();
+                WorldRenderer wr = tess.getWorldRenderer();
+                wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
+                wr.pos(-halfW - 3, -2, 0.0D).color(8, 10, 16, 140).endVertex();
+                wr.pos(-halfW - 3, 9, 0.0D).color(8, 10, 16, 140).endVertex();
+                wr.pos(halfW + 3, 9, 0.0D).color(8, 10, 16, 140).endVertex();
+                wr.pos(halfW + 3, -2, 0.0D).color(8, 10, 16, 140).endVertex();
+                tess.draw();
+            } finally {
+                GlStateManager.enableTexture2D();
+            }
 
-        fr.drawString(label, -halfW, 0, (color & 0x00FFFFFF) | 0x66000000);
-        GlStateManager.enableDepth();
-        GlStateManager.depthMask(true);
-        fr.drawStringWithShadow(label, -halfW, 0, color);
-
-        GlStateManager.enableLighting();
-        GlStateManager.disableBlend();
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-        GlStateManager.popMatrix();
+            fr.drawString(label, -halfW, 0, (color & 0x00FFFFFF) | 0x66000000);
+            GlStateManager.enableDepth();
+            GlStateManager.depthMask(true);
+            fr.drawStringWithShadow(label, -halfW, 0, color);
+        } finally {
+            GlStateManager.enableTexture2D();
+            GlStateManager.enableDepth();
+            GlStateManager.depthMask(true);
+            GlStateManager.enableLighting();
+            GlStateManager.disableBlend();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            GlStateManager.popMatrix();
+        }
     }
 
     private static boolean isBedWarsActive(Minecraft mc) {
         long now = System.currentTimeMillis();
-        if (now - lastScoreboardCheckMs < 1000L) {
+        if (now >= lastScoreboardCheckMs && now - lastScoreboardCheckMs < 1000L) {
             return cachedBedWarsServer;
         }
         lastScoreboardCheckMs = now;
@@ -183,6 +198,9 @@ public final class TntTimerRenderer {
     }
 
     private static String stripFormattingFast(String raw) {
+        if (raw == null) {
+            return "";
+        }
         int len = raw.length();
         StringBuilder out = new StringBuilder(len);
         for (int i = 0; i < len; i++) {

@@ -56,7 +56,8 @@ public abstract class MixinThreadDownloadImageData extends SimpleTexture {
      */
     @Overwrite
     private void checkTextureUploaded() {
-        if (!this.textureUploaded && this.bufferedImage != null) {
+        BufferedImage img = this.bufferedImage;
+        if (!this.textureUploaded && img != null) {
             if (PureFPSConfig.enabled && PureFPSConfig.asyncSkinUploadPacing) {
                 if (!GpuUploadBudget.tryAcquireSkinUpload(OcclusionCuller.isInWorld())) {
                     return;
@@ -65,9 +66,12 @@ public abstract class MixinThreadDownloadImageData extends SimpleTexture {
             if (this.textureLocation != null) {
                 this.deleteGlTexture();
             }
-            TextureUtil.uploadTextureImage(super.getGlTextureId(), this.bufferedImage);
-            this.textureUploaded = true;
-            this.bufferedImage = null;
+            try {
+                TextureUtil.uploadTextureImage(super.getGlTextureId(), img);
+            } finally {
+                this.textureUploaded = true;
+                this.bufferedImage = null;
+            }
         }
     }
 
@@ -77,6 +81,9 @@ public abstract class MixinThreadDownloadImageData extends SimpleTexture {
      */
     @Overwrite
     protected void loadTextureFromServer() {
+        if (this.imageThread != null || this.imageUrl == null || this.imageUrl.isEmpty()) {
+            return;
+        }
         this.imageThread = SkinDownloadPool.MARKER_THREAD;
         SkinDownloadPool.submitDownload((ThreadDownloadImageData) (Object) this, this.cacheFile, this.imageUrl, this.imageBuffer);
     }

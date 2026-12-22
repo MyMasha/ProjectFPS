@@ -73,6 +73,9 @@ public final class WorldLookupCaches {
     }
 
     public static BlockPos offset(BlockPos base, EnumFacing facing) {
+        if (base == null || facing == null) {
+            return base;
+        }
         return THREAD_POS_RING.get().nextOffset(base, facing);
     }
 
@@ -106,7 +109,7 @@ public final class WorldLookupCaches {
 
     private static byte populateOpaqueFlag(int blockId, char rawState) {
         Block block = Block.getBlockById(blockId);
-        if (block == null) {
+        if (block == null && Block.BLOCK_STATE_IDS != null) {
             IBlockState state = (IBlockState) Block.BLOCK_STATE_IDS.getByValue(rawState);
             block = (state != null) ? state.getBlock() : null;
         }

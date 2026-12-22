@@ -1,7 +1,9 @@
 package dev.purefps.core;
 
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.LinkedList;
+import java.util.NoSuchElementException;
 
 /**
  * File FIFO circulaire adossée à un tableau Object[] qui étend LinkedList<E> afin de satisfaire
@@ -20,7 +22,7 @@ public final class FastArrayQueueList<E> extends LinkedList<E> {
 
     public FastArrayQueueList(int initialPowerOfTwoCapacity) {
         int cap = 16;
-        int target = Math.min(initialPowerOfTwoCapacity, MAX_CAPACITY);
+        int target = Math.min(Math.max(initialPowerOfTwoCapacity, 16), MAX_CAPACITY);
         while (cap < target) {
             cap <<= 1;
         }
@@ -31,18 +33,32 @@ public final class FastArrayQueueList<E> extends LinkedList<E> {
     public boolean add(E e) {
         Object[] buf = this.elements;
         int mask = buf.length - 1;
-        buf[this.tail] = e;
         int nextTail = (this.tail + 1) & mask;
         if (nextTail == this.head) {
+            if (buf.length >= MAX_CAPACITY) {
+                throw new IllegalStateException("FastArrayQueueList capacity overflow");
+            }
+            buf[this.tail] = e;
             grow();
         } else {
+            buf[this.tail] = e;
             this.tail = nextTail;
         }
         return true;
     }
 
     @Override
+    public void addLast(E e) {
+        add(e);
+    }
+
+    @Override
     public boolean offer(E e) {
+        return add(e);
+    }
+
+    @Override
+    public boolean offerLast(E e) {
         return add(e);
     }
 
@@ -61,9 +77,55 @@ public final class FastArrayQueueList<E> extends LinkedList<E> {
     }
 
     @Override
+    public E pollFirst() {
+        return poll();
+    }
+
+    @Override
+    public E remove() {
+        if (this.head == this.tail) {
+            throw new NoSuchElementException();
+        }
+        return poll();
+    }
+
+    @Override
+    public E removeFirst() {
+        return remove();
+    }
+
+    @Override
     @SuppressWarnings("unchecked")
     public E peek() {
         return (this.head == this.tail) ? null : (E) this.elements[this.head];
+    }
+
+    @Override
+    public E peekFirst() {
+        return peek();
+    }
+
+    @Override
+    public E element() {
+        if (this.head == this.tail) {
+            throw new NoSuchElementException();
+        }
+        return peek();
+    }
+
+    @Override
+    public E getFirst() {
+        return element();
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public E get(int index) {
+        int sz = size();
+        if (index < 0 || index >= sz) {
+            throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + sz);
+        }
+        return (E) this.elements[(this.head + index) & (this.elements.length - 1)];
     }
 
     @Override
@@ -88,9 +150,49 @@ public final class FastArrayQueueList<E> extends LinkedList<E> {
                 Arrays.fill(buf, h, buf.length, null);
                 Arrays.fill(buf, 0, t, null);
             }
-            this.head = 0;
-            this.tail = 0;
         }
+        this.head = 0;
+        this.tail = 0;
+    }
+
+    @Override
+    public Object[] toArray() {
+        int sz = size();
+        Object[] out = new Object[sz];
+        if (sz > 0) {
+            Object[] buf = this.elements;
+            int mask = buf.length - 1;
+            int h = this.head;
+            for (int i = 0; i < sz; i++) {
+                out[i] = buf[(h + i) & mask];
+            }
+        }
+        return out;
+    }
+
+    @Override
+    public Iterator<E> iterator() {
+        return new Iterator<E>() {
+            private int cursor = 0;
+            private final int count = size();
+
+            @Override
+            public boolean hasNext() {
+                return cursor < count;
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public E next() {
+                if (cursor >= count) {
+                    throw new NoSuchElementException();
+                }
+                Object[] buf = FastArrayQueueList.this.elements;
+                E val = (E) buf[(FastArrayQueueList.this.head + cursor) & (buf.length - 1)];
+                cursor++;
+                return val;
+            }
+        };
     }
 
     private void grow() {

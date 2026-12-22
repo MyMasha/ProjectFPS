@@ -98,13 +98,14 @@ public abstract class MixinMinecraft {
     public int getLimitFramerate() {
         if (PureFPSConfig.enabled && PureFPSConfig.unfocusedFpsLimiter) {
             if (BorderlessWindowHelper.isCachedDisplayCreated() && !BorderlessWindowHelper.isCachedDisplayActive()) {
+                int baseUnfocused = Math.max(1, PureFPSConfig.unfocusedFpsLimit);
                 if (!Display.isVisible()) {
-                    return PureFPSConfig.unfocusedFpsLimit;
+                    return baseUnfocused;
                 }
                 if (this.theWorld == null || this.currentScreen != null) {
-                    return Math.max(30, PureFPSConfig.unfocusedFpsLimit);
+                    return Math.max(30, baseUnfocused);
                 }
-                return Math.max(60, PureFPSConfig.unfocusedFpsLimit);
+                return Math.max(60, baseUnfocused);
             }
         }
         if (this.theWorld == null && this.currentScreen != null) {
@@ -262,7 +263,7 @@ public abstract class MixinMinecraft {
             at = @At(value = "INVOKE", target = "Ljava/util/Queue;isEmpty()Z")
     )
     private boolean purefps$budgetedScheduledTasksIsEmpty(java.util.Queue<?> queue) {
-        if (queue.isEmpty()) {
+        if (queue == null || queue.isEmpty()) {
             return true;
         }
         if (PureFPSConfig.enabled && this.theWorld != null) {
@@ -316,7 +317,7 @@ public abstract class MixinMinecraft {
             )
     )
     private void purefps$skipDeadTwitchIndicator(EntityRenderer entityRenderer, float partialTicks) {
-        if (!PureFPSConfig.enabled || (this.stream != null && this.stream.isBroadcasting())) {
+        if (entityRenderer != null && (!PureFPSConfig.enabled || (this.stream != null && this.stream.isBroadcasting()))) {
             entityRenderer.renderStreamIndicator(partialTicks);
         }
     }
@@ -368,7 +369,10 @@ public abstract class MixinMinecraft {
     private void purefps$clearCachesOnWorldChange(WorldClient worldClientIn, String loadingMessage, CallbackInfo ci) {
         if (worldClientIn != null) {
             dev.purefps.client.audio.MashAudioEngine.updateMenuAmbientLoop(false);
+        } else {
+            dev.purefps.module.MashFlags.freelookActive = false;
         }
+        dev.purefps.core.GlStateCache.invalidateAll();
         MenuUnloadManager.onWorldChangeOrUnload();
         dev.purefps.module.MashModules.saveAsyncIfDirty();
         PureFPSConfig.saveIfDirty();

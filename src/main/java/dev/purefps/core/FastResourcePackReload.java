@@ -38,10 +38,6 @@ public final class FastResourcePackReload {
         openAlLoaded = loaded;
     }
 
-    public static boolean isOpenAlLoaded() {
-        return openAlLoaded;
-    }
-
     public static void resetState() {
         initialLoadCompleted = false;
         lastAudioSignature = 0L;
@@ -116,14 +112,23 @@ public final class FastResourcePackReload {
         return 0L;
     }
 
+    private static final int MAX_ZIP_ENTRIES_SCAN = 250_000;
+
     static long hashZipAudioEntries(File zipPath) {
+        if (zipPath == null) {
+            return 0L;
+        }
         long h = FNV_OFFSET_BASIS;
         boolean foundAudio = false;
+        int scanned = 0;
         try (ZipFile zf = new ZipFile(zipPath)) {
             Enumeration<? extends ZipEntry> entries = zf.entries();
             while (entries.hasMoreElements()) {
+                if (++scanned > MAX_ZIP_ENTRIES_SCAN) {
+                    return fallbackZipHash(zipPath);
+                }
                 ZipEntry ze = entries.nextElement();
-                if (ze.isDirectory()) {
+                if (ze == null || ze.isDirectory()) {
                     continue;
                 }
                 String name = ze.getName();
@@ -135,12 +140,19 @@ public final class FastResourcePackReload {
                 }
             }
         } catch (Exception | LinkageError ignored) {
-            return mixString(FNV_OFFSET_BASIS, zipPath.getName() + ":" + zipPath.lastModified());
+            return fallbackZipHash(zipPath);
         }
         return foundAudio ? (h == 0L ? 1L : h) : 0L;
     }
 
+    private static long fallbackZipHash(File zipPath) {
+        return mixString(FNV_OFFSET_BASIS, zipPath.getName() + ":" + zipPath.lastModified());
+    }
+
     static long hashDirectoryAudioEntries(File rootDir) {
+        if (rootDir == null) {
+            return 0L;
+        }
         File assetsDir = new File(rootDir, "assets");
         if (!assetsDir.isDirectory()) {
             return 0L;
@@ -151,15 +163,18 @@ public final class FastResourcePackReload {
     }
 
     private static void scanDirForAudio(File dir, String relPrefix, int depth, long[] acc) {
-        if (depth > 8) {
+        if (dir == null || depth > 8) {
             return;
         }
         File[] children = dir.listFiles();
-        if (children == null) {
+        if (children == null || children.length == 0) {
             return;
         }
         Arrays.sort(children, Comparator.comparing(File::getName));
         for (File child : children) {
+            if (child == null) {
+                continue;
+            }
             String rel = relPrefix + "/" + child.getName();
             if (child.isDirectory()) {
                 scanDirForAudio(child, rel, depth + 1, acc);

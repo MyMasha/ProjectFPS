@@ -38,7 +38,7 @@ public abstract class MixinTileEntitySkullRenderer {
         if (PureFPSConfig.enabled && PureFPSConfig.fastSkullRendering) {
             return FastSkullCache.beginFastSkullLookup(profile);
         }
-        return skinManager.loadSkinFromCache(profile);
+        return skinManager != null ? skinManager.loadSkinFromCache(profile) : java.util.Collections.<MinecraftProfileTexture.Type, MinecraftProfileTexture>emptyMap();
     }
 
     @Redirect(
@@ -53,7 +53,7 @@ public abstract class MixinTileEntitySkullRenderer {
         if (texture == FastSkullCache.SENTINEL_TEXTURE) {
             return FastSkullCache.consumeFastSkullTexture();
         }
-        return skinManager.loadSkin(texture, type);
+        return skinManager != null ? skinManager.loadSkin(texture, type) : null;
     }
 
     @Inject(

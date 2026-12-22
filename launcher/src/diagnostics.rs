@@ -12,8 +12,11 @@
 //!   enregistre un rapport sur disque et l'affiche à la reprise ou au démarrage suivant.
 
 use crate::config::app_storage_dir;
-use crate::fs_utils::{epoch_secs_now, find_ascii_ignore_case, write_text_atomic};
-use crate::platform::{collect_system_hardware_info, SystemHardwareInfo};
+use crate::fs_utils::{
+    epoch_secs_now, find_ascii_ignore_case, is_regular_file, read_regular_file_head_lossy,
+    write_text_atomic,
+};
+use crate::platform::{collect_system_hardware_info, is_unc_or_control_path, SystemHardwareInfo};
 use crate::AppEvent;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -32,6 +35,9 @@ const MAX_TIMELINE_ITEMS: usize = 240;
 const MAX_RECENT_STEPS: usize = 5;
 const MAX_CONSOLE_RING: usize = 160;
 const UI_HANG_THRESHOLD_MS: u64 = 6_000;
+const MAX_HANG_DUMP_BYTES: u64 = 256 * 1024;
+const MAX_PENDING_HANG_JSON_BYTES: u64 = 512 * 1024;
+const MAX_DIAG_SCAN_LINES: usize = 20_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LaunchProgressInfo {
@@ -337,7 +343,11 @@ impl DiagnosticTimeline {
         if let Ok(mut g) = self.inner.lock() {
             g.last_activity_at = Instant::now();
             g.last_log_line = Some(trimmed.chars().take(220).collect());
-            push_bounded(&mut g.console_ring, MAX_CONSOLE_RING, trimmed.to_owned());
+            push_bounded(
+                &mut g.console_ring,
+                MAX_CONSOLE_RING,
+                trimmed.chars().take(2048).collect(),
+            );
             if let Some((_, _, ref label)) = milestone {
                 g.last_forge_phase = Some(label.clone());
             }
@@ -422,7 +432,8 @@ impl DiagnosticTimeline {
 
         // 1. Lecture prioritaire du dump interne généré par ClientHangWatchdog.java dans la JVM
         let hang_dump_path = self.game_dir.join("config").join(".purefps_hang_dump.txt");
-        if let Ok(raw_dump) = std::fs::read_to_string(&hang_dump_path) {
+        if let Some(raw_dump) = read_regular_file_head_lossy(&hang_dump_path, MAX_HANG_DUMP_BYTES)
+        {
             let parsed = parse_in_mod_hang_dump(&raw_dump);
             if let Some(loc) = parsed.pinpoint_location {
                 let phase_suffix = parsed
@@ -632,26 +643,28 @@ pub fn classify_forge_log_milestone(line: &str) -> Option<(u8, &'static str, Str
 pub fn parse_in_mod_hang_dump(text: &str) -> ParsedHangDump {
     let mut out = ParsedHangDump::default();
     let mut in_stack = false;
-    for line in text.lines() {
+    for line in text.lines().take(4_000) {
         let t = line.trim();
         if let Some(v) = t.strip_prefix("Phase:") {
-            out.phase = Some(v.trim().to_owned());
+            out.phase = Some(v.trim().chars().take(200).collect());
         } else if let Some(v) = t.strip_prefix("FrozenSeconds:") {
-            out.frozen_secs = Some(v.trim().to_owned());
+            out.frozen_secs = Some(v.trim().chars().take(32).collect());
         } else if let Some(v) = t.strip_prefix("ThreadState:") {
-            out.thread_state = Some(v.trim().to_owned());
+            out.thread_state = Some(v.trim().chars().take(64).collect());
         } else if let Some(v) = t.strip_prefix("PinpointLocation:") {
             let clean = v.trim();
             if !clean.is_empty() {
-                out.pinpoint_location = Some(clean.to_owned());
+                out.pinpoint_location = Some(clean.chars().take(260).collect());
             }
         } else if let Some(v) = t.strip_prefix("Memory:") {
-            out.memory_info = Some(v.trim().to_owned());
+            out.memory_info = Some(v.trim().chars().take(160).collect());
         } else if t.starts_with("--- ") {
             in_stack = true;
-            out.stack_lines.push(t.to_owned());
+            if out.stack_lines.len() < 120 {
+                out.stack_lines.push(t.chars().take(512).collect());
+            }
         } else if in_stack && !t.is_empty() && out.stack_lines.len() < 120 {
-            out.stack_lines.push(line.to_owned());
+            out.stack_lines.push(line.chars().take(512).collect());
         }
     }
     out
@@ -660,12 +673,13 @@ pub fn parse_in_mod_hang_dump(text: &str) -> ParsedHangDump {
 pub fn extract_stack_lines_from_text(text: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(32);
     let mut take_next_native_frame = false;
-    for line in text.lines() {
-        let t = line.trim();
+    for line in text.lines().take(MAX_DIAG_SCAN_LINES) {
+        let trimmed = line.trim();
+        let t = trimmed.strip_prefix("[STDERR] ").unwrap_or(trimmed).trim();
         if take_next_native_frame {
             take_next_native_frame = false;
             if !t.is_empty() {
-                out.push(line.to_owned());
+                out.push(line.chars().take(512).collect());
                 if out.len() >= 80 {
                     break;
                 }
@@ -673,7 +687,7 @@ pub fn extract_stack_lines_from_text(text: &str) -> Vec<String> {
             }
         }
         if let Some(rest) = t.strip_prefix("# Problematic frame:") {
-            out.push(line.to_owned());
+            out.push(line.chars().take(512).collect());
             if rest.trim().is_empty() {
                 take_next_native_frame = true;
             }
@@ -687,7 +701,7 @@ pub fn extract_stack_lines_from_text(text: &str) -> Vec<String> {
             || t.starts_with("Description:")
             || ((t.contains("Exception") || t.contains("Error")) && t.len() < 260)
         {
-            out.push(line.to_owned());
+            out.push(line.chars().take(512).collect());
             if out.len() >= 80 {
                 break;
             }
@@ -700,19 +714,26 @@ pub fn extract_crash_location_from_text(text: &str) -> Option<String> {
     let mut first_exc: Option<String> = None;
     let mut first_frame: Option<String> = None;
     let mut expect_next_problematic_frame = false;
-    for line in text.lines() {
-        let t = line.trim();
+    for line in text.lines().take(MAX_DIAG_SCAN_LINES) {
+        let trimmed = line.trim();
+        let t = trimmed.strip_prefix("[STDERR] ").unwrap_or(trimmed).trim();
         if expect_next_problematic_frame {
             expect_next_problematic_frame = false;
             let cleaned = t.trim_start_matches('#').trim();
             if !cleaned.is_empty() {
-                return Some(format!("Crash natif JVM/Pilote : {cleaned}"));
+                return Some(format!(
+                    "Crash natif JVM/Pilote : {}",
+                    cleaned.chars().take(180).collect::<String>()
+                ));
             }
         }
         if let Some(frame) = t.strip_prefix("# Problematic frame:") {
             let f = frame.trim();
             if !f.is_empty() {
-                return Some(format!("Crash natif JVM/Pilote : {f}"));
+                return Some(format!(
+                    "Crash natif JVM/Pilote : {}",
+                    f.chars().take(180).collect::<String>()
+                ));
             }
             expect_next_problematic_frame = true;
             continue;
@@ -779,7 +800,7 @@ fn try_capture_external_jstack(java_path: &Path, pid: u32) -> Option<Vec<String>
 
     for (tool_name, args) in candidates {
         let tool = bin_dir.join(tool_name);
-        if !tool.is_file() {
+        if !tool.is_file() || is_unc_or_control_path(&tool.to_string_lossy()) {
             continue;
         }
         let mut cmd = Command::new(&tool);
@@ -830,8 +851,12 @@ fn try_capture_external_jstack(java_path: &Path, pid: u32) -> Option<Vec<String>
 
 fn read_fml_log_tail(game_dir: &Path, max_lines: usize) -> String {
     const MAX_BYTES: u64 = 20_480;
+    let max_lines = max_lines.min(500);
     for rel in ["fml-client-latest.log", "latest.log"] {
         let p = game_dir.join("logs").join(rel);
+        if !is_regular_file(&p) {
+            continue;
+        }
         let Ok(mut f) = File::open(&p) else {
             continue;
         };
@@ -922,12 +947,39 @@ fn sanitize_crash_report(report: &mut CrashReportInfo) {
 fn sanitize_diagnostic_line(line: &str) -> Cow<'_, str> {
     let mut s = Cow::Borrowed(line);
     redact_user_paths(&mut s);
-    for prefix in ["--accesstoken ", "--accesstoken=", "bearer "] {
+    for prefix in [
+        "--accesstoken ",
+        "--accesstoken=",
+        "--uuid ",
+        "--uuid=",
+        "bearer ",
+        "authorization: basic ",
+        "access_token=",
+        "accesstoken=",
+        "refresh_token=",
+        "refreshtoken=",
+        "session_token=",
+        "sessiontoken=",
+        "mashclient_session_token_file=",
+        "user.name=",
+        "\"access_token\":",
+        "\"accesstoken\":",
+        "\"refresh_token\":",
+        "\"refreshtoken\":",
+        "\"session_token\":",
+        "\"sessiontoken\":",
+        "\"id_token\":",
+        "\"client_secret\":",
+    ] {
         redact_prefixed_secret(&mut s, prefix);
     }
+    redact_xbl_tokens(&mut s);
+    redact_mc_session_tokens(&mut s);
+    redact_jwt_tokens(&mut s);
     for pat in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
         redact_token_prefix(&mut s, pat);
     }
+    redact_network_ipv4(&mut s);
     s
 }
 
@@ -1071,6 +1123,229 @@ fn redact_token_prefix(s: &mut Cow<'_, str>, prefix: &str) {
     }
 }
 
+fn redact_xbl_tokens(s: &mut Cow<'_, str>) {
+    const MARKER: &str = "xbl3.0 x=";
+    let mut cursor = 0usize;
+    while cursor < s.len() {
+        let Some(rel) = find_ascii_ignore_case(&s[cursor..], MARKER) else {
+            break;
+        };
+        let start_tok = cursor + rel + MARKER.len();
+        if start_tok >= s.len() {
+            break;
+        }
+        if s[start_tok..].starts_with("[REDACTED]") {
+            cursor = start_tok + "[REDACTED]".len();
+            continue;
+        }
+        let end_tok = s[start_tok..]
+            .find(|c: char| {
+                c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | ')' | ']' | ',')
+            })
+            .map_or(s.len(), |off| start_tok + off);
+        if end_tok > start_tok {
+            s.to_mut().replace_range(start_tok..end_tok, "[REDACTED]");
+            cursor = start_tok + "[REDACTED]".len();
+        } else {
+            cursor = start_tok + s[start_tok..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+}
+
+fn redact_mc_session_tokens(s: &mut Cow<'_, str>) {
+    const MARKER: &str = "token:";
+    let mut cursor = 0usize;
+    while cursor < s.len() {
+        let Some(rel) = find_ascii_ignore_case(&s[cursor..], MARKER) else {
+            break;
+        };
+        let pos = cursor + rel;
+        let left_word = pos > 0
+            && s.as_bytes()
+                .get(pos - 1)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        let start_tok = pos + MARKER.len();
+        if left_word || start_tok >= s.len() {
+            cursor = start_tok;
+            continue;
+        }
+        if s[start_tok..].starts_with("[REDACTED]") {
+            cursor = start_tok + "[REDACTED]".len();
+            continue;
+        }
+        let end_tok = s[start_tok..]
+            .find(|c: char| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';')
+            })
+            .map_or(s.len(), |off| start_tok + off);
+        let val = &s[start_tok..end_tok];
+        if val.contains(':') || val.len() >= 20 {
+            s.to_mut().replace_range(start_tok..end_tok, "[REDACTED]");
+            cursor = start_tok + "[REDACTED]".len();
+        } else {
+            cursor = end_tok.max(start_tok + s[start_tok..].chars().next().map_or(1, char::len_utf8));
+        }
+    }
+}
+
+fn is_jwt_b64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn is_valid_three_part_jwt(cand: &str) -> bool {
+    let mut parts = cand.split('.');
+    let (Some(p0), Some(p1), Some(p2), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    p0.len() >= 8
+        && p1.len() >= 8
+        && p2.len() >= 8
+        && p0.bytes().all(is_jwt_b64_byte)
+        && p1.bytes().all(is_jwt_b64_byte)
+        && p2.bytes().all(is_jwt_b64_byte)
+}
+
+fn redact_jwt_tokens(s: &mut Cow<'_, str>) {
+    let mut cursor = 0usize;
+    while cursor < s.len() {
+        let Some(rel) = s[cursor..].find("eyJ") else {
+            break;
+        };
+        let pos = cursor + rel;
+        let left_ok = pos == 0
+            || !s
+                .as_bytes()
+                .get(pos - 1)
+                .is_some_and(|&b| is_jwt_b64_byte(b));
+        if !left_ok {
+            cursor = pos + 3;
+            continue;
+        }
+        let end = s[pos..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .map_or(s.len(), |off| pos + off);
+        if is_valid_three_part_jwt(&s[pos..end]) {
+            s.to_mut().replace_range(pos..end, "[REDACTED_JWT]");
+            cursor = pos + "[REDACTED_JWT]".len();
+        } else {
+            cursor = pos + 3;
+        }
+    }
+}
+
+fn parse_ipv4_at(bytes: &[u8], start: usize) -> Option<(usize, [u8; 4])> {
+    let mut i = start;
+    let mut octets = [0u8; 4];
+    for (idx, slot) in octets.iter_mut().enumerate() {
+        let seg_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() && i - seg_start < 3 {
+            i += 1;
+        }
+        if i == seg_start {
+            return None;
+        }
+        // Reject 4+ digit segment (e.g. build numbers)
+        if i < bytes.len() && bytes[i].is_ascii_digit() {
+            return None;
+        }
+        let val = std::str::from_utf8(&bytes[seg_start..i])
+            .ok()?
+            .parse::<u16>()
+            .ok()?;
+        if val > 255 {
+            return None;
+        }
+        *slot = val as u8;
+        if idx < 3 {
+            if bytes.get(i) != Some(&b'.') {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    if bytes
+        .get(i)
+        .is_some_and(|&b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    Some((i, octets))
+}
+
+fn has_valid_port_suffix(bytes: &[u8], pos: usize) -> bool {
+    if bytes.get(pos) != Some(&b':') {
+        return false;
+    }
+    let start = pos + 1;
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() && end - start < 5 {
+        end += 1;
+    }
+    if end == start || bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        return false;
+    }
+    std::str::from_utf8(&bytes[start..end])
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok())
+        .is_some_and(|p| p >= 1)
+}
+
+fn has_network_ip_prefix(s: &str, start: usize) -> bool {
+    let bytes = s.as_bytes();
+    if start > 0 && matches!(bytes[start - 1], b'/' | b'@') {
+        return true;
+    }
+    let before = &bytes[..start];
+    [
+        b"ip=".as_slice(),
+        b"host=".as_slice(),
+        b"address=".as_slice(),
+        b"server=".as_slice(),
+    ]
+    .iter()
+    .any(|p| before.len() >= p.len() && before[before.len() - p.len()..].eq_ignore_ascii_case(p))
+}
+
+fn redact_network_ipv4(s: &mut Cow<'_, str>) {
+    let mut cursor = 0usize;
+    while cursor < s.len() {
+        let next_digit_off = {
+            let bytes = s.as_bytes();
+            bytes[cursor..].iter().position(u8::is_ascii_digit)
+        };
+        let Some(rel) = next_digit_off else {
+            break;
+        };
+        let start = cursor + rel;
+        let left_is_digit_or_dot = start > 0
+            && s.as_bytes()
+                .get(start - 1)
+                .is_some_and(|&b| b.is_ascii_digit() || b == b'.');
+        if left_is_digit_or_dot {
+            cursor = start + 1;
+            continue;
+        }
+        let parsed = parse_ipv4_at(s.as_bytes(), start);
+        if let Some((end, octets)) = parsed {
+            let is_benign = octets == [127, 0, 0, 1] || octets == [0, 0, 0, 0];
+            if !is_benign
+                && (has_valid_port_suffix(s.as_bytes(), end) || has_network_ip_prefix(s, start))
+            {
+                s.to_mut().replace_range(start..end, "[REDACTED_IP]");
+                cursor = start + "[REDACTED_IP]".len();
+                continue;
+            }
+            cursor = end;
+        } else {
+            cursor = start + 1;
+        }
+    }
+}
+
 fn append_lines_section(out: &mut String, title: &str, lines: &[String], prefix: &str) {
     let _ = writeln!(out, "{title}");
     for line in lines {
@@ -1152,18 +1427,36 @@ fn format_diagnostic_report_text(
 }
 
 pub fn save_diagnostic_report_file(dir: &Path, prefix: &str, content: &str) -> Option<String> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+    }
     std::fs::create_dir_all(dir).ok()?;
+    let safe_prefix: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(48)
+        .collect();
+    let safe_prefix = if safe_prefix.is_empty() {
+        "diagnostic"
+    } else {
+        safe_prefix.as_str()
+    };
     let ts = epoch_secs_now();
     let clean = sanitize_diagnostic_text(content);
-    let mut path = dir.join(format!("{prefix}-{ts}.txt"));
-    if path.exists() {
+    let mut path = dir.join(format!("{safe_prefix}-{ts}.txt"));
+    if std::fs::symlink_metadata(&path).is_ok() {
         for n in 1..=99u32 {
-            let candidate = dir.join(format!("{prefix}-{ts}-{n}.txt"));
-            if !candidate.exists() {
+            let candidate = dir.join(format!("{safe_prefix}-{ts}-{n}.txt"));
+            if std::fs::symlink_metadata(&candidate).is_err() {
                 path = candidate;
                 break;
             }
         }
+    }
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
+        return None;
     }
     write_text_atomic(&path, &clean, false).ok()?;
     Some(path.to_string_lossy().into_owned())
@@ -1203,7 +1496,12 @@ impl UiHangWatchdog {
         std::thread::spawn(move || {
             let mut reported_for_stall = false;
             while !stop_watch.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(1000));
+                for _ in 0..5 {
+                    if stop_watch.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
                 if stop_watch.load(Ordering::Acquire) {
                     break;
                 }
@@ -1222,8 +1520,10 @@ impl UiHangWatchdog {
                             .unwrap_or_default();
                         let report =
                             build_launcher_ui_hang_report(&op_name, silent_ms / 1000, steps);
-                        persist_pending_ui_hang_report(&report);
-                        let _ = proxy.send_event(AppEvent::LauncherHangRecovered(report));
+                        if !stop_watch.load(Ordering::Acquire) {
+                            persist_pending_ui_hang_report(&report);
+                            let _ = proxy.send_event(AppEvent::LauncherHangRecovered(report));
+                        }
                     }
                 } else {
                     reported_for_stall = false;
@@ -1287,7 +1587,7 @@ fn persist_pending_ui_hang_report(report: &CrashReportInfo) {
 /// Récupère et consomme un éventuel rapport « Not Responding » enregistré juste avant un arrêt forcé précédent.
 pub fn take_previous_session_ui_hang() -> Option<CrashReportInfo> {
     let path = pending_ui_hang_marker_path();
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let raw = read_regular_file_head_lossy(&path, MAX_PENDING_HANG_JSON_BYTES)?;
     let _ = std::fs::remove_file(&path);
     serde_json::from_str::<CrashReportInfo>(&raw).ok()
 }
@@ -1546,4 +1846,57 @@ Memory: Used 912 MB / Max 3072 MB
         assert!(!rep.diagnostic_steps[0].message.contains("SecretName"));
         assert!(!rep.thread_stack_lines[0].contains("leak123"));
     }
+
+    #[test]
+    fn test_sanitize_oauth_jwt_xbl_uuid_ipv4_and_utf8_usernames_idempotent() {
+        let raw = "UTF-8 paths : C:\\Users\\Élodie\\AppData\\Roaming\\.PureFPS /home/日本語/mc\n\
+                   JSON : {\"access_token\": \"secret_acc_123\", \"refresh_token\": \"secret_ref_456\", \"sessionToken\": \"sess_789\"}\n\
+                   XBL : Authorization: XBL3.0 x=987654321;eyJhbGciOiJSUzI1NiJ9.payload.sig\n\
+                   JWT : body eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c done\n\
+                   Session : token:secretAccessTokenVal:550e8400e29b41d4a716446655440000 --uuid 550e8400e29b41d4a716446655440000\n\
+                   Props : -Duser.name=PrivateUser MASHCLIENT_SESSION_TOKEN_FILE=C:\\Users\\Élodie\\.session_token_1.tmp\n\
+                   Net : Connecting to /192.168.1.42:25565 (local 127.0.0.1:25565, Forge 11.15.1.2318, Mod 1.2.3.4, utf8 日本語10.20.30.40:25565)\n";
+        let once = sanitize_diagnostic_text(raw);
+        let twice = sanitize_diagnostic_text(&once);
+
+        assert_eq!(once, twice);
+        assert!(!once.contains("Élodie"));
+        assert!(!once.contains("日本語/mc"));
+        assert!(!once.contains("secret_acc_123"));
+        assert!(!once.contains("secret_ref_456"));
+        assert!(!once.contains("sess_789"));
+        assert!(!once.contains("987654321"));
+        assert!(!once.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"));
+        assert!(!once.contains("secretAccessTokenVal"));
+        assert!(!once.contains("550e8400e29b41d4a716446655440000"));
+        assert!(!once.contains("PrivateUser"));
+        assert!(!once.contains("192.168.1.42"));
+        assert!(!once.contains("10.20.30.40"));
+        assert!(once.contains(r"C:\Users\<USER>\AppData"));
+        assert!(once.contains("/home/<USER>/mc"));
+        assert!(once.contains("[REDACTED_JWT]"));
+        assert!(once.contains("/[REDACTED_IP]:25565"));
+        assert!(once.contains("日本語[REDACTED_IP]:25565"));
+        // Loopback and version strings must remain intact
+        assert!(once.contains("127.0.0.1:25565"));
+        assert!(once.contains("11.15.1.2318"));
+        assert!(once.contains("Mod 1.2.3.4"));
+    }
+
+    #[test]
+    fn test_extractors_handle_stderr_prefix_and_bounded_reads() {
+        let trace = "[STDERR] java.lang.IllegalStateException: Boom\n\
+                     [STDERR] \tat com.example.broken.Renderer.draw(Renderer.java:77)\n";
+        let loc = extract_crash_location_from_text(trace).expect("location");
+        assert!(loc.contains("com.example.broken.Renderer.draw(Renderer.java:77)"));
+        let stack = extract_stack_lines_from_text(trace);
+        assert_eq!(stack.len(), 2);
+
+        let tmp = std::env::temp_dir().join("mashclient_diag_bounded_test.txt");
+        std::fs::write(&tmp, "X".repeat(2048)).unwrap();
+        let truncated = read_regular_file_head_lossy(&tmp, 128).expect("bounded read");
+        assert_eq!(truncated.len(), 128);
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
+

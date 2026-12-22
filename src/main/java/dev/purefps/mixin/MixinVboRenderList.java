@@ -29,10 +29,13 @@ public abstract class MixinVboRenderList extends MixinChunkRenderContainer {
      */
     @Overwrite
     public void renderChunkLayer(EnumWorldBlockLayer layer) {
-        if (!this.initialized) {
+        if (!this.initialized || layer == null) {
             return;
         }
         List<RenderChunk> chunks = this.renderChunks;
+        if (chunks == null) {
+            return;
+        }
         int size = chunks.size();
         if (size == 0) {
             return;
@@ -42,79 +45,93 @@ public abstract class MixinVboRenderList extends MixinChunkRenderContainer {
         double viewY = this.purefps$getViewY();
         double viewZ = this.purefps$getViewZ();
 
-        if (PureFPSConfig.enabled && PureFPSConfig.regionMultiDraw && ChunkRegionManager.isSupported()) {
-            ChunkRegionManager.renderLayer(layer, chunks, viewX, viewY, viewZ);
-        } else {
-            int layerOrd = layer.ordinal();
-            boolean indexSupported = dev.purefps.core.QuadIndexBuffer.isSupported();
-            int ushortEbo = indexSupported
-                    ? dev.purefps.core.QuadIndexBuffer.ensureIndexBufferReady(dev.purefps.core.QuadIndexBuffer.MAX_USHORT_VERTICES)
-                    : -1;
-            int boundEbo = -1;
-            if (indexSupported && ushortEbo > 0) {
-                boundEbo = ushortEbo;
-                org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, boundEbo);
-            }
-            boolean trackAnims = PureFPSConfig.enabled && PureFPSConfig.smartAnimations;
-            for (int i = 0; i < size; i++) {
-                RenderChunk rc = chunks.get(i);
-                if (trackAnims) {
-                    dev.purefps.core.SmartAnimations.markCompiledChunkVisible(rc.getCompiledChunk());
-                }
-                VertexBuffer vb = rc.getVertexBufferByLayer(layerOrd);
-                if (vb == null) {
-                    continue;
-                }
-                dev.purefps.core.MixinBridges.FastVertexBuffer fvb = (dev.purefps.core.MixinBridges.FastVertexBuffer) vb;
-                int vCount = fvb.purefps$getVertexCount();
-                if (vCount <= 0 || fvb.purefps$getGlBufferId() < 0) {
-                    continue;
-                }
-                BlockPos pos = rc.getPosition();
-                GlStateManager.pushMatrix();
-                GlStateManager.translate(
-                        (float) ((double) pos.getX() - viewX),
-                        (float) ((double) pos.getY() - viewY),
-                        (float) ((double) pos.getZ() - viewZ)
-                );
-                if (!PureFPSConfig.enabled) {
-                    rc.multModelviewMatrix();
-                }
-                vb.bindBuffer();
-                ChunkRegionManager.setupBlockArrayPointers();
-                if (fvb.purefps$isTriangleBuffer()) {
-                    GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, vCount);
-                } else if (indexSupported && (vCount & 3) == 0) {
-                    int neededEbo = vCount <= dev.purefps.core.QuadIndexBuffer.MAX_USHORT_VERTICES
-                            ? ushortEbo
-                            : dev.purefps.core.QuadIndexBuffer.ensureIndexBufferReady(vCount);
-                    if (neededEbo > 0) {
-                        if (neededEbo != boundEbo) {
-                            boundEbo = neededEbo;
-                            org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, boundEbo);
-                        }
-                        GL11.glDrawElements(
-                                GL11.GL_TRIANGLES,
-                                dev.purefps.core.QuadIndexBuffer.quadVertexCountToIndexCount(vCount),
-                                dev.purefps.core.QuadIndexBuffer.resolveIndexType(vCount),
-                                0L
-                        );
-                    } else {
-                        vb.drawArrays(GL11.GL_QUADS);
+        try {
+            if (PureFPSConfig.enabled && PureFPSConfig.regionMultiDraw && ChunkRegionManager.isSupported()) {
+                ChunkRegionManager.renderLayer(layer, chunks, viewX, viewY, viewZ);
+            } else {
+                int layerOrd = layer.ordinal();
+                boolean indexSupported = dev.purefps.core.QuadIndexBuffer.isSupported();
+                int ushortEbo = indexSupported
+                        ? dev.purefps.core.QuadIndexBuffer.ensureIndexBufferReady(dev.purefps.core.QuadIndexBuffer.MAX_USHORT_VERTICES)
+                        : -1;
+                int boundEbo = -1;
+                try {
+                    if (indexSupported && ushortEbo > 0) {
+                        boundEbo = ushortEbo;
+                        org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, boundEbo);
                     }
-                } else {
-                    vb.drawArrays(GL11.GL_QUADS);
+                    boolean trackAnims = PureFPSConfig.enabled && PureFPSConfig.smartAnimations;
+                    for (int i = 0; i < size; i++) {
+                        RenderChunk rc = chunks.get(i);
+                        if (rc == null) {
+                            continue;
+                        }
+                        if (trackAnims) {
+                            dev.purefps.core.SmartAnimations.markCompiledChunkVisible(rc.getCompiledChunk());
+                        }
+                        VertexBuffer vb = rc.getVertexBufferByLayer(layerOrd);
+                        if (vb == null) {
+                            continue;
+                        }
+                        dev.purefps.core.MixinBridges.FastVertexBuffer fvb = (dev.purefps.core.MixinBridges.FastVertexBuffer) vb;
+                        int vCount = fvb.purefps$getVertexCount();
+                        if (vCount <= 0 || fvb.purefps$getGlBufferId() < 0) {
+                            continue;
+                        }
+                        BlockPos pos = rc.getPosition();
+                        if (pos == null) {
+                            continue;
+                        }
+                        GlStateManager.pushMatrix();
+                        try {
+                            GlStateManager.translate(
+                                    (float) ((double) pos.getX() - viewX),
+                                    (float) ((double) pos.getY() - viewY),
+                                    (float) ((double) pos.getZ() - viewZ)
+                            );
+                            if (!PureFPSConfig.enabled) {
+                                rc.multModelviewMatrix();
+                            }
+                            vb.bindBuffer();
+                            ChunkRegionManager.setupBlockArrayPointers();
+                            if (fvb.purefps$isTriangleBuffer()) {
+                                GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, vCount);
+                            } else if (indexSupported && (vCount & 3) == 0) {
+                                int neededEbo = vCount <= dev.purefps.core.QuadIndexBuffer.MAX_USHORT_VERTICES
+                                        ? ushortEbo
+                                        : dev.purefps.core.QuadIndexBuffer.ensureIndexBufferReady(vCount);
+                                if (neededEbo > 0) {
+                                    if (neededEbo != boundEbo) {
+                                        boundEbo = neededEbo;
+                                        org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, boundEbo);
+                                    }
+                                    GL11.glDrawElements(
+                                            GL11.GL_TRIANGLES,
+                                            dev.purefps.core.QuadIndexBuffer.quadVertexCountToIndexCount(vCount),
+                                            dev.purefps.core.QuadIndexBuffer.resolveIndexType(vCount),
+                                            0L
+                                    );
+                                } else {
+                                    vb.drawArrays(GL11.GL_QUADS);
+                                }
+                            } else {
+                                vb.drawArrays(GL11.GL_QUADS);
+                            }
+                        } finally {
+                            GlStateManager.popMatrix();
+                        }
+                    }
+                } finally {
+                    if (boundEbo > 0) {
+                        org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+                    }
                 }
-                GlStateManager.popMatrix();
             }
-            if (boundEbo > 0) {
-                org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
-            }
+        } finally {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            GlStateManager.resetColor();
+            dev.purefps.core.GlStateCache.invalidateLightmap();
+            chunks.clear();
         }
-
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-        GlStateManager.resetColor();
-        dev.purefps.core.GlStateCache.invalidateLightmap();
-        chunks.clear();
     }
 }

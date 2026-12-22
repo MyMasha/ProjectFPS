@@ -34,6 +34,9 @@ public abstract class MixinGuiNewChat extends Gui {
     @Final
     private List<ChatLine> chatLines;
 
+    @Shadow
+    public abstract void deleteChatLine(int id);
+
     @Unique
     private long purefps$lastAutoGgMs = 0L;
 
@@ -113,7 +116,7 @@ public abstract class MixinGuiNewChat extends Gui {
     )
     private void purefps$beginChatTextBatch(float x, float y, float z) {
         net.minecraft.client.renderer.GlStateManager.scale(x, y, z);
-        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) {
+        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer && !this.purefps$chatBatchActive) {
             dev.purefps.core.FastFontBatcher.beginOuterBatch();
             this.purefps$chatBatchActive = true;
         }
@@ -128,6 +131,7 @@ public abstract class MixinGuiNewChat extends Gui {
             net.minecraft.client.renderer.GlStateManager.enableBlend();
             net.minecraft.client.renderer.GlStateManager.enableTexture2D();
             dev.purefps.core.FastFontBatcher.flushIfPending();
+            net.minecraft.client.renderer.GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         }
         net.minecraft.client.renderer.GlStateManager.translate(x, y, z);
     }
@@ -142,8 +146,20 @@ public abstract class MixinGuiNewChat extends Gui {
             net.minecraft.client.renderer.GlStateManager.enableBlend();
             net.minecraft.client.renderer.GlStateManager.enableTexture2D();
             dev.purefps.core.FastFontBatcher.endOuterBatch();
+            net.minecraft.client.renderer.GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         }
         net.minecraft.client.renderer.GlStateManager.popMatrix();
+    }
+
+    @Inject(method = "drawChat", at = @At("RETURN"))
+    private void purefps$endChatTextBatchFallback(int updateCounter, CallbackInfo ci) {
+        if (this.purefps$chatBatchActive) {
+            this.purefps$chatBatchActive = false;
+            net.minecraft.client.renderer.GlStateManager.enableBlend();
+            net.minecraft.client.renderer.GlStateManager.enableTexture2D();
+            dev.purefps.core.FastFontBatcher.endOuterBatch();
+            net.minecraft.client.renderer.GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        }
     }
 
     @ModifyVariable(method = "printChatMessageWithOptionalDeletion", at = @At("HEAD"), argsOnly = true)
@@ -189,7 +205,7 @@ public abstract class MixinGuiNewChat extends Gui {
             if (mc != null && mc.thePlayer != null && serverData != null
                     && dev.purefps.client.ClientEventBridge.isHypixelServerAddress(serverData.serverIP)) {
                 long now = System.currentTimeMillis();
-                if (now - this.purefps$lastAutoGgMs > 8000L) {
+                if (now - this.purefps$lastAutoGgMs > 8000L || now < this.purefps$lastAutoGgMs) {
                     this.purefps$lastAutoGgMs = now;
                     int phraseIdx = MashModules.modeIdx("hyp_autogg", "phrase", 0);
                     String gg = phraseIdx == 1 ? "gf" : (phraseIdx == 2 ? "Good Game" : "gg");
@@ -208,17 +224,22 @@ public abstract class MixinGuiNewChat extends Gui {
             boolean displayOnly,
             CallbackInfo ci
     ) {
-        if (chatComponent != null) {
-            String unformatted = chatComponent.getUnformattedText();
-            if (!HypixelChatTabsHelper.shouldDisplayChatLine(unformatted)) {
-                if (!displayOnly && this.chatLines != null) {
-                    this.chatLines.add(0, new ChatLine(updateCounter, chatComponent, chatLineId));
-                    while (this.chatLines.size() > 100) {
-                        this.chatLines.remove(this.chatLines.size() - 1);
-                    }
+        if (chatComponent == null) {
+            ci.cancel();
+            return;
+        }
+        String unformatted = chatComponent.getUnformattedText();
+        if (!HypixelChatTabsHelper.shouldDisplayChatLine(unformatted)) {
+            if (!displayOnly && this.chatLines != null) {
+                if (chatLineId != 0) {
+                    this.deleteChatLine(chatLineId);
                 }
-                ci.cancel();
+                this.chatLines.add(0, new ChatLine(updateCounter, chatComponent, chatLineId));
+                while (this.chatLines.size() > 100) {
+                    this.chatLines.remove(this.chatLines.size() - 1);
+                }
             }
+            ci.cancel();
         }
     }
 }

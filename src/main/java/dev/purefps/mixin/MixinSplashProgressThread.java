@@ -36,10 +36,15 @@ public class MixinSplashProgressThread {
         float ratio = 0.0F;
         try {
             Iterator<ProgressManager.ProgressBar> it = ProgressManager.barIterator();
-            if (it.hasNext()) {
+            if (it != null && it.hasNext()) {
                 ProgressManager.ProgressBar top = it.next();
                 if (top != null && top.getSteps() > 0) {
                     ratio = (float) top.getStep() / (float) top.getSteps();
+                    if (Float.isNaN(ratio) || ratio < 0.0F) {
+                        ratio = 0.0F;
+                    } else if (ratio > 1.0F) {
+                        ratio = 1.0F;
+                    }
                 }
             }
         } catch (Exception | LinkageError ignored) {

@@ -7,8 +7,10 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.renderer.GlStateManager;
 
+import java.util.Arrays;
 import java.util.Locale;
 
 /**
@@ -21,39 +23,160 @@ public final class HypixelChatTabsHelper {
     public static final int CHANNEL_PARTY = 2;
 
     private static final String[] CHANNEL_LABELS = {"ALL", "TEAM", "PARTY"};
+    private static final int CHANNEL_COUNT = CHANNEL_LABELS.length;
+    private static final int MAX_UNREAD_COUNT = 99;
+    private static final String SESSION_DISCONNECTED = "__disconnected__";
+
     private static final int[] CHANNEL_ACCENTS = {
             0xFF38BDF8, // ALL - Sky Blue
             0xFF34D399, // TEAM - Emerald Green
             0xFFA855F7  // PARTY - Royal Purple
     };
 
-    private static final int[] TAB_XS_SCRATCH = new int[CHANNEL_LABELS.length];
-    private static final int[] TAB_WS_SCRATCH = new int[CHANNEL_LABELS.length];
-    private static final int[] TEXT_WS_SCRATCH = new int[CHANNEL_LABELS.length];
-    private static final boolean[] HOVERED_SCRATCH = new boolean[CHANNEL_LABELS.length];
+    private static final int[] TAB_XS_SCRATCH = new int[CHANNEL_COUNT];
+    private static final int[] TAB_WS_SCRATCH = new int[CHANNEL_COUNT];
+    private static final int[] TEXT_WS_SCRATCH = new int[CHANNEL_COUNT];
+    private static final boolean[] HOVERED_SCRATCH = new boolean[CHANNEL_COUNT];
+    private static final String[] TAB_TEXT_SCRATCH = new String[CHANNEL_COUNT];
+    private static final int[] UNREAD_COUNTS = new int[CHANNEL_COUNT];
 
     private static int activeChannel = CHANNEL_ALL;
+    private static String lastSessionKey = null;
 
     private HypixelChatTabsHelper() {
     }
 
+    public static int getChannelCount() {
+        return CHANNEL_COUNT;
+    }
+
+    public static String getChannelLabel(int channel) {
+        if (channel < 0 || channel >= CHANNEL_COUNT) {
+            return "";
+        }
+        return CHANNEL_LABELS[channel];
+    }
+
     public static int getActiveChannel() {
-        return activeChannel;
+        return sanitizeChannel(activeChannel);
     }
 
     public static void setActiveChannel(int channel) {
-        if (channel >= CHANNEL_ALL && channel <= CHANNEL_PARTY) {
+        if (channel >= CHANNEL_ALL && channel < CHANNEL_COUNT) {
             activeChannel = channel;
+            clearUnreadForSelectedChannel(channel);
         }
     }
 
-    public static void cycleChannel() {
-        Minecraft mc = Minecraft.getMinecraft();
-        activeChannel = (activeChannel + 1) % CHANNEL_LABELS.length;
-        MashAudioEngine.playClick();
-        if (mc != null && mc.ingameGUI != null && mc.ingameGUI.getChatGUI() != null) {
-            mc.ingameGUI.getChatGUI().refreshChat();
+    /**
+     * Réinitialise complètement l'état des onglets (canal actif = ALL, compteurs non lus = 0, session effacée).
+     */
+    public static void resetState() {
+        activeChannel = CHANNEL_ALL;
+        Arrays.fill(UNREAD_COUNTS, 0);
+        lastSessionKey = null;
+    }
+
+    /**
+     * À appeler lors d'une déconnexion afin de remettre le canal sur ALL et purger les compteurs non lus.
+     */
+    public static void onDisconnect() {
+        activeChannel = CHANNEL_ALL;
+        Arrays.fill(UNREAD_COUNTS, 0);
+        lastSessionKey = SESSION_DISCONNECTED;
+    }
+
+    /**
+     * À appeler lors d'un changement de serveur (IP/nom normalisé). Réinitialise l'état si le serveur change
+     * ou si la clé est {@code null}/vide (déconnexion).
+     */
+    public static void onServerChange(String serverKey) {
+        String normalized = (serverKey == null || serverKey.trim().isEmpty())
+                ? SESSION_DISCONNECTED
+                : serverKey.trim().toLowerCase(Locale.ROOT);
+        if (SESSION_DISCONNECTED.equals(normalized)) {
+            onDisconnect();
+            return;
         }
+        if (lastSessionKey == null || !lastSessionKey.equals(normalized)) {
+            activeChannel = CHANNEL_ALL;
+            Arrays.fill(UNREAD_COUNTS, 0);
+            lastSessionKey = normalized;
+        }
+    }
+
+    public static int getUnreadCount(int channel) {
+        if (channel < 0 || channel >= CHANNEL_COUNT) {
+            return 0;
+        }
+        return UNREAD_COUNTS[channel];
+    }
+
+    public static void clearUnreadCount(int channel) {
+        if (channel >= 0 && channel < CHANNEL_COUNT) {
+            UNREAD_COUNTS[channel] = 0;
+        }
+    }
+
+    public static void clearAllUnreadCounts() {
+        Arrays.fill(UNREAD_COUNTS, 0);
+    }
+
+    /**
+     * Enregistre un nouveau message entrant pour incrémenter le compteur non lu si le joueur regarde un autre onglet.
+     */
+    public static void recordIncomingMessage(String unformattedText) {
+        syncSessionState(safeGetMinecraft());
+        if (!isModuleActive() || unformattedText == null || unformattedText.trim().isEmpty()) {
+            return;
+        }
+        int current = sanitizeChannel(activeChannel);
+        if (current == CHANNEL_ALL) {
+            return;
+        }
+        int target = classifyMessageChannel(unformattedText);
+        if (target >= 0 && target < CHANNEL_COUNT && target != current) {
+            int next = UNREAD_COUNTS[target] + 1;
+            UNREAD_COUNTS[target] = Math.min(next, MAX_UNREAD_COUNT);
+        }
+    }
+
+    public static int classifyMessageChannel(String unformattedText) {
+        if (unformattedText == null || unformattedText.isEmpty()) {
+            return CHANNEL_ALL;
+        }
+        String low = normalizeChatLine(unformattedText);
+        if (low.isEmpty()) {
+            return CHANNEL_ALL;
+        }
+        if (isPartyMessage(low)) {
+            return CHANNEL_PARTY;
+        }
+        if (isExplicitTeamMessage(low)) {
+            return CHANNEL_TEAM;
+        }
+        return CHANNEL_ALL;
+    }
+
+    public static void cycleChannel() {
+        cycleChannel(1);
+    }
+
+    /**
+     * Fait tourner le canal actif de {@code delta} crans avec modulo sécurisé (sans débordement entier
+     * ni {@link ArrayIndexOutOfBoundsException}, même pour un delta négatif ou {@link Integer#MIN_VALUE}).
+     */
+    public static int cycleChannel(int delta) {
+        Minecraft mc = safeGetMinecraft();
+        syncSessionState(mc);
+        int current = sanitizeChannel(activeChannel);
+        int normalizedDelta = Math.floorMod(delta, CHANNEL_COUNT);
+        int next = (current + normalizedDelta) % CHANNEL_COUNT;
+        activeChannel = next;
+        clearUnreadForSelectedChannel(next);
+        playClickSafely();
+        refreshChatSafely(mc);
+        return next;
     }
 
     public static boolean isModuleActive() {
@@ -61,101 +184,107 @@ public final class HypixelChatTabsHelper {
     }
 
     public static void renderChatTabs(int screenWidth, int screenHeight, int mouseX, int mouseY, FontRenderer font) {
-        if (!isModuleActive() || font == null) {
+        if (!isModuleActive() || font == null || screenWidth <= 0 || screenHeight <= 0) {
             return;
         }
+        syncSessionState(safeGetMinecraft());
+        int current = sanitizeChannel(activeChannel);
 
         GlStateManager.pushMatrix();
-        GlStateManager.enableBlend();
-        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
-        GlStateManager.enableTexture2D();
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-
-        int barY = screenHeight - 28;
-        int barH = 12;
-        int curX = 2;
-
-        // Passe 1 : tous les fonds & accents
-        for (int i = 0; i < CHANNEL_LABELS.length; i++) {
-            String label = CHANNEL_LABELS[i];
-            int textW = font.getStringWidth(label);
-            int tabW = textW + 14;
-            boolean selected = (activeChannel == i);
-            boolean hovered = mouseX >= curX && mouseX < curX + tabW && mouseY >= barY && mouseY < barY + barH;
-
-            TAB_XS_SCRATCH[i] = curX;
-            TAB_WS_SCRATCH[i] = tabW;
-            TEXT_WS_SCRATCH[i] = textW;
-            HOVERED_SCRATCH[i] = hovered;
-
-            int bg = selected ? 0xE6141D2E : (hovered ? 0xCC182234 : 0xB00B0F17);
-            Gui.drawRect(curX, barY, curX + tabW, barY + barH, bg);
-
-            int accent = CHANNEL_ACCENTS[i];
-            if (selected) {
-                Gui.drawRect(curX, barY + barH - 2, curX + tabW, barY + barH, accent);
-                Gui.drawRect(curX, barY, curX + tabW, barY + 1, (accent & 0x00FFFFFF) | 0x88000000);
-            } else if (hovered) {
-                Gui.drawRect(curX, barY + barH - 1, curX + tabW, barY + barH, (accent & 0x00FFFFFF) | 0x88000000);
-            }
-            curX += tabW + 3;
-        }
-
-        String statusText;
-        if (activeChannel == CHANNEL_PARTY) {
-            statusText = PureFPSConfig.isEnglish() ? "\u00a7dParty Chat (/pc)" : "\u00a7dCanal Groupe (/pc)";
-        } else if (activeChannel == CHANNEL_TEAM) {
-            statusText = PureFPSConfig.isEnglish() ? "\u00a7aTeam Chat (/tc)" : "\u00a7aCanal Équipe (/tc)";
-        } else {
-            statusText = PureFPSConfig.isEnglish() ? "\u00a7bAll Chat" : "\u00a7bCanal Global";
-        }
-        int statusW = font.getStringWidth(statusText) + 8;
-        Gui.drawRect(curX + 2, barY, curX + 2 + statusW, barY + barH, 0x800B0F17);
-
-        // Passe 2 : tout le texte en 1 seul draw call GPU
-        dev.purefps.core.FastFontBatcher.beginOuterBatch();
         try {
-            for (int i = 0; i < CHANNEL_LABELS.length; i++) {
-                boolean selected = (activeChannel == i);
-                boolean hovered = HOVERED_SCRATCH[i];
-                int textColor = selected ? 0xFFFFFFFF : (hovered ? 0xFFE2E8F0 : 0xFF94A3B8);
-                int textX = TAB_XS_SCRATCH[i] + (TAB_WS_SCRATCH[i] - TEXT_WS_SCRATCH[i]) / 2;
-                font.drawStringWithShadow(CHANNEL_LABELS[i], textX, barY + 2, textColor);
-            }
-            font.drawStringWithShadow(statusText, curX + 6, barY + 2, 0xFFCBD5E1);
-        } finally {
-            dev.purefps.core.FastFontBatcher.endOuterBatch();
-        }
+            GlStateManager.enableBlend();
+            GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+            GlStateManager.enableTexture2D();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
 
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-        GlStateManager.popMatrix();
+            int barY = Math.max(0, screenHeight - 28);
+            int barH = 12;
+            int curX = 2;
+
+            // Passe 1 : tous les fonds & accents
+            for (int i = 0; i < CHANNEL_COUNT; i++) {
+                String label = formatTabLabel(i, current);
+                int textW = font.getStringWidth(label);
+                int tabW = textW + 14;
+                boolean selected = (current == i);
+                boolean hovered = mouseX >= curX && mouseX < curX + tabW && mouseY >= barY && mouseY < barY + barH;
+
+                TAB_TEXT_SCRATCH[i] = label;
+                TAB_XS_SCRATCH[i] = curX;
+                TAB_WS_SCRATCH[i] = tabW;
+                TEXT_WS_SCRATCH[i] = textW;
+                HOVERED_SCRATCH[i] = hovered;
+
+                int bg = selected ? 0xE6141D2E : (hovered ? 0xCC182234 : 0xB00B0F17);
+                Gui.drawRect(curX, barY, curX + tabW, barY + barH, bg);
+
+                int accent = CHANNEL_ACCENTS[i];
+                if (selected) {
+                    Gui.drawRect(curX, barY + barH - 2, curX + tabW, barY + barH, accent);
+                    Gui.drawRect(curX, barY, curX + tabW, barY + 1, NanoUiRenderer.withAlpha(accent, 0x88));
+                } else if (hovered) {
+                    Gui.drawRect(curX, barY + barH - 1, curX + tabW, barY + barH, NanoUiRenderer.withAlpha(accent, 0x88));
+                }
+                curX += tabW + 3;
+            }
+
+            String statusText;
+            if (current == CHANNEL_PARTY) {
+                statusText = PureFPSConfig.isEnglish() ? "\u00a7dParty Chat (/pc)" : "\u00a7dCanal Groupe (/pc)";
+            } else if (current == CHANNEL_TEAM) {
+                statusText = PureFPSConfig.isEnglish() ? "\u00a7aTeam Chat (/tc)" : "\u00a7aCanal Équipe (/tc)";
+            } else {
+                statusText = PureFPSConfig.isEnglish() ? "\u00a7bAll Chat" : "\u00a7bCanal Global";
+            }
+            int statusW = font.getStringWidth(statusText) + 8;
+            Gui.drawRect(curX + 2, barY, curX + 2 + statusW, barY + barH, 0x800B0F17);
+
+            // Passe 2 : tout le texte en 1 seul draw call GPU
+            dev.purefps.core.FastFontBatcher.beginOuterBatch();
+            try {
+                for (int i = 0; i < CHANNEL_COUNT; i++) {
+                    boolean selected = (current == i);
+                    boolean hovered = HOVERED_SCRATCH[i];
+                    int textColor = selected ? 0xFFFFFFFF : (hovered ? 0xFFE2E8F0 : 0xFF94A3B8);
+                    int textX = TAB_XS_SCRATCH[i] + (TAB_WS_SCRATCH[i] - TEXT_WS_SCRATCH[i]) / 2;
+                    font.drawStringWithShadow(TAB_TEXT_SCRATCH[i], textX, barY + 2, textColor);
+                }
+                font.drawStringWithShadow(statusText, curX + 6, barY + 2, 0xFFCBD5E1);
+            } finally {
+                dev.purefps.core.FastFontBatcher.endOuterBatch();
+            }
+        } finally {
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            GlStateManager.popMatrix();
+        }
     }
 
     public static boolean onMouseClicked(int mouseX, int mouseY, int mouseButton, int screenWidth, int screenHeight) {
-        if (!isModuleActive() || mouseButton != 0) {
+        if (!isModuleActive() || mouseButton != 0 || screenWidth <= 0 || screenHeight <= 0) {
             return false;
         }
-        Minecraft mc = Minecraft.getMinecraft();
+        Minecraft mc = safeGetMinecraft();
         if (mc == null || mc.fontRendererObj == null) {
             return false;
         }
+        syncSessionState(mc);
+        int current = sanitizeChannel(activeChannel);
         FontRenderer font = mc.fontRendererObj;
-        int barY = screenHeight - 28;
+        int barY = Math.max(0, screenHeight - 28);
         int barH = 12;
         if (mouseY < barY || mouseY >= barY + barH) {
             return false;
         }
 
         int curX = 2;
-        for (int i = 0; i < CHANNEL_LABELS.length; i++) {
-            int tabW = font.getStringWidth(CHANNEL_LABELS[i]) + 14;
+        for (int i = 0; i < CHANNEL_COUNT; i++) {
+            int tabW = font.getStringWidth(formatTabLabel(i, current)) + 14;
             if (mouseX >= curX && mouseX < curX + tabW) {
-                if (activeChannel != i) {
+                if (current != i) {
                     activeChannel = i;
-                    MashAudioEngine.playClick();
-                    if (mc.ingameGUI != null && mc.ingameGUI.getChatGUI() != null) {
-                        mc.ingameGUI.getChatGUI().refreshChat();
-                    }
+                    clearUnreadForSelectedChannel(i);
+                    playClickSafely();
+                    refreshChatSafely(mc);
                 }
                 return true;
             }
@@ -172,7 +301,8 @@ public final class HypixelChatTabsHelper {
         if (trimmedRaw.isEmpty()) {
             return;
         }
-        Minecraft mc = Minecraft.getMinecraft();
+        Minecraft mc = safeGetMinecraft();
+        syncSessionState(mc);
         if (mc != null && mc.ingameGUI != null && mc.ingameGUI.getChatGUI() != null) {
             mc.ingameGUI.getChatGUI().addToSentMessages(rawMessage);
         }
@@ -181,7 +311,8 @@ public final class HypixelChatTabsHelper {
         }
         if (trimmedRaw.startsWith("/")) {
             try {
-                if (net.minecraftforge.client.ClientCommandHandler.instance.executeCommand(mc.thePlayer, rawMessage) != 0) {
+                if (net.minecraftforge.client.ClientCommandHandler.instance != null
+                        && net.minecraftforge.client.ClientCommandHandler.instance.executeCommand(mc.thePlayer, rawMessage) != 0) {
                     return;
                 }
             } catch (Exception | LinkageError ignored) {
@@ -203,25 +334,145 @@ public final class HypixelChatTabsHelper {
         if (trimmed.isEmpty() || trimmed.startsWith("/")) {
             return rawMessage;
         }
-        Minecraft mc = Minecraft.getMinecraft();
+        Minecraft mc = safeGetMinecraft();
+        syncSessionState(mc);
+        int current = sanitizeChannel(activeChannel);
         boolean singleplayer = mc != null && mc.isSingleplayer();
-        if (activeChannel == CHANNEL_PARTY) {
+        if (current == CHANNEL_PARTY) {
             return singleplayer ? ("[Party] " + rawMessage) : ("/pc " + rawMessage);
         }
-        if (activeChannel == CHANNEL_TEAM) {
+        if (current == CHANNEL_TEAM) {
             return singleplayer ? ("[Team] " + rawMessage) : ("/tc " + rawMessage);
         }
         return rawMessage;
     }
 
     public static boolean shouldDisplayChatLine(String unformattedText) {
-        if (!isModuleActive() || !MashFlags.hypChatTabsFilter || activeChannel == CHANNEL_ALL) {
+        syncSessionState(safeGetMinecraft());
+        int current = sanitizeChannel(activeChannel);
+        if (!isModuleActive() || !MashFlags.hypChatTabsFilter || current == CHANNEL_ALL) {
             return true;
         }
         if (unformattedText == null || unformattedText.isEmpty()) {
             return true;
         }
-        String low = unformattedText.toLowerCase(Locale.ROOT).trim();
+        String low = normalizeChatLine(unformattedText);
+        if (low.isEmpty()) {
+            return true;
+        }
+        if (current == CHANNEL_PARTY) {
+            return isPartyMessage(low);
+        }
+        if (current == CHANNEL_TEAM) {
+            return isExplicitTeamMessage(low)
+                    || (!low.startsWith("[shout]")
+                    && !low.startsWith("party >")
+                    && !low.startsWith("[party]")
+                    && !low.startsWith("guild >")
+                    && !low.startsWith("[guild]"));
+        }
+        return true;
+    }
+
+    private static int sanitizeChannel(int channel) {
+        if (channel < CHANNEL_ALL || channel >= CHANNEL_COUNT) {
+            activeChannel = CHANNEL_ALL;
+            return CHANNEL_ALL;
+        }
+        return channel;
+    }
+
+    private static void clearUnreadForSelectedChannel(int channel) {
+        if (channel == CHANNEL_ALL) {
+            Arrays.fill(UNREAD_COUNTS, 0);
+        } else if (channel >= 0 && channel < CHANNEL_COUNT) {
+            UNREAD_COUNTS[channel] = 0;
+        }
+    }
+
+    private static String formatTabLabel(int channel, int currentActive) {
+        if (channel < 0 || channel >= CHANNEL_COUNT) {
+            return "";
+        }
+        int unread = UNREAD_COUNTS[channel];
+        if (channel == currentActive || unread <= 0) {
+            return CHANNEL_LABELS[channel];
+        }
+        return CHANNEL_LABELS[channel] + " (" + unread + ")";
+    }
+
+    private static Minecraft safeGetMinecraft() {
+        try {
+            return Minecraft.getMinecraft();
+        } catch (Exception | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    private static void syncSessionState(Minecraft mc) {
+        if (mc == null) {
+            return;
+        }
+        String currentKey = resolveCurrentSessionKey(mc);
+        if (currentKey == null) {
+            return;
+        }
+        if (lastSessionKey == null) {
+            lastSessionKey = currentKey;
+            if (SESSION_DISCONNECTED.equals(currentKey)) {
+                activeChannel = CHANNEL_ALL;
+                Arrays.fill(UNREAD_COUNTS, 0);
+            }
+            return;
+        }
+        if (!lastSessionKey.equals(currentKey)) {
+            lastSessionKey = currentKey;
+            activeChannel = CHANNEL_ALL;
+            Arrays.fill(UNREAD_COUNTS, 0);
+        }
+    }
+
+    private static String resolveCurrentSessionKey(Minecraft mc) {
+        try {
+            ServerData sd = mc.getCurrentServerData();
+            if (mc.theWorld == null) {
+                if (sd == null || sd.serverIP == null || sd.serverIP.trim().isEmpty()) {
+                    return SESSION_DISCONNECTED;
+                }
+                return "mp:" + sd.serverIP.trim().toLowerCase(Locale.ROOT);
+            }
+            if (mc.isSingleplayer()) {
+                return "singleplayer";
+            }
+            if (sd != null && sd.serverIP != null && !sd.serverIP.trim().isEmpty()) {
+                return "mp:" + sd.serverIP.trim().toLowerCase(Locale.ROOT);
+            }
+            return "mp:unknown";
+        } catch (Exception | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    private static void playClickSafely() {
+        try {
+            MashAudioEngine.playClick();
+        } catch (Exception | LinkageError ignored) {
+        }
+    }
+
+    private static void refreshChatSafely(Minecraft mc) {
+        if (mc != null && mc.ingameGUI != null && mc.ingameGUI.getChatGUI() != null) {
+            try {
+                mc.ingameGUI.getChatGUI().refreshChat();
+            } catch (Exception | LinkageError ignored) {
+            }
+        }
+    }
+
+    private static String normalizeChatLine(String text) {
+        String stripped = stripFormattingCodes(text);
+        String low = stripped.toLowerCase(Locale.ROOT).trim();
+        // Retire un éventuel horodatage [HH:MM] ou [HH:MM:SS]
         if (low.length() >= 8
                 && low.charAt(0) == '['
                 && Character.isDigit(low.charAt(1))
@@ -232,34 +483,72 @@ public final class HypixelChatTabsHelper {
                 && low.charAt(6) == ']'
                 && low.charAt(7) == ' ') {
             low = low.substring(8).trim();
+        } else if (low.length() >= 11
+                && low.charAt(0) == '['
+                && Character.isDigit(low.charAt(1))
+                && Character.isDigit(low.charAt(2))
+                && low.charAt(3) == ':'
+                && Character.isDigit(low.charAt(4))
+                && Character.isDigit(low.charAt(5))
+                && low.charAt(6) == ':'
+                && Character.isDigit(low.charAt(7))
+                && Character.isDigit(low.charAt(8))
+                && low.charAt(9) == ']'
+                && low.charAt(10) == ' ') {
+            low = low.substring(11).trim();
         }
-        if (activeChannel == CHANNEL_PARTY) {
-            return low.startsWith("party >")
-                    || low.startsWith("[party]")
-                    || low.startsWith("groupe >")
-                    || low.startsWith("p >")
-                    || low.contains("party >")
-                    || low.contains("[party]")
-                    || low.contains("joined the party")
-                    || low.contains("left the party")
-                    || low.contains("you are not in a party")
-                    || low.contains("party chat")
-                    || low.contains("party leader")
-                    || low.contains("party members");
+        return low;
+    }
+
+    private static String stripFormattingCodes(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
         }
-        if (activeChannel == CHANNEL_TEAM) {
-            return low.startsWith("[team]")
-                    || low.startsWith("team >")
-                    || low.startsWith("[équipe]")
-                    || low.startsWith("[equipe]")
-                    || low.contains("[team]")
-                    || low.contains("team >")
-                    || (!low.startsWith("[shout]")
-                    && !low.startsWith("party >")
-                    && !low.startsWith("[party]")
-                    && !low.startsWith("guild >")
-                    && !low.startsWith("[guild]"));
+        int first = text.indexOf('\u00a7');
+        if (first < 0) {
+            return text;
         }
-        return true;
+        int len = text.length();
+        StringBuilder sb = new StringBuilder(len);
+        sb.append(text, 0, first);
+        for (int i = first; i < len; i++) {
+            char c = text.charAt(i);
+            if (c == '\u00a7') {
+                if (i + 1 < len) {
+                    char next = text.charAt(i + 1);
+                    i++;
+                    if (Character.isHighSurrogate(next) && i + 1 < len && Character.isLowSurrogate(text.charAt(i + 1))) {
+                        i++;
+                    }
+                }
+                continue;
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static boolean isPartyMessage(String low) {
+        return low.startsWith("party >")
+                || low.startsWith("[party]")
+                || low.startsWith("groupe >")
+                || low.startsWith("p >")
+                || low.contains("party >")
+                || low.contains("[party]")
+                || low.contains("joined the party")
+                || low.contains("left the party")
+                || low.contains("you are not in a party")
+                || low.contains("party chat")
+                || low.contains("party leader")
+                || low.contains("party members");
+    }
+
+    private static boolean isExplicitTeamMessage(String low) {
+        return low.startsWith("[team]")
+                || low.startsWith("team >")
+                || low.startsWith("[équipe]")
+                || low.startsWith("[equipe]")
+                || low.contains("[team]")
+                || low.contains("team >");
     }
 }

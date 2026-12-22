@@ -24,21 +24,32 @@ public abstract class MixinGuiScreenOptionsSounds extends GuiScreen {
 
     @Inject(method = "initGui", at = @At("RETURN"))
     private void purefps$addAudioOutputDeviceButton(CallbackInfo ci) {
+        if (this.buttonList == null) {
+            return;
+        }
         int btnX = this.width / 2 - 155;
-        int btnY = this.height / 6 + 138;
-        // Décaler légèrement le bouton "Done" (id = 200) s'il chevauche la ligne 138
+        int doneY = Math.min(Math.max(24, this.height - 24), this.height / 6 + 168);
+        int btnY = Math.min(this.height / 6 + 138, Math.max(0, doneY - 24));
+        // Décaler légèrement le bouton "Done" (id = 200) s'il chevauche la ligne du sélecteur audio
         for (GuiButton btn : this.buttonList) {
-            if (btn != null && btn.id == 200 && Math.abs(btn.yPosition - btnY) < 22) {
-                btn.yPosition = this.height / 6 + 168;
+            if (btn == null) {
+                continue;
+            }
+            if (btn.id == PUREFPS_AUDIO_DEVICE_BTN_ID) {
+                return;
+            }
+            if (btn.id == 200 && Math.abs(btn.yPosition - btnY) < 22) {
+                btn.yPosition = doneY;
             }
         }
+        String label = LowLatencyAudioConfigurator.getCurrentAudioOutputDisplayLabel();
         this.buttonList.add(new GuiButton(
                 PUREFPS_AUDIO_DEVICE_BTN_ID,
                 btnX,
                 btnY,
                 310,
                 20,
-                LowLatencyAudioConfigurator.getCurrentAudioOutputDisplayLabel()
+                label != null ? label : ""
         ));
     }
 
@@ -46,7 +57,8 @@ public abstract class MixinGuiScreenOptionsSounds extends GuiScreen {
     private void purefps$onAudioOutputDeviceClicked(GuiButton button, CallbackInfo ci) {
         if (button != null && button.enabled && button.id == PUREFPS_AUDIO_DEVICE_BTN_ID) {
             LowLatencyAudioConfigurator.cycleAudioOutputDevice(this.mc);
-            button.displayString = LowLatencyAudioConfigurator.getCurrentAudioOutputDisplayLabel();
+            String label = LowLatencyAudioConfigurator.getCurrentAudioOutputDisplayLabel();
+            button.displayString = label != null ? label : "";
             if (this.mc != null && this.mc.getSoundHandler() != null) {
                 this.mc.getSoundHandler().playSound(
                         PositionedSoundRecord.create(new ResourceLocation("gui.button.press"), 1.0F)

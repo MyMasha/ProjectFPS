@@ -200,8 +200,11 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
         }
         if (this.purefps$customEboId > 0) {
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, this.purefps$customEboId);
-            GL15.glBufferData(GL15.GL_ELEMENT_ARRAY_BUFFER, sortedUshortIndices, GL15.GL_STREAM_DRAW);
-            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+            try {
+                GL15.glBufferData(GL15.GL_ELEMENT_ARRAY_BUFFER, sortedUshortIndices, GL15.GL_STREAM_DRAW);
+            } finally {
+                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+            }
         }
     }
 
@@ -246,6 +249,14 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
 
         this.purefps$releaseArenaSlot();
 
+        if (byteBuffer == null) {
+            this.count = 0;
+            this.purefps$allocatedBytes = 0;
+            this.purefps$antiSeamReady = false;
+            ci.cancel();
+            return;
+        }
+
         int byteLimit = byteBuffer.limit();
         int quadVertexCount = byteLimit / 28;
         if (quadVertexCount <= 0) {
@@ -282,16 +293,26 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
             this.purefps$antiSeamReady = true;
         }
 
+        if (uploadBuf == null) {
+            this.count = 0;
+            this.purefps$allocatedBytes = 0;
+            ci.cancel();
+            return;
+        }
+
         int uploadBytes = uploadBuf.limit();
 
         this.bindBuffer();
-        if (this.purefps$allocatedBytes > 0) {
-            OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, uploadBuf, GL15.GL_DYNAMIC_DRAW);
-        } else {
-            OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, uploadBuf, GL15.GL_STATIC_DRAW);
+        try {
+            if (this.purefps$allocatedBytes > 0) {
+                OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, uploadBuf, GL15.GL_DYNAMIC_DRAW);
+            } else {
+                OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, uploadBuf, GL15.GL_STATIC_DRAW);
+            }
+            this.purefps$allocatedBytes = uploadBytes;
+        } finally {
+            this.unbindBuffer();
         }
-        this.purefps$allocatedBytes = uploadBytes;
-        this.unbindBuffer();
         ci.cancel();
     }
 

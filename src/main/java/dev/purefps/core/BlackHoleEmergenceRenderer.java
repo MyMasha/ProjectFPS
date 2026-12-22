@@ -260,48 +260,54 @@ public final class BlackHoleEmergenceRenderer {
         }
 
         void draw(int w, int h, float timeSec, float emergence, float mx, float my, float offsetX) {
+            int safeW = Math.max(1, w);
+            int safeH = Math.max(1, h);
+            float safeTime = Float.isFinite(timeSec) ? timeSec : 0.0F;
+            float safeEmergence = PureFPSMath.clamp01(emergence);
+            float safeMx = Float.isFinite(mx) ? mx : 0.0F;
+            float safeMy = Float.isFinite(my) ? my : 0.0F;
+            float safeOffX = Float.isFinite(offsetX) ? offsetX : 0.0F;
+
             GL11.glMatrixMode(GL11.GL_PROJECTION);
             GL11.glPushMatrix();
             GL11.glLoadIdentity();
             GL11.glMatrixMode(GL11.GL_MODELVIEW);
             GL11.glPushMatrix();
             GL11.glLoadIdentity();
+            try {
+                GL13.glActiveTexture(GL13.GL_TEXTURE0);
+                GL11.glEnable(GL11.GL_TEXTURE_2D);
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, this.noiseTex);
 
-            GL13.glActiveTexture(GL13.GL_TEXTURE0);
-            GL11.glEnable(GL11.GL_TEXTURE_2D);
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, this.noiseTex);
+                GL20.glUseProgram(this.prog);
+                try {
+                    GL20.glUniform2f(this.uRes, (float) safeW, (float) safeH);
+                    GL20.glUniform1f(this.uTime, safeTime);
+                    GL20.glUniform1f(this.uEmergence, safeEmergence);
+                    GL20.glUniform2f(this.uMouse, safeMx, safeMy);
+                    GL20.glUniform1f(this.uOffsetX, safeOffX);
+                    GL20.glUniform1i(this.uNoise, 0);
 
-            GL20.glUseProgram(this.prog);
-            GL20.glUniform2f(this.uRes, (float) w, (float) h);
-            GL20.glUniform1f(this.uTime, timeSec);
-            GL20.glUniform1f(this.uEmergence, emergence);
-            GL20.glUniform2f(this.uMouse, mx, my);
-            GL20.glUniform1f(this.uOffsetX, offsetX);
-            GL20.glUniform1i(this.uNoise, 0);
-
-            GL11.glBegin(GL11.GL_TRIANGLES);
-            GL11.glVertex2f(-1.0F, -1.0F);
-            GL11.glVertex2f(3.0F, -1.0F);
-            GL11.glVertex2f(-1.0F, 3.0F);
-            GL11.glEnd();
-
-            GL20.glUseProgram(0);
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
-
-            GL11.glPopMatrix();
-            GL11.glMatrixMode(GL11.GL_PROJECTION);
-            GL11.glPopMatrix();
-            GL11.glMatrixMode(GL11.GL_MODELVIEW);
+                    GL11.glBegin(GL11.GL_TRIANGLES);
+                    GL11.glVertex2f(-1.0F, -1.0F);
+                    GL11.glVertex2f(3.0F, -1.0F);
+                    GL11.glVertex2f(-1.0F, 3.0F);
+                    GL11.glEnd();
+                } finally {
+                    GL20.glUseProgram(0);
+                    GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+                }
+            } finally {
+                GL11.glMatrixMode(GL11.GL_MODELVIEW);
+                GL11.glPopMatrix();
+                GL11.glMatrixMode(GL11.GL_PROJECTION);
+                GL11.glPopMatrix();
+                GL11.glMatrixMode(GL11.GL_MODELVIEW);
+            }
         }
 
         void deleteNoiseTex() {
-            if (this.noiseTex != 0) {
-                try {
-                    GL11.glDeleteTextures(this.noiseTex);
-                } catch (Exception | LinkageError ignored) {
-                }
-                this.noiseTex = 0;
-            }
+            this.noiseTex = GlStateCache.deleteTextureSafe(this.noiseTex);
         }
     }
 
@@ -351,27 +357,27 @@ public final class BlackHoleEmergenceRenderer {
     }
 
     public static float computeEmergenceProgress(float startupProgress, long menuElapsedMs) {
-        float clampedStartup = clamp01(startupProgress);
+        float clampedStartup = PureFPSMath.clamp01(startupProgress);
         if (menuElapsedMs < 0L) {
             return clampedStartup;
         }
         float eased;
         if (clampedStartup <= 0.01F) {
-            float t = clamp01((float) menuElapsedMs / BOOT_EMERGENCE_MS);
+            float t = PureFPSMath.clamp01((float) menuElapsedMs / BOOT_EMERGENCE_MS);
             eased = t * t * (3.0F - 2.0F * t);
         } else {
-            float inv = 1.0F - clamp01((float) menuElapsedMs / MENU_REMAINING_MS);
+            float inv = 1.0F - PureFPSMath.clamp01((float) menuElapsedMs / MENU_REMAINING_MS);
             eased = 1.0F - inv * inv * inv;
         }
         return clampedStartup + (1.0F - clampedStartup) * eased;
     }
 
     public static float computeCameraUiAlpha(float emergence) {
-        float e = clamp01(emergence);
+        float e = PureFPSMath.clamp01(emergence);
         if (e <= 0.62F) {
             return 0.0F;
         }
-        float x = clamp01((e - 0.62F) / 0.36F);
+        float x = PureFPSMath.clamp01((e - 0.62F) / 0.36F);
         return x * x * (3.0F - 2.0F * x);
     }
 
@@ -384,13 +390,14 @@ public final class BlackHoleEmergenceRenderer {
             bootOriginNs = System.nanoTime();
             MashAudioEngine.ensurePrewarmed();
         }
-        float timeSec = (float) ((System.nanoTime() - bootOriginNs) * 1.0E-9D);
+        float timeSec = Math.max(0.0F, (float) ((System.nanoTime() - bootOriginNs) * 1.0E-9D));
         if (timeSec >= 0.04F) {
             MashAudioEngine.playBlackHoleEmergenceOnce();
         }
 
+        float safeBarRatio = PureFPSMath.clamp01(forgeBarRatio);
         float timeCurve = 1.0F - (float) Math.exp(-timeSec * 0.42D);
-        float target = Math.min(MAX_SPLASH_EMERGENCE, Math.max(timeCurve * 0.56F, forgeBarRatio * MAX_SPLASH_EMERGENCE));
+        float target = Math.min(MAX_SPLASH_EMERGENCE, Math.max(timeCurve * 0.56F, safeBarRatio * MAX_SPLASH_EMERGENCE));
         if (target > latestEmergence) {
             latestEmergence += (target - latestEmergence) * 0.085F;
         } else {
@@ -448,35 +455,6 @@ public final class BlackHoleEmergenceRenderer {
     }
 
     /**
-     * Repli optionnel de jalon de démarrage.
-     */
-    public static void renderStartupCheckpoint(Minecraft mc, float targetEmergence, boolean forceRender) {
-        if (mc == null || !Display.isCreated()) {
-            return;
-        }
-        if (bootOriginNs == 0L) {
-            bootOriginNs = System.nanoTime();
-        }
-        if (targetEmergence > latestEmergence) {
-            latestEmergence = Math.min(MAX_SPLASH_EMERGENCE, targetEmergence);
-        }
-        int fbW = Math.max(1, mc.displayWidth);
-        int fbH = Math.max(1, mc.displayHeight);
-        float timeSec = (float) ((System.nanoTime() - bootOriginNs) * 1.0E-9D);
-
-        try {
-            if (ensureMainShader()) {
-                MAIN_SHADER.draw(fbW, fbH, timeSec, latestEmergence, 0.0F, 0.0F, 0.0F);
-            } else {
-                GL11.glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
-                GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
-            }
-            Display.update();
-        } catch (Exception | LinkageError ignored) {
-        }
-    }
-
-    /**
      * Rendu 240 FPS dans GuiPureMainMenu :
      * 1. Préchauffe le shader + FBO sur 2 frames #000000 pures avant de signaler MENU_ACTIVE au Launcher.
      * 2. Attend que la fenêtre Minecraft ait le focus (plafond 240 ms) pour démarrer l'émergence à e = 0.0 (#000000).
@@ -519,19 +497,21 @@ public final class BlackHoleEmergenceRenderer {
             }
         }
 
-        float targetMx = guiWidth > 0 ? ((float) mouseX / (float) guiWidth) * 2.0F - 1.0F : 0.0F;
-        float targetMy = guiHeight > 0 ? ((float) mouseY / (float) guiHeight) * 2.0F - 1.0F : 0.0F;
+        float targetMx = guiWidth > 0 ? PureFPSMath.clamp(((float) mouseX / (float) guiWidth) * 2.0F - 1.0F, -1.5F, 1.5F) : 0.0F;
+        float targetMy = guiHeight > 0 ? PureFPSMath.clamp(((float) mouseY / (float) guiHeight) * 2.0F - 1.0F, -1.5F, 1.5F) : 0.0F;
+        if (!Float.isFinite(smoothMouseX)) smoothMouseX = 0.0F;
+        if (!Float.isFinite(smoothMouseY)) smoothMouseY = 0.0F;
         smoothMouseX += (targetMx - smoothMouseX) * 0.07F;
         smoothMouseY += (targetMy - smoothMouseY) * 0.07F;
 
         int dispW = mc != null ? Math.max(1, mc.displayWidth) : Math.max(1, guiWidth * 2);
         int dispH = mc != null ? Math.max(1, mc.displayHeight) : Math.max(1, guiHeight * 2);
         long nowNs = System.nanoTime();
-        float timeSec = (float) ((nowNs - bootOriginNs) * 1.0E-9D);
+        float timeSec = Math.max(0.0F, (float) ((nowNs - bootOriginNs) * 1.0E-9D));
 
         if (ensureMainShader() && OpenGlHelper.isFramebufferEnabled() && mc != null && mc.getFramebuffer() != null) {
             int fboH = Math.min(dispH, MAX_MENU_FBO_HEIGHT);
-            int fboW = Math.max(1, Math.round((float) dispW * ((float) fboH / (float) dispH)));
+            int fboW = Math.max(1, Math.min(4096, Math.round((float) dispW * ((float) fboH / (float) dispH))));
             ensureMenuFbo(fboW, fboH);
 
             if (menuFbo != null) {
@@ -565,21 +545,22 @@ public final class BlackHoleEmergenceRenderer {
                 GL11.glMatrixMode(GL11.GL_MODELVIEW);
                 GL11.glPushMatrix();
                 GL11.glLoadIdentity();
-
-                GL11.glBegin(GL11.GL_QUADS);
-                GL11.glTexCoord2f(0.0F, 0.0F); GL11.glVertex2f(0.0F, 1.0F);
-                GL11.glTexCoord2f(1.0F, 0.0F); GL11.glVertex2f(1.0F, 1.0F);
-                GL11.glTexCoord2f(1.0F, 1.0F); GL11.glVertex2f(1.0F, 0.0F);
-                GL11.glTexCoord2f(0.0F, 1.0F); GL11.glVertex2f(0.0F, 0.0F);
-                GL11.glEnd();
-
-                GL11.glPopMatrix();
-                GL11.glMatrixMode(GL11.GL_PROJECTION);
-                GL11.glPopMatrix();
-                GL11.glMatrixMode(GL11.GL_MODELVIEW);
-
-                GlStateManager.bindTexture(0);
-                GlStateManager.enableAlpha();
+                try {
+                    GL11.glBegin(GL11.GL_QUADS);
+                    GL11.glTexCoord2f(0.0F, 0.0F); GL11.glVertex2f(0.0F, 1.0F);
+                    GL11.glTexCoord2f(1.0F, 0.0F); GL11.glVertex2f(1.0F, 1.0F);
+                    GL11.glTexCoord2f(1.0F, 1.0F); GL11.glVertex2f(1.0F, 0.0F);
+                    GL11.glTexCoord2f(0.0F, 1.0F); GL11.glVertex2f(0.0F, 0.0F);
+                    GL11.glEnd();
+                } finally {
+                    GL11.glMatrixMode(GL11.GL_MODELVIEW);
+                    GL11.glPopMatrix();
+                    GL11.glMatrixMode(GL11.GL_PROJECTION);
+                    GL11.glPopMatrix();
+                    GL11.glMatrixMode(GL11.GL_MODELVIEW);
+                    GlStateManager.bindTexture(0);
+                    GlStateManager.enableAlpha();
+                }
                 return computeCameraUiAlpha(emergence);
             }
         }
@@ -665,9 +646,9 @@ public final class BlackHoleEmergenceRenderer {
                 float coarse = tileableFbm(nx, ny, 8, 5, 101);
                 float fine = tileableFbm(nx, ny, 20, 5, 409);
                 float ridge = 1.0F - Math.abs(tileableFbm(nx, ny, 12, 4, 733) * 2.0F - 1.0F);
-                buf.put((byte) clampByte(coarse * 255.0F))
-                   .put((byte) clampByte(fine * 255.0F))
-                   .put((byte) clampByte(ridge * 255.0F))
+                buf.put((byte) PureFPSMath.clampByte(coarse * 255.0F))
+                   .put((byte) PureFPSMath.clampByte(fine * 255.0F))
+                   .put((byte) PureFPSMath.clampByte(ridge * 255.0F))
                    .put((byte) 255);
             }
         }
@@ -719,13 +700,11 @@ public final class BlackHoleEmergenceRenderer {
         return h ^ (h >>> 16);
     }
 
-    private static int clampByte(float v) {
-        int i = Math.round(v);
-        return i < 0 ? 0 : (i > 255 ? 255 : i);
-    }
-
     private static int createNoiseGlTexture() {
         int tex = GL11.glGenTextures();
+        if (tex <= 0) {
+            return 0;
+        }
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, tex);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
@@ -735,9 +714,5 @@ public final class BlackHoleEmergenceRenderer {
                 GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, getOrBuildSeamlessNoisePixels());
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
         return tex;
-    }
-
-    private static float clamp01(float v) {
-        return v < 0.0F ? 0.0F : (v > 1.0F ? 1.0F : v);
     }
 }

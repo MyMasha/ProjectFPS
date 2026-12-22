@@ -1,5 +1,6 @@
 package dev.purefps.module;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -15,13 +16,14 @@ public final class MashEnglishCatalog {
         public final String englishDesc;
 
         Entry(String englishName, String englishAliases, String englishDesc) {
-            this.englishName = englishName;
-            this.englishAliases = englishAliases;
-            this.englishDesc = englishDesc;
+            this.englishName = englishName != null ? englishName : "";
+            this.englishAliases = englishAliases != null ? englishAliases : "";
+            this.englishDesc = englishDesc != null ? englishDesc : "";
         }
     }
 
     private static final Map<String, Entry> ENTRIES = new HashMap<>(256);
+    private static final Map<String, Entry> UNMODIFIABLE_ENTRIES = Collections.unmodifiableMap(ENTRIES);
     private static final Map<String, String> SETTING_NAMES = new HashMap<>(256);
     private static final Map<String, String> SETTING_DESCS = new HashMap<>(256);
     private static final Map<String, String> MODE_OPTIONS = new HashMap<>(128);
@@ -468,6 +470,7 @@ public final class MashEnglishCatalog {
         putSettingName("Actif en Solo", "Include Singleplayer");
         putSettingName("FPS hors focus", "Unfocused FPS Cap");
         putSettingName("Routage auto (/pc, /ac)", "Auto Route (/pc, /ac)");
+        putSettingName("Compatibilité capture Win10 (+1 px)", "Win10 Capture Compat (+1 px)");
 
         // =====================================================================
         // 8. SETTING DESCRIPTIONS (FR -> EN)
@@ -727,6 +730,8 @@ public final class MashEnglishCatalog {
         putSettingDesc("Évite le recalcul par tick", "Caches string widths for zero-cost lookups");
         putSettingDesc("Évite les envois GPU inutiles", "Only uploads animated textures visible on screen");
         putSettingDesc("Évite les saccades en entrant au lobby", "Limits skin texture uploads to 1 per frame");
+        putSettingDesc("Ajoute +1 px si Discord/Win+Shift+S fige sous ancien Windows 10 (désactive Independent Flip)", "Adds +1 px if Discord/Win+Shift+S freezes on older Windows 10 (disables Independent Flip)");
+        putSettingDesc("Envoie automatiquement dans le canal sélectionné", "Automatically routes messages to the selected chat channel");
 
         // =====================================================================
         // 9. MODE OPTIONS (FR -> EN)
@@ -788,11 +793,18 @@ public final class MashEnglishCatalog {
     }
 
     public static Entry lookup(String moduleId) {
+        if (moduleId == null) {
+            return null;
+        }
         return ENTRIES.get(moduleId);
     }
 
+    public static Map<String, Entry> getAllEntries() {
+        return UNMODIFIABLE_ENTRIES;
+    }
+
     public static String translateDescription(String moduleId, String frDesc) {
-        Entry e = ENTRIES.get(moduleId);
+        Entry e = moduleId != null ? ENTRIES.get(moduleId) : null;
         if (e != null && e.englishDesc != null && !e.englishDesc.isEmpty()) {
             return e.englishDesc;
         }

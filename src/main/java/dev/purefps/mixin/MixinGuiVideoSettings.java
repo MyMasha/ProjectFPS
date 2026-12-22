@@ -18,20 +18,33 @@ public abstract class MixinGuiVideoSettings extends GuiScreen {
 
     @Inject(method = "initGui", at = @At("RETURN"))
     private void purefps$addVideoSettingsButton(CallbackInfo ci) {
+        if (this.buttonList == null) {
+            return;
+        }
+        int btnY = this.height - 27;
         for (GuiButton btn : this.buttonList) {
-            if (btn != null && btn.id == 200) {
+            if (btn == null) {
+                continue;
+            }
+            if (btn.id == MASHCLIENT_BUTTON_ID) {
+                return;
+            }
+            if (btn.id == 200) {
                 btn.xPosition = this.width / 2 - 155;
                 btn.width = 150;
-                break;
+                btnY = btn.yPosition;
             }
         }
+        String profileName = PureFPSConfig.activeProfile != null
+                ? PureFPSConfig.activeProfile.getColoredName()
+                : "\u00a7fCUSTOM";
         this.buttonList.add(new GuiButton(
                 MASHCLIENT_BUTTON_ID,
                 this.width / 2 + 5,
-                this.height - 27,
+                btnY,
                 150,
                 20,
-                "\u00a76MashClient: " + PureFPSConfig.activeProfile.getColoredName() + "\u00a77..."
+                "\u00a76MashClient: " + profileName + "\u00a77..."
         ));
     }
 

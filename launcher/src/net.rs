@@ -37,28 +37,37 @@ const ALLOWED_MS_VERIFICATION_DOMAINS: &[&str] = &[
     "live.com",
 ];
 
-/// Construit un agent HTTP `ureq` utilisant le magasin TLS natif du système sans redirection automatique.
+const MAX_URL_BYTES: usize = 8192;
+const MAX_REDIRECT_HOPS: usize = 5;
+
+/// Construit un agent HTTP `ureq` utilisant le magasin TLS natif du système (TLS 1.2+ minimum)
+/// sans redirection automatique et avec timeouts explicites non nuls.
 pub fn build_no_redirect_agent(
     connect_secs: u64,
     read_secs: u64,
     write_secs: u64,
 ) -> Result<ureq::Agent, String> {
     let tls = Arc::new(
-        native_tls::TlsConnector::new()
+        native_tls::TlsConnector::builder()
+            .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
+            .build()
             .map_err(|e| format!("Initialisation TLS impossible: {e}"))?,
     );
     Ok(ureq::AgentBuilder::new()
         .tls_connector(tls)
         .redirects(0)
-        .timeout_connect(Duration::from_secs(connect_secs))
-        .timeout_read(Duration::from_secs(read_secs))
-        .timeout_write(Duration::from_secs(write_secs))
+        .timeout_connect(Duration::from_secs(connect_secs.max(1)))
+        .timeout_read(Duration::from_secs(read_secs.max(1)))
+        .timeout_write(Duration::from_secs(write_secs.max(1)))
         .build())
 }
 
 /// Vérifie qu'un nom d'hôte normalisé correspond exactement à `domain` ou est un sous-domaine strict (`*.domain`).
 #[inline]
 pub fn host_matches_domain(host: &str, domain: &str) -> bool {
+    if host.is_empty() || domain.is_empty() {
+        return false;
+    }
     host == domain
         || (host.len() > domain.len()
             && host.ends_with(domain)
@@ -74,8 +83,11 @@ fn host_matches_any(host: &str, allowed_domains: &[&str]) -> bool {
 
 /// Extrait et valide strictement le nom d'hôte ASCII d'une URL `https://` :
 /// rejette les antislashs (`\`, différentiel WHATWG), `@`, ports autres que 443,
-/// caractères de contrôle/espaces, labels vides et caractères hors `[a-z0-9.-]`.
+/// caractères de contrôle/espaces, labels vides ou >63 octets, et caractères hors `[a-z0-9.-]`.
 pub fn extract_valid_https_host(url: &str) -> Option<String> {
+    if url.len() > MAX_URL_BYTES {
+        return None;
+    }
     let rest = url.strip_prefix("https://")?;
     if url.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') {
         return None;
@@ -106,7 +118,7 @@ pub fn extract_valid_https_host(url: &str) -> Option<String> {
     }
     if host
         .split('.')
-        .any(|lbl| lbl.is_empty() || lbl.starts_with('-') || lbl.ends_with('-'))
+        .any(|lbl| lbl.is_empty() || lbl.len() > 63 || lbl.starts_with('-') || lbl.ends_with('-'))
     {
         return None;
     }
@@ -117,21 +129,43 @@ pub fn extract_valid_https_host(url: &str) -> Option<String> {
 /// Les chemins relatifs `/...` (hors `//...`) sont rattachés à l'hôte HTTPS courant.
 pub fn resolve_https_redirect_location(current_url: &str, location: &str) -> Option<String> {
     let loc = location.trim();
-    if loc.is_empty() || loc.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') {
+    if loc.is_empty()
+        || loc.len() > MAX_URL_BYTES
+        || loc.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
+    {
         return None;
     }
     if loc.starts_with('/') && !loc.starts_with("//") {
         let host = extract_valid_https_host(current_url)?;
-        Some(format!("https://{host}{loc}"))
+        let resolved = format!("https://{host}{loc}");
+        (resolved.len() <= MAX_URL_BYTES).then_some(resolved)
     } else {
         Some(loc.to_owned())
     }
 }
 
-/// Allowlist stricte pour les requêtes vers l'API GitHub Releases (`https://api.github.com/repos/...`).
+/// Allowlist stricte pour les requêtes vers l'API GitHub Releases (`https://api.github.com/repos/...`),
+/// bloquant toute traversée de chemin hors `/repos/`.
 pub fn is_trusted_github_api_url(url: &str) -> bool {
-    url.starts_with("https://api.github.com/repos/")
-        && extract_valid_https_host(url).is_some_and(|h| h == "api.github.com")
+    let Some(rest) = url.strip_prefix("https://api.github.com/repos/") else {
+        return false;
+    };
+    if !extract_valid_https_host(url).is_some_and(|h| h == "api.github.com") {
+        return false;
+    }
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    if path.is_empty() {
+        return false;
+    }
+    !path.split('/').any(|seg| {
+        seg == "."
+            || seg == ".."
+            || seg.eq_ignore_ascii_case("%2e")
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+            || crate::fs_utils::find_ascii_ignore_case(seg, "%2f").is_some()
+    })
 }
 
 /// Allowlist stricte pour les téléchargements GitHub Releases & Eclipse Adoptium.
@@ -205,7 +239,7 @@ fn fetch_trusted_get(
     configure_request: impl Fn(ureq::Request) -> ureq::Request,
 ) -> Result<ureq::Response, TrustedHttpError> {
     let mut current = initial_url.to_owned();
-    for _ in 0..=5 {
+    for _ in 0..=MAX_REDIRECT_HOPS {
         if !is_allowed_url(&current) {
             return Err(TrustedHttpError::UntrustedUrl(current));
         }
@@ -308,6 +342,35 @@ pub fn open_trusted_github_asset_stream(
     }
 }
 
+/// Lit un corps HTTP avec borne stricte d'octets (rejette sans troncature silencieuse ni dépassement d'entier).
+pub fn read_response_bytes_bounded(
+    resp: ureq::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if resp
+        .header("Content-Length")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|cl| cl > max_bytes)
+    {
+        return Err(format!(
+            "Fichier {label} refusé : taille supérieure à la limite autorisée."
+        ));
+    }
+    let read_cap = max_bytes.saturating_add(1);
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(read_cap)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Lecture {label} impossible: {e}"))?;
+    if max_bytes < u64::MAX && (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "Fichier {label} refusé : taille supérieure à la limite autorisée."
+        ));
+    }
+    Ok(buf)
+}
+
 /// Télécharge et lit un fichier texte de confiance (ex. `SHA256SUMS.txt`) avec limite stricte d'octets.
 pub fn fetch_trusted_text_asset(
     no_redirect_agent: &ureq::Agent,
@@ -318,17 +381,8 @@ pub fn fetch_trusted_text_asset(
     label: &str,
 ) -> Result<String, String> {
     let resp = open_trusted_github_asset_stream(no_redirect_agent, api_url, browser_url, user_agent)?;
-    let mut raw = String::new();
-    resp.into_reader()
-        .take(max_bytes + 1)
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("Lecture {label} impossible: {e}"))?;
-    if (raw.len() as u64) > max_bytes {
-        return Err(format!(
-            "Fichier {label} refusé : taille supérieure à la limite autorisée."
-        ));
-    }
-    Ok(raw)
+    let bytes = read_response_bytes_bounded(resp, max_bytes, label)?;
+    String::from_utf8(bytes).map_err(|e| format!("Encodage UTF-8 {label} invalide: {e}"))
 }
 
 /// Ouvre un téléchargement HTTPS de confiance pour les bibliothèques/natifs Minecraft/Forge/Maven/MultiMC.
@@ -367,6 +421,8 @@ mod tests {
         assert!(host_matches_domain("objects.githubusercontent.com", "githubusercontent.com"));
         assert!(!host_matches_domain("evilgithub.com", "github.com"));
         assert!(!host_matches_domain("github.com.evil.example", "github.com"));
+        assert!(!host_matches_domain("evil.", ""));
+        assert!(!host_matches_domain("", "github.com"));
 
         assert_eq!(
             extract_valid_https_host("https://API.GitHub.com:443/repos/a/b"),
@@ -374,11 +430,20 @@ mod tests {
         );
         assert_eq!(extract_valid_https_host("http://github.com/a/b"), None);
         assert_eq!(extract_valid_https_host("https://user@github.com/a"), None);
+        assert_eq!(extract_valid_https_host("https://user:pass@github.com/a"), None);
         assert_eq!(extract_valid_https_host("https://github.com:8443/a"), None);
+        assert_eq!(extract_valid_https_host("https://github.com:/a"), None);
+        assert_eq!(extract_valid_https_host("https://[::1]:443/a"), None);
+        assert_eq!(extract_valid_https_host("https://github.com./a"), None);
+        assert_eq!(
+            extract_valid_https_host(&format!("https://{}.github.com/a", "a".repeat(64))),
+            None
+        );
         assert_eq!(
             extract_valid_https_host(r"https://evil.example\.github.com/payload.exe"),
             None
         );
+        assert!(build_no_redirect_agent(0, 0, 0).is_ok());
     }
 
     #[test]
@@ -402,12 +467,25 @@ mod tests {
             resolve_https_redirect_location("https://github.com/a", "https://evil.example\\foo"),
             None
         );
+        assert_eq!(
+            resolve_https_redirect_location("https://github.com/a", "https://github.com/a\r\nX: 1"),
+            None
+        );
     }
 
     #[test]
     fn test_allowlists_preserve_security_policies() {
         assert!(is_trusted_github_api_url(
             "https://api.github.com/repos/MyMasha/ProjectFPS/releases/latest"
+        ));
+        assert!(!is_trusted_github_api_url(
+            "https://api.github.com/repos/../users/victim"
+        ));
+        assert!(!is_trusted_github_api_url(
+            "https://api.github.com/repos/%2e%2e/users/victim"
+        ));
+        assert!(!is_trusted_github_api_url(
+            "https://api.github.com/repos/"
         ));
         assert!(!is_trusted_github_api_url(
             r"https://api.github.com\evil.example/repos/MyMasha/ProjectFPS"
@@ -433,6 +511,9 @@ mod tests {
         ));
         assert!(!is_trusted_mc_download_url(
             "https://evil.example/minecraft.jar"
+        ));
+        assert!(!is_trusted_mc_download_url(
+            "https://user@libraries.minecraft.net/foo.jar"
         ));
 
         assert!(is_trusted_ms_verification_uri("https://www.microsoft.com/link"));

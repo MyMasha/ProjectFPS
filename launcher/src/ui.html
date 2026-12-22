@@ -6,7 +6,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';">
 <title>MashClient</title>
 <style>
-  :root { --void-0: #000000; --void-1: #05060a; --glass-panel: rgba(10, 12, 18, 0.76); --glass-hover: rgba(255, 255, 255, 0.065); --border-hairline: rgba(255, 255, 255, 0.08); --border-strong: rgba(255, 255, 255, 0.16); --border-warm: rgba(240, 178, 84, 0.38); --text-primary: #f5f3ee; --text-secondary: rgba(226, 224, 218, 0.66); --text-muted: rgba(180, 182, 192, 0.44); --gold-bright: #ffdf9e; --gold-core: #f0b254; --status-ok: #34d399; --status-danger: #f87171; --radius-sm: 7px; --radius-md: 10px; --radius-lg: 14px; --radius-xl: 18px; --ease-cinema: cubic-bezier(0.16, 1, 0.3, 1); --font-sans: "Segoe UI Variable Display", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif; --font-mono: "Cascadia Code", "Consolas", ui-monospace, monospace; }
+  :root { --glass-panel: rgba(10, 12, 18, 0.76); --glass-hover: rgba(255, 255, 255, 0.065); --border-hairline: rgba(255, 255, 255, 0.08); --border-strong: rgba(255, 255, 255, 0.16); --border-warm: rgba(240, 178, 84, 0.38); --text-primary: #f5f3ee; --text-secondary: rgba(226, 224, 218, 0.66); --text-muted: rgba(180, 182, 192, 0.44); --gold-bright: #ffdf9e; --gold-core: #f0b254; --status-ok: #34d399; --radius-sm: 7px; --radius-md: 10px; --radius-lg: 14px; --radius-xl: 18px; --ease-cinema: cubic-bezier(0.16, 1, 0.3, 1); --font-sans: "Segoe UI Variable Display", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif; --font-mono: "Cascadia Code", "Consolas", ui-monospace, monospace; }
   * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
   html, body { width: 100%; height: 100%; overflow: hidden; background: #000000; color: var(--text-primary); font-family: var(--font-sans); font-size: 13px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
   #singularity-canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; z-index: 0; background: #000000; }
@@ -90,15 +90,16 @@
   .sheet-desc { margin-top: 1px; font-size: 11.5px; color: var(--text-secondary); }
   .search-wrap { position: relative; display: flex; align-items: center; }
   .search-wrap svg { position: absolute; left: 10px; color: var(--text-muted); pointer-events: none; }
-  .search-field { width: 210px; height: 30px; padding: 0 10px 0 30px; border-radius: var(--radius-sm); border: 1px solid var(--border-hairline); background: rgba(0, 0, 0, 0.38); color: var(--text-primary); font-family: inherit; font-size: 12px; outline: none; transition: border-color 0.16s ease; }
+  .search-field { width: 210px; height: 30px; padding: 0 28px 0 30px; border-radius: var(--radius-sm); border: 1px solid var(--border-hairline); background: rgba(0, 0, 0, 0.38); color: var(--text-primary); font-family: inherit; font-size: 12px; outline: none; transition: border-color 0.16s ease; }
+  .search-field::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
   .search-field:focus { border-color: var(--border-warm); }
+  .search-clear-btn { position: absolute; right: 5px; width: 20px; height: 20px; border: none; border-radius: 5px; background: transparent; color: var(--text-muted); font-family: inherit; font-size: 14px; line-height: 1; display: none; align-items: center; justify-content: center; cursor: pointer; transition: background 0.14s ease, color 0.14s ease; }
+  .search-clear-btn.visible { display: inline-flex; }
+  .search-clear-btn:hover { background: rgba(255, 255, 255, 0.12); color: var(--text-primary); }
   .sheet-scroll { flex: 1; overflow-y: auto; padding: 12px 18px 16px; }
   .sheet-scroll::-webkit-scrollbar { width: 5px; }
   .sheet-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
   .settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px 9px; }
-  @media (max-width: 1060px) {
-    .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
   .setting-row { padding: 8px 10px; border-radius: 9px; background: rgba(255, 255, 255, 0.024); border: 1px solid rgba(255, 255, 255, 0.06); display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease; }
   .setting-row:hover { background: rgba(255, 255, 255, 0.048); border-color: rgba(255, 255, 255, 0.13); }
   .setting-row.is-on { border-color: rgba(240, 178, 84, 0.24); background: linear-gradient(90deg, rgba(240, 178, 84, 0.07) 0%, rgba(255, 255, 255, 0.02) 100%); }
@@ -114,7 +115,7 @@
   .setting-row.is-on .toggle-pill::after, .ms-row.is-on .toggle-pill::after { transform: translateX(13px); background: #090b10; }
   .sliders-band { margin-top: 11px; padding-top: 11px; border-top: 1px solid rgba(255, 255, 255, 0.065); display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 10px; }
   @media (max-width: 1060px) {
-    .sliders-band { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .settings-grid, .sliders-band { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   .slider-box { padding: 9px 11px; border-radius: 9px; background: rgba(0, 0, 0, 0.30); border: 1px solid rgba(255, 255, 255, 0.06); }
   .slider-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 11.5px; color: var(--text-secondary); }
@@ -144,6 +145,8 @@
   .sys-input:focus { border-color: var(--border-warm); }
   .btn-outline { height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border-strong); background: rgba(255, 255, 255, 0.04); color: var(--text-primary); font-family: inherit; font-size: 11.5px; font-weight: 500; cursor: pointer; transition: background 0.16s ease, border-color 0.16s ease; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
   .btn-outline:hover { background: rgba(255, 255, 255, 0.09); border-color: rgba(255, 255, 255, 0.25); }
+  .log-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+  .log-actions { display: flex; align-items: center; gap: 6px; }
   .log-terminal { height: 118px; padding: 9px 12px; border-radius: 8px; background: rgba(0, 0, 0, 0.56); border: 1px solid rgba(255, 255, 255, 0.065); font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 11px; line-height: 1.46; color: rgba(226, 228, 236, 0.78); overflow-y: auto; white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
   .bottom-dock { height: 54px; padding: 0 26px; display: flex; align-items: center; justify-content: space-between; border-top: 1px solid rgba(255, 255, 255, 0.06); background: linear-gradient(0deg, rgba(4, 5, 9, 0.84) 0%, rgba(4, 5, 9, 0.34) 100%); backdrop-filter: blur(16px); }
   .dock-meta { display: flex; align-items: center; gap: 8px; }
@@ -159,11 +162,17 @@
   .play-cta:hover { transform: translateY(-1px); filter: brightness(1.04); box-shadow: 0 14px 36px rgba(240, 178, 84, 0.40), inset 0 1px 0 rgba(255, 252, 242, 0.8); }
   .play-cta:active { transform: scale(0.985); }
   .play-cta.running { background: rgba(255, 255, 255, 0.08); border-color: var(--border-strong); color: var(--text-secondary); box-shadow: none; }
-  .modal-backdrop { position: fixed; inset: 0; z-index: 12; background: rgba(0, 0, 0, 0.72); backdrop-filter: blur(14px); display: none; align-items: center; justify-content: center; }
+  .modal-backdrop { position: fixed; inset: 0; z-index: 25; background: rgba(0, 0, 0, 0.72); backdrop-filter: blur(14px); display: none; align-items: center; justify-content: center; }
   .modal-backdrop.open { display: flex; }
   .modal-card { width: 420px; padding: 22px; border-radius: var(--radius-xl); background: rgba(11, 13, 19, 0.95); border: 1px solid var(--border-strong); box-shadow: 0 32px 90px rgba(0, 0, 0, 0.85); display: flex; flex-direction: column; gap: 15px; }
-  .modal-head { display: flex; align-items: center; justify-content: space-between; }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .modal-title { font-size: 15.5px; font-weight: 600; }
+  .modal-close-btn { width: 28px; height: 28px; padding: 0; border-radius: 7px; border: 1px solid var(--border-hairline); background: rgba(255, 255, 255, 0.04); color: var(--text-secondary); font-family: inherit; font-size: 16px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0; transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease; }
+  .modal-close-btn:hover { background: rgba(248, 113, 113, 0.18); border-color: rgba(248, 113, 113, 0.45); color: #fecaca; }
+  .modal-close-btn:focus-visible { outline: 2px solid var(--gold-core); outline-offset: 2px; }
+  .modal-close-btn.compact { width: 22px; height: 22px; font-size: 14px; border-radius: 5px; }
+  .confirm-modal-card { width: 390px; max-width: calc(100vw - 44px); padding: 20px 22px; gap: 14px; border-color: rgba(248, 113, 113, 0.34); }
+  .confirm-modal-msg { font-size: 12.5px; color: var(--text-secondary); line-height: 1.5; word-break: break-word; }
   .device-code-box { padding: 16px; border-radius: var(--radius-md); background: rgba(0, 0, 0, 0.55); border: 1px solid rgba(240, 178, 84, 0.30); text-align: center; }
   .device-code-digits { font-family: var(--font-mono); font-size: 26px; font-weight: 700; letter-spacing: 0.16em; color: var(--gold-bright); }
   .device-code-hint { margin-top: 6px; font-size: 11.5px; color: var(--status-ok); }
@@ -176,13 +185,16 @@
   .mc-card { width: 280px; padding: 20px 22px; border-radius: 14px; background: rgba(11, 14, 21, 0.94); border: 1px solid rgba(255, 255, 255, 0.12); box-shadow: 0 24px 70px rgba(0, 0, 0, 0.85); display: flex; flex-direction: column; gap: 8px; text-align: center; }
   .mc-btn { height: 34px; border-radius: 7px; border: 1px solid rgba(255, 255, 255, 0.10); background: rgba(20, 24, 34, 0.9); color: var(--text-primary); font-family: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer; }
   .mc-btn.primary { height: 38px; background: linear-gradient(180deg, #eab354 0%, #c98324 100%); border-color: rgba(255, 230, 179, 0.5); color: #090a0d; font-weight: 700; }
-  .toast { position: fixed; bottom: 88px; right: 34px; z-index: 30; padding: 10px 15px; border-radius: var(--radius-md); background: rgba(12, 15, 22, 0.94); border: 1px solid var(--border-strong); color: var(--text-primary); font-size: 12.5px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65); opacity: 0; transform: translateY(8px); pointer-events: none; transition: all 0.2s var(--ease-cinema); }
-  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast { position: fixed; bottom: 88px; right: 34px; z-index: 50; max-width: min(440px, calc(100vw - 48px)); padding: 9px 10px 9px 14px; border-radius: var(--radius-md); background: rgba(12, 15, 22, 0.96); border: 1px solid var(--border-strong); color: var(--text-primary); font-size: 12.5px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65); display: flex; align-items: center; gap: 10px; opacity: 0; transform: translateY(8px); pointer-events: none; transition: opacity 0.2s var(--ease-cinema), transform 0.2s var(--ease-cinema); }
+  .toast.show { opacity: 1; transform: translateY(0); pointer-events: auto; }
   .toast.error { border-color: rgba(248, 113, 113, 0.55); color: #fecaca; }
-  img { -webkit-user-drag: none; user-select: none; -webkit-user-select: none; }
+  .toast-msg { flex: 1; min-width: 0; word-break: break-word; }
+  .toast-close { width: 22px; height: 22px; border: none; border-radius: 5px; background: transparent; color: var(--text-secondary); font-family: inherit; font-size: 15px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0; transition: background 0.14s ease, color 0.14s ease; }
+  .toast-close:hover { background: rgba(255, 255, 255, 0.12); color: #ffffff; }
+  img { -webkit-user-drag: none; }
   .mod-cat-bar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-bottom: 10px; }
   .mod-cat-pill { height: 26px; padding: 0 11px; border-radius: 7px; border: 1px solid var(--border-hairline); background: rgba(255, 255, 255, 0.025); color: var(--text-secondary); font-family: inherit; font-size: 11.5px; font-weight: 500; cursor: pointer; transition: all 0.14s ease; }
-  .mod-cat-pill:hover { color: var(--text-primary); border-color: var(--border-strong); }
+  .mod-cat-pill:hover, .ms-mode-chip:hover, .crash-tab-btn:hover { color: var(--text-primary); border-color: var(--border-strong); }
   .mod-cat-pill.active { background: rgba(240, 178, 84, 0.13); border-color: rgba(240, 178, 84, 0.48); color: var(--gold-bright); font-weight: 600; }
   .mod-modal-card { width: 500px; max-width: calc(100vw - 48px); max-height: calc(100vh - 68px); padding: 18px 20px; gap: 12px; }
   .mod-modal-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -199,7 +211,6 @@
   .ms-val { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 11.5px; font-weight: 600; color: var(--gold-bright); }
   .ms-modes { display: flex; flex-wrap: wrap; gap: 5px; }
   .ms-mode-chip { height: 25px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--border-hairline); background: rgba(0, 0, 0, 0.36); color: var(--text-secondary); font-family: inherit; font-size: 11px; font-weight: 500; cursor: pointer; transition: all 0.14s ease; }
-  .ms-mode-chip:hover { color: var(--text-primary); border-color: var(--border-strong); }
   .ms-mode-chip.active { background: rgba(240, 178, 84, 0.15); border-color: rgba(240, 178, 84, 0.52); color: var(--gold-bright); font-weight: 600; }
   .ms-color-bar { display: flex; align-items: center; gap: 9px; }
   .ms-color-swatch { width: 30px; height: 25px; padding: 0; border: 1px solid var(--border-strong); border-radius: 6px; background: transparent; cursor: pointer; flex-shrink: 0; }
@@ -213,7 +224,6 @@
   .crash-summary-box { padding: 9px 12px; border-radius: 8px; background: rgba(248, 113, 113, 0.09); border: 1px solid rgba(248, 113, 113, 0.28); color: #fecaca; font-size: 12px; line-height: 1.45; word-break: break-word; }
   .crash-tabs { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
   .crash-tab-btn { height: 25px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border-hairline); background: rgba(255, 255, 255, 0.03); color: var(--text-secondary); font-family: inherit; font-size: 11px; font-weight: 500; cursor: pointer; transition: all 0.14s ease; }
-  .crash-tab-btn:hover { color: var(--text-primary); border-color: var(--border-strong); }
   .crash-tab-btn.active { background: rgba(240, 178, 84, 0.15); border-color: rgba(240, 178, 84, 0.50); color: var(--gold-bright); font-weight: 600; }
   .crash-diag-scroll { flex: 1; min-height: 160px; max-height: 46vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; user-select: text; -webkit-user-select: text; }
   .diag-section { border-radius: 9px; background: rgba(0, 0, 0, 0.52); border: 1px solid rgba(255, 255, 255, 0.075); overflow: hidden; }
@@ -459,7 +469,8 @@
               </button>
               <div class="search-wrap">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                <input type="search" class="search-field" id="mod-search" placeholder="Search modules..." oninput="scheduleRenderModules()">
+                <input type="search" class="search-field" id="mod-search" placeholder="Search modules...">
+                <button type="button" class="search-clear-btn" id="btn-mod-search-clear" aria-label="Clear search" title="Clear search" data-i18n-aria-en="Clear search" data-i18n-aria-fr="Effacer la recherche">&times;</button>
               </div>
             </div>
           </div>
@@ -522,7 +533,7 @@
               <div class="updater-top">
                 <div class="updater-title-group">
                   <span class="updater-title" data-i18n-en="Updates" data-i18n-fr="Mises à jour">Updates</span>
-                  <span class="updater-badge" id="upd-status-badge">v1.0.0</span>
+                  <span class="updater-badge" id="upd-status-badge">v1.0.4</span>
                   <span class="updater-badge ok" id="os-compat-badge" style="font-size:10px;">Windows 10/11</span>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center;">
@@ -579,7 +590,19 @@
               </div>
             </div>
 
-            <div class="sys-label" style="margin-bottom:5px;" data-i18n-en="Console Log" data-i18n-fr="Journal">Console Log</div>
+            <div class="log-header">
+              <div class="sys-label" style="margin:0;" data-i18n-en="Console Log" data-i18n-fr="Journal">Console Log</div>
+              <div class="log-actions">
+                <button type="button" class="btn-outline" id="btn-log-copy" style="height:24px;padding:0 9px;font-size:11px;">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <span data-i18n-en="Copy" data-i18n-fr="Copier">Copy</span>
+                </button>
+                <button type="button" class="btn-outline" id="btn-log-clear" style="height:24px;padding:0 9px;font-size:11px;">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+                  <span data-i18n-en="Clear" data-i18n-fr="Effacer">Clear</span>
+                </button>
+              </div>
+            </div>
             <pre class="log-terminal" id="log-console">[MashClient] Ready.</pre>
             <div style="margin-top:10px;font-size:10px;color:var(--text-muted);opacity:0.75;text-align:center;">
               NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT. · Licensed under GNU GPL-3.0.
@@ -617,14 +640,14 @@
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
             <span id="quick-server-chip-label">Quick Servers</span>
           </button>
-          <div class="qs-popover" id="quick-servers-popover" onclick="event.stopPropagation()"></div>
+          <div class="qs-popover" id="quick-servers-popover"></div>
         </div>
       </div>
 
       <div class="dock-progress-wrap" id="dock-launch-progress">
         <div class="dock-progress-col">
           <div class="dock-progress-meta">
-            <span id="dock-prog-label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Loading...</span>
+            <span id="dock-prog-label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-i18n-en="Loading..." data-i18n-fr="Chargement...">Loading...</span>
             <span id="dock-prog-pct" style="font-family:var(--font-mono);color:var(--gold-bright);font-weight:700;">0%</span>
           </div>
           <div class="dock-progress-track">
@@ -640,37 +663,51 @@
     </footer>
   </div>
 
-  <div class="modal-backdrop" id="account-modal" onclick="if(event.target===this && !state.device_code)closeAccountModal()">
+  <div class="modal-backdrop" id="account-modal" role="dialog" aria-modal="true">
     <div class="modal-card" id="account-modal-body"></div>
   </div>
 
-  <div class="modal-backdrop" id="hud-studio-modal" style="z-index:26;" onclick="if(event.target===this)closeHudStudio()">
+  <div class="modal-backdrop" id="hud-studio-modal" role="dialog" aria-modal="true">
     <div class="modal-card hud-studio-card" id="hud-studio-body"></div>
   </div>
 
-  <div class="modal-backdrop" id="save-profile-modal" style="z-index:32;" onclick="if(event.target===this)closeSaveProfileModal()">
+  <div class="modal-backdrop" id="save-profile-modal" role="dialog" aria-modal="true" aria-labelledby="save-profile-modal-title">
     <div class="modal-card" style="width:360px;">
       <div class="modal-head">
-        <div class="modal-title" data-i18n-en="New Profile" data-i18n-fr="Nouveau profil">New Profile</div>
-        <button type="button" class="btn-outline" style="height:28px;" onclick="closeSaveProfileModal()" data-i18n-en="Close" data-i18n-fr="Fermer">Close</button>
+        <div class="modal-title" id="save-profile-modal-title" data-i18n-en="New Profile" data-i18n-fr="Nouveau profil">New Profile</div>
+        <button type="button" class="modal-close-btn" id="btn-close-save-profile" data-modal-close="save-profile" aria-label="Close" title="Close" data-i18n-aria-en="Close" data-i18n-aria-fr="Fermer">&times;</button>
       </div>
       <div style="font-size:12px;color:var(--text-secondary);" data-i18n-en="Saves current modules, HUD positions and performance settings." data-i18n-fr="Enregistre les réglages actuels des modules, du HUD et des performances.">
         Saves current modules, HUD positions and performance settings.
       </div>
       <input type="text" class="sys-input" id="inp-custom-profile-name" maxlength="28" placeholder="e.g. BedWars Rush" onkeydown="if(event.key==='Enter')confirmSaveCustomProfile()">
       <div class="modal-actions" style="justify-content:flex-end;">
-        <button type="button" class="btn-outline" style="height:32px;" onclick="closeSaveProfileModal()" data-i18n-en="Cancel" data-i18n-fr="Annuler">Cancel</button>
+        <button type="button" class="btn-outline" style="height:32px;" data-modal-close="save-profile" data-i18n-en="Cancel" data-i18n-fr="Annuler">Cancel</button>
         <button type="button" class="btn-gold" style="flex:none;height:32px;padding:0 14px;" onclick="confirmSaveCustomProfile()" data-i18n-en="Save" data-i18n-fr="Enregistrer">Save</button>
       </div>
     </div>
   </div>
 
-  <div class="modal-backdrop" id="module-settings-modal" style="z-index:34;" onclick="if(event.target===this)closeModuleSettingsModal()">
+  <div class="modal-backdrop" id="module-settings-modal" role="dialog" aria-modal="true">
     <div class="modal-card mod-modal-card" id="module-settings-body"></div>
   </div>
 
-  <div class="modal-backdrop" id="crash-modal" style="z-index:40;" onclick="if(event.target===this)closeCrashModal()">
+  <div class="modal-backdrop" id="crash-modal" role="dialog" aria-modal="true">
     <div class="modal-card crash-modal-card" id="crash-modal-body"></div>
+  </div>
+
+  <div class="modal-backdrop" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-card confirm-modal-card">
+      <div class="modal-head">
+        <div class="modal-title" id="confirm-modal-title" data-i18n-en="Confirm Action" data-i18n-fr="Confirmer l'action">Confirm Action</div>
+        <button type="button" class="modal-close-btn" id="btn-close-confirm-modal" data-modal-close="confirm" aria-label="Close" title="Close" data-i18n-aria-en="Close" data-i18n-aria-fr="Fermer">&times;</button>
+      </div>
+      <div class="confirm-modal-msg" id="confirm-modal-msg"></div>
+      <div class="modal-actions" style="justify-content:flex-end;">
+        <button type="button" class="btn-outline" id="btn-confirm-cancel" data-modal-close="confirm" style="height:32px;padding:0 14px;" data-i18n-en="Cancel" data-i18n-fr="Annuler">Cancel</button>
+        <button type="button" class="btn-danger" id="btn-confirm-ok" style="height:32px;padding:0 14px;" data-i18n-en="Delete" data-i18n-fr="Supprimer">Delete</button>
+      </div>
+    </div>
   </div>
 
   <!-- Loading bar & progress curtain while Minecraft prepares and boots -->
@@ -686,7 +723,7 @@
       </div>
 
       <div class="launch-stage-row">
-        <div class="launch-stage-title" id="load-stage-title">Préparation du lancement...</div>
+        <div class="launch-stage-title" id="load-stage-title" data-i18n-en="Preparing launch..." data-i18n-fr="Préparation du lancement...">Preparing launch...</div>
         <div class="launch-pct" id="load-pct">0%</div>
       </div>
 
@@ -694,7 +731,7 @@
         <div class="launch-bar-fill" id="load-bar-fill"></div>
       </div>
 
-      <div class="launch-detail" id="load-detail">Initialisation de MashClient 1.8.9...</div>
+      <div class="launch-detail" id="load-detail" data-i18n-en="Initializing MashClient 1.8.9..." data-i18n-fr="Initialisation de MashClient 1.8.9...">Initializing MashClient 1.8.9...</div>
 
       <div class="launch-recent-steps" id="load-recent-steps" style="display:none;"></div>
 
@@ -739,7 +776,10 @@
     </div>
   </div>
 
-  <div class="toast" id="toast"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite">
+    <span class="toast-msg" id="toast-msg"></span>
+    <button type="button" class="toast-close" id="toast-close-btn" aria-label="Dismiss notification" title="Close" data-i18n-aria-en="Dismiss notification" data-i18n-aria-fr="Fermer la notification">&times;</button>
+  </div>
 
 <script>
   const $ = (id) => document.getElementById(id);
@@ -1092,9 +1132,10 @@
     const muted = MashSfx.isMuted();
     btn.classList.toggle("muted", muted);
     btn.title = muted ? t("Enable UI sound effects", "Activer les sons de l'interface") : t("Mute UI sound effects", "Couper les sons de l'interface");
-    btn.innerHTML = muted
-      ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
-      : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/></svg>`;
+    const waves = muted
+      ? `<line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>`
+      : `<path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/>`;
+    btn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>${waves}</svg>`;
   }
 
   function toggleSfxMute() {
@@ -1371,8 +1412,8 @@
     device_code: null,
     update: {
       status: "idle",
-      current_version: "1.0.0",
-      installed_jar_version: "1.0.0",
+      current_version: "1.0.4",
+      installed_jar_version: "1.0.4",
       latest_version: null,
       release_notes: null,
       download_percent: 0,
@@ -1441,6 +1482,13 @@
     document.documentElement.lang = lang;
     document.querySelectorAll("[data-i18n-en]").forEach((el) => {
       el.textContent = en ? el.getAttribute("data-i18n-en") : (el.getAttribute("data-i18n-fr") || el.getAttribute("data-i18n-en"));
+    });
+    document.querySelectorAll("[data-i18n-aria-en]").forEach((el) => {
+      const val = en ? el.getAttribute("data-i18n-aria-en") : (el.getAttribute("data-i18n-aria-fr") || el.getAttribute("data-i18n-aria-en"));
+      if (val) {
+        el.setAttribute("aria-label", val);
+        el.setAttribute("title", val);
+      }
     });
     const modSearch = $("mod-search");
     if (modSearch) modSearch.placeholder = en ? "Search modules..." : "Filtrer un module...";
@@ -1560,17 +1608,13 @@
 
   let activeTab = "play";
   let activeModCat = "ALL";
-  let toastTimer = null;
-  let accountModalManualOpen = false;
   let activeModModalId = null;
   let activeModSettingKey = null;
   let activeModCustomTitle = null;
   let listeningKeyTarget = null;
   let activeCrashReport = null;
-  let hudStudioOpen = false;
   let hudDragState = null;
-  let saveProfileModalOpen = false;
-  let quickServersPopoverOpen = false;
+  let confirmModalOnConfirm = null;
 
   let plungeActive = false;
   let plungeStartMs = 0;
@@ -1677,7 +1721,7 @@
     }
   }
 
-  const titlebarEl = document.getElementById("titlebar");
+  const titlebarEl = $("titlebar");
   if (titlebarEl) {
     titlebarEl.addEventListener("mousedown", (e) => {
       const targetEl = e.target instanceof Element ? e.target : null;
@@ -1693,13 +1737,6 @@
     });
   }
 
-  window.addEventListener("click", (e) => {
-    const targetEl = e.target instanceof Element ? e.target : null;
-    if (quickServersPopoverOpen && (!targetEl || !targetEl.closest("#qs-anchor"))) {
-      closeQuickServersPopover();
-    }
-  });
-
   window.addEventListener("mousemove", (e) => {
     mouseTargetX = (e.clientX / Math.max(1, window.innerWidth)) * 2.0 - 1.0;
     mouseTargetY = (e.clientY / Math.max(1, window.innerHeight)) * 2.0 - 1.0;
@@ -1711,12 +1748,11 @@
       applyCapturedKeybind(-100 + 1);
       return;
     }
-    if (plungeActive || activeCrashReport) return;
+    if (plungeActive || ModalManager.isOpen("crash") || ModalManager.isOpen("confirm")) return;
     const targetEl = e.target instanceof Element ? e.target : null;
     if (!targetEl) return;
-    if (targetEl.closest(".modal-backdrop")) {
-      return;
-    }
+    const backdrop = targetEl.closest(".modal-backdrop");
+    if (backdrop && backdrop.id !== "hud-studio-modal") return;
     const card = targetEl.closest("[data-mod-id]");
     if (card && card.dataset.modId) {
       openModuleSettingsModal(
@@ -1762,40 +1798,407 @@
       return;
     }
 
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || "").toLowerCase() === "f") {
+      if (activeTab === "modules" && !ModalManager.hasBlocking() && !plungeActive) {
+        const searchEl = $("mod-search");
+        if (searchEl) {
+          e.preventDefault();
+          e.stopPropagation();
+          searchEl.focus();
+          searchEl.select();
+        }
+      }
+      return;
+    }
+
     if (e.key === "Escape") {
-      if (activeCrashReport) {
-        closeCrashModal();
-      } else if (activeModModalId) {
-        closeModuleSettingsModal();
-      } else if (saveProfileModalOpen) {
-        closeSaveProfileModal();
-      } else if (hudStudioOpen) {
-        closeHudStudio();
-      } else if (quickServersPopoverOpen) {
-        closeQuickServersPopover();
+      const searchEl = $("mod-search");
+      if (
+        searchEl &&
+        document.activeElement === searchEl &&
+        searchEl.value.length > 0 &&
+        !ModalManager.hasAnyOpen() &&
+        !plungeActive
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        clearModSearch(true);
+        return;
+      }
+      if (ModalManager.closeTop()) {
+        e.preventDefault();
+        e.stopPropagation();
       } else if (plungeActive) {
+        e.preventDefault();
+        e.stopPropagation();
         resetPlungeSequence();
         sendIpc({ cmd: "abort_launch_curtain" });
-      } else if (accountModalManualOpen || state.device_code) {
-        closeAccountModal();
       }
     }
   }, true);
 
+  /* ============================================================================
+   * MODAL & POPOVER MANAGER (z-index stack, backdrop, close buttons, focus, Esc)
+   * ============================================================================ */
+  const ModalManager = (function() {
+    const entries = Object.create(null);
+    const openMap = Object.create(null);
+    let seq = 0;
+
+    function register(key, cfg) {
+      entries[key] = { key, ...cfg };
+      const el = $(cfg.id);
+      if (el && cfg.z != null) el.style.zIndex = String(cfg.z);
+    }
+
+    function isOpen(key) {
+      const def = entries[key];
+      return !!def && (!!openMap[key] || !!(def.isImplicitOpen && def.isImplicitOpen()));
+    }
+
+    function isExplicitlyOpen(key) {
+      return !!openMap[key];
+    }
+
+    function syncDom(key, visible) {
+      const el = entries[key] && $(entries[key].id);
+      if (el) el.classList.toggle("open", !!visible);
+    }
+
+    function open(key, opts) {
+      const def = entries[key];
+      if (!def) return;
+      const o = opts || {};
+      const prevFocus = openMap[key]
+        ? openMap[key].prevFocus
+        : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      openMap[key] = { order: ++seq, prevFocus };
+      if (!o.silent && !def.silentOpen) MashSfx.click();
+      if (def.onOpen) def.onOpen(o);
+      syncDom(key, true);
+      const focusId = o.focusTarget || def.focusTarget;
+      if (focusId) {
+        setTimeout(() => {
+          if (!isOpen(key)) return;
+          const target = $(focusId);
+          if (target) target.focus();
+        }, 20);
+      }
+    }
+
+    function close(key, opts) {
+      const def = entries[key];
+      if (!def || !isOpen(key)) return false;
+      const o = opts || {};
+      const meta = openMap[key];
+      delete openMap[key];
+      if (!o.silent) MashSfx.click();
+      syncDom(key, false);
+      if (def.onClose) def.onClose(o);
+      if (def.restoreFocus && !o.skipRestoreFocus && meta && meta.prevFocus && document.contains(meta.prevFocus)) {
+        try { meta.prevFocus.focus(); } catch (_) {}
+      }
+      return true;
+    }
+
+    function toggle(key, opts) {
+      if (isOpen(key)) close(key, opts);
+      else open(key, opts);
+    }
+
+    function closeAll() {
+      for (const key in entries) {
+        const meta = openMap[key];
+        delete openMap[key];
+        syncDom(key, false);
+        const def = entries[key];
+        if (def.onForceReset) def.onForceReset();
+        else if (meta && def.onClose) def.onClose({ silent: true, forced: true, confirmed: false });
+      }
+    }
+
+    function hasBlocking() {
+      for (const key in entries) {
+        if (entries[key].blocking && isOpen(key)) return true;
+      }
+      return false;
+    }
+
+    function hasAnyOpen() {
+      for (const key in entries) {
+        if (isOpen(key)) return true;
+      }
+      return false;
+    }
+
+    function closeTop() {
+      let bestKey = null;
+      let bestZ = -Infinity;
+      let bestOrder = -1;
+      for (const key in entries) {
+        if (!isOpen(key)) continue;
+        const z = entries[key].z || 0;
+        const order = openMap[key] ? openMap[key].order : 0;
+        if (z > bestZ || (z === bestZ && order > bestOrder)) {
+          bestZ = z;
+          bestOrder = order;
+          bestKey = key;
+        }
+      }
+      return bestKey ? close(bestKey, { reason: "escape" }) : false;
+    }
+
+    function bindEvents() {
+      document.addEventListener("click", (e) => {
+        const targetEl = e.target instanceof Element ? e.target : null;
+        if (!targetEl) return;
+
+        const closeBtn = targetEl.closest("[data-modal-close]");
+        if (closeBtn) {
+          const key = closeBtn.getAttribute("data-modal-close");
+          const def = entries[key];
+          if (def) {
+            if (def.stopClosePropagation) e.stopPropagation();
+            close(key, { reason: "button" });
+          }
+          return;
+        }
+
+        for (const key in entries) {
+          const def = entries[key];
+          if (!def.backdropClose || !isOpen(key)) continue;
+          if (e.target === $(def.id)) {
+            const allowed = typeof def.backdropClose === "function" ? def.backdropClose() : true;
+            if (allowed) {
+              if (def.stopClosePropagation) e.stopPropagation();
+              close(key, { reason: "backdrop" });
+            }
+            return;
+          }
+        }
+
+        if (!hasBlocking() && !targetEl.closest(".modal-backdrop")) {
+          for (const key in entries) {
+            const def = entries[key];
+            if (def.outsideAnchor && isOpen(key) && !targetEl.closest(def.outsideAnchor)) {
+              close(key, { silent: true, reason: "outside" });
+            }
+          }
+        }
+      });
+    }
+
+    return { register, isOpen, isExplicitlyOpen, syncDom, open, close, toggle, closeAll, hasBlocking, hasAnyOpen, closeTop, bindEvents };
+  })();
+
+  const Toast = (function() {
+    const DURATION_MS = 4000;
+    let timer = null;
+    let remainingMs = 0;
+    let startedAtMs = 0;
+    let paused = false;
+    let visible = false;
+
+    function clearTimer() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    }
+
+    function hide() {
+      clearTimer();
+      visible = false;
+      paused = false;
+      remainingMs = 0;
+      const el = $("toast");
+      if (el) el.className = "toast";
+    }
+
+    function scheduleHide(delayMs) {
+      clearTimer();
+      remainingMs = Math.max(0, delayMs);
+      startedAtMs = Date.now();
+      timer = setTimeout(hide, remainingMs);
+    }
+
+    function show(msg, isError) {
+      const el = $("toast");
+      const msgEl = $("toast-msg");
+      if (!el || !msgEl) return;
+      msgEl.textContent = String(msg == null ? "" : msg);
+      el.className = "toast show" + (isError ? " error" : "");
+      visible = true;
+      remainingMs = DURATION_MS;
+      clearTimer();
+      if (!paused) scheduleHide(DURATION_MS);
+    }
+
+    function bind() {
+      const el = $("toast");
+      const closeBtn = $("toast-close-btn");
+      if (closeBtn) {
+        closeBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          MashSfx.click();
+          hide();
+        });
+      }
+      if (el) {
+        el.addEventListener("mouseenter", () => {
+          if (!visible) return;
+          paused = true;
+          if (timer) {
+            clearTimer();
+            remainingMs = Math.max(600, remainingMs - (Date.now() - startedAtMs));
+          }
+        });
+        el.addEventListener("mouseleave", () => {
+          paused = false;
+          if (visible) scheduleHide(remainingMs > 0 ? remainingMs : 1200);
+        });
+      }
+    }
+
+    return { show, hide, bind };
+  })();
+
+  function showToast(msg, isError) {
+    Toast.show(msg, isError);
+  }
+
+  function initOverlaysAndControls() {
+    ModalManager.register("quick-servers", {
+      id: "quick-servers-popover",
+      z: 24,
+      blocking: false,
+      outsideAnchor: "#qs-anchor",
+      stopClosePropagation: true,
+      onOpen: () => renderQuickServersPopover()
+    });
+    ModalManager.register("account", {
+      id: "account-modal",
+      z: 25,
+      blocking: true,
+      backdropClose: () => !state.device_code,
+      isImplicitOpen: () => !!state.device_code,
+      onOpen: () => renderAccountModal(),
+      onClose: () => {
+        if (state.device_code) {
+          state.device_code = null;
+          sendIpc({ cmd: "cancel_ms_login" });
+        }
+      },
+      onForceReset: () => {}
+    });
+    ModalManager.register("hud-studio", {
+      id: "hud-studio-modal",
+      z: 26,
+      blocking: true,
+      backdropClose: true,
+      onOpen: () => renderHudStudio(),
+      onClose: () => { hudDragState = null; },
+      onForceReset: () => { hudDragState = null; }
+    });
+    ModalManager.register("save-profile", {
+      id: "save-profile-modal",
+      z: 32,
+      blocking: true,
+      backdropClose: true,
+      focusTarget: "inp-custom-profile-name",
+      restoreFocus: true,
+      onOpen: () => {
+        const inp = $("inp-custom-profile-name");
+        if (inp) inp.value = "";
+      }
+    });
+    ModalManager.register("module-settings", {
+      id: "module-settings-modal",
+      z: 34,
+      blocking: true,
+      backdropClose: true,
+      onOpen: () => renderModuleSettingsModal(),
+      onClose: (o) => {
+        listeningKeyTarget = null;
+        activeModModalId = null;
+        activeModSettingKey = null;
+        activeModCustomTitle = null;
+        if (!o.forced && ModalManager.isOpen("hud-studio")) renderHudStudio();
+      },
+      onForceReset: () => {
+        listeningKeyTarget = null;
+        activeModModalId = null;
+        activeModSettingKey = null;
+        activeModCustomTitle = null;
+      }
+    });
+    ModalManager.register("crash", {
+      id: "crash-modal",
+      z: 40,
+      blocking: true,
+      backdropClose: true,
+      silentOpen: true,
+      onOpen: () => renderCrashModalContent(),
+      onClose: () => { activeCrashReport = null; },
+      onForceReset: () => { activeCrashReport = null; }
+    });
+    ModalManager.register("confirm", {
+      id: "confirm-modal",
+      z: 45,
+      blocking: true,
+      backdropClose: true,
+      stopClosePropagation: true,
+      focusTarget: "btn-confirm-cancel",
+      restoreFocus: true,
+      onOpen: (o) => {
+        confirmModalOnConfirm = typeof o.onConfirm === "function" ? o.onConfirm : null;
+        const setTxt = (id, val) => { const el = $(id); if (el) el.textContent = String(val); };
+        setTxt("confirm-modal-title", o.title || t("Confirm Action", "Confirmer l'action"));
+        setTxt("confirm-modal-msg", o.message || "");
+        setTxt("btn-confirm-cancel", o.cancelLabel || t("Cancel", "Annuler"));
+        setTxt("btn-confirm-ok", o.confirmLabel || t("Delete", "Supprimer"));
+      },
+      onClose: (o) => {
+        const cb = confirmModalOnConfirm;
+        confirmModalOnConfirm = null;
+        if (o.confirmed && typeof cb === "function") cb();
+      },
+      onForceReset: () => { confirmModalOnConfirm = null; }
+    });
+    ModalManager.bindEvents();
+    Toast.bind();
+
+    const confirmOkBtn = $("btn-confirm-ok");
+    if (confirmOkBtn) {
+      confirmOkBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeConfirmModal(true);
+      });
+    }
+
+    const modSearchEl = $("mod-search");
+    if (modSearchEl) {
+      modSearchEl.addEventListener("input", () => {
+        syncModSearchClearBtn();
+        scheduleRenderModules();
+      });
+    }
+
+    const bindClick = (id, fn) => {
+      const el = $(id);
+      if (el) el.addEventListener("click", () => { MashSfx.click(); fn(); });
+    };
+    bindClick("btn-mod-search-clear", () => clearModSearch(true));
+    bindClick("btn-log-copy", copyLogs);
+    bindClick("btn-log-clear", () => clearLogs(true));
+  }
+
   function switchTab(tab, silent) {
-    if (activeTab !== tab && !silent) {
-      MashSfx.click();
-    }
+    if (activeTab !== tab && !silent) MashSfx.click();
     activeTab = tab;
-    document.querySelectorAll(".nav-tab").forEach((b) => {
-      b.classList.toggle("active", b.dataset.tab === tab);
-    });
-    document.querySelectorAll(".stage-view").forEach((v) => {
-      v.classList.toggle("active", v.id === "view-" + tab);
-    });
-    if (tab === "mods" && hasNativeIpc()) {
-      sendIpc({ cmd: "refresh_mods_list" });
-    }
+    document.querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll(".stage-view").forEach((v) => v.classList.toggle("active", v.id === "view-" + tab));
+    if (tab === "mods" && hasNativeIpc()) sendIpc({ cmd: "refresh_mods_list" });
   }
 
   function selectModCategory(catId) {
@@ -1829,46 +2232,66 @@
     sendIpc({ cmd: "set_profile", profile: prof });
   }
 
-  const OVERLAY_MODAL_IDS = [
-    "account-modal",
-    "hud-studio-modal",
-    "save-profile-modal",
-    "module-settings-modal",
-    "quick-servers-popover"
-  ];
-
-  function setModalOpen(id, open) {
-    const el = $(id);
-    if (el) el.classList.toggle("open", !!open);
+  function openConfirmModal(opts) {
+    ModalManager.open("confirm", opts || {});
   }
 
-  function renderModalHead(titleHtml, closeAction, closeLabel) {
-    return `<div class="modal-head"><div class="modal-title">${titleHtml}</div><button type="button" class="btn-outline" style="height:28px;" onclick="${closeAction}">${closeLabel}</button></div>`;
+  function closeConfirmModal(confirmed) {
+    ModalManager.close("confirm", { confirmed: !!confirmed, skipRestoreFocus: !!confirmed });
   }
 
-  function copyTextToClipboard(text, toastMsg) {
-    if (hasNativeIpc()) {
-      sendIpc({ cmd: "copy_code", code: text });
-    } else if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).catch(() => {});
+  function renderCloseBtn(target, label, extraClass) {
+    const aria = escapeHtml(label || t("Close", "Fermer"));
+    const cls = extraClass ? `modal-close-btn ${extraClass}` : "modal-close-btn";
+    return `<button type="button" class="${cls}" data-modal-close="${escapeHtml(target)}" aria-label="${aria}" title="${aria}">&times;</button>`;
+  }
+
+  function renderModalHead(titleHtml, closeTarget, closeLabel) {
+    return `<div class="modal-head"><div class="modal-title">${titleHtml}</div>${renderCloseBtn(closeTarget, closeLabel)}</div>`;
+  }
+
+  function fallbackCopyText(text) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;opacity:0;pointer-events:none;";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = !!(document.execCommand && document.execCommand("copy"));
+      document.body.removeChild(ta);
+      return ok;
+    } catch (_) {
+      return false;
     }
-    if (toastMsg) showToast(toastMsg, false);
+  }
+
+  function copyTextToClipboard(text, toastMsg, errToastMsg) {
+    const content = String(text == null ? "" : text);
+    const showOk = () => { if (toastMsg) showToast(toastMsg, false); };
+    const showErr = () => {
+      if (errToastMsg) showToast(errToastMsg, true);
+      else if (toastMsg) showToast(t("Unable to copy to clipboard.", "Impossible de copier dans le presse-papiers."), true);
+    };
+    const hasClip = !!(navigator.clipboard && typeof navigator.clipboard.writeText === "function");
+    if (hasNativeIpc()) {
+      try {
+        sendIpc({ cmd: "copy_code", code: content });
+        if (hasClip) navigator.clipboard.writeText(content).catch(() => {});
+        showOk();
+        return;
+      } catch (_) {}
+    }
+    if (hasClip) {
+      navigator.clipboard.writeText(content).then(showOk).catch(() => (fallbackCopyText(content) ? showOk() : showErr()));
+      return;
+    }
+    if (fallbackCopyText(content)) showOk();
+    else showErr();
   }
 
   function openSaveProfileModal() {
-    MashSfx.click();
-    saveProfileModalOpen = true;
-    const inp = $("inp-custom-profile-name");
-    if (inp) inp.value = "";
-    setModalOpen("save-profile-modal", true);
-    setTimeout(() => { if (inp) inp.focus(); }, 30);
-  }
-
-  function closeSaveProfileModal() {
-    if (!saveProfileModalOpen) return;
-    MashSfx.click();
-    saveProfileModalOpen = false;
-    setModalOpen("save-profile-modal", false);
+    ModalManager.open("save-profile");
   }
 
   function confirmSaveCustomProfile() {
@@ -1878,9 +2301,7 @@
       showToast(t("Please enter a profile name.", "Indiquez un nom de profil."), true);
       return;
     }
-    MashSfx.click();
-    saveProfileModalOpen = false;
-    setModalOpen("save-profile-modal", false);
+    ModalManager.close("save-profile", { skipRestoreFocus: true });
     if (!hasNativeIpc()) {
       const id = "prof_" + Date.now();
       state.custom_profiles = (state.custom_profiles || []).concat([{ id, name }]);
@@ -1904,14 +2325,28 @@
 
   function deleteCustomProfile(ev, id) {
     if (ev) ev.stopPropagation();
-    MashSfx.click();
-    if (!hasNativeIpc()) {
-      state.custom_profiles = (state.custom_profiles || []).filter((p) => p.id !== id);
-      if (state.active_custom_profile_id === id) state.active_custom_profile_id = null;
-      renderAll();
-      return;
-    }
-    sendIpc({ cmd: "delete_custom_profile", id });
+    if (!id) return;
+    const list = Array.isArray(state.custom_profiles) ? state.custom_profiles : [];
+    const found = list.find((p) => p && p.id === id);
+    const profName = (found && found.name) || id;
+    openConfirmModal({
+      title: t("Delete Profile", "Supprimer le profil"),
+      message: t(
+        `Delete custom profile "${profName}"? This action cannot be undone.`,
+        `Supprimer le profil personnalisé « ${profName} » ? Cette action est irréversible.`
+      ),
+      confirmLabel: t("Delete", "Supprimer"),
+      onConfirm: () => {
+        if (!hasNativeIpc()) {
+          state.custom_profiles = (state.custom_profiles || []).filter((p) => p.id !== id);
+          if (state.active_custom_profile_id === id) state.active_custom_profile_id = null;
+          renderAll();
+          showToast(t(`Profile "${profName}" deleted.`, `Profil « ${profName} » supprimé.`), false);
+          return;
+        }
+        sendIpc({ cmd: "delete_custom_profile", id });
+      }
+    });
   }
 
   function exportCurrentProfile() {
@@ -1948,23 +2383,12 @@
   }
 
   function openHudStudio() {
-    MashSfx.click();
-    hudStudioOpen = true;
-    renderHudStudio();
-    setModalOpen("hud-studio-modal", true);
-  }
-
-  function closeHudStudio() {
-    if (!hudStudioOpen) return;
-    MashSfx.click();
-    hudStudioOpen = false;
-    hudDragState = null;
-    setModalOpen("hud-studio-modal", false);
+    ModalManager.open("hud-studio");
   }
 
   function renderHudStudio() {
-    if (!hudStudioOpen) return;
-    const body = document.getElementById("hud-studio-body");
+    if (!ModalManager.isOpen("hud-studio")) return;
+    const body = $("hud-studio-body");
     if (!body) return;
 
     const allHudMods = ((MASH_CATALOG && MASH_CATALOG.modules) || []).filter((m) => !!m.hud);
@@ -2008,7 +2432,7 @@
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
           <button type="button" class="btn-outline" style="height:28px;" onclick="resetHudPositions()">${t("Reset Positions", "Réinitialiser positions")}</button>
-          <button type="button" class="btn-outline" style="height:28px;" onclick="closeHudStudio()">${t("Close", "Fermer")}</button>
+          ${renderCloseBtn("hud-studio", t("Close HUD Editor", "Fermer l'éditeur HUD"))}
         </div>
       </div>
 
@@ -2035,8 +2459,8 @@
 
   function onHudWidgetPointerDown(ev, modId) {
     if (ev.button !== 0) return;
-    const stage = document.getElementById("hud-stage");
-    const el = document.getElementById("hud-w-" + modId);
+    const stage = $("hud-stage");
+    const el = $("hud-w-" + modId);
     if (!stage || !el) return;
     ev.preventDefault();
     ev.stopPropagation();
@@ -2142,10 +2566,10 @@
     const drag = hudDragState;
     hudDragState = null;
 
-    const el = document.getElementById("hud-w-" + drag.modId);
+    const el = $("hud-w-" + drag.modId);
     if (el) el.classList.remove("dragging");
-    const gxEl = document.getElementById("hud-guide-x");
-    const gyEl = document.getElementById("hud-guide-y");
+    const gxEl = $("hud-guide-x");
+    const gyEl = $("hud-guide-y");
     if (gxEl) gxEl.style.display = "none";
     if (gyEl) gyEl.style.display = "none";
 
@@ -2199,14 +2623,7 @@
       clearTimeout(demoPreviewTimer);
       demoPreviewTimer = null;
     }
-    accountModalManualOpen = false;
-    hudStudioOpen = false;
-    hudDragState = null;
-    saveProfileModalOpen = false;
-    quickServersPopoverOpen = false;
-    listeningKeyTarget = null;
-    activeModModalId = null;
-    OVERLAY_MODAL_IDS.forEach((id) => setModalOpen(id, false));
+    ModalManager.closeAll();
     document.body.classList.add("plunging");
     syncMenuAmbient();
     MashSfx.playPlunge();
@@ -2227,9 +2644,9 @@
       demoPreviewTimer = null;
     }
     document.body.classList.remove("plunging");
-    const blackoutEl = document.getElementById("horizon-blackout");
+    const blackoutEl = $("horizon-blackout");
     if (blackoutEl) blackoutEl.classList.remove("active");
-    const previewEl = document.getElementById("mc-menu-preview");
+    const previewEl = $("mc-menu-preview");
     if (previewEl) previewEl.classList.remove("visible");
     syncMenuAmbient();
   }
@@ -2328,7 +2745,7 @@
     renderBhSoundButton();
     renderEngine();
     if (withModules) renderModules();
-    if (hudStudioOpen) renderHudStudio();
+    if (ModalManager.isOpen("hud-studio")) renderHudStudio();
     syncMenuAmbient();
   }
 
@@ -2348,24 +2765,11 @@
 
   function openModuleSettingsModal(modId, settingKey, customTitle) {
     if (!MOD_BY_ID[modId]) return;
-    MashSfx.click();
     listeningKeyTarget = null;
     activeModModalId = modId;
     activeModSettingKey = settingKey || null;
     activeModCustomTitle = customTitle || null;
-    renderModuleSettingsModal();
-    setModalOpen("module-settings-modal", true);
-  }
-
-  function closeModuleSettingsModal() {
-    if (!activeModModalId) return;
-    MashSfx.click();
-    listeningKeyTarget = null;
-    activeModModalId = null;
-    activeModSettingKey = null;
-    activeModCustomTitle = null;
-    setModalOpen("module-settings-modal", false);
-    if (hudStudioOpen) renderHudStudio();
+    ModalManager.open("module-settings");
   }
 
   function toggleActiveModalModuleEnabled() {
@@ -2507,10 +2911,8 @@
       : v;
     v = Math.max(min, Math.min(max, snapped));
     v = Number(v.toFixed(4));
-    const lbl = document.getElementById("ms-val-" + sid);
-    if (lbl) {
-      lbl.textContent = formatNumberSettingVal(v, step, suffix);
-    }
+    const lbl = $("ms-val-" + sid);
+    if (lbl) lbl.textContent = formatNumberSettingVal(v, step, suffix);
     commitModSubSettings(activeModModalId, { [sid]: v });
   }
 
@@ -2521,29 +2923,24 @@
     renderModuleSettingsModal();
   }
 
+  function updateModColor(sid, hex, pct) {
+    const clampedPct = Math.max(0, Math.min(100, Math.round(Number(pct))));
+    const nextArgb = hexAndAlphaPctToArgb(hex, clampedPct);
+    const hexLbl = $("ms-colhex-" + sid);
+    if (hexLbl) hexLbl.textContent = hex.toUpperCase() + " · " + clampedPct + "%";
+    commitModSubSettings(activeModModalId, { [sid]: nextArgb });
+  }
+
   function onModColorPick(sid, hexVal) {
     if (!activeModModalId) return;
     const sDef = findSettingDefForMod(activeModModalId, sid);
-    if (!sDef) return;
-    const curArgb = getModSettingValue(activeModModalId, sDef);
-    const pct = argbAlphaPct(curArgb);
-    const nextArgb = hexAndAlphaPctToArgb(hexVal, pct);
-    const hexLbl = document.getElementById("ms-colhex-" + sid);
-    if (hexLbl) hexLbl.textContent = hexVal.toUpperCase() + " · " + pct + "%";
-    commitModSubSettings(activeModModalId, { [sid]: nextArgb });
+    if (sDef) updateModColor(sid, hexVal, argbAlphaPct(getModSettingValue(activeModModalId, sDef)));
   }
 
   function onModColorAlpha(sid, rawPct) {
     if (!activeModModalId) return;
     const sDef = findSettingDefForMod(activeModModalId, sid);
-    if (!sDef) return;
-    const curArgb = getModSettingValue(activeModModalId, sDef);
-    const hex = argbToHex(curArgb);
-    const pct = Math.max(0, Math.min(100, Math.round(Number(rawPct))));
-    const nextArgb = hexAndAlphaPctToArgb(hex, pct);
-    const hexLbl = document.getElementById("ms-colhex-" + sid);
-    if (hexLbl) hexLbl.textContent = hex.toUpperCase() + " · " + pct + "%";
-    commitModSubSettings(activeModModalId, { [sid]: nextArgb });
+    if (sDef) updateModColor(sid, argbToHex(getModSettingValue(activeModModalId, sDef)), rawPct);
   }
 
   function onModChromaToggle(sid) {
@@ -2589,58 +2986,27 @@
   function renderSingleSettingControl(modId, s) {
     const type = s[0];
     const sid = s[1];
-    const name = settingName(s);
-    const desc = settingDesc(s);
+    const sidJs = escapeJsStr(sid);
+    const sidHtml = escapeHtml(sid);
+    const labelHtml = `<div style="min-width:0;"><div class="ms-name">${escapeHtml(settingName(s))}</div><div class="ms-desc">${escapeHtml(settingDesc(s))}</div></div>`;
 
     if (type === "b") {
       const on = !!getModSettingValue(modId, s);
-      return `
-        <div class="ms-row inline ${on ? "is-on" : ""}" onclick="onModBoolClick('${escapeJsStr(sid)}')">
-          <div style="min-width:0;">
-            <div class="ms-name">${escapeHtml(name)}</div>
-            <div class="ms-desc">${escapeHtml(desc)}</div>
-          </div>
-          <div class="toggle-pill"></div>
-        </div>
-      `;
+      return `<div class="ms-row inline ${on ? "is-on" : ""}" onclick="onModBoolClick('${sidJs}')">${labelHtml}<div class="toggle-pill"></div></div>`;
     }
 
     if (type === "n") {
-      const min = Number(s[5]);
-      const max = Number(s[6]);
-      const step = Number(s[7]);
+      const min = Number(s[5]), max = Number(s[6]), step = Number(s[7]);
       const suffix = settingSuffix(s[8]);
       const val = getModSettingValue(modId, s);
-      return `
-        <div class="ms-row">
-          <div class="ms-row-top">
-            <div>
-              <div class="ms-name">${escapeHtml(name)}</div>
-              <div class="ms-desc">${escapeHtml(desc)}</div>
-            </div>
-            <span class="ms-val" id="ms-val-${escapeHtml(sid)}">${escapeHtml(formatNumberSettingVal(val, step, suffix))}</span>
-          </div>
-          <input type="range" min="${min}" max="${max}" step="${step}" value="${val}" oninput="onModNumberInput('${escapeJsStr(sid)}', this.value)">
-        </div>
-      `;
+      return `<div class="ms-row"><div class="ms-row-top">${labelHtml}<span class="ms-val" id="ms-val-${sidHtml}">${escapeHtml(formatNumberSettingVal(val, step, suffix))}</span></div><input type="range" min="${min}" max="${max}" step="${step}" value="${val}" oninput="onModNumberInput('${sidJs}', this.value)"></div>`;
     }
 
     if (type === "m") {
       const opts = Array.isArray(s[5]) ? s[5] : [];
       const curIdx = Math.max(0, Math.min(opts.length - 1, getModSettingValue(modId, s) | 0));
-      let chips = "";
-      for (let i = 0; i < opts.length; i++) {
-        chips += `<button type="button" class="ms-mode-chip ${i === curIdx ? "active" : ""}" onclick="onModModeSelect('${escapeJsStr(sid)}', ${i})">${escapeHtml(modeOption(opts[i]))}</button>`;
-      }
-      return `
-        <div class="ms-row">
-          <div>
-            <div class="ms-name">${escapeHtml(name)}</div>
-            <div class="ms-desc">${escapeHtml(desc)}</div>
-          </div>
-          <div class="ms-modes">${chips}</div>
-        </div>
-      `;
+      const chips = opts.map((opt, i) => `<button type="button" class="ms-mode-chip ${i === curIdx ? "active" : ""}" onclick="onModModeSelect('${sidJs}', ${i})">${escapeHtml(modeOption(opt))}</button>`).join("");
+      return `<div class="ms-row">${labelHtml}<div class="ms-modes">${chips}</div></div>`;
     }
 
     if (type === "c") {
@@ -2648,22 +3014,7 @@
       const hex = argbToHex(argb);
       const pct = argbAlphaPct(argb);
       const chroma = isModColorChroma(modId, s);
-      return `
-        <div class="ms-row">
-          <div class="ms-row-top">
-            <div>
-              <div class="ms-name">${escapeHtml(name)}</div>
-              <div class="ms-desc">${escapeHtml(desc)}</div>
-            </div>
-            <span class="ms-val" id="ms-colhex-${escapeHtml(sid)}">${escapeHtml(hex.toUpperCase() + " · " + pct + "%")}</span>
-          </div>
-          <div class="ms-color-bar">
-            <input type="color" class="ms-color-swatch" value="${hex}" oninput="onModColorPick('${escapeJsStr(sid)}', this.value)">
-            <input type="range" style="flex:1;" min="0" max="100" step="5" value="${pct}" title="${t('Opacity', 'Opacité')}" oninput="onModColorAlpha('${escapeJsStr(sid)}', this.value)">
-            <button type="button" class="ms-mode-chip ${chroma ? "active" : ""}" onclick="onModChromaToggle('${escapeJsStr(sid)}')">Chroma</button>
-          </div>
-        </div>
-      `;
+      return `<div class="ms-row"><div class="ms-row-top">${labelHtml}<span class="ms-val" id="ms-colhex-${sidHtml}">${escapeHtml(hex.toUpperCase() + " · " + pct + "%")}</span></div><div class="ms-color-bar"><input type="color" class="ms-color-swatch" value="${hex}" oninput="onModColorPick('${sidJs}', this.value)"><input type="range" style="flex:1;" min="0" max="100" step="5" value="${pct}" title="${t("Opacity", "Opacité")}" oninput="onModColorAlpha('${sidJs}', this.value)"><button type="button" class="ms-mode-chip ${chroma ? "active" : ""}" onclick="onModChromaToggle('${sidJs}')">Chroma</button></div></div>`;
     }
 
     if (type === "k") {
@@ -2671,20 +3022,9 @@
       const isListening = !!(listeningKeyTarget && listeningKeyTarget.modId === modId && listeningKeyTarget.sid === sid);
       const label = isListening ? t("Press key...", "Appuyez...") : lwjglKeyName(code);
       const clearBtn = code !== 0 && !isListening
-        ? `<button type="button" class="btn-outline" style="height:26px;padding:0 7px;" title="${t("Clear keybind", "Retirer la touche")}" onclick="clearKeybindValue('${escapeJsStr(sid)}')">&times;</button>`
+        ? `<button type="button" class="btn-outline" style="height:26px;padding:0 7px;" title="${t("Clear keybind", "Retirer la touche")}" onclick="clearKeybindValue('${sidJs}')">&times;</button>`
         : "";
-      return `
-        <div class="ms-row" style="flex-direction:row;align-items:center;justify-content:space-between;gap:12px;">
-          <div style="min-width:0;">
-            <div class="ms-name">${escapeHtml(name)}</div>
-            <div class="ms-desc">${escapeHtml(desc)}</div>
-          </div>
-          <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-            <button type="button" class="ms-key-btn ${isListening ? "listening" : ""}" onclick="startKeybindListen('${escapeJsStr(sid)}')">${escapeHtml(label)}</button>
-            ${clearBtn}
-          </div>
-        </div>
-      `;
+      return `<div class="ms-row" style="flex-direction:row;align-items:center;justify-content:space-between;gap:12px;">${labelHtml}<div style="display:flex;align-items:center;gap:5px;flex-shrink:0;"><button type="button" class="ms-key-btn ${isListening ? "listening" : ""}" onclick="startKeybindListen('${sidJs}')">${escapeHtml(label)}</button>${clearBtn}</div></div>`;
     }
 
     return "";
@@ -2694,22 +3034,19 @@
     if (!activeModModalId) return;
     const m = MOD_BY_ID[activeModModalId];
     if (!m) return;
-    const box = document.getElementById("module-settings-body");
+    const box = $("module-settings-body");
+    if (!box) return;
     const on = isModEnabled(activeModModalId, activeModSettingKey);
     const displayTitle = activeModCustomTitle || modTitle(m);
     const catLabel = MOD_CAT_LABELS[m.cat] || m.cat;
 
     let rowsHtml = "";
     if (Array.isArray(m.s)) {
-      for (const s of m.s) {
-        rowsHtml += renderSingleSettingControl(activeModModalId, s);
-      }
+      for (const s of m.s) rowsHtml += renderSingleSettingControl(activeModModalId, s);
     }
     if (m.hud && MASH_CATALOG && Array.isArray(MASH_CATALOG.hudCommon)) {
       rowsHtml += `<div class="ms-section-label">${t("HUD Widget Appearance", "Apparence du widget HUD")}</div>`;
-      for (const h of MASH_CATALOG.hudCommon) {
-        rowsHtml += renderSingleSettingControl(activeModModalId, h);
-      }
+      for (const h of MASH_CATALOG.hudCommon) rowsHtml += renderSingleSettingControl(activeModModalId, h);
     }
 
     box.innerHTML = `
@@ -2724,7 +3061,7 @@
             <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">${escapeHtml(modDesc(m))}</div>
           </div>
         </div>
-        <button type="button" class="btn-outline" style="height:28px;flex-shrink:0;" onclick="closeModuleSettingsModal()">${t("Close", "Fermer")}</button>
+        ${renderCloseBtn("module-settings", t("Close", "Fermer"))}
       </div>
 
       <div class="setting-row ${on ? "is-on" : ""}" id="ms-header-toggle" style="min-height:42px;padding:7px 11px;" onclick="toggleActiveModalModuleEnabled()">
@@ -2762,60 +3099,45 @@
     const detail = (p && p.detail) || t("Initializing MashClient 1.8.9...", "Initialisation de MashClient 1.8.9...");
     const stalled = !!(p && p.is_stalled);
 
-    const dockWrap = document.getElementById("dock-launch-progress");
-    const dockLbl = document.getElementById("dock-prog-label");
-    const dockPct = document.getElementById("dock-prog-pct");
-    const dockFill = document.getElementById("dock-prog-fill");
+    const setTxt = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+    const dockWrap = $("dock-launch-progress");
+    const dockFill = $("dock-prog-fill");
     if (dockWrap) dockWrap.classList.toggle("active", active);
-    if (dockLbl) dockLbl.textContent = stageTitle;
-    if (dockPct) dockPct.textContent = `${pct}%`;
+    setTxt("dock-prog-label", stageTitle);
+    setTxt("dock-prog-pct", `${pct}%`);
     if (dockFill) dockFill.style.width = `${pct}%`;
 
-    const stepPill = document.getElementById("load-step-pill");
-    const elapsedEl = document.getElementById("load-elapsed");
-    const titleEl = document.getElementById("load-stage-title");
-    const pctEl = document.getElementById("load-pct");
-    const trackEl = document.getElementById("load-bar-track");
-    const fillEl = document.getElementById("load-bar-fill");
-    const detailEl = document.getElementById("load-detail");
-    const recentEl = document.getElementById("load-recent-steps");
-    const stallEl = document.getElementById("load-stall-banner");
-
-    if (stepPill) stepPill.textContent = `${stepIdx} / ${totalSteps}`;
-    if (elapsedEl) elapsedEl.textContent = formatElapsedMmSs(p ? p.elapsed_secs : 0);
-    if (titleEl) titleEl.textContent = stageTitle;
-    if (pctEl) pctEl.textContent = `${pct}%`;
+    setTxt("load-step-pill", `${stepIdx} / ${totalSteps}`);
+    setTxt("load-elapsed", formatElapsedMmSs(p ? p.elapsed_secs : 0));
+    setTxt("load-stage-title", stageTitle);
+    setTxt("load-pct", `${pct}%`);
+    setTxt("load-detail", detail);
+    const trackEl = $("load-bar-track");
     if (trackEl) trackEl.setAttribute("aria-valuenow", String(pct));
+    const fillEl = $("load-bar-fill");
     if (fillEl) {
       fillEl.style.width = `${pct}%`;
       fillEl.classList.toggle("stalled", stalled);
     }
-    if (detailEl) detailEl.textContent = detail;
 
+    const recentEl = $("load-recent-steps");
     if (recentEl) {
       const steps = (p && Array.isArray(p.recent_steps)) ? p.recent_steps : [];
-      if (steps.length > 0) {
-        recentEl.style.display = "flex";
-        recentEl.innerHTML = steps.slice(-5).map((line) => `<div class="launch-recent-line">${escapeHtml(line)}</div>`).join("");
-      } else {
-        recentEl.style.display = "none";
-        recentEl.innerHTML = "";
-      }
+      recentEl.style.display = steps.length ? "flex" : "none";
+      recentEl.innerHTML = steps.length
+        ? steps.slice(-5).map((line) => `<div class="launch-recent-line">${escapeHtml(line)}</div>`).join("")
+        : "";
     }
 
+    const stallEl = $("load-stall-banner");
     if (stallEl) {
-      if (stalled) {
-        const reason = (p && p.stall_reason)
-          || t(
+      stallEl.textContent = stalled
+        ? ((p && p.stall_reason) || t(
             "Startup appears slow or unresponsive. Click Diagnostic to inspect the exact step.",
             "Le démarrage semble bloqué ou ne répond plus. Cliquez sur Diagnostic pour voir l'étape exacte."
-          );
-        stallEl.textContent = reason;
-        stallEl.classList.add("visible");
-      } else {
-        stallEl.textContent = "";
-        stallEl.classList.remove("visible");
-      }
+          ))
+        : "";
+      stallEl.classList.toggle("visible", stalled);
     }
   }
 
@@ -2870,8 +3192,7 @@
     activeCrashReport = report;
     activeCrashTab = "all";
     MashSfx.toggle(false);
-    renderCrashModalContent();
-    setModalOpen("crash-modal", true);
+    ModalManager.open("crash");
   }
 
   function renderCrashModalContent() {
@@ -2974,7 +3295,7 @@
           <div class="modal-title" style="color:#fecaca;">${escapeHtml(report.title || t("Minecraft Stopped", "Minecraft s'est arrêté"))}</div>
           ${codeBadge}
         </div>
-        <button type="button" class="btn-outline" style="height:28px;flex-shrink:0;" onclick="closeCrashModal()">${t("Close", "Fermer")}</button>
+        ${renderCloseBtn("crash", t("Close", "Fermer"))}
       </div>
       <div class="crash-summary-box">${escapeHtml(report.summary || t("An error prevented the client from launching.", "Une erreur a empêché l'ouverture du client."))}</div>
       ${pinpointBlock}
@@ -2994,16 +3315,10 @@
     if (!fileName) return;
     MashSfx.click();
     sendIpc({ cmd: "toggle_third_party_mod", file_name: fileName });
-    const bar = document.getElementById("crash-suspect-bar");
+    const bar = $("crash-suspect-bar");
     if (bar) {
       bar.innerHTML = `<span style="font-size:12px;color:var(--status-ok);">${t("Mod", "Mod")} <strong>${escapeHtml(fileName)}</strong> ${t("disabled (.disabled). You can relaunch Minecraft.", "désactivé (.disabled). Vous pouvez relancer Minecraft.")}</span>`;
     }
-  }
-
-  function closeCrashModal() {
-    MashSfx.click();
-    activeCrashReport = null;
-    setModalOpen("crash-modal", false);
   }
 
   function copyCrashDetails() {
@@ -3049,20 +3364,7 @@
   }
 
   function openAccountModal() {
-    MashSfx.click();
-    accountModalManualOpen = true;
-    renderAccountModal();
-    setModalOpen("account-modal", true);
-  }
-
-  function closeAccountModal() {
-    MashSfx.click();
-    accountModalManualOpen = false;
-    if (state.device_code) {
-      state.device_code = null;
-      sendIpc({ cmd: "cancel_ms_login" });
-    }
-    setModalOpen("account-modal", false);
+    ModalManager.open("account");
   }
 
   function startMicrosoftDeviceFlow() {
@@ -3084,17 +3386,39 @@
   function removeMsAccount(ev, uuid) {
     if (ev) ev.stopPropagation();
     if (!uuid) return;
-    MashSfx.click();
-    sendIpc({ cmd: "remove_ms_account", uuid });
+    const accounts = Array.isArray(state.accounts) ? state.accounts : [];
+    const found = accounts.find((a) => a && a.uuid === uuid) || (state.account && state.account.uuid === uuid ? state.account : null);
+    const accName = (found && found.username) || t("this account", "ce compte");
+    openConfirmModal({
+      title: t("Remove Microsoft Account", "Retirer le compte Microsoft"),
+      message: t(
+        `Remove Microsoft account "${accName}" from MashClient?`,
+        `Retirer le compte Microsoft « ${accName} » de MashClient ?`
+      ),
+      confirmLabel: t("Remove", "Retirer"),
+      onConfirm: () => {
+        if (!hasNativeIpc()) {
+          state.accounts = (state.accounts || []).filter((a) => a.uuid !== uuid);
+          if (state.account && state.account.uuid === uuid) {
+            state.account = state.accounts[0] || null;
+          }
+          renderAll();
+          showToast(t(`Account "${accName}" removed.`, `Compte « ${accName} » retiré.`), false);
+          return;
+        }
+        sendIpc({ cmd: "remove_ms_account", uuid });
+      }
+    });
   }
 
   function renderAccountModal() {
     const box = $("account-modal-body");
+    if (!box) return;
 
     if (state.device_code) {
-      setModalOpen("account-modal", true);
+      ModalManager.syncDom("account", true);
       box.innerHTML = `
-        ${renderModalHead(t("Microsoft Sign-In", "Connexion Microsoft"), "closeAccountModal()", t("Cancel", "Annuler"))}
+        ${renderModalHead(t("Microsoft Sign-In", "Connexion Microsoft"), "account", t("Cancel", "Annuler"))}
         <p style="font-size:12.5px;color:var(--text-secondary);">
           ${t("Enter this code on the Microsoft page opened in your browser.", "Entrez ce code sur la page Microsoft ouverte dans votre navigateur.")}
         </p>
@@ -3110,8 +3434,8 @@
       return;
     }
 
-    if (!accountModalManualOpen) {
-      setModalOpen("account-modal", false);
+    if (!ModalManager.isExplicitlyOpen("account")) {
+      ModalManager.syncDom("account", false);
       return;
     }
 
@@ -3121,7 +3445,7 @@
 
     const accountsHead = renderModalHead(
       t("Microsoft Accounts", "Comptes Microsoft"),
-      "closeAccountModal()",
+      "account",
       t("Close", "Fermer")
     );
 
@@ -3175,22 +3499,11 @@
 
   function toggleQuickServersPopover(ev) {
     if (ev) ev.stopPropagation();
-    MashSfx.click();
-    quickServersPopoverOpen = !quickServersPopoverOpen;
-    const pop = document.getElementById("quick-servers-popover");
-    if (quickServersPopoverOpen) {
-      renderQuickServersPopover();
-      pop.classList.add("open");
-    } else {
-      pop.classList.remove("open");
-    }
+    ModalManager.toggle("quick-servers");
   }
 
   function closeQuickServersPopover() {
-    if (!quickServersPopoverOpen) return;
-    quickServersPopoverOpen = false;
-    const pop = document.getElementById("quick-servers-popover");
-    if (pop) pop.classList.remove("open");
+    ModalManager.close("quick-servers", { silent: true });
   }
 
   function selectQuickServerTarget(id, name, address) {
@@ -3225,8 +3538,8 @@
   }
 
   function submitCustomServer() {
-    const nameInp = document.getElementById("inp-qs-name");
-    const addrInp = document.getElementById("inp-qs-addr");
+    const nameInp = $("inp-qs-name");
+    const addrInp = $("inp-qs-addr");
     const addr = ((addrInp && addrInp.value) || "").trim();
     if (!addr) {
       showToast(t("Enter the server IP address.", "Indiquez l'adresse IP du serveur."), true);
@@ -3255,21 +3568,35 @@
 
   function removeCustomServer(ev, id) {
     if (ev) ev.stopPropagation();
-    MashSfx.click();
-    if (!hasNativeIpc()) {
-      state.prefs.custom_servers = (state.prefs.custom_servers || []).filter((s) => s.id !== id);
-      if (state.prefs.selected_server && state.prefs.selected_server.id === id) {
-        state.prefs.selected_server = null;
+    if (!id) return;
+    const customs = Array.isArray(state.prefs && state.prefs.custom_servers) ? state.prefs.custom_servers : [];
+    const found = customs.find((s) => s && s.id === id);
+    const srvLabel = found ? (found.name && found.address && found.name !== found.address ? `${found.name} (${found.address})` : (found.name || found.address)) : id;
+    openConfirmModal({
+      title: t("Delete Server", "Supprimer le serveur"),
+      message: t(
+        `Remove custom server "${srvLabel}" from Quick Servers?`,
+        `Supprimer le serveur personnalisé « ${srvLabel} » des Serveurs rapides ?`
+      ),
+      confirmLabel: t("Delete", "Supprimer"),
+      onConfirm: () => {
+        if (!hasNativeIpc()) {
+          state.prefs.custom_servers = (state.prefs.custom_servers || []).filter((s) => s.id !== id);
+          if (state.prefs.selected_server && state.prefs.selected_server.id === id) {
+            state.prefs.selected_server = null;
+          }
+          renderQuickServersPopover();
+          renderDockAndHeader();
+          showToast(t(`Server "${srvLabel}" deleted.`, `Serveur « ${srvLabel} » supprimé.`), false);
+          return;
+        }
+        sendIpc({ cmd: "remove_custom_server", id });
       }
-      renderQuickServersPopover();
-      renderDockAndHeader();
-      return;
-    }
-    sendIpc({ cmd: "remove_custom_server", id });
+    });
   }
 
   function renderQuickServersPopover() {
-    const pop = document.getElementById("quick-servers-popover");
+    const pop = $("quick-servers-popover");
     if (!pop) return;
     const activeEl = document.activeElement;
     if (
@@ -3298,7 +3625,7 @@
       const srvAddrLower = srv && srv.address ? String(srv.address).toLowerCase() : "";
       const active = !!(sel && (sel.id === srv.id || (selAddrLower && srvAddrLower && selAddrLower === srvAddrLower)));
       const delBtn = isCustom
-        ? `<button type="button" class="btn-outline" style="height:23px;padding:0 6px;font-size:11px;" title="${t("Delete", "Supprimer")}" onclick="removeCustomServer(event, '${escapeJsStr(srv.id)}')">&times;</button>`
+        ? `<button type="button" class="btn-outline" style="height:23px;padding:0 6px;font-size:11px;" aria-label="${escapeHtml(t("Delete server", "Supprimer le serveur"))}" title="${escapeHtml(t("Delete", "Supprimer"))}" onclick="removeCustomServer(event, '${escapeJsStr(srv.id)}')">&times;</button>`
         : "";
       return `
         <div class="qs-row ${active ? "active" : ""}" onclick="selectQuickServerTarget('${escapeJsStr(srv.id)}', '${escapeJsStr(srv.name)}', '${escapeJsStr(srv.address)}')">
@@ -3320,7 +3647,10 @@
     pop.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:0 2px 2px;">
         <span style="font-size:11px;font-weight:600;letter-spacing:0.05em;text-transform:uppercase;color:var(--text-secondary);">${t("Direct Connect", "Connexion directe")}</span>
-        <span style="font-size:10px;color:var(--text-muted);">1-click</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span style="font-size:10px;color:var(--text-muted);">1-click</span>
+          ${renderCloseBtn("quick-servers", t("Close Quick Servers", "Fermer Serveurs rapides"), "compact")}
+        </div>
       </div>
       <div class="qs-list">${rowsHtml}</div>
       <div class="qs-add-row">
@@ -3336,30 +3666,19 @@
     const activeCustomId = state.active_custom_profile_id || null;
     const customProfiles = Array.isArray(state.custom_profiles) ? state.custom_profiles : [];
 
-    const strip = document.getElementById("profile-strip");
+    const strip = $("profile-strip");
     if (strip) {
-      let pillsHtml = `
-        <button type="button" class="prof-pill ${p === "fps" && !activeCustomId ? "active" : ""}" id="prof-fps" onclick="selectProfile('fps')">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-          <span>FPS</span>
-        </button>
-        <button type="button" class="prof-pill ${p === "balanced" && !activeCustomId ? "active" : ""}" id="prof-balanced" onclick="selectProfile('balanced')">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
-          <span>${t("Balanced", "Équilibré")}</span>
-        </button>
-        <button type="button" class="prof-pill ${p === "quality" && !activeCustomId ? "active" : ""}" id="prof-quality" onclick="selectProfile('quality')">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-          <span>${t("Quality", "Qualité")}</span>
-        </button>
-      `;
+      const builtinPills = [
+        ["fps", `<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>`, "FPS"],
+        ["balanced", `<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>`, t("Balanced", "Équilibré")],
+        ["quality", `<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>`, t("Quality", "Qualité")]
+      ];
+      let pillsHtml = builtinPills.map(([id, svgBody, lbl]) =>
+        `<button type="button" class="prof-pill ${p === id && !activeCustomId ? "active" : ""}" id="prof-${id}" onclick="selectProfile('${id}')"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${svgBody}</svg><span>${lbl}</span></button>`
+      ).join("");
       for (const cp of customProfiles) {
-        const isAct = activeCustomId === cp.id;
-        pillsHtml += `
-          <button type="button" class="prof-pill ${isAct ? "active" : ""}" onclick="applyCustomProfile('${escapeJsStr(cp.id)}')">
-            <span>${escapeHtml(cp.name)}</span>
-            <span class="prof-del" title="${t("Delete", "Supprimer")}" onclick="deleteCustomProfile(event, '${escapeJsStr(cp.id)}')">&times;</span>
-          </button>
-        `;
+        const idJs = escapeJsStr(cp.id);
+        pillsHtml += `<button type="button" class="prof-pill ${activeCustomId === cp.id ? "active" : ""}" onclick="applyCustomProfile('${idJs}')"><span>${escapeHtml(cp.name)}</span><span class="prof-del" title="${t("Delete", "Supprimer")}" onclick="deleteCustomProfile(event, '${idJs}')">&times;</span></button>`;
       }
       strip.innerHTML = pillsHtml;
     }
@@ -3368,9 +3687,10 @@
       ? { fps: "FPS", balanced: "BALANCED", quality: "QUALITY", custom: "CUSTOM" }
       : { fps: "FPS", balanced: "ÉQUILIBRÉ", quality: "QUALITÉ", custom: "PERSONNALISÉ" };
     const matchedCustom = activeCustomId ? customProfiles.find((c) => c.id === activeCustomId) : null;
-    document.getElementById("engine-profile-badge").textContent = matchedCustom
-      ? matchedCustom.name.toUpperCase()
-      : (profNames[p] || profNames.custom);
+    const profBadge = $("engine-profile-badge");
+    if (profBadge) {
+      profBadge.textContent = matchedCustom ? matchedCustom.name.toUpperCase() : (profNames[p] || profNames.custom);
+    }
 
     const flavor = state.prefs.instance_flavor || "standard";
     const isVulkan = flavor === "vulkan_beta";
@@ -3379,45 +3699,35 @@
     });
 
     const selSrv = state.prefs.selected_server || null;
-    const kickerTxt = document.getElementById("hero-kicker-text");
-    const betaTag = document.getElementById("hero-beta-tag");
+    const kickerTxt = $("hero-kicker-text");
+    const betaTag = $("hero-beta-tag");
     if (kickerTxt) {
       const baseLabel = isVulkan ? "1.8.9 PureFPS Vulkan" : "1.8.9 PureFPS · Forge";
       kickerTxt.textContent = selSrv ? `${baseLabel} · → ${selSrv.name}` : baseLabel;
     }
-    if (betaTag) {
-      betaTag.style.display = isVulkan ? "inline-flex" : "none";
-    }
+    if (betaTag) betaTag.style.display = isVulkan ? "inline-flex" : "none";
 
     const upd = state.update || {};
-    const brandVerEl = document.getElementById("brand-ver-badge");
-    if (brandVerEl && upd.current_version) {
-      brandVerEl.textContent = String(upd.current_version);
-    }
-    const updPill = document.getElementById("btn-update-pill");
-    const updLbl = document.getElementById("top-update-label");
-    const updFill = document.getElementById("top-update-fill");
+    const brandVerEl = $("brand-ver-badge");
+    if (brandVerEl && upd.current_version) brandVerEl.textContent = String(upd.current_version);
+    const updPill = $("btn-update-pill");
+    const updLbl = $("top-update-label");
+    const updFill = $("top-update-fill");
     if (updPill && updLbl && updFill) {
-      if (upd.status === "available") {
-        updPill.className = "update-pill visible";
-        updFill.style.width = "0%";
-        updLbl.textContent = `${t("Update", "Mise à jour")} v${upd.latest_version || ""}`;
-      } else if (upd.status === "downloading") {
-        updPill.className = "update-pill visible";
-        updFill.style.width = `${upd.download_percent || 0}%`;
-        updLbl.textContent = `${t("Downloading", "Téléchargement")} ${upd.download_percent || 0}%`;
-      } else if (upd.status === "ready_restart") {
-        updPill.className = "update-pill visible ready";
-        updFill.style.width = "0%";
-        updLbl.textContent = `${t("Restart", "Relancer")} v${upd.latest_version || ""}`;
-      } else {
-        updPill.className = "update-pill";
-        updFill.style.width = "0%";
-      }
+      const pct = upd.download_percent || 0;
+      const pillStates = {
+        available: ["update-pill visible", "0%", `${t("Update", "Mise à jour")} v${upd.latest_version || ""}`],
+        downloading: ["update-pill visible", `${pct}%`, `${t("Downloading", "Téléchargement")} ${pct}%`],
+        ready_restart: ["update-pill visible ready", "0%", `${t("Restart", "Relancer")} v${upd.latest_version || ""}`]
+      };
+      const st = pillStates[upd.status];
+      updPill.className = st ? st[0] : "update-pill";
+      updFill.style.width = st ? st[1] : "0%";
+      if (st) updLbl.textContent = st[2];
     }
 
-    const topLabel = document.getElementById("top-account-label");
-    const topAvatar = document.getElementById("top-avatar-box");
+    const topLabel = $("top-account-label");
+    const topAvatar = $("top-avatar-box");
     if (topLabel && topAvatar) {
       if (state.account) {
         topLabel.textContent = state.account.username;
@@ -3432,8 +3742,8 @@
     document.querySelectorAll("#launch-mode-seg .mode-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.mode === state.prefs.launch_mode);
     });
-    const offBtn = document.getElementById("btn-mode-offline");
-    const offLbl = document.getElementById("lbl-mode-offline");
+    const offBtn = $("btn-mode-offline");
+    const offLbl = $("lbl-mode-offline");
     if (offBtn) {
       offBtn.style.opacity = offlineUnlocked ? "1" : "0.52";
       offBtn.title = offlineUnlocked
@@ -3446,10 +3756,10 @@
         : t("Offline (Locked)", "Hors-ligne (Verrouillé)");
     }
 
-    const qsBtn = document.getElementById("btn-quick-servers");
+    const qsBtn = $("btn-quick-servers");
     if (qsBtn) {
       qsBtn.classList.toggle("active", !!selSrv);
-      const chipSpan = document.getElementById("quick-server-chip-label");
+      const chipSpan = $("quick-server-chip-label");
       if (chipSpan) {
         if (selSrv) {
           chipSpan.innerHTML = `${escapeHtml(selSrv.name)} <span class="qs-clear-x" title="${t("Main Menu", "Menu principal")}" onclick="clearSelectedQuickServer(event)">&times;</span>`;
@@ -3458,17 +3768,15 @@
         }
       }
     }
-    if (quickServersPopoverOpen) {
-      renderQuickServersPopover();
-    }
+    if (ModalManager.isOpen("quick-servers")) renderQuickServersPopover();
 
-    const launchBtn = document.getElementById("btn-launch");
-    const launchTxt = document.getElementById("launch-btn-text");
+    const launchBtn = $("btn-launch");
+    const launchTxt = $("launch-btn-text");
     if (launchBtn) launchBtn.classList.toggle("running", !!state.game_running);
     if (launchTxt) launchTxt.textContent = state.game_running ? t("PLAYING", "EN JEU") : t("LAUNCH", "LANCER");
 
     const uname = state.account ? state.account.username : (state.prefs.offline_username || "MashPlayer");
-    const prevUserEl = document.getElementById("mc-prev-user");
+    const prevUserEl = $("mc-prev-user");
     if (prevUserEl) prevUserEl.textContent = uname;
   }
 
@@ -3528,6 +3836,22 @@
     });
   }
 
+  function syncModSearchClearBtn() {
+    const inp = $("mod-search");
+    const btn = $("btn-mod-search-clear");
+    if (!inp || !btn) return;
+    btn.classList.toggle("visible", inp.value.length > 0);
+  }
+
+  function clearModSearch(refocus) {
+    const inp = $("mod-search");
+    if (!inp) return;
+    inp.value = "";
+    syncModSearchClearBtn();
+    renderModules();
+    if (refocus) inp.focus();
+  }
+
   function renderModules() {
     const en = isEn();
     const catBar = $("mod-cat-bar");
@@ -3540,6 +3864,7 @@
       catBar.innerHTML = pills;
     }
 
+    syncModSearchClearBtn();
     const searchEl = $("mod-search");
     const qNorm = normalizeSearchText((searchEl && searchEl.value) || "");
     const qCompact = qNorm.replace(/\s+/g, "");
@@ -3564,6 +3889,9 @@
       const attrs = `data-mod-id="${escapeHtml(m.id)}" onclick="toggleCatalogModule('${escapeJsStr(m.id)}')"`;
       html += renderSettingRowHtml(on, attrs, moduleIconFor(m), `${escapeHtml(primaryTitle)}${subTag}`, modDesc(m));
     }
+    if (!html) {
+      html = `<div style="grid-column:1/-1;padding:24px 16px;text-align:center;color:var(--text-muted);font-size:12px;border:1px dashed var(--border-hairline);border-radius:10px;">${hasSearch ? escapeHtml(t("No modules match your search.", "Aucun module ne correspond à votre recherche.")) : escapeHtml(t("No active modules in this category.", "Aucun module actif dans cette catégorie."))}</div>`;
+    }
     grid.innerHTML = html;
   }
 
@@ -3586,8 +3914,23 @@
 
   function deleteInstalledMod(fileName) {
     if (!fileName) return;
-    MashSfx.click();
-    sendIpc({ cmd: "delete_third_party_mod", file_name: fileName });
+    openConfirmModal({
+      title: t("Delete Mod", "Supprimer le mod"),
+      message: t(
+        `Permanently delete "${fileName}" from the mods folder?`,
+        `Supprimer définitivement « ${fileName} » du dossier mods ?`
+      ),
+      confirmLabel: t("Delete", "Supprimer"),
+      onConfirm: () => {
+        if (!hasNativeIpc()) {
+          state.installed_mods = (state.installed_mods || []).filter((m) => m.file_name !== fileName);
+          renderModsView();
+          showToast(t(`Mod "${fileName}" deleted.`, `Mod « ${fileName} » supprimé.`), false);
+          return;
+        }
+        sendIpc({ cmd: "delete_third_party_mod", file_name: fileName });
+      }
+    });
   }
 
   function renderModsView() {
@@ -3653,47 +3996,41 @@
 
   function formatRamLabel(mb) {
     const n = Number(mb) || 3072;
-    if (isEn()) {
-      const gb = (n / 1024).toLocaleString("en-US", { maximumFractionDigits: 1 });
-      return `${n.toLocaleString("en-US")} MB (${gb} GB)`;
-    }
-    const go = (n / 1024).toLocaleString("fr-FR", { maximumFractionDigits: 1 });
-    return `${n.toLocaleString("fr-FR")} Mo (${go} Go)`;
+    const en = isEn();
+    const loc = en ? "en-US" : "fr-FR";
+    const g = (n / 1024).toLocaleString(loc, { maximumFractionDigits: 1 });
+    return `${n.toLocaleString(loc)} ${en ? "MB" : "Mo"} (${g} ${en ? "GB" : "Go"})`;
   }
 
   function renderSystem() {
-    const en = isEn();
-    const btnEn = document.getElementById("btn-lang-en");
-    const btnFr = document.getElementById("btn-lang-fr");
-    if (btnEn) btnEn.classList.toggle("active", en);
-    if (btnFr) btnFr.classList.toggle("active", !en);
+    const syncInput = (id, val) => {
+      const el = $(id);
+      if (el && document.activeElement !== el) el.value = val;
+      return el;
+    };
 
     setSlider("rng-ram", "lbl-ram", formatRamLabel(state.prefs.ram_mb), "", state.prefs.ram_mb);
-    const offInput = document.getElementById("inp-offline-name");
+    const offInput = syncInput("inp-offline-name", state.prefs.offline_username || "MashPlayer");
     if (offInput) {
       offInput.disabled = !state.offline_unlocked;
       offInput.style.opacity = state.offline_unlocked ? "1" : "0.52";
       offInput.title = state.offline_unlocked
         ? ""
         : t("Sign in with a valid Minecraft Microsoft account first to unlock Offline mode", "Connectez d'abord un compte Microsoft Minecraft valide pour débloquer le mode hors-ligne");
-      if (document.activeElement !== offInput) {
-        offInput.value = state.prefs.offline_username || "MashPlayer";
-      }
     }
-    const javaInput = document.getElementById("inp-java-path");
-    if (javaInput && document.activeElement !== javaInput) {
-      javaInput.value = state.prefs.java_path || "";
-    }
-    const javaBadge = document.getElementById("java-probe-badge");
+    syncInput("inp-java-path", state.prefs.java_path || "");
+    syncInput("inp-game-dir", state.prefs.game_dir || "");
+    syncInput("inp-gh-repo", state.prefs.github_repo || "MyMasha/ProjectFPS");
+
+    const javaBadge = $("java-probe-badge");
     if (javaBadge) {
       javaBadge.textContent = state.java_status_label || "Java 8";
       javaBadge.className = "updater-badge " + (state.java_needs_upgrade ? "gold" : "ok");
     }
-    const osBadge = document.getElementById("os-compat-badge");
-    if (osBadge) {
-      osBadge.textContent = state.os_compat_label || "Windows 10/11";
-    }
-    const temurinBtn = document.getElementById("btn-install-temurin");
+    const osBadge = $("os-compat-badge");
+    if (osBadge) osBadge.textContent = state.os_compat_label || "Windows 10/11";
+
+    const temurinBtn = $("btn-install-temurin");
     if (temurinBtn) {
       temurinBtn.disabled = !!state.java_installing;
       temurinBtn.style.opacity = state.java_installing ? "0.55" : "1";
@@ -3702,67 +4039,49 @@
         : (state.java_needs_upgrade ? t("Install Temurin 8", "Installer Temurin 8") : "Temurin 8");
     }
 
-    const gameDirTitle = document.getElementById("lbl-game-dir-title");
+    const gameDirTitle = $("lbl-game-dir-title");
     if (gameDirTitle) {
-      const isVulkan = state.prefs.instance_flavor === "vulkan_beta";
-      gameDirTitle.textContent = isVulkan
+      gameDirTitle.textContent = state.prefs.instance_flavor === "vulkan_beta"
         ? t("Minecraft 1.8.9 Directory (.PureFPS — Vulkan Beta base)", "Dossier Minecraft 1.8.9 (.PureFPS — base Vulkan Bêta)")
         : t("Minecraft 1.8.9 Directory (.PureFPS)", "Dossier Minecraft 1.8.9 (.PureFPS)");
     }
-    const gameDirInput = document.getElementById("inp-game-dir");
-    if (gameDirInput && document.activeElement !== gameDirInput) {
-      gameDirInput.value = state.prefs.game_dir || "";
-    }
 
-    const repoInput = document.getElementById("inp-gh-repo");
-    if (repoInput && document.activeElement !== repoInput) {
-      repoInput.value = state.prefs.github_repo || "MyMasha/ProjectFPS";
-    }
-    const autoRow = document.getElementById("row-auto-upd");
-    if (autoRow) {
-      autoRow.classList.toggle("is-on", state.prefs.auto_update_check !== false);
-    }
+    const autoRow = $("row-auto-upd");
+    if (autoRow) autoRow.classList.toggle("is-on", state.prefs.auto_update_check !== false);
 
     const upd = state.update || {};
-    const stBadge = document.getElementById("upd-status-badge");
-    const msgEl = document.getElementById("upd-message");
-    const progWrap = document.getElementById("upd-progress-wrap");
-    const progBar = document.getElementById("upd-progress-bar");
-    const checkBtn = document.getElementById("btn-upd-check");
-    const actBtn = document.getElementById("btn-upd-action");
+    const stBadge = $("upd-status-badge");
+    const msgEl = $("upd-message");
+    const progWrap = $("upd-progress-wrap");
+    const progBar = $("upd-progress-bar");
+    const checkBtn = $("btn-upd-check");
+    const actBtn = $("btn-upd-action");
 
-    const curVer = upd.current_version || "1.0.0";
+    const curVer = upd.current_version || "1.0.4";
     const modVer = upd.installed_jar_version ? ` • Mod v${upd.installed_jar_version}` : "";
-    if (msgEl) msgEl.textContent = upd.message || `MashClient v${curVer}${modVer}`;
+    const updDefaultIdle = upd.status === "idle" && (!upd.message || upd.message === "Ready to check for updates.");
+    if (msgEl) {
+      msgEl.textContent = updDefaultIdle
+        ? t("Ready to check for updates.", "Prêt à vérifier les mises à jour.")
+        : (upd.message || `MashClient v${curVer}${modVer}`);
+    }
 
     if (stBadge) {
-      if (upd.status === "available") {
-        stBadge.className = "updater-badge gold";
-        stBadge.textContent = `v${upd.latest_version} ${t("available", "disponible")}`;
-      } else if (upd.status === "downloading") {
-        stBadge.className = "updater-badge gold";
-        stBadge.textContent = `${upd.download_percent || 0}%`;
-      } else if (upd.status === "ready_restart") {
-        stBadge.className = "updater-badge ok";
-        stBadge.textContent = `v${upd.latest_version || curVer} ${t("ready", "prête")}`;
-      } else if (upd.status === "up_to_date") {
-        stBadge.className = "updater-badge ok";
-        stBadge.textContent = `${t("Up to date", "À jour")} (v${curVer})`;
-      } else if (upd.status === "checking") {
-        stBadge.className = "updater-badge";
-        stBadge.textContent = t("Checking...", "Vérification...");
-      } else if (upd.status === "error") {
-        stBadge.className = "updater-badge err";
-        stBadge.textContent = t("Error", "Erreur");
-      } else {
-        stBadge.className = "updater-badge";
-        stBadge.textContent = `v${curVer}${modVer}`;
-      }
+      const badgeMap = {
+        available: ["updater-badge gold", `v${upd.latest_version} ${t("available", "disponible")}`],
+        downloading: ["updater-badge gold", `${upd.download_percent || 0}%`],
+        ready_restart: ["updater-badge ok", `v${upd.latest_version || curVer} ${t("ready", "prête")}`],
+        up_to_date: ["updater-badge ok", `${t("Up to date", "À jour")} (v${curVer})`],
+        checking: ["updater-badge", t("Checking...", "Vérification...")],
+        error: ["updater-badge err", t("Error", "Erreur")]
+      };
+      const entry = badgeMap[upd.status] || ["updater-badge", `v${curVer}${modVer}`];
+      stBadge.className = entry[0];
+      stBadge.textContent = entry[1];
     }
 
     if (progWrap && progBar) {
-      const showProg = upd.status === "downloading" || upd.status === "ready_restart";
-      progWrap.classList.toggle("active", showProg);
+      progWrap.classList.toggle("active", upd.status === "downloading" || upd.status === "ready_restart");
       progBar.style.width = `${upd.download_percent || 0}%`;
     }
 
@@ -3772,16 +4091,13 @@
     }
 
     if (actBtn) {
-      if (upd.status === "available") {
-        actBtn.style.display = "inline-flex";
+      const actLabel = upd.status === "available"
+        ? `${t("Install", "Installer")} v${upd.latest_version || ""}`
+        : (upd.status === "ready_restart" ? t("Restart", "Relancer") : null);
+      actBtn.style.display = actLabel ? "inline-flex" : "none";
+      if (actLabel) {
         actBtn.style.alignItems = "center";
-        actBtn.textContent = `${t("Install", "Installer")} v${upd.latest_version || ""}`;
-      } else if (upd.status === "ready_restart") {
-        actBtn.style.display = "inline-flex";
-        actBtn.style.alignItems = "center";
-        actBtn.textContent = t("Restart", "Relancer");
-      } else {
-        actBtn.style.display = "none";
+        actBtn.textContent = actLabel;
       }
     }
   }
@@ -3789,12 +4105,12 @@
   function triggerManualUpdateCheck() {
     if (!hasNativeIpc()) {
       state.update.status = "available";
-      state.update.latest_version = "1.0.0";
+      state.update.latest_version = "1.0.5";
       state.update.has_jar_update = true;
       state.update.has_exe_update = true;
-      state.update.message = t("Version v1.0.0 available.", "Version v1.0.0 disponible.");
+      state.update.message = t("Version v1.0.5 available.", "Version v1.0.5 disponible.");
       renderAll();
-      showToast(t("Update v1.0.0 available.", "Mise à jour v1.0.0 disponible."), false);
+      showToast(t("Update v1.0.5 available.", "Mise à jour v1.0.5 disponible."), false);
       return;
     }
     sendIpc({ cmd: "check_updates", manual: true });
@@ -3852,11 +4168,11 @@
   }
 
   function setSlider(id, lblId, displayVal, suffix, rawVal) {
-    const el = document.getElementById(id);
+    const el = $(id);
     if (el && document.activeElement !== el) {
       el.value = rawVal !== undefined ? rawVal : displayVal;
     }
-    const lbl = document.getElementById(lblId);
+    const lbl = $(lblId);
     if (lbl) lbl.textContent = displayVal + suffix;
   }
 
@@ -3897,10 +4213,26 @@
 
   let logBuffer = null;
 
-  function clearLogs() {
+  function clearLogs(withFeedback) {
     const pre = $("log-console");
     logBuffer = t("[MashClient] Log cleared.\n", "[MashClient] Journal effacé.\n");
     if (pre) pre.textContent = logBuffer;
+    if (withFeedback !== false) {
+      showToast(t("Console log cleared.", "Journal effacé."), false);
+    }
+  }
+
+  function copyLogs() {
+    const pre = $("log-console");
+    const text = (pre && pre.textContent) || logBuffer || "";
+    if (!text.trim()) {
+      showToast(t("Console log is empty.", "Le journal est vide."), true);
+      return;
+    }
+    copyTextToClipboard(
+      text,
+      t("Console log copied to clipboard.", "Journal copié dans le presse-papiers.")
+    );
   }
 
   function appendLog(line) {
@@ -3911,15 +4243,6 @@
     if (logBuffer.length > 24000) logBuffer = logBuffer.slice(-18000);
     pre.textContent = logBuffer;
     pre.scrollTop = pre.scrollHeight;
-  }
-
-  function showToast(msg, isError) {
-    const el = document.getElementById("toast");
-    if (!el) return;
-    el.textContent = String(msg == null ? "" : msg);
-    el.className = "toast show" + (isError ? " error" : "");
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.className = "toast"; }, 4000);
   }
 
   function escapeHtml(s) {
@@ -3956,7 +4279,7 @@
     renderSystem();
     renderLaunchProgress(state.launch_progress);
     renderAccountModal();
-    if (hudStudioOpen && !hudDragState) renderHudStudio();
+    if (ModalManager.isOpen("hud-studio") && !hudDragState) renderHudStudio();
     syncMenuAmbient();
   }
 
@@ -3964,10 +4287,8 @@
     const next = !!susp;
     if (mashSuspended === next) return;
     mashSuspended = next;
-    const glCanvas = document.getElementById("singularity-canvas");
-    if (glCanvas) {
-      glCanvas.style.display = mashSuspended ? "none" : "block";
-    }
+    const glCanvas = $("singularity-canvas");
+    if (glCanvas) glCanvas.style.display = mashSuspended ? "none" : "block";
     MashSfx.suspendEngine(mashSuspended);
     syncMenuAmbient();
     if (!mashSuspended && typeof mashResumeRenderFn === "function") {
@@ -4607,14 +4928,12 @@
   }
 
   (function boot() {
-    const brandImg = document.getElementById("brand-logo-img");
-    const prevImg = document.getElementById("mc-preview-logo");
-    const hudImg = document.getElementById("launch-hud-logo");
-    if (brandImg && prevImg) {
-      prevImg.src = brandImg.src;
-    }
-    if (brandImg && hudImg) {
-      hudImg.src = brandImg.src;
+    const brandImg = $("brand-logo-img");
+    if (brandImg) {
+      const prevImg = $("mc-preview-logo");
+      const hudImg = $("launch-hud-logo");
+      if (prevImg) prevImg.src = brandImg.src;
+      if (hudImg) hudImg.src = brandImg.src;
     }
 
     const params = new URLSearchParams(window.location.search);
@@ -4629,12 +4948,12 @@
       lensOffsetCurrentX = 0.0;
       state.update = {
         status: "available",
-        current_version: "1.0.0",
-        installed_jar_version: "1.0.0",
-        latest_version: "1.0.1",
-        release_notes: "MashClient 1.0.1",
+        current_version: "1.0.4",
+        installed_jar_version: "1.0.4",
+        latest_version: "1.0.5",
+        release_notes: "MashClient 1.0.5",
         download_percent: 0,
-        message: "Mise à jour v1.0.1 disponible.",
+        message: t("Update v1.0.5 available.", "Mise à jour v1.0.5 disponible."),
         has_exe_update: true,
         has_jar_update: true
       };
@@ -4643,22 +4962,22 @@
       fixedDemoTimeSec = 18.6;
       lensOffsetCurrentX = 0.0;
       plungeProgress = 0.66;
-      const shell = document.getElementById("launcher-shell");
-      shell.style.transition = "none";
-      shell.style.opacity = "0.14";
-      shell.style.transform = "scale(1.05)";
-      shell.style.filter = "blur(5px)";
-      document.querySelector(".cinema-vignette").style.opacity = "0";
+      const shell = $("launcher-shell");
+      if (shell) shell.style.cssText = "transition:none;opacity:0.14;transform:scale(1.05);filter:blur(5px);";
+      const vig = document.querySelector(".cinema-vignette");
+      if (vig) vig.style.opacity = "0";
     } else if (demo === "horizon") {
       fixedDemoTimeSec = 20.0;
       document.body.classList.add("plunging");
       plungeProgress = 1.0;
-      document.getElementById("horizon-blackout").classList.add("active");
+      const hb = $("horizon-blackout");
+      if (hb) hb.classList.add("active");
     } else if (demo === "mcmenu") {
       fixedDemoTimeSec = 20.0;
       document.body.classList.add("plunging");
       plungeProgress = 1.0;
-      document.getElementById("mc-menu-preview").classList.add("visible");
+      const mp = $("mc-menu-preview");
+      if (mp) mp.classList.add("visible");
     } else if (demo === "msmodal") {
       fixedDemoTimeSec = 12.5;
       state.device_code = { user_code: "6PSL-H5SY", verification_uri: "https://www.microsoft.com/link" };
@@ -4666,6 +4985,7 @@
       fixedDemoTimeSec = 12.5;
     }
 
+    initOverlaysAndControls();
     renderAll();
     initBlackHoleRenderer();
     sendIpc({ cmd: "ui_ready" });

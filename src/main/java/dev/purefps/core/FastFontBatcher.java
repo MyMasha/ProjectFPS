@@ -110,10 +110,10 @@ public final class FastFontBatcher {
 
     public static void setCpuTransform(float offsetX, float offsetY, float offsetZ, float scale) {
         cpuTransformActive = true;
-        cpuOffsetX = offsetX;
-        cpuOffsetY = offsetY;
-        cpuOffsetZ = offsetZ;
-        cpuScale = scale;
+        cpuOffsetX = Float.isFinite(offsetX) ? offsetX : 0.0F;
+        cpuOffsetY = Float.isFinite(offsetY) ? offsetY : 0.0F;
+        cpuOffsetZ = Float.isFinite(offsetZ) ? offsetZ : 0.0F;
+        cpuScale = Float.isFinite(scale) ? scale : 1.0F;
     }
 
     public static void clearCpuTransform() {
@@ -182,7 +182,11 @@ public final class FastFontBatcher {
 
         ByteBuffer buf = ensureBuffer();
         int off = batchedVertices * VERTEX_STRIDE_BYTES;
-        if (batchedVertices == 0 || buf.limit() < off + (VERTS_PER_QUAD * VERTEX_STRIDE_BYTES)) {
+        int quadBytes = VERTS_PER_QUAD * VERTEX_STRIDE_BYTES;
+        if (off < 0 || off + quadBytes > buf.capacity()) {
+            return;
+        }
+        if (batchedVertices == 0 || buf.limit() < off + quadBytes) {
             buf.clear();
         }
         // Ordre QuadIndexBuffer {0,1,2, 2,3,0} : v0=TL, v1=BL, v2=BR, v3=TR (winding strictement identique Vanilla)
@@ -214,7 +218,11 @@ public final class FastFontBatcher {
 
         ByteBuffer dbuf = ensureDecorBuffer();
         int off = batchedDecorVertices * VERTEX_STRIDE_BYTES;
-        if (batchedDecorVertices == 0 || dbuf.limit() < off + (VERTS_PER_QUAD * VERTEX_STRIDE_BYTES)) {
+        int quadBytes = VERTS_PER_QUAD * VERTEX_STRIDE_BYTES;
+        if (off < 0 || off + quadBytes > dbuf.capacity()) {
+            return;
+        }
+        if (batchedDecorVertices == 0 || dbuf.limit() < off + quadBytes) {
             dbuf.clear();
         }
 
@@ -236,26 +244,26 @@ public final class FastFontBatcher {
     }
 
     private static int packRgbaCached(float r, float g, float b, float a) {
-        if (colorCacheValid && r == lastColorR && g == lastColorG && b == lastColorB && a == lastColorA) {
+        float sr = Float.isFinite(r) ? r : 1.0F;
+        float sg = Float.isFinite(g) ? g : 1.0F;
+        float sb = Float.isFinite(b) ? b : 1.0F;
+        float sa = Float.isFinite(a) ? a : 1.0F;
+        if (colorCacheValid && sr == lastColorR && sg == lastColorG && sb == lastColorB && sa == lastColorA) {
             return lastPackedRgba;
         }
-        lastColorR = r;
-        lastColorG = g;
-        lastColorB = b;
-        lastColorA = a;
-        int ir = clampByte((int) (r * 255.0F + 0.5F));
-        int ig = clampByte((int) (g * 255.0F + 0.5F));
-        int ib = clampByte((int) (b * 255.0F + 0.5F));
-        int ia = clampByte((int) (a * 255.0F + 0.5F));
+        lastColorR = sr;
+        lastColorG = sg;
+        lastColorB = sb;
+        lastColorA = sa;
+        int ir = PureFPSMath.clampByte((int) (sr * 255.0F + 0.5F));
+        int ig = PureFPSMath.clampByte((int) (sg * 255.0F + 0.5F));
+        int ib = PureFPSMath.clampByte((int) (sb * 255.0F + 0.5F));
+        int ia = PureFPSMath.clampByte((int) (sa * 255.0F + 0.5F));
         lastPackedRgba = IS_LITTLE_ENDIAN
                 ? ((ia << 24) | (ib << 16) | (ig << 8) | ir)
                 : ((ir << 24) | (ig << 16) | (ib << 8) | ia);
         colorCacheValid = true;
         return lastPackedRgba;
-    }
-
-    private static int clampByte(int v) {
-        return v < 0 ? 0 : (v > 255 ? 255 : v);
     }
 
     public static void flushIfPending() {
@@ -292,18 +300,25 @@ public final class FastFontBatcher {
         ringWriteVert = 0;
     }
 
-    static void finishFlushReset() {
+    private static void clearScratchBuffers() {
         if (vertexBuffer != null) {
             vertexBuffer.clear();
         }
         if (decorBuffer != null) {
             decorBuffer.clear();
         }
+    }
+
+    static void finishFlushReset() {
+        clearScratchBuffers();
         batchedVertices = 0;
         batchedDecorVertices = 0;
     }
 
     private static int advanceRingWriteVert(int verts) {
+        if (verts <= 0 || verts > RING_CAPACITY_VERTS) {
+            return 0;
+        }
         if (ringWriteVert + verts > RING_CAPACITY_VERTS) {
             ringWriteVert = 0;
         }
@@ -366,14 +381,17 @@ public final class FastFontBatcher {
                 return false;
             }
             OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-            if (glyphVaoId <= 0) {
-                glyphVaoId = createFontVao(eboId, true);
+            try {
+                if (glyphVaoId <= 0) {
+                    glyphVaoId = createFontVao(eboId, true);
+                }
+                if (decorVaoId <= 0) {
+                    decorVaoId = createFontVao(eboId, false);
+                }
+            } finally {
+                GL30.glBindVertexArray(0);
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             }
-            if (decorVaoId <= 0) {
-                decorVaoId = createFontVao(eboId, false);
-            }
-            GL30.glBindVertexArray(0);
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             return glyphVaoId > 0 && decorVaoId > 0;
         }
         return true;
@@ -398,13 +416,21 @@ public final class FastFontBatcher {
                     GL15.GL_ARRAY_BUFFER, byteOffset, byteLen, MAP_FLAGS_UNSYNC, mappedScratch);
             if (mapped != null) {
                 mappedScratch = mapped;
+                boolean copied = false;
                 try {
-                    mapped.clear();
-                    mapped.put(src);
+                    if (mapped.capacity() >= byteLen) {
+                        mapped.clear();
+                        mapped.put(src);
+                        copied = true;
+                    }
                 } finally {
                     GL15.glUnmapBuffer(GL15.GL_ARRAY_BUFFER);
                 }
-                return baseVert;
+                if (copied) {
+                    return baseVert;
+                }
+                src.position(0);
+                src.limit(byteLen);
             }
         }
         GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, byteOffset, src);
@@ -414,12 +440,15 @@ public final class FastFontBatcher {
     private static void drawBatchBuffer(ByteBuffer buf, int verts, boolean textured, boolean useRingVao, boolean useLegacyVbo) {
         if (useRingVao) {
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-            int baseVert = uploadSliceToRing(buf, verts, true);
-            GL30.glBindVertexArray(textured ? glyphVaoId : decorVaoId);
             try {
-                GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, (verts >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
+                int baseVert = uploadSliceToRing(buf, verts, true);
+                GL30.glBindVertexArray(textured ? glyphVaoId : decorVaoId);
+                try {
+                    GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, (verts >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
+                } finally {
+                    GL30.glBindVertexArray(0);
+                }
             } finally {
-                GL30.glBindVertexArray(0);
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             }
         } else if (useLegacyVbo) {
@@ -461,12 +490,7 @@ public final class FastFontBatcher {
             GlStateManager.resetColor();
             GlStateManager.color(lastColorR, lastColorG, lastColorB, lastColorA);
         } finally {
-            if (vertexBuffer != null) {
-                vertexBuffer.clear();
-            }
-            if (decorBuffer != null) {
-                decorBuffer.clear();
-            }
+            clearScratchBuffers();
         }
     }
 
@@ -484,22 +508,35 @@ public final class FastFontBatcher {
 
     private static void drawLegacyVbo(ByteBuffer buf, int verts, boolean textured) {
         int eboId = QuadIndexBuffer.ensureIndexBufferReady(verts);
+        if (eboId <= 0) {
+            drawClientArrays(buf, verts, textured);
+            return;
+        }
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-        long byteOff = (long) uploadSliceToRing(buf, verts, false) * VERTEX_STRIDE_BYTES;
+        try {
+            long byteOff = (long) uploadSliceToRing(buf, verts, false) * VERTEX_STRIDE_BYTES;
 
-        setFontClientStates(true, textured);
-        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, byteOff);
-        if (textured) {
-            GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, byteOff + 12L);
+            setFontClientStates(true, textured);
+            try {
+                GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, byteOff);
+                if (textured) {
+                    GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, byteOff + 12L);
+                }
+                GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE_BYTES, byteOff + 20L);
+
+                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+                try {
+                    GL11.glDrawElements(GL11.GL_TRIANGLES, (verts >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L);
+                } finally {
+                    GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+                }
+            } finally {
+                setFontClientStates(false, textured);
+            }
+        } finally {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
-        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE_BYTES, byteOff + 20L);
-
-        GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-        GL11.glDrawElements(GL11.GL_TRIANGLES, (verts >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L);
-        GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-        setFontClientStates(false, textured);
     }
 
     private static void drawClientArrays(ByteBuffer buf, int verts, boolean textured) {
@@ -508,18 +545,20 @@ public final class FastFontBatcher {
         }
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
         setFontClientStates(true, textured);
-
-        buf.position(0);
-        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, buf);
-        if (textured) {
-            buf.position(12);
-            GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, buf);
+        try {
+            buf.limit(verts * VERTEX_STRIDE_BYTES);
+            buf.position(0);
+            GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, buf);
+            if (textured) {
+                buf.position(12);
+                GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, buf);
+            }
+            buf.position(20);
+            GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE_BYTES, buf);
+            GL11.glDrawArrays(GL11.GL_QUADS, 0, verts);
+        } finally {
+            setFontClientStates(false, textured);
         }
-        buf.position(20);
-        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE_BYTES, buf);
-        GL11.glDrawArrays(GL11.GL_QUADS, 0, verts);
-
-        setFontClientStates(false, textured);
     }
 
     public static void invalidateGlState() {
@@ -531,9 +570,13 @@ public final class FastFontBatcher {
 
     public static void deleteGlResources() {
         invalidateGlState();
+        outerBatchDepth = 0;
+        clearCpuTransform();
         glyphVaoId = GlStateCache.deleteVaoSafe(glyphVaoId);
         decorVaoId = GlStateCache.deleteVaoSafe(decorVaoId);
         ringVboId = GlStateCache.deleteBufferSafe(ringVboId);
+        vertexBuffer = null;
+        decorBuffer = null;
         mappedScratch = null;
         ringWriteVert = 0;
         capsState = 0;

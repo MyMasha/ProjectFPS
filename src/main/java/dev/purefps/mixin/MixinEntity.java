@@ -181,6 +181,9 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache {
 
     @Unique
     private static int purefps$readCombinedLightFast(World world, int bx, int by, int bz) {
+        if (world == null || world.provider == null) {
+            return 0;
+        }
         Chunk chunk = world.getChunkFromChunkCoords(bx >> 4, bz >> 4);
         if (chunk == null || chunk.isEmpty()) {
             return 0;
@@ -193,7 +196,8 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache {
             return sky << 20;
         }
         ExtendedBlockStorage[] storages = chunk.getBlockStorageArray();
-        ExtendedBlockStorage storage = (storages != null) ? storages[by >> 4] : null;
+        int sectionY = by >> 4;
+        ExtendedBlockStorage storage = (storages != null && sectionY >= 0 && sectionY < storages.length) ? storages[sectionY] : null;
         if (storage == null) {
             int sky = world.provider.getHasNoSky() ? 0 : (chunk.canSeeSky(WorldLookupCaches.acquirePos(bx, by, bz)) ? 15 : 0);
             return sky << 20;
@@ -201,7 +205,9 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache {
         int lx = bx & 15;
         int ly = by & 15;
         int lz = bz & 15;
-        char raw = storage.getData()[(ly << 8) | (lz << 4) | lx];
+        char[] data = storage.getData();
+        int idx = (ly << 8) | (lz << 4) | lx;
+        char raw = (data != null && idx < data.length) ? data[idx] : 0;
         if (raw == 0) {
             int sky = world.provider.getHasNoSky() ? 0 : storage.getExtSkylightValue(lx, ly, lz);
             int blk = storage.getExtBlocklightValue(lx, ly, lz);
@@ -212,6 +218,13 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache {
 
     @Unique
     private static float purefps$readBrightnessFast(World world, int bx, int by, int bz) {
+        if (world == null || world.provider == null) {
+            return 0.0F;
+        }
+        float[] table = world.provider.getLightBrightnessTable();
+        if (table == null || table.length < 16) {
+            return 0.0F;
+        }
         Chunk chunk = world.getChunkFromChunkCoords(bx >> 4, bz >> 4);
         if (chunk == null || chunk.isEmpty()) {
             return 0.0F;
@@ -221,20 +234,23 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache {
         }
         if (by >= 256) {
             int sky = world.provider.getHasNoSky() ? 0 : Math.max(0, 15 - world.getSkylightSubtracted());
-            return world.provider.getLightBrightnessTable()[sky & 15];
+            return table[sky & 15];
         }
         ExtendedBlockStorage[] storages = chunk.getBlockStorageArray();
-        ExtendedBlockStorage storage = (storages != null) ? storages[by >> 4] : null;
+        int sectionY = by >> 4;
+        ExtendedBlockStorage storage = (storages != null && sectionY >= 0 && sectionY < storages.length) ? storages[sectionY] : null;
         if (storage == null) {
             int sky = (world.provider.getHasNoSky() || !chunk.canSeeSky(WorldLookupCaches.acquirePos(bx, by, bz)))
                     ? 0
                     : Math.max(0, 15 - world.getSkylightSubtracted());
-            return world.provider.getLightBrightnessTable()[sky & 15];
+            return table[sky & 15];
         }
         int lx = bx & 15;
         int ly = by & 15;
         int lz = bz & 15;
-        char raw = storage.getData()[(ly << 8) | (lz << 4) | lx];
+        char[] data = storage.getData();
+        int idx = (ly << 8) | (lz << 4) | lx;
+        char raw = (data != null && idx < data.length) ? data[idx] : 0;
         if (raw == 0) {
             int sky = world.provider.getHasNoSky() ? 0 : storage.getExtSkylightValue(lx, ly, lz);
             int effSky = sky - world.getSkylightSubtracted();
@@ -242,7 +258,7 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache {
             int light = effSky > blk ? effSky : blk;
             if (light < 0) light = 0;
             if (light > 15) light = 15;
-            return world.provider.getLightBrightnessTable()[light];
+            return table[light];
         }
         return world.getLightBrightness(WorldLookupCaches.acquirePos(bx, by, bz));
     }

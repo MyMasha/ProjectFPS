@@ -99,26 +99,31 @@ public abstract class MixinChunkRenderDispatcher {
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void purefps$spawnExtraChunkWorkers(CallbackInfo ci) {
-        int targetWorkers = PureFPSConfig.resolveChunkWorkerThreads();
+        int targetWorkers = Math.max(1, PureFPSConfig.resolveChunkWorkerThreads());
         int targetBuilders = Math.max(5, targetWorkers + 4);
 
-        int extraBuilders = targetBuilders - 5;
-        for (int i = 0; i < extraBuilders; i++) {
-            this.queueFreeRenderBuilders.offer(new RegionRenderCacheBuilder());
+        if (this.queueFreeRenderBuilders != null) {
+            int extraBuilders = targetBuilders - 5;
+            for (int i = 0; i < extraBuilders; i++) {
+                this.queueFreeRenderBuilders.offer(new RegionRenderCacheBuilder());
+            }
         }
 
-        ChunkRenderDispatcher self = (ChunkRenderDispatcher) (Object) this;
-        int extraWorkers = targetWorkers - this.listThreadedWorkers.size();
-        int bgPriority = Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 2);
-        for (int i = 0; i < extraWorkers; i++) {
-            ChunkRenderWorker worker = new ChunkRenderWorker(self);
-            Thread thread = threadFactory.newThread(worker);
-            thread.setPriority(bgPriority);
-            thread.start();
-            this.listThreadedWorkers.add(worker);
+        if (this.listThreadedWorkers != null && threadFactory != null) {
+            ChunkRenderDispatcher self = (ChunkRenderDispatcher) (Object) this;
+            int extraWorkers = targetWorkers - this.listThreadedWorkers.size();
+            int bgPriority = Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 2);
+            for (int i = 0; i < extraWorkers; i++) {
+                ChunkRenderWorker worker = new ChunkRenderWorker(self);
+                Thread thread = threadFactory.newThread(worker);
+                if (thread != null) {
+                    thread.setPriority(bgPriority);
+                    thread.start();
+                    this.listThreadedWorkers.add(worker);
+                }
+            }
+            PureFPSConfig.activeChunkThreads = this.listThreadedWorkers.size();
         }
-
-        PureFPSConfig.activeChunkThreads = this.listThreadedWorkers.size();
     }
 
     /**
@@ -128,6 +133,9 @@ public abstract class MixinChunkRenderDispatcher {
     @Overwrite
     public boolean runChunkUploads(long finishTimeNano) {
         dev.purefps.core.ChunkRegionManager.drainPendingEmptyLayerChecks();
+        if (this.queueChunkUploads == null) {
+            return false;
+        }
         boolean uploadedAny = false;
         int uploadsCount = 0;
         long effectiveDeadline = finishTimeNano;
@@ -136,7 +144,7 @@ public abstract class MixinChunkRenderDispatcher {
             boolean initialBake = dev.purefps.core.SmartChunkUpdateScheduler.hasPendingInitialBake();
             long budgetNs = initialBake ? 1_200_000L : 750_000L;
             long autonomousDeadline = System.nanoTime() + budgetNs;
-            if (effectiveDeadline == 0L || autonomousDeadline < effectiveDeadline) {
+            if (effectiveDeadline == 0L || (autonomousDeadline - effectiveDeadline) < 0L) {
                 effectiveDeadline = autonomousDeadline;
             }
             maxUploads = initialBake ? 20 : 12;
@@ -179,10 +187,17 @@ public abstract class MixinChunkRenderDispatcher {
             RenderChunk chunkRenderer,
             CompiledChunk compiledChunkIn
     ) {
-        if (Minecraft.getMinecraft().isCallingFromMinecraftThread()) {
+        if (player == null || worldRendererIn == null || chunkRenderer == null) {
+            return Futures.immediateFuture(null);
+        }
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc != null && mc.isCallingFromMinecraftThread()) {
             if (OpenGlHelper.useVbo()) {
-                this.uploadVertexBuffer(worldRendererIn, chunkRenderer.getVertexBufferByLayer(player.ordinal()));
-            } else {
+                VertexBuffer vb = chunkRenderer.getVertexBufferByLayer(player.ordinal());
+                if (vb != null) {
+                    this.uploadVertexBuffer(worldRendererIn, vb);
+                }
+            } else if (chunkRenderer instanceof ListedRenderChunk) {
                 this.uploadDisplayList(
                         worldRendererIn,
                         ((ListedRenderChunk) chunkRenderer).getDisplayList(player, compiledChunkIn),
@@ -199,8 +214,10 @@ public abstract class MixinChunkRenderDispatcher {
                     chunkRenderer,
                     compiledChunkIn
             );
-            synchronized (this.queueChunkUploads) {
-                this.queueChunkUploads.add(task);
+            if (this.queueChunkUploads != null) {
+                synchronized (this.queueChunkUploads) {
+                    this.queueChunkUploads.add(task);
+                }
             }
             return task;
         }

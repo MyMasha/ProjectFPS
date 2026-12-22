@@ -104,7 +104,7 @@ public final class MenuCursorRenderer {
         BorderlessWindowHelper.setClientHardwareCursorBlank(true);
 
         MashModules.ensureRegistered();
-        int style = clampInt(MashFlags.menuCursorStyle, 0, 3);
+        int style = PureFPSMath.clampInt(MashFlags.menuCursorStyle, 0, 3);
         int fillArgb = resolveFillArgb(style);
         int outlineArgb = resolveOutlineArgb(style);
         boolean shadow = MashFlags.menuCursorShadow;
@@ -118,15 +118,19 @@ public final class MenuCursorRenderer {
         long nowNs = System.nanoTime();
         float dt = lastFrameNs == 0L ? 0.008F : (float) ((nowNs - lastFrameNs) * 1.0E-9D);
         lastFrameNs = nowNs;
-        if (dt < 0.0F || dt > 0.1F) {
+        if (!Float.isFinite(dt) || dt < 0.0F || dt > 0.1F) {
             dt = 0.008F;
+        }
+        if (!Float.isFinite(clickPulseAnim)) {
+            clickPulseAnim = 0.0F;
         }
         boolean leftDown = Mouse.isCreated() && Mouse.isButtonDown(0);
         float pulseTarget = (MashFlags.menuCursorClickPulse && leftDown) ? 1.0F : 0.0F;
         clickPulseAnim += (pulseTarget - clickPulseAnim) * Math.min(1.0F, dt * 22.0F);
 
-        float dpiScale = Math.max(0.85F, Math.min(2.25F, (float) dispH / 1080.0F));
-        float userScale = Math.max(0.65F, Math.min(2.20F, MashFlags.menuCursorScale));
+        float dpiScale = PureFPSMath.clamp((float) dispH / 1080.0F, 0.85F, 2.25F);
+        float rawUserScale = Float.isFinite(MashFlags.menuCursorScale) ? MashFlags.menuCursorScale : 1.0F;
+        float userScale = PureFPSMath.clamp(rawUserScale, 0.65F, 2.20F);
         float pressShrink = 1.0F - 0.06F * clickPulseAnim;
         float totalScale = dpiScale * userScale * pressShrink;
 
@@ -169,20 +173,22 @@ public final class MenuCursorRenderer {
     private static void drawCursorQuadFast(
             int dispW, int dispH, float x0, float y0, float x1, float y1, int fillArgb
     ) {
-        boolean pushedMatrices = false;
+        boolean pushedProj = false;
+        boolean pushedMv = false;
         boolean enabledClientArrays = false;
         boolean useVbo = false;
         try {
             GlStateManager.viewport(0, 0, dispW, dispH);
             GlStateManager.matrixMode(GL11.GL_PROJECTION);
             GlStateManager.pushMatrix();
+            pushedProj = true;
             GlStateManager.loadIdentity();
             GlStateManager.ortho(0.0D, (double) dispW, (double) dispH, 0.0D, -1.0D, 1.0D);
 
             GlStateManager.matrixMode(GL11.GL_MODELVIEW);
             GlStateManager.pushMatrix();
+            pushedMv = true;
             GlStateManager.loadIdentity();
-            pushedMatrices = true;
 
             GlStateManager.disableDepth();
             GlStateManager.depthMask(false);
@@ -268,7 +274,7 @@ public final class MenuCursorRenderer {
                 } catch (Exception | LinkageError ignored) {
                 }
             }
-            if (pushedMatrices) {
+            if (pushedProj || pushedMv) {
                 try {
                     GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
                     GlStateManager.colorMask(true, true, true, true);
@@ -276,10 +282,14 @@ public final class MenuCursorRenderer {
                     GlStateManager.enableAlpha();
                     GlStateManager.tryBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ZERO);
 
-                    GlStateManager.matrixMode(GL11.GL_MODELVIEW);
-                    GlStateManager.popMatrix();
-                    GlStateManager.matrixMode(GL11.GL_PROJECTION);
-                    GlStateManager.popMatrix();
+                    if (pushedMv) {
+                        GlStateManager.matrixMode(GL11.GL_MODELVIEW);
+                        GlStateManager.popMatrix();
+                    }
+                    if (pushedProj) {
+                        GlStateManager.matrixMode(GL11.GL_PROJECTION);
+                        GlStateManager.popMatrix();
+                    }
                     GlStateManager.matrixMode(GL11.GL_MODELVIEW);
                 } catch (Exception | LinkageError ignored) {
                 }
@@ -300,30 +310,33 @@ public final class MenuCursorRenderer {
             return;
         }
 
-        byte[] baseRgba = new byte[TEX_SIZE * TEX_SIZE * 4];
-        byte[] fillRgba = new byte[TEX_SIZE * TEX_SIZE * 4];
-        rasterizeCursorInternal(style, 0, outlineArgb, shadow, baseRgba, fillRgba);
+        try {
+            byte[] baseRgba = new byte[TEX_SIZE * TEX_SIZE * 4];
+            byte[] fillRgba = new byte[TEX_SIZE * TEX_SIZE * 4];
+            rasterizeCursorInternal(style, 0, outlineArgb, shadow, baseRgba, fillRgba);
 
-        if (uploadBuffer == null || uploadBuffer.capacity() < baseRgba.length) {
-            uploadBuffer = BufferUtils.createByteBuffer(baseRgba.length);
-        }
+            if (uploadBuffer == null || uploadBuffer.capacity() < baseRgba.length) {
+                uploadBuffer = BufferUtils.createByteBuffer(baseRgba.length);
+            }
 
-        if (baseTexId == 0) {
-            baseTexId = GL11.glGenTextures();
-        }
-        if (fillTexId == 0) {
-            fillTexId = GL11.glGenTextures();
-        }
-        if (baseTexId == 0 || fillTexId == 0) {
-            return;
-        }
+            if (baseTexId == 0) {
+                baseTexId = GL11.glGenTextures();
+            }
+            if (fillTexId == 0) {
+                fillTexId = GL11.glGenTextures();
+            }
+            if (baseTexId == 0 || fillTexId == 0) {
+                return;
+            }
 
-        uploadTextureRgba(baseTexId, baseRgba);
-        uploadTextureRgba(fillTexId, fillRgba);
+            uploadTextureRgba(baseTexId, baseRgba);
+            uploadTextureRgba(fillTexId, fillRgba);
 
-        builtStyle = style;
-        builtOutlineArgb = outlineArgb;
-        builtShadow = shadow;
+            builtStyle = style;
+            builtOutlineArgb = outlineArgb;
+            builtShadow = shadow;
+        } catch (Exception | LinkageError ignored) {
+        }
     }
 
     private static void uploadTextureRgba(int texId, byte[] rgba) {
@@ -383,7 +396,7 @@ public final class MenuCursorRenderer {
                         }
 
                         float sd = evaluateCursorSdf(x, y, style);
-                        float borderCov = clamp01((outlineWidth + 0.32F - sd) * (1.0F / 0.64F));
+                        float borderCov = PureFPSMath.clamp01((outlineWidth + 0.32F - sd) * (1.0F / 0.64F));
                         if (borderCov > 0.0F) {
                             float invB = 1.0F - borderCov;
                             pr = outR * borderCov + pr * invB;
@@ -392,7 +405,7 @@ public final class MenuCursorRenderer {
                             pa = borderCov + pa * invB;
                         }
 
-                        float fillCov = clamp01((0.28F - sd) * (1.0F / 0.56F));
+                        float fillCov = PureFPSMath.clamp01((0.28F - sd) * (1.0F / 0.56F));
                         if (splitLayers) {
                             accumFillA += fillCov;
                         } else if (fillCov > 0.0F) {
@@ -411,16 +424,16 @@ public final class MenuCursorRenderer {
                 }
 
                 int base = (py * TEX_SIZE + px) * 4;
-                baseOut[base] = (byte) clampInt(Math.round(accumPr * toByte), 0, 255);
-                baseOut[base + 1] = (byte) clampInt(Math.round(accumPg * toByte), 0, 255);
-                baseOut[base + 2] = (byte) clampInt(Math.round(accumPb * toByte), 0, 255);
-                baseOut[base + 3] = (byte) clampInt(Math.round(accumA * toByte), 0, 255);
+                baseOut[base] = (byte) PureFPSMath.clampByte(accumPr * toByte);
+                baseOut[base + 1] = (byte) PureFPSMath.clampByte(accumPg * toByte);
+                baseOut[base + 2] = (byte) PureFPSMath.clampByte(accumPb * toByte);
+                baseOut[base + 3] = (byte) PureFPSMath.clampByte(accumA * toByte);
 
                 if (splitLayers) {
                     fillOut[base] = (byte) 255;
                     fillOut[base + 1] = (byte) 255;
                     fillOut[base + 2] = (byte) 255;
-                    fillOut[base + 3] = (byte) clampInt(Math.round(accumFillA * toByte), 0, 255);
+                    fillOut[base + 3] = (byte) PureFPSMath.clampByte(accumFillA * toByte);
                 }
             }
         }
@@ -451,6 +464,9 @@ public final class MenuCursorRenderer {
     };
 
     public static float evaluateCursorSdf(float x, float y, int style) {
+        if (!Float.isFinite(x) || !Float.isFinite(y)) {
+            return 1000.0F;
+        }
         switch (style) {
             case 1:
                 return sdPolygon(x, y, POLY_MASH_CHEVRON);
@@ -488,7 +504,7 @@ public final class MenuCursorRenderer {
             float ex = wx - vx, ey = wy - vy;
             float dx = px - vx, dy = py - vy;
             float denom = Math.max(1.0E-6F, ex * ex + ey * ey);
-            float h = clamp01((dx * ex + dy * ey) / denom);
+            float h = PureFPSMath.clamp01((dx * ex + dy * ey) / denom);
             float bx = dx - ex * h, by = dy - ey * h;
             float distSq = bx * bx + by * by;
             if (distSq < dSq) {
@@ -502,13 +518,5 @@ public final class MenuCursorRenderer {
             }
         }
         return (float) sign * (float) Math.sqrt(dSq);
-    }
-
-    private static float clamp01(float v) {
-        return v < 0.0F ? 0.0F : (v > 1.0F ? 1.0F : v);
-    }
-
-    private static int clampInt(int v, int min, int max) {
-        return v < min ? min : (v > max ? max : v);
     }
 }

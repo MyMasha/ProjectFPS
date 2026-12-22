@@ -100,6 +100,9 @@ public class MixinLayerArmorBase {
             float headPitch,
             float scale
     ) {
+        if (model == null) {
+            return;
+        }
         if (PureFPSConfig.enabled
                 && dev.purefps.core.EntityModelBatcher.isBatchableLivingModel(model)
                 && dev.purefps.core.EntityModelBatcher.isSupported()) {

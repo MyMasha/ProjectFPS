@@ -81,6 +81,13 @@ public final class ChunkUploadTask implements Runnable {
     @Override
     public void run() {
         ByteBuffer prebaked = this.prebakedBuf.getAndSet(null);
+        if (this.dispatcher == null || this.layer == null || this.worldRenderer == null
+                || this.renderChunk == null || this.compiledChunk == null) {
+            if (prebaked != null) {
+                ChunkRegionManager.releaseWorkerTriBuffer(prebaked);
+            }
+            return;
+        }
         if (prebaked != null) {
             ChunkRegionManager.setPendingPrebakedUpload(
                     prebaked,
@@ -119,13 +126,15 @@ public final class ChunkUploadTask implements Runnable {
         int[] faceStarts = null;
         int[] faceCounts = null;
 
-        if (PureFPSConfig.enabled
+        if (dispatcher != null
+                && PureFPSConfig.enabled
                 && PureFPSConfig.regionMultiDraw
                 && layer != null
                 && layer.ordinal() < 3
                 && worldRenderer != null
                 && renderChunk != null
                 && renderChunk.getPosition() != null
+                && compiledChunk != null
                 && OpenGlHelper.useVbo()
                 && ChunkRegionManager.isMultiDrawReadyForWorkers()
                 && worldRenderer.getVertexFormat() == DefaultVertexFormats.BLOCK) {
@@ -149,25 +158,32 @@ public final class ChunkUploadTask implements Runnable {
             }
         }
 
-        ChunkUploadTask uploadTask = new ChunkUploadTask(
-                dispatcher,
-                layer,
-                worldRenderer,
-                renderChunk,
-                compiledChunk,
-                prebaked,
-                verts,
-                indexed,
-                posX,
-                posY,
-                posZ,
-                faceStarts,
-                faceCounts
-        );
-        ListenableFutureTask<Object> future = ListenableFutureTask.create(uploadTask, null);
-        if (prebaked != null) {
-            future.addListener(uploadTask::releasePrebakedIfStillHeld, DIRECT_EXECUTOR);
+        try {
+            ChunkUploadTask uploadTask = new ChunkUploadTask(
+                    dispatcher,
+                    layer,
+                    worldRenderer,
+                    renderChunk,
+                    compiledChunk,
+                    prebaked,
+                    verts,
+                    indexed,
+                    posX,
+                    posY,
+                    posZ,
+                    faceStarts,
+                    faceCounts
+            );
+            ListenableFutureTask<Object> future = ListenableFutureTask.create(uploadTask, null);
+            if (prebaked != null) {
+                future.addListener(uploadTask::releasePrebakedIfStillHeld, DIRECT_EXECUTOR);
+            }
+            return future;
+        } catch (RuntimeException | Error t) {
+            if (prebaked != null) {
+                ChunkRegionManager.releaseWorkerTriBuffer(prebaked);
+            }
+            throw t;
         }
-        return future;
     }
 }

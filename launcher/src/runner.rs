@@ -13,10 +13,12 @@ use crate::config::{
 };
 pub use crate::diagnostics::{CrashReportInfo, DiagnosticItem, DiagnosticTimeline, LaunchProgressInfo};
 use crate::fs_utils::{
-    copy_file_atomic, ends_with_ci, extract_zip_entry_bounded, hex_encode_lower, is_zip_symlink,
-    replace_file_atomic, unique_part_path,
+    copy_file_atomic, ends_with_ci, extract_zip_entry_bounded, hex_encode_lower, is_hex_of_len,
+    is_regular_file, is_zip_symlink, read_regular_file_head_lossy, read_regular_file_tail_lossy,
+    replace_file_atomic, unique_part_path, write_text_atomic,
 };
 use crate::net::{build_no_redirect_agent, open_trusted_mc_download};
+use crate::platform::is_unc_or_control_path;
 use crate::runtimes::{ensure_vulkan_instance_initialized, prepare_isolated_vulkan_jre};
 use crate::updater::{
     check_for_updates, download_and_install_update, extract_purefps_jar_semver,
@@ -27,16 +29,21 @@ use crate::AppEvent;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use tao::event_loop::EventLoopProxy;
 
 const FALLBACK_PURECLIENT_JAR_NAME: &str = "purefps-1.0.4.jar";
 const MAX_LIBRARY_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_NATIVE_DLL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_NATIVE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ASSET_COPY_DEPTH: usize = 16;
+const MAX_CONSOLE_LINE_BYTES: usize = 16 * 1024;
+const MAX_EPHEMERAL_TOKEN_BYTES: usize = 16 * 1024;
 const EXPECTED_MC_189_CLIENT_SHA1: &str = "3870888a6c3d349d3771a3e9d16c9bf5e076b908";
 const EXPECTED_ASSET_INDEX_18_SHA1: &str = "f6ad102bcaa53b1a58358f16e376d548d44933ec";
 const EXPECTED_LOG4J_API_FIXED_SHA1: &str = "b61eaf2e64d8b0277e188262a8b771bbfa1502b3";
@@ -152,10 +159,15 @@ struct BestJarCandidate {
 
 pub fn sync_pureclient_jar(game_dir: &str) -> Result<String, String> {
     let mods_dir = Path::new(game_dir).join("mods");
+    if let Ok(meta) = std::fs::symlink_metadata(&mods_dir) {
+        if !meta.file_type().is_dir() {
+            return Err("Dossier mods/ invalide (lien symbolique ou fichier non-dossier refusé).".to_owned());
+        }
+    }
     std::fs::create_dir_all(&mods_dir).map_err(|e| format!("Création dossier mods: {e}"))?;
     let launcher_ver = parse_semver(LAUNCHER_VERSION).unwrap_or((1, 0, 0));
 
-    #[allow(unused_mut)]
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut search_dirs: Vec<PathBuf> = vec![app_storage_dir().join("updates"), mods_dir.clone()];
     // En build Release, on interdit le sideloading depuis le dossier de l'exécutable (ex: Téléchargements/) ou CWD.
     #[cfg(debug_assertions)]
@@ -174,7 +186,7 @@ pub fn sync_pureclient_jar(game_dir: &str) -> Result<String, String> {
                 }
             }
         }
-        search_dirs.push(PathBuf::from(r"build\libs"));
+        search_dirs.push(PathBuf::from("build").join("libs"));
         search_dirs.push(PathBuf::from("."));
     }
 
@@ -184,10 +196,10 @@ pub fn sync_pureclient_jar(game_dir: &str) -> Result<String, String> {
             continue;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
                 continue;
             }
+            let path = entry.path();
             let os_name = entry.file_name();
             let name = os_name.to_string_lossy();
             if let Some(ver) = extract_purefps_jar_semver(&name) {
@@ -224,17 +236,31 @@ pub fn sync_pureclient_jar(game_dir: &str) -> Result<String, String> {
         ..
     }) = best_jar
     {
+        if !has_valid_zip_magic(&src_path) {
+            return Err(format!("Archive mod '{jar_name}' corrompue ou invalide."));
+        }
         let target_jar = mods_dir.join(&jar_name);
+        if let Ok(dst_meta) = std::fs::symlink_metadata(&target_jar) {
+            if !dst_meta.file_type().is_file() {
+                return Err(format!(
+                    "Déploiement refusé pour '{jar_name}' : la cible dans mods/ n'est pas un fichier régulier."
+                ));
+            }
+        }
         let same_file = src_path == target_jar
-            || (target_jar.exists()
-                && std::fs::canonicalize(&src_path).ok()
-                    == std::fs::canonicalize(&target_jar).ok());
+            || matches!(
+                (std::fs::canonicalize(&src_path), std::fs::canonicalize(&target_jar)),
+                (Ok(a), Ok(b)) if a == b
+            );
         if !same_file {
             copy_file_atomic(&src_path, &target_jar)
                 .map_err(|e| format!("Déploiement de {jar_name}: {e}"))?;
         }
         if let Ok(entries) = std::fs::read_dir(&mods_dir) {
             for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
                 let os_name = entry.file_name();
                 let name = os_name.to_string_lossy();
                 if extract_purefps_jar_semver(&name).is_some() && name.as_ref() != jar_name {
@@ -366,8 +392,15 @@ fn sha1_file_hex(path: &Path) -> Result<String, String> {
     Ok(hasher.finalize_hex())
 }
 
-fn is_valid_sha1_hex(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+fn has_valid_zip_magic(path: &Path) -> bool {
+    if !is_regular_file(path) {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"PK\x03\x04"
 }
 
 /// Vérifie qu'une archive `log4j-core` ne contient PAS d'implémentation JNDI active dans `JndiLookup.class` (CVE-2021-44228).
@@ -376,18 +409,25 @@ fn is_valid_sha1_hex(s: &str) -> bool {
 /// Retourne `true` (rejet par sécurité) si `JndiLookup.class` référence JNDI ou si l'archive ZIP est illisible.
 fn jar_has_vulnerable_jndi_lookup(path: &Path) -> bool {
     const TARGET_SUFFIX: &str = "jndilookup.class";
+    const MAX_LOG4J_ENTRIES: usize = 65_536;
+    if !is_regular_file(path) {
+        return true;
+    }
     let Ok(f) = File::open(path) else {
         return true;
     };
     let Ok(mut archive) = zip::ZipArchive::new(f) else {
         return true;
     };
+    if archive.len() > MAX_LOG4J_ENTRIES {
+        return true;
+    }
     for i in 0..archive.len() {
         let Ok(entry) = archive.by_index(i) else {
             return true;
         };
         if ends_with_ci(entry.name(), TARGET_SUFFIX) {
-            if entry.size() > 64 * 1024 {
+            if is_zip_symlink(&entry) || entry.size() > 64 * 1024 {
                 return true;
             }
             let mut bytes = Vec::with_capacity(entry.size().min(64 * 1024) as usize);
@@ -408,10 +448,7 @@ fn jar_has_vulnerable_jndi_lookup(path: &Path) -> bool {
 }
 
 fn is_valid_library_file(path: &Path, is_log4j_core: bool, expected_sha1s: &[&str]) -> bool {
-    if !path
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 64)
-    {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() > 64) {
         return false;
     }
     if is_log4j_core && jar_has_vulnerable_jndi_lookup(path) {
@@ -455,7 +492,11 @@ fn download_file_to_path(
     }
     let tmp = unique_part_path(dst);
     let mut reader = resp.into_reader();
-    let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
     let mut buf = [0u8; 64 * 1024];
     let mut written: u64 = 0;
     let mut magic = [0u8; 4];
@@ -520,6 +561,16 @@ fn download_file_to_path(
 }
 
 fn copy_dir_tree_missing(src_dir: &Path, dst_dir: &Path) {
+    copy_dir_tree_missing_depth(src_dir, dst_dir, 0);
+}
+
+fn copy_dir_tree_missing_depth(src_dir: &Path, dst_dir: &Path, depth: usize) {
+    if depth >= MAX_ASSET_COPY_DEPTH {
+        return;
+    }
+    if std::fs::symlink_metadata(dst_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(src_dir) else {
         return;
     };
@@ -534,9 +585,9 @@ fn copy_dir_tree_missing(src_dir: &Path, dst_dir: &Path) {
         let src_path = entry.path();
         let dst_path = dst_dir.join(entry.file_name());
         if ty.is_dir() {
-            copy_dir_tree_missing(&src_path, &dst_path);
-        } else if ty.is_file() && !dst_path.exists() {
-            let _ = std::fs::copy(&src_path, &dst_path);
+            copy_dir_tree_missing_depth(&src_path, &dst_path, depth + 1);
+        } else if ty.is_file() && std::fs::symlink_metadata(&dst_path).is_err() {
+            let _ = copy_file_atomic(&src_path, &dst_path);
         }
     }
 }
@@ -587,15 +638,15 @@ fn build_library_candidate_urls(rel_url: &str) -> Vec<String> {
 }
 
 fn copy_cached_file_to_dst(src: &Path, dst: &Path) -> bool {
+    if !is_regular_file(src) {
+        return false;
+    }
     if let Some(parent) = dst.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
     }
-    if std::fs::copy(src, dst).is_ok() {
-        true
-    } else {
-        let _ = std::fs::remove_file(dst);
-        false
-    }
+    copy_file_atomic(src, dst).is_ok()
 }
 
 /// Ensures 100% standalone availability of all 1.8.9 + Forge 11.15.1.2318 libraries,
@@ -777,7 +828,7 @@ pub fn ensure_standalone_189_files(
         PathBuf::from(&appdata).join("MashClient").join("assets"),
     ];
     let index_dst = assets_root.join("indexes").join("1.8.json");
-    let index_valid = index_dst.is_file()
+    let index_valid = is_regular_file(&index_dst)
         && sha1_file_hex(&index_dst)
             .is_ok_and(|h| h.eq_ignore_ascii_case(EXPECTED_ASSET_INDEX_18_SHA1));
     if !index_valid {
@@ -785,7 +836,7 @@ pub fn ensure_standalone_189_files(
         for asset_cache in &local_asset_caches {
             let local_idx = asset_cache.join("indexes").join("1.8.json");
             if local_idx != index_dst
-                && local_idx.is_file()
+                && is_regular_file(&local_idx)
                 && sha1_file_hex(&local_idx)
                     .is_ok_and(|h| h.eq_ignore_ascii_case(EXPECTED_ASSET_INDEX_18_SHA1))
                 && copy_cached_file_to_dst(&local_idx, &index_dst)
@@ -793,7 +844,7 @@ pub fn ensure_standalone_189_files(
                 break;
             }
         }
-        if !index_dst.is_file() {
+        if !is_regular_file(&index_dst) {
             let agent = match http_agent {
                 Some(ref a) => a,
                 None => http_agent.insert(build_download_agent()?),
@@ -855,7 +906,7 @@ pub fn ensure_standalone_189_files(
     }
 
     // Verify all asset objects listed in 1.8.json and download any missing ones from Mojang CDN
-    if let Ok(idx_raw) = std::fs::read_to_string(&index_dst) {
+    if let Some(idx_raw) = read_regular_file_head_lossy(&index_dst, 4 * 1024 * 1024) {
         if let Ok(idx_json) = serde_json::from_str::<serde_json::Value>(&idx_raw) {
             if let Some(objs) = idx_json.get("objects").and_then(serde_json::Value::as_object) {
                 let mut missing_hashes: Vec<String> = Vec::new();
@@ -865,7 +916,7 @@ pub fn ensure_standalone_189_files(
                         continue;
                     };
                     // Validation stricte SHA-1 (40 hex ASCII uniquement) : empêche toute traversée de répertoire
-                    if !is_valid_sha1_hex(hash) {
+                    if !is_hex_of_len(hash, 40) {
                         continue;
                     }
                     let hash_low = hash.to_ascii_lowercase();
@@ -875,17 +926,17 @@ pub fn ensure_standalone_189_files(
                     let expected_size = entry.get("size").and_then(serde_json::Value::as_u64);
                     let sub = &hash_low[..2];
                     let obj_path = dst_objects.join(sub).join(&hash_low);
-                    let cached_ok = obj_path.metadata().is_ok_and(|m| {
-                        m.is_file() && expected_size.is_none_or(|sz| m.len() == sz)
+                    let cached_ok = std::fs::symlink_metadata(&obj_path).is_ok_and(|m| {
+                        m.file_type().is_file() && expected_size.is_none_or(|sz| m.len() == sz)
                     });
                     if !cached_ok {
-                        if obj_path.exists() {
+                        if std::fs::symlink_metadata(&obj_path).is_ok() {
                             let _ = std::fs::remove_file(&obj_path);
                         }
                         // Try local caches first (avec vérification SHA-1)
                         let copied = local_asset_caches.iter().any(|asset_cache| {
                             let cand = asset_cache.join("objects").join(sub).join(&hash_low);
-                            cand.is_file()
+                            is_regular_file(&cand)
                                 && sha1_file_hex(&cand)
                                     .is_ok_and(|h| h.eq_ignore_ascii_case(&hash_low))
                                 && copy_cached_file_to_dst(&cand, &obj_path)
@@ -943,7 +994,8 @@ pub fn ensure_standalone_189_files(
                                     failed.fetch_add(1, Ordering::Relaxed);
                                 }
                                 let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                let asset_pct = (46 + ((cur * 22) / total_missing)).min(68) as u8;
+                                let asset_pct =
+                                    (46 + (cur.saturating_mul(22) / total_missing)).min(68) as u8;
                                 if cur.is_multiple_of(6) || cur == total_missing {
                                     tl_worker.emit_progress(
                                         &p_log,
@@ -1002,82 +1054,127 @@ pub fn ensure_standalone_189_files(
     Ok(())
 }
 
+fn is_safe_native_dll_filename(fname: &str) -> bool {
+    if fname.is_empty()
+        || fname.len() > 128
+        || fname != fname.trim()
+        || fname.contains("..")
+        || fname.bytes().any(|b| {
+            b < 0x20
+                || b == 0x7F
+                || matches!(b, b'/' | b'\\' | b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*')
+        })
+    {
+        return false;
+    }
+    let mut comps = Path::new(fname).components();
+    matches!(comps.next(), Some(Component::Normal(_)))
+        && comps.next().is_none()
+        && ends_with_ci(fname, ".dll")
+}
+
+fn extract_native_jar_into_dir(
+    jar_path: &Path,
+    natives_dir: &Path,
+    total_extracted: &mut u64,
+) -> Result<(), String> {
+    const MAX_NATIVE_ZIP_ENTRIES: usize = 512;
+    if !is_regular_file(jar_path) {
+        return Ok(());
+    }
+    let file =
+        File::open(jar_path).map_err(|e| format!("Ouverture {}: {e}", jar_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Zip invalide: {e}"))?;
+    if archive.len() > MAX_NATIVE_ZIP_ENTRIES {
+        return Err(format!(
+            "Archive native refusée (nombre excessif d'entrées) : {}",
+            jar_path.display()
+        ));
+    }
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx).map_err(|e| e.to_string())?;
+        if is_zip_symlink(&entry) {
+            return Err(format!(
+                "Archive native refusée (lien symbolique interdit) : {}",
+                entry.name()
+            ));
+        }
+        let name = entry.name().to_owned();
+        if entry.is_dir() || crate::fs_utils::starts_with_ci(&name, "META-INF") {
+            continue;
+        }
+        let Some(safe_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            return Err(format!("Chemin non sécurisé dans archive native : {name}"));
+        };
+        let Some(file_name) = safe_path.file_name() else {
+            continue;
+        };
+        let fname_str = file_name.to_string_lossy();
+        if !is_safe_native_dll_filename(&fname_str) {
+            continue;
+        }
+        let fname_low = fname_str.to_ascii_lowercase();
+        if matches!(
+            fname_low.as_str(),
+            "lwjgl.dll" | "openal32.dll" | "jinput-dx8.dll" | "jinput-raw.dll"
+        ) {
+            continue;
+        }
+        let dst_path = natives_dir.join(file_name);
+        let written = extract_zip_entry_bounded(entry, &dst_path, MAX_NATIVE_DLL_BYTES, true)?;
+        *total_extracted = total_extracted.saturating_add(written);
+        if *total_extracted > MAX_NATIVE_TOTAL_BYTES {
+            let _ = std::fs::remove_file(&dst_path);
+            return Err(
+                "Archive native refusée : limite totale de décompression dépassée.".to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn extract_natives_if_needed_for_flavor(
     libraries_dir: &str,
     is_vulkan: bool,
 ) -> Result<PathBuf, String> {
-    const MAX_NATIVE_ZIP_ENTRIES: usize = 512;
     let folder_name = if is_vulkan {
         "natives-1.8.9-vulkan"
     } else {
         "natives-1.8.9"
     };
     let natives_dir = app_storage_dir().join(folder_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&natives_dir) {
+        if !meta.file_type().is_dir() {
+            return Err("Dossier natives invalide (lien symbolique refusé).".to_owned());
+        }
+    }
     std::fs::create_dir_all(&natives_dir).map_err(|e| format!("Création dossier natives: {e}"))?;
 
     if !is_vulkan {
         // S'assurer qu'aucune DLL Zink ne reste dans le dossier OpenGL standard
         for stray_name in ["opengl32.dll", "zinkgl32.dll"] {
             let stray_gl = natives_dir.join(stray_name);
-            if stray_gl.is_file() {
+            if std::fs::symlink_metadata(&stray_gl)
+                .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+            {
                 let _ = std::fs::remove_file(stray_gl);
             }
         }
     }
 
     let has_non_empty = |fname: &str| {
-        natives_dir
-            .join(fname)
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() > 1024)
+        std::fs::symlink_metadata(natives_dir.join(fname))
+            .is_ok_and(|m| m.file_type().is_file() && m.len() > 1024)
     };
     if has_non_empty("lwjgl64.dll") && has_non_empty("OpenAL64.dll") {
         return Ok(natives_dir);
     }
 
+    let mut total_extracted: u64 = 0;
     for (rel, _) in NATIVE_JARS_64 {
         let rel_os = rel.replace('\\', std::path::MAIN_SEPARATOR_STR);
         let jar_path = Path::new(libraries_dir).join(rel_os);
-        if !jar_path.is_file() {
-            continue;
-        }
-        let file =
-            File::open(&jar_path).map_err(|e| format!("Ouverture {}: {e}", jar_path.display()))?;
-        let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Zip invalide: {e}"))?;
-        if archive.len() > MAX_NATIVE_ZIP_ENTRIES {
-            return Err(format!(
-                "Archive native refusée (nombre excessif d'entrées) : {}",
-                jar_path.display()
-            ));
-        }
-        for idx in 0..archive.len() {
-            let entry = archive.by_index(idx).map_err(|e| e.to_string())?;
-            if is_zip_symlink(&entry) {
-                continue;
-            }
-            let name = entry.name().to_owned();
-            if entry.is_dir() || crate::fs_utils::starts_with_ci(&name, "META-INF") {
-                continue;
-            }
-            let Some(safe_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                return Err(format!("Chemin non sécurisé dans archive native : {name}"));
-            };
-            let Some(file_name) = safe_path.file_name() else {
-                continue;
-            };
-            let fname_low = file_name.to_string_lossy().to_ascii_lowercase();
-            if !fname_low.ends_with(".dll") {
-                continue;
-            }
-            if matches!(
-                fname_low.as_str(),
-                "lwjgl.dll" | "openal32.dll" | "jinput-dx8.dll" | "jinput-raw.dll"
-            ) {
-                continue;
-            }
-            let dst_path = natives_dir.join(file_name);
-            let _ = extract_zip_entry_bounded(entry, &dst_path, MAX_NATIVE_DLL_BYTES, true)?;
-        }
+        extract_native_jar_into_dir(&jar_path, &natives_dir, &mut total_extracted)?;
     }
 
     if !has_non_empty("lwjgl64.dll") {
@@ -1096,7 +1193,7 @@ pub fn build_classpath(libraries_dir: &str) -> Result<String, String> {
     for (rel, _) in REQUIRED_LIBRARIES_189_FORGE {
         let rel_os = rel.replace('\\', std::path::MAIN_SEPARATOR_STR);
         let full = Path::new(libraries_dir).join(rel_os);
-        if !full.is_file() {
+        if !is_regular_file(&full) {
             return Err(format!("Bibliothèque manquante : {}", full.display()));
         }
         paths.push(full.to_string_lossy().to_string());
@@ -1120,23 +1217,26 @@ pub fn resolve_dwm_safe_borderless_size(
     let w = screen_w.max(854);
     let h = screen_h.max(480);
     if virt_w <= 0 || virt_h <= 0 {
-        return (w, h + 1);
+        return (w, h.saturating_add(1));
     }
     let virt_right = i64::from(virt_x) + i64::from(virt_w);
     let virt_bottom = i64::from(virt_y) + i64::from(virt_h);
     if virt_bottom <= i64::from(h) || virt_y >= 0 {
-        (w, h + 1)
+        (w, h.saturating_add(1))
     } else if virt_right <= i64::from(w) || virt_x >= 0 {
-        (w + 1, h)
+        (w.saturating_add(1), h)
     } else {
-        (w, h + 1)
+        (w, h.saturating_add(1))
     }
 }
 
 fn compute_launch_window_dimensions(game_dir: &Path, screen_w: u32, screen_h: u32) -> (u32, u32) {
+    let clamped_w = screen_w.clamp(854, 16384);
+    let clamped_h = screen_h.clamp(480, 16384);
     let mut borderless = true;
     let mut dwm_safe = false;
-    if let Ok(content) = std::fs::read_to_string(game_dir.join("config").join("purefps.properties")) {
+    let props_path = game_dir.join("config").join("purefps.properties");
+    if let Some(content) = read_regular_file_head_lossy(&props_path, 256 * 1024) {
         for line in content.lines() {
             let t = line.trim();
             if let Some(rest) = t.strip_prefix("borderlessFullscreen=") {
@@ -1148,9 +1248,9 @@ fn compute_launch_window_dimensions(game_dir: &Path, screen_w: u32, screen_h: u3
     }
     if borderless && dwm_safe {
         let (vx, vy, vw, vh) = crate::platform::query_virtual_screen_metrics();
-        resolve_dwm_safe_borderless_size(screen_w, screen_h, vx, vy, vw, vh)
+        resolve_dwm_safe_borderless_size(clamped_w, clamped_h, vx, vy, vw, vh)
     } else {
-        (screen_w.max(854), screen_h.max(480))
+        (clamped_w, clamped_h)
     }
 }
 
@@ -1160,20 +1260,20 @@ fn spawn_display_ready_watcher(
     proxy: EventLoopProxy<AppEvent>,
     stop_flag: Arc<AtomicBool>,
     menu_ready_flag: Arc<AtomicBool>,
-) {
+) -> JoinHandle<()> {
     let pre_existing_lwjgl = crate::platform::current_visible_lwjgl_hwnd();
     std::thread::spawn(move || {
         let start = Instant::now();
         let timeout = Duration::from_secs(90);
-        while !stop_flag.load(Ordering::Relaxed) && start.elapsed() < timeout {
+        while !stop_flag.load(Ordering::Acquire) && start.elapsed() < timeout {
             for dir in &watched_game_dirs {
                 let cfg = dir.join("config");
                 let menu_ready = cfg.join(".purefps_menu_ready");
-                if menu_ready.is_file() {
+                if is_regular_file(&menu_ready) {
                     let _ = std::fs::remove_file(cfg.join(".purefps_display_ready"));
                     let _ = std::fs::remove_file(&menu_ready);
-                    menu_ready_flag.store(true, Ordering::Relaxed);
-                    stop_flag.store(true, Ordering::Relaxed);
+                    menu_ready_flag.store(true, Ordering::Release);
+                    stop_flag.store(true, Ordering::Release);
                     let _ = proxy.send_event(AppEvent::MinecraftMenuReady);
                     return;
                 }
@@ -1183,15 +1283,15 @@ fn spawn_display_ready_watcher(
                 let target_hwnd = crate::platform::find_visible_window_for_pid(child_pid)
                     .or_else(|| crate::platform::detect_new_lwjgl_window(pre_existing_lwjgl));
                 if target_hwnd.is_some_and(|hwnd| !crate::platform::is_hwnd_hung(hwnd)) {
-                    menu_ready_flag.store(true, Ordering::Relaxed);
-                    stop_flag.store(true, Ordering::Relaxed);
+                    menu_ready_flag.store(true, Ordering::Release);
+                    stop_flag.store(true, Ordering::Release);
                     let _ = proxy.send_event(AppEvent::MinecraftMenuReady);
                     return;
                 }
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-    });
+    })
 }
 
 struct HangWatchdogContext {
@@ -1208,7 +1308,7 @@ struct HangWatchdogContext {
 /// Surveille la fenêtre LWJGL de `javaw.exe` (`IsHungAppWindow`), le fichier `.purefps_hang_dump.txt`
 /// produit par `ClientHangWatchdog.java` et l'absence prolongée d'activité au démarrage.
 /// Dès qu'un vrai blocage « Not Responding » est détecté, envoie une longue liste diagnostique précise à l'UI.
-fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) {
+fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut consecutive_hung_secs: u64 = 0;
         let mut reported_for_current_stall = false;
@@ -1219,12 +1319,19 @@ fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) {
             let report = ctx
                 .timeline
                 .build_not_responding_report(Some(ctx.child_pid), reason, secs, true);
-            let _ = ctx.proxy.send_event(AppEvent::GameHangDetected(report));
+            if !ctx.stop_flag.load(Ordering::Acquire) {
+                let _ = ctx.proxy.send_event(AppEvent::GameHangDetected(report));
+            }
         };
 
-        while !ctx.stop_flag.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_secs(1));
-            if ctx.stop_flag.load(Ordering::Relaxed) {
+        while !ctx.stop_flag.load(Ordering::Acquire) {
+            for _ in 0..10 {
+                if ctx.stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if ctx.stop_flag.load(Ordering::Acquire) {
                 break;
             }
 
@@ -1250,7 +1357,7 @@ fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) {
             if let Some(hwnd) = active_hwnd {
                 if crate::platform::is_hwnd_hung(hwnd) {
                     consecutive_hung_secs += 1;
-                    if consecutive_hung_secs == 4 && !ctx.menu_ready_flag.load(Ordering::Relaxed) {
+                    if consecutive_hung_secs == 4 && !ctx.menu_ready_flag.load(Ordering::Acquire) {
                         ctx.timeline.emit_stall_warning(
                             &ctx.proxy,
                             "Fenêtre Minecraft momentanément occupée — analyse en cours...".to_owned(),
@@ -1272,8 +1379,9 @@ fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) {
 
             // 3. Surveillance du dump produit en temps réel par ClientHangWatchdog.java dans la JVM
             if !reported_for_current_stall {
-                if let Ok(meta) = std::fs::metadata(&hang_dump_path) {
-                    let is_fresh = meta.modified().is_ok_and(|m| m >= ctx.launch_time);
+                if let Ok(meta) = std::fs::symlink_metadata(&hang_dump_path) {
+                    let is_fresh = meta.file_type().is_file()
+                        && meta.modified().is_ok_and(|m| m >= ctx.launch_time);
                     if is_fresh && meta.len() > 32 {
                         reported_for_current_stall = true;
                         emit_hang(
@@ -1286,7 +1394,7 @@ fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) {
             }
 
             // 4. Surveillance d'un blocage silencieux avant l'apparition du menu principal
-            if !ctx.menu_ready_flag.load(Ordering::Relaxed) {
+            if !ctx.menu_ready_flag.load(Ordering::Acquire) {
                 let silent_secs = ctx.timeline.seconds_since_last_activity();
                 if silent_secs >= 14 && !warned_slow_startup {
                     warned_slow_startup = true;
@@ -1309,25 +1417,7 @@ fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) {
                 }
             }
         }
-    });
-}
-
-fn read_file_tail_lossy(path: &Path, max_bytes: u64) -> Option<String> {
-    let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    if len > max_bytes {
-        let _ = f.seek(SeekFrom::Start(len - max_bytes));
-    }
-    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
-    f.take(max_bytes).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
-}
-
-fn read_file_head_lossy(path: &Path, max_bytes: usize) -> Option<String> {
-    let f = File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
-    f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    })
 }
 
 fn extract_crash_summary_from_report(text: &str) -> String {
@@ -1372,10 +1462,10 @@ fn find_newest_matching_file(
     let entries = std::fs::read_dir(dir).ok()?;
     let mut newest: Option<(SystemTime, PathBuf)> = None;
     for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
             continue;
         }
+        let p = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if !predicate(&name) {
             continue;
@@ -1462,7 +1552,7 @@ pub fn detect_recent_crash_in_dirs(
     }
 
     if let Some((_, report_path)) = newest_report {
-        if let Some(text) = read_file_head_lossy(&report_path, 24_576) {
+        if let Some(text) = read_regular_file_head_lossy(&report_path, 24_576) {
             let summary = extract_crash_summary_from_report(&text);
             let suspected_mod_file = dirs.iter().find_map(|d| {
                 crate::mods_manager::identify_suspected_crash_mod(&d.to_string_lossy(), &text)
@@ -1488,7 +1578,7 @@ pub fn detect_recent_crash_in_dirs(
             if mtime < cutoff {
                 continue;
             }
-            let Some(tail_text) = read_file_tail_lossy(&log_path, 32_768) else {
+            let Some(tail_text) = read_regular_file_tail_lossy(&log_path, 32_768) else {
                 continue;
             };
             let lines: Vec<&str> = tail_text.lines().collect();
@@ -1635,12 +1725,18 @@ fn unescape_java_property_value(raw: &str) -> String {
 
 fn read_configured_audio_output_device(game_dir: &Path) -> Option<String> {
     let props_path = game_dir.join("config").join("purefps.properties");
-    let text = std::fs::read_to_string(props_path).ok()?;
+    let text = read_regular_file_head_lossy(&props_path, 256 * 1024)?;
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("audioOutputDevice=") {
             let unescaped = unescape_java_property_value(rest.trim());
-            if !unescaped.is_empty() {
-                return Some(unescaped);
+            let clean: String = unescaped
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(256)
+                .collect();
+            let clean = clean.trim();
+            if !clean.is_empty() {
+                return Some(clean.to_owned());
             }
         }
     }
@@ -1650,22 +1746,120 @@ fn read_configured_audio_output_device(game_dir: &Path) -> Option<String> {
 fn ensure_low_latency_alsoft_ini(game_dir: &Path) -> Option<PathBuf> {
     let mut content = build_low_latency_alsoft_ini().to_owned();
     if let Some(dev) = read_configured_audio_output_device(game_dir) {
-        let clean = dev.replace(['\r', '\n', '\0'], "");
-        if !clean.is_empty() {
-            content.push_str(&format!("device = {clean}\n"));
-        }
+        content.push_str(&format!("device = {dev}\n"));
     }
     let cfg_dir = game_dir.join("config");
     let _ = std::fs::create_dir_all(&cfg_dir);
     let game_ini = cfg_dir.join("mashclient_alsoft.ini");
-    if std::fs::write(&game_ini, &content).is_ok() {
+    if write_text_atomic(&game_ini, &content, false).is_ok() {
         return Some(game_ini);
     }
     let storage = app_storage_dir();
     let _ = std::fs::create_dir_all(&storage);
     let fallback_ini = storage.join("mashclient_alsoft.ini");
-    std::fs::write(&fallback_ini, &content).ok()?;
+    write_text_atomic(&fallback_ini, &content, false).ok()?;
     Some(fallback_ini)
+}
+
+fn read_bounded_line_lossy<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    let mut saw_any = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            break;
+        }
+        saw_any = true;
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl.min(max_bytes.saturating_sub(buf.len()));
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(nl + 1);
+            break;
+        }
+        let take = available.len().min(max_bytes.saturating_sub(buf.len()));
+        buf.extend_from_slice(&available[..take]);
+        let consumed = available.len();
+        reader.consume(consumed);
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn join_with_timeout(handle: JoinHandle<()>, done: &AtomicBool, timeout: Duration) {
+    let start = Instant::now();
+    while !done.load(Ordering::Acquire) && start.elapsed() < timeout {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if done.load(Ordering::Acquire) {
+        let _ = handle.join();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_jvm_launch_inputs(
+    username: &str,
+    clean_uuid: &str,
+    access_token: &str,
+    user_type: &str,
+    active_game_dir: &str,
+    assets_dir: &str,
+    libraries_dir: &str,
+    effective_java: &Path,
+    natives_dir: &Path,
+) -> Result<(), String> {
+    if username.is_empty()
+        || username.len() > 32
+        || username.starts_with('-')
+        || username
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Nom d'utilisateur Minecraft invalide pour le lancement JVM.".to_owned());
+    }
+    if !is_hex_of_len(clean_uuid, 32) {
+        return Err("Identifiant UUID Minecraft invalide.".to_owned());
+    }
+    if !matches!(user_type, "msa" | "mojang" | "legacy") {
+        return Err("Type de session Minecraft non autorisé.".to_owned());
+    }
+    if access_token.is_empty()
+        || access_token.len() > MAX_EPHEMERAL_TOKEN_BYTES
+        || access_token.chars().any(char::is_control)
+    {
+        return Err("Jeton de session Minecraft invalide.".to_owned());
+    }
+    let java_str = effective_java.to_string_lossy();
+    let natives_str = natives_dir.to_string_lossy();
+    for p in [
+        active_game_dir,
+        assets_dir,
+        libraries_dir,
+        java_str.as_ref(),
+        natives_str.as_ref(),
+    ] {
+        if p.trim().is_empty() || is_unc_or_control_path(p) {
+            return Err("Chemin de lancement JVM invalide ou non sécurisé.".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn zeroize_string(secret: String) {
+    let mut bytes = secret.into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1704,7 +1898,7 @@ pub fn run_direct_jvm_blocking(
         &timeline,
     );
 
-    active_game_pid.store(0, Ordering::Relaxed);
+    active_game_pid.store(0, Ordering::Release);
     let _ = proxy.send_event(AppEvent::LaunchProgress(LaunchProgressInfo::inactive()));
 
     if let Err(err_msg) = res {
@@ -1914,6 +2108,20 @@ fn run_direct_jvm_inner(
     );
 
     let classpath = build_classpath(&prefs.libraries_dir)?;
+    let clean_uuid = crate::auth::normalize_mc_uuid(&uuid);
+    let username = username.trim().to_owned();
+    validate_jvm_launch_inputs(
+        &username,
+        &clean_uuid,
+        &access_token,
+        &user_type,
+        &active_game_dir,
+        &prefs.assets_dir,
+        &prefs.libraries_dir,
+        &effective_java,
+        &natives_dir,
+    )?;
+
     let game_dir_path = Path::new(&active_game_dir);
     let alsoft_ini = ensure_low_latency_alsoft_ini(game_dir_path);
     let (win_w, win_h) = compute_launch_window_dimensions(game_dir_path, screen_w, screen_h);
@@ -1947,16 +2155,19 @@ fn run_direct_jvm_inner(
         cmd.env("ALSOFT_DEFAULT_DEVICE", pref_dev);
     }
     if is_vulkan {
-        let orig_path = std::env::var("PATH").unwrap_or_default();
-        let vk_bin_str = effective_java
-            .parent()
-            .map(|p| p.to_string_lossy())
-            .unwrap_or_default();
-        let new_path = format!("{};{vk_bin_str};{orig_path}", natives_dir.display());
+        let mut path_entries: Vec<PathBuf> = vec![natives_dir.clone()];
+        if let Some(vk_bin_dir) = effective_java.parent() {
+            path_entries.push(vk_bin_dir.to_path_buf());
+        }
+        if let Some(orig_path) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&orig_path));
+        }
         let zink_shader_cache = app_storage_dir().join("cache").join("zink-shaders");
         let _ = std::fs::create_dir_all(&zink_shader_cache);
-        cmd.env("PATH", new_path)
-            .env("MESA_SHADER_CACHE_DIR", &zink_shader_cache)
+        if let Ok(joined_path) = std::env::join_paths(&path_entries) {
+            cmd.env("PATH", joined_path);
+        }
+        cmd.env("MESA_SHADER_CACHE_DIR", &zink_shader_cache)
             .envs([
                 ("GALLIUM_DRIVER", "zink"),
                 ("MESA_LOADER_DRIVER_OVERRIDE", "zink"),
@@ -2025,17 +2236,22 @@ fn run_direct_jvm_inner(
     if is_vulkan {
         cmd.arg("-Dpurefps.rendererBackend=vulkan");
         if let Some(ref vk_dll) = vulkan_dll_in_natives {
-            cmd.arg(format!("-Dpurefps.vulkanDllPath={}", vk_dll.display()));
+            let vk_dll_str = vk_dll.to_string_lossy();
+            if !is_unc_or_control_path(&vk_dll_str) {
+                cmd.arg(format!("-Dpurefps.vulkanDllPath={vk_dll_str}"));
+            }
         }
     }
     fn wipe_and_remove_token_file(path: &Path) {
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_file() {
-                let len = (meta.len() as usize).clamp(64, 16 * 1024);
+                let len = (meta.len() as usize).clamp(64, 64 * 1024);
                 let zeros = vec![0u8; len];
                 if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                    let _ = f.seek(SeekFrom::Start(0));
                     let _ = f.write_all(&zeros);
                     let _ = f.sync_data();
+                    let _ = f.set_len(0);
                 }
                 let _ = std::fs::remove_file(path);
             }
@@ -2058,6 +2274,9 @@ fn run_direct_jvm_inner(
             .flatten()
             .flatten()
             .any(|entry| {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    return false;
+                }
                 let os_name = entry.file_name();
                 if extract_purefps_jar_semver(&os_name.to_string_lossy()).is_none() {
                     return false;
@@ -2080,6 +2299,9 @@ fn run_direct_jvm_inner(
         if let Ok(entries) = std::fs::read_dir(&storage_dir) {
             let now = SystemTime::now();
             for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
                 let os_name = entry.file_name();
                 let name = os_name.to_string_lossy();
                 if name.starts_with(".session_token_") && name.ends_with(".tmp") {
@@ -2130,23 +2352,26 @@ fn run_direct_jvm_inner(
         _ephemeral_token_guard = EphemeralTokenGuard(Some(token_path.clone()));
         let write_res = f
             .write_all(access_token.as_bytes())
-            .and_then(|()| f.flush());
+            .and_then(|()| f.flush())
+            .and_then(|()| f.sync_data());
         drop(f);
+        zeroize_string(access_token);
         write_res.map_err(|e| {
             format!("Impossible d'écrire le jeton de session éphémère : {e}")
         })?;
         cmd.env("MASHCLIENT_SESSION_TOKEN_FILE", &token_path);
         "__MASHCLIENT_EPHEMERAL__".to_owned()
     } else if access_token == "0" {
+        zeroize_string(access_token);
         "0".to_owned()
     } else {
+        zeroize_string(access_token);
         return Err(
             "Le mod PureFPS installé ne prend pas en charge le pont de session éphémère sécurisé. Mettez à jour le mod avant de lancer avec un compte Microsoft."
                 .to_owned(),
         );
     };
 
-    let clean_uuid = crate::auth::normalize_mc_uuid(&uuid);
     let win_w_str = win_w.to_string();
     let win_h_str = win_h.to_string();
     cmd.arg(format!("-Djava.library.path={}", natives_dir.display()))
@@ -2209,12 +2434,46 @@ fn run_direct_jvm_inner(
         true,
     );
 
+    struct ChildProcessGuard<'a> {
+        child: Option<Child>,
+        active_game_pid: &'a Arc<AtomicU32>,
+    }
+    impl<'a> ChildProcessGuard<'a> {
+        fn new(child: Child, active_game_pid: &'a Arc<AtomicU32>) -> Self {
+            active_game_pid.store(child.id(), Ordering::Release);
+            Self {
+                child: Some(child),
+                active_game_pid,
+            }
+        }
+        fn child_mut(&mut self) -> Option<&mut Child> {
+            self.child.as_mut()
+        }
+        fn wait_and_disarm(&mut self) -> Result<std::process::ExitStatus, String> {
+            let res = match self.child.take() {
+                Some(mut c) => c.wait().map_err(|e| e.to_string()),
+                None => Err("Processus Minecraft introuvable.".to_owned()),
+            };
+            self.active_game_pid.store(0, Ordering::Release);
+            res
+        }
+    }
+    impl Drop for ChildProcessGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            self.active_game_pid.store(0, Ordering::Release);
+        }
+    }
+
     let launch_time = SystemTime::now();
-    let mut child = cmd
+    let spawned_child = cmd
         .spawn()
         .map_err(|e| format!("Impossible de lancer javaw.exe : {e}"))?;
-    let child_pid = child.id();
-    active_game_pid.store(child_pid, Ordering::Relaxed);
+    let child_pid = spawned_child.id();
+    let mut child_guard = ChildProcessGuard::new(spawned_child, active_game_pid);
     timeline.record("ok", "JVM", format!("Processus javaw.exe démarré (PID {child_pid})"));
     timeline.emit_progress(
         proxy,
@@ -2230,8 +2489,8 @@ fn run_direct_jvm_inner(
     struct StopFlagsGuard(Arc<AtomicBool>, Arc<AtomicBool>);
     impl Drop for StopFlagsGuard {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-            self.1.store(true, Ordering::Relaxed);
+            self.0.store(true, Ordering::Release);
+            self.1.store(true, Ordering::Release);
         }
     }
 
@@ -2243,7 +2502,7 @@ fn run_direct_jvm_inner(
     );
     let menu_ready_flag = Arc::new(AtomicBool::new(false));
 
-    spawn_display_ready_watcher(
+    let watcher_handle = spawn_display_ready_watcher(
         vec![PathBuf::from(&active_game_dir)],
         child_pid,
         proxy.clone(),
@@ -2251,7 +2510,7 @@ fn run_direct_jvm_inner(
         Arc::clone(&menu_ready_flag),
     );
 
-    spawn_game_hang_watchdog(HangWatchdogContext {
+    let watchdog_handle = spawn_game_hang_watchdog(HangWatchdogContext {
         child_pid,
         game_dir: PathBuf::from(&active_game_dir),
         launch_time,
@@ -2274,64 +2533,80 @@ fn run_direct_jvm_inner(
     let console_tail: Arc<Mutex<VecDeque<String>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(180)));
 
-    let out_handle = child.stdout.take().map(|stdout| {
-        let p_out = proxy.clone();
-        let stop_on_ready = Arc::clone(&stop_watcher);
-        let ready_flag = Arc::clone(&menu_ready_flag);
-        let tail_out = Arc::clone(&console_tail);
-        let tl_out = Arc::clone(timeline);
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some((pct, _stage, label)) = tl_out.observe_game_log_line(&line) {
-                    let st_idx = if pct >= 99 { 7 } else { 6 };
-                    tl_out.emit_progress(
-                        &p_out,
-                        st_idx,
-                        pct,
-                        if pct >= 99 {
-                            "Ouverture de MashClient"
-                        } else {
-                            "Chargement de Forge 1.8.9 & Mods"
-                        },
-                        label,
-                        true,
-                    );
+    let out_done = Arc::new(AtomicBool::new(false));
+    let out_handle = child_guard
+        .child_mut()
+        .and_then(|c| c.stdout.take())
+        .map(|stdout| {
+            let p_out = proxy.clone();
+            let stop_on_ready = Arc::clone(&stop_watcher);
+            let ready_flag = Arc::clone(&menu_ready_flag);
+            let tail_out = Arc::clone(&console_tail);
+            let tl_out = Arc::clone(timeline);
+            let done_flag = Arc::clone(&out_done);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                while let Ok(Some(line)) = read_bounded_line_lossy(&mut reader, MAX_CONSOLE_LINE_BYTES)
+                {
+                    if let Some((pct, _stage, label)) = tl_out.observe_game_log_line(&line) {
+                        let st_idx = if pct >= 99 { 7 } else { 6 };
+                        tl_out.emit_progress(
+                            &p_out,
+                            st_idx,
+                            pct,
+                            if pct >= 99 {
+                                "Ouverture de MashClient"
+                            } else {
+                                "Chargement de Forge 1.8.9 & Mods"
+                            },
+                            label,
+                            true,
+                        );
+                    }
+                    if line.contains("[PureClient-Ready] MENU_ACTIVE") {
+                        ready_flag.store(true, Ordering::Release);
+                        stop_on_ready.store(true, Ordering::Release);
+                        let _ = p_out.send_event(AppEvent::MinecraftMenuReady);
+                    }
+                    push_console_tail(&tail_out, &line);
+                    let _ = p_out.send_event(AppEvent::LogLine(line));
                 }
-                if line.contains("[PureClient-Ready] MENU_ACTIVE") {
-                    ready_flag.store(true, Ordering::Relaxed);
-                    stop_on_ready.store(true, Ordering::Relaxed);
-                    let _ = p_out.send_event(AppEvent::MinecraftMenuReady);
+                done_flag.store(true, Ordering::Release);
+            })
+        });
+
+    let err_done = Arc::new(AtomicBool::new(false));
+    let err_handle = child_guard
+        .child_mut()
+        .and_then(|c| c.stderr.take())
+        .map(|stderr| {
+            let p_err = proxy.clone();
+            let tail_err = Arc::clone(&console_tail);
+            let tl_err = Arc::clone(timeline);
+            let done_flag = Arc::clone(&err_done);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some(line)) = read_bounded_line_lossy(&mut reader, MAX_CONSOLE_LINE_BYTES)
+                {
+                    let tagged = format!("[STDERR] {line}");
+                    let _ = tl_err.observe_game_log_line(&tagged);
+                    push_console_tail(&tail_err, &tagged);
+                    let _ = p_err.send_event(AppEvent::LogLine(tagged));
                 }
-                push_console_tail(&tail_out, &line);
-                let _ = p_out.send_event(AppEvent::LogLine(line));
-            }
-        })
-    });
+                done_flag.store(true, Ordering::Release);
+            })
+        });
 
-    let err_handle = child.stderr.take().map(|stderr| {
-        let p_err = proxy.clone();
-        let tail_err = Arc::clone(&console_tail);
-        let tl_err = Arc::clone(timeline);
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                let tagged = format!("[STDERR] {line}");
-                let _ = tl_err.observe_game_log_line(&tagged);
-                push_console_tail(&tail_err, &tagged);
-                let _ = p_err.send_event(AppEvent::LogLine(tagged));
-            }
-        })
-    });
-
-    let wait_res = child.wait().map_err(|e| e.to_string());
-    stop_watcher.store(true, Ordering::Relaxed);
-    stop_hang_watchdog.store(true, Ordering::Relaxed);
+    let wait_res = child_guard.wait_and_disarm();
+    stop_watcher.store(true, Ordering::Release);
+    stop_hang_watchdog.store(true, Ordering::Release);
+    let _ = watcher_handle.join();
+    let _ = watchdog_handle.join();
     if let Some(h) = out_handle {
-        let _ = h.join();
+        join_with_timeout(h, &out_done, Duration::from_secs(2));
     }
     if let Some(h) = err_handle {
-        let _ = h.join();
+        join_with_timeout(h, &err_done, Duration::from_secs(2));
     }
     let status = wait_res?;
 
@@ -2519,7 +2794,7 @@ mod tests {
             assert!(!sha1s.is_empty(), "Missing pinned SHA-1 for {rel}");
             for h in *sha1s {
                 assert!(
-                    is_valid_sha1_hex(h),
+                    is_hex_of_len(h, 40),
                     "Invalid SHA-1 '{h}' for library {rel}"
                 );
             }
@@ -2585,9 +2860,137 @@ mod tests {
         let tmp = std::env::temp_dir().join("mashclient_head_tail_test.txt");
         let payload = "0123456789abcdefghijklmnopqrstuvwxyz";
         std::fs::write(&tmp, payload).unwrap();
-        assert_eq!(read_file_head_lossy(&tmp, 10).unwrap(), "0123456789");
-        assert_eq!(read_file_tail_lossy(&tmp, 6).unwrap(), "uvwxyz");
+        assert_eq!(read_regular_file_head_lossy(&tmp, 10).unwrap(), "0123456789");
+        assert_eq!(read_regular_file_tail_lossy(&tmp, 6).unwrap(), "uvwxyz");
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn test_read_bounded_line_lossy_handles_non_utf8_and_oversized_lines() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"Caf\xE9 ready\r\n");
+        raw.extend_from_slice(&[b'A'; 100]);
+        raw.push(b'\n');
+        raw.extend_from_slice(b"final-no-newline");
+
+        let mut reader = BufReader::new(std::io::Cursor::new(raw));
+        let l1 = read_bounded_line_lossy(&mut reader, 32).unwrap().unwrap();
+        assert_eq!(l1, "Caf\u{FFFD} ready");
+        let l2 = read_bounded_line_lossy(&mut reader, 16).unwrap().unwrap();
+        assert_eq!(l2.len(), 16);
+        assert_eq!(l2, "AAAAAAAAAAAAAAAA");
+        let l3 = read_bounded_line_lossy(&mut reader, 32).unwrap().unwrap();
+        assert_eq!(l3, "final-no-newline");
+        assert!(read_bounded_line_lossy(&mut reader, 32).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_validate_jvm_launch_inputs_and_borderless_overflow() {
+        let good_uuid = "550e8400e29b41d4a716446655440000";
+        assert!(validate_jvm_launch_inputs(
+            "Player_1",
+            good_uuid,
+            "0",
+            "legacy",
+            "/tmp/mc",
+            "/tmp/mc/assets",
+            "/tmp/mc/libraries",
+            Path::new("/usr/bin/java"),
+            Path::new("/tmp/natives"),
+        )
+        .is_ok());
+        // Reject leading '-' flag injection, invalid userType, UNC paths, NUL/CRLF
+        assert!(validate_jvm_launch_inputs(
+            "--accessToken",
+            good_uuid,
+            "0",
+            "legacy",
+            "/tmp/mc",
+            "/tmp/mc/assets",
+            "/tmp/mc/libraries",
+            Path::new("/usr/bin/java"),
+            Path::new("/tmp/natives"),
+        )
+        .is_err());
+        assert!(validate_jvm_launch_inputs(
+            "Player",
+            good_uuid,
+            "tok\r\nX",
+            "msa",
+            "/tmp/mc",
+            "/tmp/mc/assets",
+            "/tmp/mc/libraries",
+            Path::new("/usr/bin/java"),
+            Path::new("/tmp/natives"),
+        )
+        .is_err());
+        assert!(validate_jvm_launch_inputs(
+            "Player",
+            good_uuid,
+            "0",
+            "evil",
+            "/tmp/mc",
+            "/tmp/mc/assets",
+            "/tmp/mc/libraries",
+            Path::new("/usr/bin/java"),
+            Path::new("/tmp/natives"),
+        )
+        .is_err());
+        assert!(validate_jvm_launch_inputs(
+            "Player",
+            good_uuid,
+            "0",
+            "legacy",
+            r"\\evil-server\share",
+            "/tmp/mc/assets",
+            "/tmp/mc/libraries",
+            Path::new("/usr/bin/java"),
+            Path::new("/tmp/natives"),
+        )
+        .is_err());
+
+        // Overflow safety on u32::MAX
+        assert_eq!(
+            resolve_dwm_safe_borderless_size(u32::MAX, u32::MAX, 0, 0, 0, 0),
+            (u32::MAX, u32::MAX)
+        );
+    }
+
+    #[test]
+    fn test_extract_native_jar_rejects_symlinks_and_zip_slip() {
+        let tmp = std::env::temp_dir().join("mashclient_native_sec_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let out_dir = tmp.join("natives");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let sym_jar = tmp.join("sym.jar");
+        {
+            let f = File::create(&sym_jar).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.add_symlink("lwjgl64.dll", "/etc/passwd", opts).unwrap();
+            z.finish().unwrap();
+        }
+        let mut total = 0u64;
+        assert!(extract_native_jar_into_dir(&sym_jar, &out_dir, &mut total).is_err());
+        assert!(!out_dir.join("lwjgl64.dll").exists());
+
+        let slip_jar = tmp.join("slip.jar");
+        {
+            let f = File::create(&slip_jar).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("../escape.dll", opts).unwrap();
+            z.write_all(b"MZ").unwrap();
+            z.finish().unwrap();
+        }
+        total = 0;
+        assert!(extract_native_jar_into_dir(&slip_jar, &out_dir, &mut total).is_err());
+        assert!(!tmp.join("escape.dll").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
+
 

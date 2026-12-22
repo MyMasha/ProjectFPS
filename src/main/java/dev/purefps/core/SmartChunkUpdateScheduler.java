@@ -81,9 +81,9 @@ public final class SmartChunkUpdateScheduler {
     private static final long[] IN_FLIGHT_BAKE_KEYS = new long[IN_FLIGHT_SIZE];
     private static final long[] IN_FLIGHT_BAKE_EXPIRY = new long[IN_FLIGHT_SIZE];
 
-    private static int[] activePlayerChunkX = new int[32];
-    private static int[] activePlayerChunkZ = new int[32];
-    private static int activePlayerCount = 0;
+    private static volatile int[] activePlayerChunkX = new int[32];
+    private static volatile int[] activePlayerChunkZ = new int[32];
+    private static volatile int activePlayerCount = 0;
 
     private static int initialBakeCursor = 0;
     private static volatile int cleanSweepSlots = 0;
@@ -135,10 +135,6 @@ public final class SmartChunkUpdateScheduler {
 
     public static boolean hasPendingInitialBake() {
         return initialBakePending;
-    }
-
-    public static int getDeferredStaticCount() {
-        return 0;
     }
 
     public static long packSubchunkKey(int cx, int cy, int cz) {
@@ -193,13 +189,15 @@ public final class SmartChunkUpdateScheduler {
     public static void markExplosion(double x, double y, double z, float strength, List<BlockPos> affectedPositions) {
         long expiry = System.currentTimeMillis() + EXPLOSION_TTL_MS;
         TERRAIN_MUTATION_REVISION.incrementAndGet();
-        int centerCx = MathHelper.floor_double(x) >> 4;
-        int centerCy = MathHelper.floor_double(y) >> 4;
-        int centerCz = MathHelper.floor_double(z) >> 4;
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dz = -1; dz <= 1; dz++) {
-                    putUrgentLockFree(packSubchunkKey(centerCx + dx, centerCy + dy, centerCz + dz), expiry);
+        if (Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)) {
+            int centerCx = MathHelper.floor_double(x) >> 4;
+            int centerCy = MathHelper.floor_double(y) >> 4;
+            int centerCz = MathHelper.floor_double(z) >> 4;
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        putUrgentLockFree(packSubchunkKey(centerCx + dx, centerCy + dy, centerCz + dz), expiry);
+                    }
                 }
             }
         }
@@ -231,6 +229,9 @@ public final class SmartChunkUpdateScheduler {
      * Dégèle par anticipation les chunks traversés par une Fireball, TNT amorcée, bloc tombant ou Dragon.
      */
     public static void markDestructiveEntityActivity(double x, double y, double z) {
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+            return;
+        }
         long expiry = System.currentTimeMillis() + PROJECTILE_TTL_MS;
         int cx = MathHelper.floor_double(x) >> 4;
         int cy = MathHelper.floor_double(y) >> 4;
@@ -258,8 +259,14 @@ public final class SmartChunkUpdateScheduler {
             int[] playerChunkZ,
             int playerCount
     ) {
-        for (int i = 0; i < playerCount; i++) {
-            if (Math.abs(cx - playerChunkX[i]) <= 1 && Math.abs(cz - playerChunkZ[i]) <= 1) {
+        if (playerChunkX == null || playerChunkZ == null || playerCount <= 0) {
+            return false;
+        }
+        int limit = Math.min(playerCount, Math.min(playerChunkX.length, playerChunkZ.length));
+        for (int i = 0; i < limit; i++) {
+            long dx = (long) cx - (long) playerChunkX[i];
+            long dz = (long) cz - (long) playerChunkZ[i];
+            if (dx >= -1L && dx <= 1L && dz >= -1L && dz <= 1L) {
                 return true;
             }
         }
@@ -267,16 +274,38 @@ public final class SmartChunkUpdateScheduler {
     }
 
     public static boolean isWithinOneChunkOfAnyPlayer(int cx, int cz) {
-        return isWithinActivePlayerRadius(cx, cz, activePlayerChunkX, activePlayerChunkZ, activePlayerCount);
+        int count = activePlayerCount;
+        if (count <= 0) {
+            return false;
+        }
+        int[] xs = activePlayerChunkX;
+        int[] zs = activePlayerChunkZ;
+        return isWithinActivePlayerRadius(cx, cz, xs, zs, count);
     }
 
     static void setActivePlayersForTest(int[] chunkX, int[] chunkZ, int count) {
-        ensurePlayerCapacity(count);
-        for (int i = 0; i < count; i++) {
-            activePlayerChunkX[i] = chunkX[i];
-            activePlayerChunkZ[i] = chunkZ[i];
+        if (chunkX == null || chunkZ == null || count <= 0) {
+            activePlayerCount = 0;
+            return;
         }
-        activePlayerCount = count;
+        int safeCount = Math.min(count, Math.min(chunkX.length, chunkZ.length));
+        int[] xs = activePlayerChunkX;
+        int[] zs = activePlayerChunkZ;
+        if (safeCount > xs.length || safeCount > zs.length) {
+            int nextCap = computeNextPlayerCapacity(xs.length, safeCount);
+            xs = new int[nextCap];
+            zs = new int[nextCap];
+            System.arraycopy(chunkX, 0, xs, 0, safeCount);
+            System.arraycopy(chunkZ, 0, zs, 0, safeCount);
+            activePlayerCount = 0;
+            activePlayerChunkX = xs;
+            activePlayerChunkZ = zs;
+            activePlayerCount = safeCount;
+        } else {
+            System.arraycopy(chunkX, 0, xs, 0, safeCount);
+            System.arraycopy(chunkZ, 0, zs, 0, safeCount);
+            activePlayerCount = safeCount;
+        }
     }
 
     private static void markUrgentWithNeighbors(int cx, int cy, int cz, long expiryMs) {
@@ -322,14 +351,15 @@ public final class SmartChunkUpdateScheduler {
             return false;
         }
 
-        long key = packSubchunkKey(cx, cy, cz);
-        int slot = mixHash(key) & LIGHT_MASK;
+        long key = sanitizeKey(packSubchunkKey(cx, cy, cz));
+        int slot = PureFPSMath.mixHash64(key) & LIGHT_MASK;
         int targetIdx = slot;
         for (int probe = 0; probe < 4; probe++) {
             int idx = (slot + probe) & LIGHT_MASK;
             long k = STATIC_LIGHT_KEYS.get(idx);
             if (k == key) {
-                if (nowMs - STATIC_LIGHT_LAST_MS.get(idx) < STATIC_LIGHT_COOLDOWN_MS) {
+                long elapsed = nowMs - STATIC_LIGHT_LAST_MS.get(idx);
+                if (elapsed >= 0L && elapsed < STATIC_LIGHT_COOLDOWN_MS) {
                     PureFPSConfig.throttledStaticUpdatesTotal++;
                     return false;
                 }
@@ -355,8 +385,11 @@ public final class SmartChunkUpdateScheduler {
             Entity viewer,
             boolean menuDimmed
     ) {
+        if (dispatcher == null) {
+            return;
+        }
         long nowMs = System.currentTimeMillis();
-        if (nowMs - lastEntitySnapshotMs >= 50L || activePlayerCount == 0) {
+        if (nowMs - lastEntitySnapshotMs >= 50L || nowMs < lastEntitySnapshotMs || activePlayerCount == 0) {
             lastEntitySnapshotMs = nowMs;
             snapshotWorldPlayersAndProjectiles(world, viewer, nowMs);
         }
@@ -449,13 +482,15 @@ public final class SmartChunkUpdateScheduler {
             initialBakeCursor = 0;
         }
         int maxScan = Math.min(total, INITIAL_SCAN_SLOTS_PER_FRAME);
-        boolean perimeterSettled = (nowMs - lastChunkLoadMs) >= PERIMETER_NEIGHBOR_WAIT_MS;
+        long sinceLoad = nowMs - lastChunkLoadMs;
+        boolean perimeterSettled = sinceLoad < 0L || sinceLoad >= PERIMETER_NEIGHBOR_WAIT_MS;
         int dispatched = 0;
 
         int cachedCx = Integer.MIN_VALUE;
         int cachedCz = Integer.MIN_VALUE;
         Chunk cachedChunk = null;
         boolean cachedLoaded = false;
+        int sweep = cleanSweepSlots;
 
         for (int step = 0; step < maxScan; step++) {
             int idx = initialBakeCursor;
@@ -463,18 +498,22 @@ public final class SmartChunkUpdateScheduler {
 
             RenderChunk rc = allChunks[idx];
             if (rc == null || rc.getCompiledChunk() != CompiledChunk.DUMMY) {
-                cleanSweepSlots++;
+                if (sweep < total) {
+                    sweep++;
+                }
                 continue;
             }
             if (rc.isNeedsUpdate()) {
                 // Déjà pris en charge par chunksToUpdate (Passe 1)
-                cleanSweepSlots = 0;
+                sweep = 0;
                 continue;
             }
 
             BlockPos pos = rc.getPosition();
             if (pos == null) {
-                cleanSweepSlots++;
+                if (sweep < total) {
+                    sweep++;
+                }
                 continue;
             }
 
@@ -490,19 +529,23 @@ public final class SmartChunkUpdateScheduler {
             }
 
             if (!cachedLoaded || cy < 0 || cy >= 16) {
-                cleanSweepSlots++;
+                if (sweep < total) {
+                    sweep++;
+                }
                 continue;
             }
 
             // Saute instantanément les sous-chunks 100 % air sans envoyer de tâche worker inutile
             ExtendedBlockStorage[] storages = cachedChunk.getBlockStorageArray();
             if (storages == null || cy >= storages.length || storages[cy] == null || storages[cy].isEmpty()) {
-                cleanSweepSlots++;
+                if (sweep < total) {
+                    sweep++;
+                }
                 continue;
             }
 
             // Un chunk chargé non-vide encore DUMMY empêche l'endormissement du pré-bake 360°
-            cleanSweepSlots = 0;
+            sweep = 0;
 
             if (!perimeterSettled && !areCardinalNeighborsLoaded(world, cx, cz)) {
                 continue;
@@ -528,17 +571,26 @@ public final class SmartChunkUpdateScheduler {
             }
         }
 
-        if (cleanSweepSlots >= total && (nowMs - lastChunkLoadMs) >= 1_000L) {
+        cleanSweepSlots = sweep;
+        if (sweep >= total && (sinceLoad < 0L || sinceLoad >= 1_000L)) {
             initialBakePending = false;
         }
     }
 
     private static void snapshotWorldPlayersAndProjectiles(WorldClient world, Entity viewer, long nowMs) {
         if (world == null) {
-            if (viewer != null) {
-                ensurePlayerCapacity(1);
-                activePlayerChunkX[0] = MathHelper.floor_double(viewer.posX) >> 4;
-                activePlayerChunkZ[0] = MathHelper.floor_double(viewer.posZ) >> 4;
+            if (viewer != null && Double.isFinite(viewer.posX) && Double.isFinite(viewer.posZ)) {
+                int[] xs = activePlayerChunkX;
+                int[] zs = activePlayerChunkZ;
+                if (xs.length < 1 || zs.length < 1) {
+                    xs = new int[32];
+                    zs = new int[32];
+                    activePlayerCount = 0;
+                    activePlayerChunkX = xs;
+                    activePlayerChunkZ = zs;
+                }
+                xs[0] = MathHelper.floor_double(viewer.posX) >> 4;
+                zs[0] = MathHelper.floor_double(viewer.posZ) >> 4;
                 activePlayerCount = 1;
             } else {
                 activePlayerCount = 0;
@@ -548,34 +600,53 @@ public final class SmartChunkUpdateScheduler {
 
         List<EntityPlayer> players = world.playerEntities;
         int pSize = players != null ? players.size() : 0;
-        ensurePlayerCapacity(pSize + 1);
+        int needed = pSize + 1;
+        int[] xs = activePlayerChunkX;
+        int[] zs = activePlayerChunkZ;
+        boolean reallocated = false;
+        if (needed > xs.length || needed > zs.length) {
+            int nextCap = computeNextPlayerCapacity(xs.length, needed);
+            xs = new int[nextCap];
+            zs = new int[nextCap];
+            reallocated = true;
+        }
+
         int count = 0;
         boolean viewerIncluded = (viewer == null);
 
-        for (int i = 0; i < pSize; i++) {
-            EntityPlayer p = players.get(i);
-            if (p == null || p.isDead) {
-                continue;
+        if (players != null) {
+            for (int i = 0; i < pSize && i < players.size() && count < xs.length; i++) {
+                EntityPlayer p = players.get(i);
+                if (p == null || p.isDead || !Double.isFinite(p.posX) || !Double.isFinite(p.posZ)) {
+                    continue;
+                }
+                if (p == viewer) {
+                    viewerIncluded = true;
+                }
+                xs[count] = MathHelper.floor_double(p.posX) >> 4;
+                zs[count] = MathHelper.floor_double(p.posZ) >> 4;
+                count++;
             }
-            if (p == viewer) {
-                viewerIncluded = true;
-            }
-            activePlayerChunkX[count] = MathHelper.floor_double(p.posX) >> 4;
-            activePlayerChunkZ[count] = MathHelper.floor_double(p.posZ) >> 4;
+        }
+
+        if (!viewerIncluded && viewer != null && count < xs.length
+                && Double.isFinite(viewer.posX) && Double.isFinite(viewer.posZ)) {
+            xs[count] = MathHelper.floor_double(viewer.posX) >> 4;
+            zs[count] = MathHelper.floor_double(viewer.posZ) >> 4;
             count++;
         }
 
-        if (!viewerIncluded && viewer != null) {
-            activePlayerChunkX[count] = MathHelper.floor_double(viewer.posX) >> 4;
-            activePlayerChunkZ[count] = MathHelper.floor_double(viewer.posZ) >> 4;
-            count++;
+        if (reallocated) {
+            activePlayerCount = 0;
+            activePlayerChunkX = xs;
+            activePlayerChunkZ = zs;
         }
         activePlayerCount = count;
 
         List<Entity> entities = world.loadedEntityList;
         if (entities != null) {
             long expiry = nowMs + PROJECTILE_TTL_MS;
-            for (int i = 0, n = entities.size(); i < n; i++) {
+            for (int i = 0, n = entities.size(); i < n && i < entities.size(); i++) {
                 Entity e = entities.get(i);
                 if (e == null || e.isDead || (e instanceof EntityWither && e.isInvisible())) {
                     continue;
@@ -585,22 +656,22 @@ public final class SmartChunkUpdateScheduler {
                         || e instanceof EntityFallingBlock
                         || e instanceof EntityDragon
                         || e instanceof EntityWither) {
-                    markUrgentWithNeighbors(
-                            MathHelper.floor_double(e.posX) >> 4,
-                            MathHelper.floor_double(e.posY) >> 4,
-                            MathHelper.floor_double(e.posZ) >> 4,
-                            expiry);
+                    if (Double.isFinite(e.posX) && Double.isFinite(e.posY) && Double.isFinite(e.posZ)) {
+                        markUrgentWithNeighbors(
+                                MathHelper.floor_double(e.posX) >> 4,
+                                MathHelper.floor_double(e.posY) >> 4,
+                                MathHelper.floor_double(e.posZ) >> 4,
+                                expiry);
+                    }
                 }
             }
         }
     }
 
-    private static void ensurePlayerCapacity(int needed) {
-        if (needed > activePlayerChunkX.length) {
-            int nextCap = Math.max(needed, activePlayerChunkX.length * 2);
-            activePlayerChunkX = new int[nextCap];
-            activePlayerChunkZ = new int[nextCap];
-        }
+    private static int computeNextPlayerCapacity(int currentLen, int needed) {
+        int safeNeeded = Math.max(1, needed);
+        long doubled = (long) Math.max(16, currentLen) << 1;
+        return (int) Math.min(Math.max(doubled, (long) safeNeeded), (long) (Integer.MAX_VALUE - 8));
     }
 
     private static boolean isClientChunkLoaded(WorldClient world, int cx, int cz) {
@@ -615,26 +686,33 @@ public final class SmartChunkUpdateScheduler {
                 && isClientChunkLoaded(world, cx, cz + 1);
     }
 
+    private static long sanitizeKey(long key) {
+        return key == EMPTY_KEY ? (EMPTY_KEY + 1L) : key;
+    }
+
     private static boolean isInFlightBake(long key, long nowMs) {
-        int idx = mixHash(key) & IN_FLIGHT_MASK;
-        return IN_FLIGHT_BAKE_KEYS[idx] == key && IN_FLIGHT_BAKE_EXPIRY[idx] >= nowMs;
+        long safeKey = sanitizeKey(key);
+        int idx = PureFPSMath.mixHash64(safeKey) & IN_FLIGHT_MASK;
+        return IN_FLIGHT_BAKE_KEYS[idx] == safeKey && IN_FLIGHT_BAKE_EXPIRY[idx] >= nowMs;
     }
 
     private static void markInFlightBake(long key, long expiryMs) {
-        int idx = mixHash(key) & IN_FLIGHT_MASK;
-        IN_FLIGHT_BAKE_KEYS[idx] = key;
+        long safeKey = sanitizeKey(key);
+        int idx = PureFPSMath.mixHash64(safeKey) & IN_FLIGHT_MASK;
+        IN_FLIGHT_BAKE_KEYS[idx] = safeKey;
         IN_FLIGHT_BAKE_EXPIRY[idx] = expiryMs;
     }
 
     private static boolean isTtlActive(AtomicLongArray keys, AtomicLongArray expiry, int mask, long key, long nowMs) {
-        int slot = mixHash(key) & mask;
+        long safeKey = sanitizeKey(key);
+        int slot = PureFPSMath.mixHash64(safeKey) & mask;
         for (int probe = 0; probe < 8; probe++) {
             int idx = (slot + probe) & mask;
             long k = keys.get(idx);
             if (k == EMPTY_KEY) {
                 return false;
             }
-            if (k == key) {
+            if (k == safeKey) {
                 return expiry.get(idx) >= nowMs;
             }
         }
@@ -645,25 +723,35 @@ public final class SmartChunkUpdateScheduler {
         putTtlLockFree(URGENT_KEYS, URGENT_EXPIRY, TABLE_MASK, key, expiryMs);
     }
 
+    private static void updateExpiryMax(AtomicLongArray expiry, int idx, long newExpiry) {
+        long cur;
+        do {
+            cur = expiry.get(idx);
+            if (newExpiry <= cur) {
+                return;
+            }
+        } while (!expiry.compareAndSet(idx, cur, newExpiry));
+    }
+
     private static void putTtlLockFree(AtomicLongArray keys, AtomicLongArray expiry, int mask, long key, long expiryMs) {
-        int slot = mixHash(key) & mask;
+        long safeKey = sanitizeKey(key);
+        int slot = PureFPSMath.mixHash64(safeKey) & mask;
         int oldestIdx = slot;
         long oldestExp = Long.MAX_VALUE;
         for (int probe = 0; probe < 8; probe++) {
             int idx = (slot + probe) & mask;
             long k = keys.get(idx);
-            if (k == key) {
-                if (expiryMs > expiry.get(idx)) {
-                    expiry.set(idx, expiryMs);
-                }
+            if (k == safeKey) {
+                updateExpiryMax(expiry, idx, expiryMs);
                 return;
             }
             if (k == EMPTY_KEY) {
-                expiry.set(idx, expiryMs);
-                if (keys.compareAndSet(idx, EMPTY_KEY, key) || keys.get(idx) == key) {
-                    if (expiryMs > expiry.get(idx)) {
-                        expiry.set(idx, expiryMs);
-                    }
+                if (keys.compareAndSet(idx, EMPTY_KEY, safeKey)) {
+                    expiry.set(idx, expiryMs);
+                    return;
+                }
+                if (keys.get(idx) == safeKey) {
+                    updateExpiryMax(expiry, idx, expiryMs);
                     return;
                 }
             }
@@ -673,43 +761,39 @@ public final class SmartChunkUpdateScheduler {
                 oldestIdx = idx;
             }
         }
+        keys.set(oldestIdx, safeKey);
         expiry.set(oldestIdx, expiryMs);
-        keys.set(oldestIdx, key);
     }
 
     private static void putBedLockFree(long key) {
-        int slot = mixHash(key) & BED_MASK;
+        long safeKey = sanitizeKey(key);
+        int slot = PureFPSMath.mixHash64(safeKey) & BED_MASK;
         for (int probe = 0; probe < 8; probe++) {
             int idx = (slot + probe) & BED_MASK;
             long k = BED_KEYS.get(idx);
-            if (k == key) {
+            if (k == safeKey) {
                 return;
             }
-            if (k == EMPTY_KEY && (BED_KEYS.compareAndSet(idx, EMPTY_KEY, key) || BED_KEYS.get(idx) == key)) {
+            if (k == EMPTY_KEY && (BED_KEYS.compareAndSet(idx, EMPTY_KEY, safeKey) || BED_KEYS.get(idx) == safeKey)) {
                 return;
             }
         }
-        BED_KEYS.set(slot, key);
+        BED_KEYS.set(slot, safeKey);
     }
 
     private static boolean containsBedLockFree(long key) {
-        int slot = mixHash(key) & BED_MASK;
+        long safeKey = sanitizeKey(key);
+        int slot = PureFPSMath.mixHash64(safeKey) & BED_MASK;
         for (int probe = 0; probe < 8; probe++) {
             int idx = (slot + probe) & BED_MASK;
             long k = BED_KEYS.get(idx);
             if (k == EMPTY_KEY) {
                 return false;
             }
-            if (k == key) {
+            if (k == safeKey) {
                 return true;
             }
         }
         return false;
-    }
-
-    private static int mixHash(long z) {
-        z = (z ^ (z >>> 33)) * 0xff51afd7ed558ccdL;
-        z = (z ^ (z >>> 33)) * 0xc4ceb9fe1a85ec53L;
-        return (int) (z ^ (z >>> 33));
     }
 }

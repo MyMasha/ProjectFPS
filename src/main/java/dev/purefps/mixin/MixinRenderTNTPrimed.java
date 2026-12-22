@@ -27,6 +27,8 @@ public abstract class MixinRenderTNTPrimed {
             float partialTicks,
             CallbackInfo ci
     ) {
-        TntTimerRenderer.render(entity, x, y, z, partialTicks);
+        if (entity != null) {
+            TntTimerRenderer.render(entity, x, y, z, partialTicks);
+        }
     }
 }

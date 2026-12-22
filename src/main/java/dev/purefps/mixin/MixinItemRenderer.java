@@ -21,10 +21,14 @@ public class MixinItemRenderer {
 
     @Inject(method = "renderFireInFirstPerson", at = @At("HEAD"))
     private void purefps$pushLowFireOffset(float partialTicks, CallbackInfo ci) {
+        this.purefps$pushedLowFire = false;
         if (PureFPSConfig.enabled && PureFPSConfig.lowFire) {
-            GlStateManager.pushMatrix();
-            GlStateManager.translate(0.0F, MashFlags.lowFireOffset, 0.0F);
-            this.purefps$pushedLowFire = true;
+            float offset = MashFlags.lowFireOffset;
+            if (!Float.isNaN(offset) && !Float.isInfinite(offset)) {
+                GlStateManager.pushMatrix();
+                GlStateManager.translate(0.0F, offset, 0.0F);
+                this.purefps$pushedLowFire = true;
+            }
         }
     }
 
@@ -39,9 +43,15 @@ public class MixinItemRenderer {
     @Inject(method = "transformFirstPersonItem", at = @At("HEAD"))
     private void purefps$applyCustomViewmodel(float equipProgress, float swingProgress, CallbackInfo ci) {
         if (PureFPSConfig.enabled && MashFlags.viewmodelEnabled) {
-            GlStateManager.translate(MashFlags.viewmodelX, MashFlags.viewmodelY, MashFlags.viewmodelZ);
+            float vx = MashFlags.viewmodelX;
+            float vy = MashFlags.viewmodelY;
+            float vz = MashFlags.viewmodelZ;
+            if (!Float.isNaN(vx) && !Float.isNaN(vy) && !Float.isNaN(vz)
+                    && !Float.isInfinite(vx) && !Float.isInfinite(vy) && !Float.isInfinite(vz)) {
+                GlStateManager.translate(vx, vy, vz);
+            }
             float sc = MashFlags.viewmodelScale;
-            if (Math.abs(sc - 1.0F) > 0.01F) {
+            if (!Float.isNaN(sc) && !Float.isInfinite(sc) && sc > 0.05F && sc <= 10.0F && Math.abs(sc - 1.0F) > 0.01F) {
                 GlStateManager.scale(sc, sc, sc);
             }
         }

@@ -31,6 +31,9 @@ public abstract class MixinRenderManager {
      */
     @Overwrite
     public boolean shouldRender(Entity entity, ICamera camera, double camX, double camY, double camZ) {
+        if (entity == null) {
+            return false;
+        }
         boolean optimizable = PureFPSConfig.enabled && !OcclusionCuller.isCriticalEntity(entity, this.livingPlayer);
         if (optimizable) {
             if (PureFPSConfig.fastArmorStands) {
@@ -52,7 +55,7 @@ public abstract class MixinRenderManager {
         }
 
         Render<Entity> render = this.getEntityRenderObject(entity);
-        if (render == null || !render.shouldRender(entity, camera, camX, camY, camZ)) {
+        if (render == null || camera == null || !render.shouldRender(entity, camera, camX, camY, camZ)) {
             return false;
         }
 

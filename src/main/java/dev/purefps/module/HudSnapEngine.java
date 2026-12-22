@@ -1,5 +1,7 @@
 package dev.purefps.module;
 
+import dev.purefps.client.ui.NanoUiRenderer;
+
 import java.util.List;
 
 /**
@@ -13,6 +15,7 @@ public final class HudSnapEngine {
     public static final float DEFAULT_SNAP_RADIUS = 5.5F;
     public static final float GLUE_GAP = 3.0F;
     public static final float SCREEN_MARGIN = 8.0F;
+    public static final float MIN_CLAMP_MARGIN = 1.0F;
 
     public static final class Box {
         public final String id;
@@ -50,6 +53,63 @@ public final class HudSnapEngine {
     private HudSnapEngine() {
     }
 
+    /**
+     * Assainit une échelle HUD contre {@code <= 0}, {@code NaN} et {@code Infinity}.
+     */
+    public static float sanitizeScale(float scale) {
+        if (!Float.isFinite(scale) || scale <= 0.0F) {
+            return 1.0F;
+        }
+        return NanoUiRenderer.clamp(scale, 0.10F, 4.0F);
+    }
+
+    /**
+     * Clampe une coordonnée HUD dans {@code [margin, screenSize - widgetSize - margin]}
+     * avec la marge par défaut {@link #MIN_CLAMP_MARGIN}.
+     */
+    public static float clampCoordinate(float value, float widgetSize, float screenSize) {
+        return clampCoordinate(value, widgetSize, screenSize, MIN_CLAMP_MARGIN);
+    }
+
+    /**
+     * Clampe une coordonnée HUD dans les limites visibles {@code [margin, screenSize - widgetSize - margin]}.
+     * Protège contre {@code screenSize <= 0}, {@code widgetSize >= screenSize}, {@code widgetSize < 0},
+     * {@code margin < 0}, {@code NaN} et {@code Infinity}.
+     */
+    public static float clampCoordinate(float value, float widgetSize, float screenSize, float margin) {
+        if (!Float.isFinite(screenSize) || screenSize <= 0.0F) {
+            return 0.0F;
+        }
+        float safeMargin = (!Float.isFinite(margin) || margin < 0.0F) ? 0.0F : margin;
+        float safeSize = (!Float.isFinite(widgetSize) || widgetSize < 0.0F) ? 0.0F : widgetSize;
+        if (safeSize >= screenSize) {
+            return 0.0F;
+        }
+        float effMargin = Math.min(safeMargin, (screenSize - safeSize) * 0.5F);
+        float minPos = effMargin;
+        float maxPos = screenSize - safeSize - effMargin;
+        if (maxPos < minPos) {
+            maxPos = minPos;
+        }
+        float safeVal = Float.isFinite(value) ? value : minPos;
+        return NanoUiRenderer.clamp(safeVal, minPos, maxPos);
+    }
+
+    private static float computeAxisMin(float widgetSize, float screenSize, float margin) {
+        if (!Float.isFinite(screenSize) || screenSize <= 0.0F || widgetSize >= screenSize) {
+            return 0.0F;
+        }
+        return Math.min(margin, (screenSize - widgetSize) * 0.5F);
+    }
+
+    private static float computeAxisMax(float widgetSize, float screenSize, float margin) {
+        if (!Float.isFinite(screenSize) || screenSize <= 0.0F || widgetSize >= screenSize) {
+            return 0.0F;
+        }
+        float effMargin = Math.min(margin, (screenSize - widgetSize) * 0.5F);
+        return Math.max(effMargin, screenSize - widgetSize - effMargin);
+    }
+
     private static final class AxisBest {
         float bestDist;
         float snapped;
@@ -58,14 +118,24 @@ public final class HudSnapEngine {
         float spanMin;
         float spanMax;
         boolean special;
+        final float minAllowed;
+        final float maxAllowed;
 
-        AxisBest(float initialPos, float maxRadius, float defaultSpanMax) {
+        AxisBest(float initialPos, float maxRadius, float defaultSpanMax, float minAllowed, float maxAllowed) {
             this.bestDist = maxRadius;
             this.snapped = initialPos;
             this.spanMax = defaultSpanMax;
+            this.minAllowed = minAllowed;
+            this.maxAllowed = maxAllowed;
         }
 
         void consider(float dist, float newSnapped, float newGuide, float minSpan, float maxSpan, boolean isSpecial) {
+            if (!Float.isFinite(dist) || !Float.isFinite(newSnapped) || !Float.isFinite(newGuide)) {
+                return;
+            }
+            if (newSnapped < minAllowed - 0.001F || newSnapped > maxAllowed + 0.001F) {
+                return;
+            }
             if (dist < bestDist) {
                 bestDist = dist;
                 snapped = newSnapped;
@@ -78,10 +148,14 @@ public final class HudSnapEngine {
         }
 
         void snapToScreen(float cand, float size, float screenSize, float crossMax) {
+            if (size >= screenSize || screenSize <= 0.0F) {
+                return;
+            }
             float screenCenter = screenSize * 0.5F;
             consider(Math.abs((cand + size * 0.5F) - screenCenter), screenCenter - size * 0.5F, screenCenter, 0.0F, crossMax, true);
-            consider(Math.abs(cand - SCREEN_MARGIN), SCREEN_MARGIN, SCREEN_MARGIN, 0.0F, crossMax, false);
-            float farMargin = screenSize - SCREEN_MARGIN;
+            float effMargin = Math.min(SCREEN_MARGIN, (screenSize - size) * 0.5F);
+            consider(Math.abs(cand - effMargin), effMargin, effMargin, 0.0F, crossMax, false);
+            float farMargin = screenSize - effMargin;
             consider(Math.abs((cand + size) - farMargin), farMargin - size, farMargin, 0.0F, crossMax, false);
         }
 
@@ -113,44 +187,63 @@ public final class HudSnapEngine {
             float snapRadius
     ) {
         SnapResult res = new SnapResult();
-        float candidateX = rawX;
-        float candidateY = rawY;
-        float dragDx = Math.abs(rawX - dragOriginX);
-        float dragDy = Math.abs(rawY - dragOriginY);
+        if (!Float.isFinite(screenW) || screenW <= 0.0F || !Float.isFinite(screenH) || screenH <= 0.0F) {
+            res.x = 0.0F;
+            res.y = 0.0F;
+            return res;
+        }
+
+        float safeW = (Float.isFinite(w) && w >= 0.0F) ? w : 0.0F;
+        float safeH = (Float.isFinite(h) && h >= 0.0F) ? h : 0.0F;
+        float safeOriginX = clampCoordinate(dragOriginX, safeW, screenW, MIN_CLAMP_MARGIN);
+        float safeOriginY = clampCoordinate(dragOriginY, safeH, screenH, MIN_CLAMP_MARGIN);
+        float safeRawX = Float.isFinite(rawX) ? rawX : safeOriginX;
+        float safeRawY = Float.isFinite(rawY) ? rawY : safeOriginY;
+        float safeSnapRadius = (Float.isFinite(snapRadius) && snapRadius > 0.0F) ? snapRadius : 0.0F;
+
+        float candidateX = safeRawX;
+        float candidateY = safeRawY;
+        float dragDx = Math.abs(safeRawX - safeOriginX);
+        float dragDy = Math.abs(safeRawY - safeOriginY);
 
         if (lockAxisShift) {
             if (dragDx >= dragDy) {
-                candidateY = dragOriginY;
+                candidateY = safeOriginY;
                 res.hasHorizontalGuide = true;
-                res.horizontalLineY = dragOriginY + h * 0.5F;
+                res.horizontalLineY = NanoUiRenderer.clamp(safeOriginY + safeH * 0.5F, 0.0F, screenH);
                 res.hMinX = 0.0F;
                 res.hMaxX = screenW;
                 res.horizontalIsGlueOrCenter = true;
             } else {
-                candidateX = dragOriginX;
+                candidateX = safeOriginX;
                 res.hasVerticalGuide = true;
-                res.verticalLineX = dragOriginX + w * 0.5F;
+                res.verticalLineX = NanoUiRenderer.clamp(safeOriginX + safeW * 0.5F, 0.0F, screenW);
                 res.vMinY = 0.0F;
                 res.vMaxY = screenH;
                 res.verticalIsGlueOrCenter = true;
             }
         }
 
-        boolean doSnap = snapRadius > 0.0F;
+        boolean doSnap = safeSnapRadius > 0.0F;
         boolean allowX = !lockAxisShift || dragDx >= dragDy;
         boolean allowY = !lockAxisShift || dragDy > dragDx;
-        float initRadius = doSnap ? (snapRadius + 0.001F) : 0.0F;
+        float initRadius = doSnap ? (safeSnapRadius + 0.001F) : 0.0F;
 
-        AxisBest xBest = new AxisBest(candidateX, initRadius, screenH);
-        AxisBest yBest = new AxisBest(candidateY, initRadius, screenW);
+        float minX = computeAxisMin(safeW, screenW, MIN_CLAMP_MARGIN);
+        float maxX = computeAxisMax(safeW, screenW, MIN_CLAMP_MARGIN);
+        float minY = computeAxisMin(safeH, screenH, MIN_CLAMP_MARGIN);
+        float maxY = computeAxisMax(safeH, screenH, MIN_CLAMP_MARGIN);
+
+        AxisBest xBest = new AxisBest(candidateX, initRadius, screenH, minX, maxX);
+        AxisBest yBest = new AxisBest(candidateY, initRadius, screenW, minY, maxY);
 
         // 1. Axes centraux et marges de l'écran
         if (doSnap) {
             if (allowX) {
-                xBest.snapToScreen(candidateX, w, screenW, screenH);
+                xBest.snapToScreen(candidateX, safeW, screenW, screenH);
             }
             if (allowY) {
-                yBest.snapToScreen(candidateY, h, screenH, screenW);
+                yBest.snapToScreen(candidateY, safeH, screenH, screenW);
             }
 
             // 2. Alignement & Collage magnétique inter-éléments (bord-sur-bord, centre, collage direct & collage gap 3px)
@@ -160,43 +253,44 @@ public final class HudSnapEngine {
                     if (o == null || (draggedId != null && draggedId.equals(o.id))) {
                         continue;
                     }
+                    if (!Float.isFinite(o.x) || !Float.isFinite(o.y)
+                            || !Float.isFinite(o.w) || !Float.isFinite(o.h)
+                            || o.w < 0.0F || o.h < 0.0F) {
+                        continue;
+                    }
                     float ox0 = o.x;
                     float ox1 = o.x + o.w;
                     float oy0 = o.y;
                     float oy1 = o.y + o.h;
 
                     if (allowX) {
-                        xBest.snapToBox(candidateX, w, ox0, ox1, Math.min(candidateY, oy0) - 8.0F, Math.max(candidateY + h, oy1) + 8.0F);
+                        xBest.snapToBox(candidateX, safeW, ox0, ox1, Math.min(candidateY, oy0) - 8.0F, Math.max(candidateY + safeH, oy1) + 8.0F);
                     }
                     if (allowY) {
-                        yBest.snapToBox(candidateY, h, oy0, oy1, Math.min(xBest.snapped, ox0) - 8.0F, Math.max(xBest.snapped + w, ox1) + 8.0F);
+                        yBest.snapToBox(candidateY, safeH, oy0, oy1, Math.min(xBest.snapped, ox0) - 8.0F, Math.max(xBest.snapped + safeW, ox1) + 8.0F);
                     }
                 }
             }
         }
 
-        res.x = clamp(xBest.snapped, 1.0F, Math.max(1.0F, screenW - w - 1.0F));
-        res.y = clamp(yBest.snapped, 1.0F, Math.max(1.0F, screenH - h - 1.0F));
+        res.x = clampCoordinate(xBest.snapped, safeW, screenW, MIN_CLAMP_MARGIN);
+        res.y = clampCoordinate(yBest.snapped, safeH, screenH, MIN_CLAMP_MARGIN);
 
-        if (xBest.found) {
+        if (xBest.found && Math.abs(res.x - xBest.snapped) <= 0.01F) {
             res.hasVerticalGuide = true;
-            res.verticalLineX = xBest.guidePos;
-            res.vMinY = Math.max(0.0F, xBest.spanMin);
-            res.vMaxY = Math.min(screenH, xBest.spanMax);
+            res.verticalLineX = NanoUiRenderer.clamp(xBest.guidePos, 0.0F, screenW);
+            res.vMinY = NanoUiRenderer.clamp(xBest.spanMin, 0.0F, screenH);
+            res.vMaxY = NanoUiRenderer.clamp(xBest.spanMax, res.vMinY, screenH);
             res.verticalIsGlueOrCenter = xBest.special;
         }
-        if (yBest.found) {
+        if (yBest.found && Math.abs(res.y - yBest.snapped) <= 0.01F) {
             res.hasHorizontalGuide = true;
-            res.horizontalLineY = yBest.guidePos;
-            res.hMinX = Math.max(0.0F, yBest.spanMin);
-            res.hMaxX = Math.min(screenW, yBest.spanMax);
+            res.horizontalLineY = NanoUiRenderer.clamp(yBest.guidePos, 0.0F, screenH);
+            res.hMinX = NanoUiRenderer.clamp(yBest.spanMin, 0.0F, screenW);
+            res.hMaxX = NanoUiRenderer.clamp(yBest.spanMax, res.hMinX, screenW);
             res.horizontalIsGlueOrCenter = yBest.special;
         }
 
         return res;
-    }
-
-    private static float clamp(float v, float min, float max) {
-        return v < min ? min : (v > max ? max : v);
     }
 }

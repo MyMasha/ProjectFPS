@@ -43,6 +43,9 @@ public final class MenuUnloadManager {
         FastSkullCache.clear();
         FastItemFrameRenderer.clearMapCache();
         FastScoreboardRenderer.clearCache();
+        FastBiomeColors.onChunkRebuildStart();
+        FastCameraMatrices.invalidate();
+        EntityModelBatcher.abortBatch();
         MashHudRenderer.clearWorldRefs();
         ChunkRegionManager.clearAll();
         SmartChunkUpdateScheduler.clear();

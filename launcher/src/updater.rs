@@ -6,16 +6,17 @@
 
 use crate::config::app_storage_dir;
 use crate::fs_utils::{
-    copy_file_atomic, ends_with_ci, hex_encode_lower, replace_file_atomic, starts_with_ci,
-    strip_suffix_ci, unique_part_path, with_appended_ext,
+    copy_file_atomic, ends_with_ci, hex_encode_lower, is_hex_of_len, replace_file_atomic,
+    starts_with_ci, strip_suffix_ci, unique_part_path, with_appended_ext,
 };
 use crate::net::{
     build_no_redirect_agent, fetch_trusted_github_api_get, fetch_trusted_text_asset,
-    open_trusted_github_asset_stream, GhApiError,
+    open_trusted_github_asset_stream, read_response_bytes_bounded, GhApiError,
 };
 use crate::AppEvent;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
@@ -23,9 +24,10 @@ use tao::event_loop::EventLoopProxy;
 
 pub const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const OFFICIAL_GITHUB_REPO: &str = "MyMasha/ProjectFPS";
-const USER_AGENT: &str = "MashClient-Updater/1.0.0";
+const USER_AGENT: &str = concat!("MashClient-Updater/", env!("CARGO_PKG_VERSION"));
 const MAX_UPDATE_ASSET_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024;
+const MAX_GH_API_JSON_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ReleaseAssetPlan {
@@ -155,17 +157,20 @@ pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
         "release-",
         "v",
     ] {
-        if starts_with_ci(s, prefix) {
-            s = &s[prefix.len()..];
+        if let Some(rest) = s.get(prefix.len()..).filter(|_| starts_with_ci(s, prefix)) {
+            s = rest;
             break;
         }
     }
 
-    // Recherche le premier motif numérique valide X.Y(.Z) dans la chaîne nettoyée
+    // Recherche le premier motif numérique valide X.Y(.Z) dans la chaîne nettoyée (rejette `..` et >3 composantes)
     s.split(|c: char| !(c.is_ascii_digit() || c == '.'))
         .find_map(|part| {
+            if part.contains("..") {
+                return None;
+            }
             let trimmed = part.trim_matches('.');
-            if !trimmed.contains('.') || trimmed.contains("..") {
+            if !trimmed.contains('.') {
                 return None;
             }
             let mut nums = trimmed.split('.');
@@ -175,6 +180,9 @@ pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
                 Some(p) => p.parse::<u32>().ok()?,
                 None => 0,
             };
+            if nums.next().is_some() {
+                return None;
+            }
             Some((major, minor, patch))
         })
 }
@@ -183,11 +191,24 @@ pub fn format_semver(v: (u32, u32, u32)) -> String {
     format!("{}.{}.{}", v.0, v.1, v.2)
 }
 
+fn is_safe_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains(':')
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
 pub fn extract_purefps_jar_semver(filename: &str) -> Option<(u32, u32, u32)> {
-    if !starts_with_ci(filename, "purefps-")
+    if !is_safe_asset_name(filename)
+        || !starts_with_ci(filename, "purefps-")
         || !ends_with_ci(filename, ".jar")
         || ends_with_ci(filename, "-sources.jar")
         || ends_with_ci(filename, "-dev.jar")
+        || ends_with_ci(filename, "-javadoc.jar")
     {
         return None;
     }
@@ -245,7 +266,7 @@ pub fn sanitize_repo(raw: &str) -> Result<String, String> {
         s = rest;
     }
     s = s.trim_end_matches('/');
-    if let Some(rest) = s.strip_suffix(".git") {
+    if let Some(rest) = strip_suffix_ci(s, ".git") {
         s = rest;
     }
 
@@ -254,6 +275,7 @@ pub fn sanitize_repo(raw: &str) -> Result<String, String> {
     };
     let valid_part = |p: &str| {
         !p.is_empty()
+            && p.len() <= 100
             && !p.contains('/')
             && p != "."
             && p != ".."
@@ -350,7 +372,7 @@ impl Sha256 {
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64).wrapping_mul(8));
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
@@ -397,6 +419,12 @@ impl Sha256 {
     }
 }
 
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut f = File::open(path).map_err(|e| format!("Lecture SHA-256 {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -413,19 +441,48 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(hasher.finalize_hex())
 }
 
-pub fn parse_sha256sums(raw: &str) -> std::collections::BTreeMap<String, String> {
-    let mut map = std::collections::BTreeMap::new();
-    for line in raw.lines() {
+pub fn parse_sha256sums(raw: &str) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut conflicted: BTreeSet<String> = BTreeSet::new();
+    let content = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+
+    for line in content.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        let mut parts = t.split_whitespace();
-        let Some(hash) = parts.next() else { continue };
-        let Some(fname) = parts.next() else { continue };
-        let clean_name = fname.trim_start_matches('*').trim_start_matches("./");
-        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !clean_name.is_empty() {
-            map.insert(clean_name.to_ascii_lowercase(), hash.to_ascii_lowercase());
+        let Some((hash, rest)) = t.split_once([' ', '\t']) else {
+            continue;
+        };
+        if !is_hex_of_len(hash, 64) {
+            continue;
+        }
+        let fname_raw = rest.trim_start_matches([' ', '\t']);
+        let fname_no_star = fname_raw.strip_prefix('*').unwrap_or(fname_raw);
+        let clean_name = fname_no_star
+            .strip_prefix("./")
+            .or_else(|| fname_no_star.strip_prefix(".\\"))
+            .unwrap_or(fname_no_star)
+            .trim();
+        if !is_safe_asset_name(clean_name) {
+            continue;
+        }
+
+        let key = clean_name.to_ascii_lowercase();
+        let digest = hash.to_ascii_lowercase();
+        if conflicted.contains(&key) {
+            continue;
+        }
+        match map.get(&key) {
+            Some(existing) if existing != &digest => {
+                // Conflit d'empreintes pour un même fichier : rejet fail-closed
+                map.remove(&key);
+                conflicted.insert(key);
+            }
+            Some(_) => {}
+            None => {
+                map.insert(key, digest);
+            }
         }
     }
     map
@@ -440,6 +497,9 @@ fn is_installer_exe_name(lower_name: &str) -> bool {
 fn select_portable_exe_asset(assets: &[GhAsset]) -> Option<ReleaseAssetPlan> {
     let mut best: Option<(u8, &GhAsset)> = None;
     for asset in assets {
+        if !is_safe_asset_name(&asset.name) {
+            continue;
+        }
         let low = asset.name.to_ascii_lowercase();
         if !low.ends_with(".exe") || is_installer_exe_name(&low) {
             continue;
@@ -478,9 +538,15 @@ pub fn check_for_updates(
         "application/vnd.github+json",
         USER_AGENT,
     ) {
-        Ok(resp) => resp
-            .into_json::<GhRelease>()
-            .map_err(|e| format!("Réponse GitHub Release illisible: {e}"))?,
+        Ok(resp) => {
+            let body = read_response_bytes_bounded(
+                resp,
+                MAX_GH_API_JSON_BYTES,
+                "GitHub Release JSON",
+            )?;
+            serde_json::from_slice::<GhRelease>(&body)
+                .map_err(|e| format!("Réponse GitHub Release illisible: {e}"))?
+        }
         Err(GhApiError::Status(404)) => {
             let repo_url = format!("https://api.github.com/repos/{repo}");
             return match fetch_trusted_github_api_get(
@@ -522,9 +588,11 @@ pub fn check_for_updates(
     let rel_ver_str = format_semver(rel_ver);
 
     let is_valid_jar = |name: &str| {
-        ends_with_ci(name, ".jar")
+        is_safe_asset_name(name)
+            && ends_with_ci(name, ".jar")
             && !ends_with_ci(name, "-sources.jar")
             && !ends_with_ci(name, "-dev.jar")
+            && !ends_with_ci(name, "-javadoc.jar")
     };
     let jar_asset = rel
         .assets
@@ -620,20 +688,28 @@ fn stream_asset_to_part_file(
     proxy: &EventLoopProxy<AppEvent>,
 ) -> Result<u64, String> {
     let asset = spec.asset;
+    if !is_hex_of_len(spec.expected_sha256, 64) {
+        return Err(format!(
+            "Empreinte SHA-256 attendue invalide pour '{}'.",
+            asset.name
+        ));
+    }
     if asset.size > MAX_UPDATE_ASSET_BYTES {
         return Err(format!("Archive '{}' dépasse la taille maximale autorisée.", asset.name));
     }
     let resp = open_github_asset_stream(no_redirect_agent, asset)?;
-    if let Some(cl) = resp
+    if resp
         .header("Content-Length")
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|cl| cl > MAX_UPDATE_ASSET_BYTES)
     {
-        if cl > MAX_UPDATE_ASSET_BYTES {
-            return Err(format!("Archive '{}' dépasse la taille maximale autorisée.", asset.name));
-        }
+        return Err(format!("Archive '{}' dépasse la taille maximale autorisée.", asset.name));
     }
     let mut reader = resp.into_reader();
-    let mut out = File::create(spec.part_path)
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(spec.part_path)
         .map_err(|e| format!("Création fichier temporaire {}: {e}", spec.part_path.display()))?;
 
     let mut buf = [0u8; 64 * 1024];
@@ -662,8 +738,9 @@ fn stream_asset_to_part_file(
             out.write_all(&buf[..n])
                 .map_err(|e| format!("Écriture disque ({}): {e}", asset.name))?;
 
-            let denom = spec.total_plan_bytes.max(written + spec.base_done).max(1);
-            let pct = (((spec.base_done + written) * 100) / denom).min(99) as u8;
+            let done = u128::from(spec.base_done).saturating_add(u128::from(written));
+            let denom = u128::from(spec.total_plan_bytes).max(done).max(1);
+            let pct = ((done.saturating_mul(100)) / denom).min(99) as u8;
             if pct != last_pct {
                 last_pct = pct;
                 let _ = proxy.send_event(AppEvent::UpdateProgress {
@@ -672,7 +749,7 @@ fn stream_asset_to_part_file(
                 });
             }
         }
-        out.flush()
+        out.sync_all()
             .map_err(|e| format!("Validation écriture {}: {e}", asset.name))?;
         Ok(())
     })();
@@ -693,7 +770,7 @@ fn stream_asset_to_part_file(
     }
 
     let actual_hash = hasher.finalize_hex();
-    if spec.expected_sha256.len() != 64 || !actual_hash.eq_ignore_ascii_case(spec.expected_sha256) {
+    if !actual_hash.eq_ignore_ascii_case(spec.expected_sha256) {
         let _ = std::fs::remove_file(spec.part_path);
         return Err(format!(
             "Vérification d'intégrité SHA-256 échouée pour '{}' (fichier rejeté).",
@@ -709,9 +786,15 @@ fn purge_old_purefps_jars(dir: &Path, keep_name: &str) {
         return;
     };
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
         let os_name = entry.file_name();
         let fname = os_name.to_string_lossy();
-        if fname.starts_with("purefps-") && fname.ends_with(".jar") && fname.as_ref() != keep_name {
+        if starts_with_ci(&fname, "purefps-")
+            && ends_with_ci(&fname, ".jar")
+            && !fname.eq_ignore_ascii_case(keep_name)
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -733,8 +816,11 @@ pub fn download_and_install_update(
     })?;
     let checksums = fetch_release_checksums(&no_redirect_agent, sums_asset)?;
 
-    let total_bytes = plan.jar_asset.as_ref().map_or(0, |a| a.size)
-        + plan.exe_asset.as_ref().map_or(0, |a| a.size);
+    let total_bytes = plan
+        .jar_asset
+        .as_ref()
+        .map_or(0, |a| a.size)
+        .saturating_add(plan.exe_asset.as_ref().map_or(0, |a| a.size));
     let mut completed_bytes: u64 = 0;
 
     let mut jar_installed: Option<String> = None;
@@ -771,7 +857,7 @@ pub fn download_and_install_update(
             },
             proxy,
         )?;
-        completed_bytes += dl_bytes;
+        completed_bytes = completed_bytes.saturating_add(dl_bytes);
 
         replace_file_atomic(&part_path, &final_cache_path)
             .map_err(|e| format!("Validation archive {canonical_name}: {e}"))?;
@@ -795,7 +881,7 @@ pub fn download_and_install_update(
     if let Some(ref exe) = plan.exe_asset {
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("Chemin de l'exécutable courant inaccessible: {e}"))?;
-        let new_exe = with_appended_ext(&current_exe, "new");
+        let staged_exe = unique_part_path(&current_exe);
         let old_exe = with_appended_ext(&current_exe, "old");
         let expected_exe_sha = checksums
             .get(&exe.name.to_ascii_lowercase())
@@ -809,12 +895,11 @@ pub fn download_and_install_update(
                 )
             })?;
 
-        let _ = std::fs::remove_file(&new_exe);
         let _ = stream_asset_to_part_file(
             &no_redirect_agent,
             &AssetDownloadSpec {
                 asset: exe,
-                part_path: &new_exe,
+                part_path: &staged_exe,
                 expected_magic: b"MZ",
                 min_bytes: 32 * 1024,
                 expected_sha256: expected_exe_sha,
@@ -827,23 +912,27 @@ pub fn download_and_install_update(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&new_exe) {
+            if let Ok(meta) = std::fs::symlink_metadata(&staged_exe) {
                 let mut perms = meta.permissions();
                 perms.set_mode(0o755);
-                let _ = std::fs::set_permissions(&new_exe, perms);
+                let _ = std::fs::set_permissions(&staged_exe, perms);
             }
         }
 
+        if std::fs::symlink_metadata(&old_exe).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(&staged_exe);
+            return Err("Mise à jour refusée : l'emplacement de sauvegarde .old est un lien symbolique.".to_owned());
+        }
         let _ = std::fs::remove_file(&old_exe);
         std::fs::rename(&current_exe, &old_exe).map_err(|e| {
-            let _ = std::fs::remove_file(&new_exe);
+            let _ = std::fs::remove_file(&staged_exe);
             format!("Impossible de renommer l'exécutable actif pour mise à jour: {e}")
         })?;
 
-        if let Err(e) = std::fs::rename(&new_exe, &current_exe) {
+        if let Err(e) = std::fs::rename(&staged_exe, &current_exe) {
             // Restauration immédiate si le déplacement final échoue
             let _ = std::fs::rename(&old_exe, &current_exe);
-            let _ = std::fs::remove_file(&new_exe);
+            let _ = std::fs::remove_file(&staged_exe);
             return Err(format!("Échec de l'installation du nouvel exécutable: {e}"));
         }
 
@@ -903,12 +992,76 @@ mod tests {
         assert_eq!(parse_semver("PureClient v4.0"), Some((4, 0, 0)));
         assert_eq!(parse_semver("build 1. v2.0.3"), Some((2, 0, 3)));
         assert_eq!(parse_semver("1.0..3"), None);
+        assert_eq!(parse_semver("..1.2"), None);
+        assert_eq!(parse_semver("192.168.1.1"), None);
         assert_eq!(parse_semver("é😀a"), None);
         assert_eq!(
             extract_purefps_jar_semver("purefps-4.0.0.jar"),
             Some((4, 0, 0))
         );
         assert_eq!(extract_purefps_jar_semver("purefps-4.0.0-sources.jar"), None);
+        assert_eq!(extract_purefps_jar_semver("purefps-4.0.0-javadoc.jar"), None);
+        assert_eq!(extract_purefps_jar_semver("purefps-../1.0.0.jar"), None);
+        assert_eq!(extract_purefps_jar_semver("purefps-1.0.0\0.jar"), None);
+        assert_eq!(USER_AGENT, format!("MashClient-Updater/{LAUNCHER_VERSION}"));
+    }
+
+    #[test]
+    fn test_sha256_nist_vectors_and_streaming() {
+        let h_empty = Sha256::new().finalize_hex();
+        assert_eq!(
+            h_empty,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut h_abc = Sha256::default();
+        h_abc.update(b"a");
+        h_abc.update(b"bc");
+        assert_eq!(
+            h_abc.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut h_56 = Sha256::new();
+        h_56.update(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            h_56.finalize_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn test_parse_sha256sums_hardening() {
+        let valid_a = "a".repeat(64);
+        let valid_b = "B".repeat(64);
+        let valid_c = "c".repeat(64);
+        let valid_d = "d".repeat(64);
+        let raw = format!(
+            "\u{FEFF}# comment\r\n\
+             {valid_a}  *purefps-1.0.4.jar\r\n\
+             {valid_b}  ./MashClient-Windows-Portable.exe\n\
+             {valid_c}  .\\helper.zip\n\
+             {short}  too-short.jar\n\
+             {nonhex}  non-hex.jar\n\
+             {valid_a}  ../escape.jar\n\
+             {valid_a}  sub/dir.jar\n\
+             {valid_a}  bad\x07ctrl.jar\n\
+             {valid_a}  dup.jar\n\
+             {valid_d}  DUP.JAR\n",
+            short = "a".repeat(63),
+            nonhex = "z".repeat(64),
+        );
+        let sums = parse_sha256sums(&raw);
+        assert_eq!(sums.get("purefps-1.0.4.jar"), Some(&valid_a));
+        assert_eq!(
+            sums.get("mashclient-windows-portable.exe"),
+            Some(&"b".repeat(64))
+        );
+        assert_eq!(sums.get("helper.zip"), Some(&valid_c));
+        assert!(!sums.contains_key("too-short.jar"));
+        assert!(!sums.contains_key("non-hex.jar"));
+        assert!(!sums.contains_key("../escape.jar"));
+        assert!(!sums.contains_key("sub/dir.jar"));
+        assert!(!sums.contains_key("bad\x07ctrl.jar"));
+        assert!(!sums.contains_key("dup.jar"));
     }
 
     #[test]

@@ -2,6 +2,7 @@ package dev.purefps.core;
 
 import dev.purefps.config.PureFPSConfig;
 import net.minecraft.block.Block;
+import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.entity.Entity;
@@ -13,8 +14,6 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.init.Items;
 import net.minecraft.item.ItemMap;
 import net.minecraft.item.ItemStack;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.tileentity.TileEntityBeacon;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.MathHelper;
@@ -70,6 +69,9 @@ public final class OcclusionCuller {
 
         @Override
         public boolean isOpaqueFullCube(int bx, int by, int bz) {
+            if (this.world == null) {
+                return false;
+            }
             if (this.isClient) {
                 int cx = bx >> 4;
                 int cz = bz >> 4;
@@ -85,7 +87,7 @@ public final class OcclusionCuller {
                     return false;
                 }
                 int sy = by >> 4;
-                if (sy >= this.cachedStorages.length) {
+                if (sy < 0 || sy >= this.cachedStorages.length) {
                     return false;
                 }
                 if (sy != this.cachedSubY) {
@@ -93,18 +95,20 @@ public final class OcclusionCuller {
                     ExtendedBlockStorage storage = this.cachedStorages[sy];
                     this.cachedData = (storage != null && !storage.isEmpty()) ? storage.getData() : null;
                 }
-                if (this.cachedData == null) {
+                int idx = ((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15);
+                if (this.cachedData == null || idx >= this.cachedData.length) {
                     return false;
                 }
-                char raw = this.cachedData[((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15)];
+                char raw = this.cachedData[idx];
                 return raw != 0 && WorldLookupCaches.isOpaqueFullCube(raw);
             }
             this.rayPos.set(bx, by, bz);
             if (!this.world.isBlockLoaded(this.rayPos, false)) {
                 return false;
             }
-            Block block = this.world.getBlockState(this.rayPos).getBlock();
-            return block.isOpaqueCube() && block.isFullCube();
+            IBlockState state = this.world.getBlockState(this.rayPos);
+            Block block = state != null ? state.getBlock() : null;
+            return block != null && block.isOpaqueCube() && block.isFullCube();
         }
     }
 
@@ -113,10 +117,6 @@ public final class OcclusionCuller {
 
     public static void setActiveCamera(ICamera camera) {
         activeCamera = camera;
-    }
-
-    public static ICamera getActiveCamera() {
-        return activeCamera;
     }
 
     public static long packBlockPos(double x, double y, double z) {
@@ -134,6 +134,9 @@ public final class OcclusionCuller {
     }
 
     public static boolean hasNoEquipment(EntityArmorStand stand) {
+        if (stand == null) {
+            return true;
+        }
         ItemStack[] inv = stand.getInventory();
         if (inv == null) {
             return true;
@@ -162,6 +165,9 @@ public final class OcclusionCuller {
     }
 
     private static boolean isFartherThan(Entity entity, double camX, double camY, double camZ, int maxDist) {
+        if (entity == null || maxDist <= 0) {
+            return false;
+        }
         double dx = entity.posX - camX;
         double dy = entity.posY - camY;
         double dz = entity.posZ - camZ;
@@ -224,7 +230,8 @@ public final class OcclusionCuller {
         double dxCenter = target.posX - camX;
         double dyCenter = (target.posY + target.height * 0.5D) - camY;
         double dzCenter = target.posZ - camZ;
-        if (dxCenter * dxCenter + dyCenter * dyCenter + dzCenter * dzCenter < 36.0D) {
+        if (!Double.isFinite(dxCenter) || !Double.isFinite(dyCenter) || !Double.isFinite(dzCenter)
+                || (dxCenter * dxCenter + dyCenter * dyCenter + dzCenter * dzCenter) < 36.0D) {
             return false;
         }
 
@@ -267,7 +274,9 @@ public final class OcclusionCuller {
             double endX, double endY, double endZ,
             VoxelOpaquePredicate predicate
     ) {
-        if (predicate == null) {
+        if (predicate == null
+                || !Double.isFinite(startX) || !Double.isFinite(startY) || !Double.isFinite(startZ)
+                || !Double.isFinite(endX) || !Double.isFinite(endY) || !Double.isFinite(endZ)) {
             return false;
         }
         double dx = endX - startX;
@@ -289,9 +298,12 @@ public final class OcclusionCuller {
             return false;
         }
 
-        int stepX = dx > 0.0D ? 1 : (dx < 0.0D ? -1 : 0);
-        int stepY = dy > 0.0D ? 1 : (dy < 0.0D ? -1 : 0);
-        int stepZ = dz > 0.0D ? 1 : (dz < 0.0D ? -1 : 0);
+        int stepX = dx > 1.0E-9D ? 1 : (dx < -1.0E-9D ? -1 : 0);
+        int stepY = dy > 1.0E-9D ? 1 : (dy < -1.0E-9D ? -1 : 0);
+        int stepZ = dz > 1.0E-9D ? 1 : (dz < -1.0E-9D ? -1 : 0);
+        if (stepX == 0 && stepY == 0 && stepZ == 0) {
+            return false;
+        }
 
         double tDeltaX = (stepX != 0) ? Math.abs(1.0D / dx) : Double.POSITIVE_INFINITY;
         double tDeltaY = (stepY != 0) ? Math.abs(1.0D / dy) : Double.POSITIVE_INFINITY;
@@ -338,42 +350,16 @@ public final class OcclusionCuller {
         return false;
     }
 
-    public static boolean shouldCullTileEntity(
-            TileEntity te,
-            double camX, double camY, double camZ,
-            boolean checkDistance, int maxDist,
-            boolean checkFrustum
-    ) {
-        if (te == null || te instanceof TileEntityBeacon) {
+    public static boolean isParticleInFrustum(double x, double y, double z, float scale) {
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
             return false;
         }
-
-        if (checkDistance) {
-            double maxDistSq = (double) maxDist * (double) maxDist;
-            if (te.getDistanceSq(camX, camY, camZ) > maxDistSq) {
-                return true;
-            }
-        }
-
-        if (checkFrustum && activeCamera != null) {
-            AxisAlignedBB bb = te.getRenderBoundingBox();
-            if (bb != null && bb != TileEntity.INFINITE_EXTENT_AABB) {
-                if (!activeCamera.isBoundingBoxInFrustum(bb)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    public static boolean isParticleInFrustum(double x, double y, double z, float scale) {
         ICamera cam = activeCamera;
         if (cam == null) {
             return true;
         }
         if (cam instanceof MixinBridges.FastFrustumAccess) {
-            double r = Math.max(0.5, scale * 0.5);
+            double r = Float.isFinite(scale) ? Math.max(0.5D, scale * 0.5D) : 0.5D;
             return ((MixinBridges.FastFrustumAccess) cam).purefps$isSphereOrBoxInFrustum(x - r, y - r, z - r, x + r, y + r, z + r);
         }
         return true;

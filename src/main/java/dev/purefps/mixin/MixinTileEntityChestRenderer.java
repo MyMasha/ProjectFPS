@@ -48,6 +48,9 @@ public class MixinTileEntityChestRenderer {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/model/ModelChest;renderAll()V")
     )
     private void purefps$batchChestRenderAll(ModelChest model) {
+        if (model == null) {
+            return;
+        }
         if (PureFPSConfig.enabled && dev.purefps.core.EntityModelBatcher.isSupported()) {
             dev.purefps.core.EntityModelBatcher.beginBatch();
             try {

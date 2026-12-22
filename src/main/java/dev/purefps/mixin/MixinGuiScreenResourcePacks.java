@@ -2,6 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.client.ui.ResourcePackBrowserHelper;
 import dev.purefps.config.PureFPSConfig;
+import net.minecraft.client.audio.PositionedSoundRecord;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiResourcePackAvailable;
@@ -9,9 +10,11 @@ import net.minecraft.client.gui.GuiResourcePackSelected;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.GuiScreenResourcePacks;
 import net.minecraft.client.gui.GuiTextField;
+import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.resources.ResourcePackListEntry;
 import net.minecraft.client.resources.ResourcePackListEntryFound;
 import net.minecraft.client.resources.ResourcePackRepository;
+import net.minecraft.util.ResourceLocation;
 import org.lwjgl.input.Keyboard;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -33,6 +36,17 @@ import java.util.Set;
  */
 @Mixin(GuiScreenResourcePacks.class)
 public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
+
+    @Unique
+    private static final int PUREFPS_SEARCH_BAR_Y = 33;
+    @Unique
+    private static final int PUREFPS_SEARCH_BAR_TOTAL_W = 198;
+    @Unique
+    private static final int PUREFPS_SEARCH_BAR_H = 15;
+    @Unique
+    private static final int PUREFPS_BACK_BTN_W = 26;
+    @Unique
+    private static final int PUREFPS_BACK_BTN_GAP = 3;
 
     @Shadow
     private List<ResourcePackListEntry> availableResourcePacks;
@@ -75,28 +89,42 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
             //noinspection ResultOfMethodCallIgnored
             this.purefps$rootDir.mkdirs();
         }
-        if (!PureFPSConfig.enabled || this.availableResourcePacksList == null) {
+        if (!PureFPSConfig.enabled || this.availableResourcePacksList == null || this.fontRendererObj == null) {
             return;
         }
-        Keyboard.enableRepeatEvents(true);
+        if (Keyboard.isCreated()) {
+            Keyboard.enableRepeatEvents(true);
+        }
 
-        if (this.purefps$currentDir == null
-                || !this.purefps$currentDir.isDirectory()
-                || (!ResourcePackBrowserHelper.isSameDirectory(this.purefps$currentDir, this.purefps$rootDir)
-                && !ResourcePackBrowserHelper.isInsideDirectory(this.purefps$currentDir, this.purefps$rootDir))) {
+        File fallbackRoot = ResourcePackBrowserHelper.resolveDefaultMinecraftResourcePacksDir();
+        boolean validCurrent = this.purefps$currentDir != null
+                && this.purefps$currentDir.isDirectory()
+                && ((this.purefps$rootDir != null
+                && (ResourcePackBrowserHelper.isSameDirectory(this.purefps$currentDir, this.purefps$rootDir)
+                || ResourcePackBrowserHelper.isInsideDirectory(this.purefps$currentDir, this.purefps$rootDir)))
+                || (fallbackRoot != null
+                && ResourcePackBrowserHelper.isInsideDirectory(this.purefps$currentDir, fallbackRoot)));
+        if (!validCurrent) {
             this.purefps$currentDir = this.purefps$rootDir;
         }
 
         purefps$indexAllPacks();
 
         this.availableResourcePacksList.top = 52;
-        int boxX = this.width / 2 - 203;
-        int boxY = 33;
-        this.purefps$searchBox = new GuiTextField(9901, this.fontRendererObj, boxX, boxY, 198, 15);
+        int boxBaseX = this.width / 2 - 203;
+        this.purefps$searchBox = new GuiTextField(
+                9901,
+                this.fontRendererObj,
+                boxBaseX,
+                PUREFPS_SEARCH_BAR_Y,
+                PUREFPS_SEARCH_BAR_TOTAL_W,
+                PUREFPS_SEARCH_BAR_H
+        );
         this.purefps$searchBox.setMaxStringLength(48);
         this.purefps$searchBox.setText(purefps$persistedQuery != null ? purefps$persistedQuery : "");
 
-        purefps$rebuildAvailablePacks();
+        purefps$updateSearchBarLayout();
+        purefps$rebuildAvailablePacks(true);
     }
 
     @Inject(method = "actionPerformed", at = @At("HEAD"), cancellable = true)
@@ -118,7 +146,9 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
 
     @Override
     public void onGuiClosed() {
-        Keyboard.enableRepeatEvents(false);
+        if (Keyboard.isCreated()) {
+            Keyboard.enableRepeatEvents(false);
+        }
         super.onGuiClosed();
     }
 
@@ -129,23 +159,46 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
         }
         int sig = purefps$computeSelectedSignature();
         if (sig != this.purefps$lastSelectedSignature) {
-            purefps$rebuildAvailablePacks();
+            purefps$rebuildAvailablePacks(false);
         }
     }
 
     @Inject(method = "drawScreen", at = @At("RETURN"))
     private void purefps$drawSearchOverlay(int mouseX, int mouseY, float partialTicks, CallbackInfo ci) {
-        if (!PureFPSConfig.enabled || this.purefps$searchBox == null) {
+        if (!PureFPSConfig.enabled || this.purefps$searchBox == null || this.fontRendererObj == null) {
             return;
         }
+        boolean inSubfolder = purefps$isInSubfolder();
+        if (inSubfolder) {
+            int backX = this.width / 2 - 203;
+            int backY = PUREFPS_SEARCH_BAR_Y;
+            boolean backHov = mouseX >= backX && mouseX < backX + PUREFPS_BACK_BTN_W
+                    && mouseY >= backY && mouseY < backY + PUREFPS_SEARCH_BAR_H;
+            Gui.drawRect(backX, backY, backX + PUREFPS_BACK_BTN_W, backY + PUREFPS_SEARCH_BAR_H,
+                    backHov ? 0xFFFFDF9E : 0xFFA0A0A0);
+            Gui.drawRect(backX + 1, backY + 1, backX + PUREFPS_BACK_BTN_W - 1, backY + PUREFPS_SEARCH_BAR_H - 1,
+                    backHov ? 0xFF283044 : 0xFF000000);
+            String backLabel = "< ..";
+            int labelW = this.fontRendererObj.getStringWidth(backLabel);
+            int labelX = backX + (PUREFPS_BACK_BTN_W - labelW) / 2;
+            this.fontRendererObj.drawStringWithShadow(backLabel, labelX, backY + 3,
+                    backHov ? 0xFFFFDF9E : 0xFFE2E8F0);
+        }
+
         this.purefps$searchBox.drawTextBox();
         String text = this.purefps$searchBox.getText();
         if ((text == null || text.isEmpty()) && !this.purefps$searchBox.isFocused()) {
-            String hint = (this.purefps$currentDir != null && !ResourcePackBrowserHelper.isSameDirectory(this.purefps$currentDir, this.purefps$rootDir))
-                    ? "Rechercher (" + this.purefps$currentDir.getName() + ")..."
-                    : "Rechercher un pack...";
+            boolean en = PureFPSConfig.isEnglish();
+            String hint;
+            if (inSubfolder) {
+                String dirName = this.purefps$currentDir != null ? this.purefps$currentDir.getName() : "";
+                hint = en ? ("Search (" + dirName + ")...") : ("Rechercher (" + dirName + ")...");
+            } else {
+                hint = en ? "Search packs..." : "Rechercher un pack...";
+            }
+            int maxHintW = Math.max(20, this.purefps$searchBox.width - 10);
             this.fontRendererObj.drawStringWithShadow(
-                    this.fontRendererObj.trimStringToWidth(hint, 188),
+                    this.fontRendererObj.trimStringToWidth(hint, maxHintW),
                     this.purefps$searchBox.xPosition + 4,
                     this.purefps$searchBox.yPosition + 3,
                     0xFF788296
@@ -157,6 +210,7 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
             Gui.drawRect(clearX - 1, clearY, clearX + 9, clearY + 11, hov ? 0x553B4256 : 0x00000000);
             this.fontRendererObj.drawStringWithShadow("\u00d7", clearX + 2, clearY + 1, hov ? 0xFFFF9B9B : 0xFFAAB4C8);
         }
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
     }
 
     @Inject(method = "mouseClicked", at = @At("HEAD"), cancellable = true)
@@ -164,6 +218,19 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
         if (!PureFPSConfig.enabled || this.purefps$searchBox == null) {
             return;
         }
+        if (mouseButton == 0 && purefps$isInSubfolder()) {
+            int backX = this.width / 2 - 203;
+            int backY = PUREFPS_SEARCH_BAR_Y;
+            if (mouseX >= backX && mouseX < backX + PUREFPS_BACK_BTN_W
+                    && mouseY >= backY && mouseY < backY + PUREFPS_SEARCH_BAR_H) {
+                if (purefps$navigateToParent()) {
+                    purefps$playClickSound();
+                }
+                ci.cancel();
+                return;
+            }
+        }
+
         String text = this.purefps$searchBox.getText();
         if (mouseButton == 0 && text != null && !text.isEmpty()) {
             int clearX = this.purefps$searchBox.xPosition + this.purefps$searchBox.width - 13;
@@ -171,7 +238,7 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
             if (mouseX >= clearX - 2 && mouseX <= clearX + 10 && mouseY >= clearY - 1 && mouseY <= clearY + 12) {
                 this.purefps$searchBox.setText("");
                 purefps$persistedQuery = "";
-                purefps$rebuildAvailablePacks();
+                purefps$rebuildAvailablePacks(true);
                 ci.cancel();
                 return;
             }
@@ -185,7 +252,7 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
             this.purefps$searchBox.setText("");
             this.purefps$searchBox.setFocused(true);
             purefps$persistedQuery = "";
-            purefps$rebuildAvailablePacks();
+            purefps$rebuildAvailablePacks(true);
             ci.cancel();
         }
     }
@@ -194,6 +261,17 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
     protected void keyTyped(char typedChar, int keyCode) throws IOException {
         if (PureFPSConfig.enabled && this.purefps$searchBox != null) {
             if (keyCode == Keyboard.KEY_ESCAPE) {
+                String currentQuery = this.purefps$searchBox.getText();
+                if (currentQuery != null && !currentQuery.isEmpty()) {
+                    this.purefps$searchBox.setText("");
+                    this.purefps$searchBox.setFocused(false);
+                    purefps$persistedQuery = "";
+                    purefps$rebuildAvailablePacks(true);
+                    return;
+                }
+                if (purefps$navigateToParent()) {
+                    return;
+                }
                 super.keyTyped(typedChar, keyCode);
                 return;
             }
@@ -201,16 +279,95 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
                 this.purefps$searchBox.setFocused(true);
             }
             String before = this.purefps$searchBox.getText();
+            if (before == null) {
+                before = "";
+            }
             if (this.purefps$searchBox.textboxKeyTyped(typedChar, keyCode)) {
                 String after = this.purefps$searchBox.getText();
+                if (after == null) {
+                    after = "";
+                }
                 if (!after.equals(before)) {
                     purefps$persistedQuery = after;
-                    purefps$rebuildAvailablePacks();
+                    purefps$rebuildAvailablePacks(true);
                 }
                 return;
             }
         }
         super.keyTyped(typedChar, keyCode);
+    }
+
+    @Unique
+    private boolean purefps$isInSubfolder() {
+        if (this.purefps$currentDir == null || this.purefps$rootDir == null) {
+            return false;
+        }
+        if (ResourcePackBrowserHelper.isSameDirectory(this.purefps$currentDir, this.purefps$rootDir)) {
+            return false;
+        }
+        File fallbackRoot = ResourcePackBrowserHelper.resolveDefaultMinecraftResourcePacksDir();
+        return fallbackRoot == null || !ResourcePackBrowserHelper.isSameDirectory(this.purefps$currentDir, fallbackRoot);
+    }
+
+    @Unique
+    private File purefps$resolveParentDir() {
+        if (!purefps$isInSubfolder()) {
+            return null;
+        }
+        File parent = this.purefps$currentDir.getParentFile();
+        if (parent != null) {
+            if (ResourcePackBrowserHelper.isSameDirectory(parent, this.purefps$rootDir)
+                    || ResourcePackBrowserHelper.isInsideDirectory(parent, this.purefps$rootDir)) {
+                return parent;
+            }
+            File fallbackRoot = ResourcePackBrowserHelper.resolveDefaultMinecraftResourcePacksDir();
+            if (fallbackRoot != null) {
+                if (ResourcePackBrowserHelper.isInsideDirectory(parent, fallbackRoot)) {
+                    return parent;
+                }
+                if (ResourcePackBrowserHelper.isSameDirectory(parent, fallbackRoot)) {
+                    return this.purefps$rootDir;
+                }
+            }
+        }
+        return this.purefps$rootDir;
+    }
+
+    @Unique
+    private boolean purefps$navigateToParent() {
+        File targetParent = purefps$resolveParentDir();
+        if (targetParent == null) {
+            return false;
+        }
+        this.purefps$currentDir = targetParent;
+        purefps$updateSearchBarLayout();
+        purefps$rebuildAvailablePacks(true);
+        return true;
+    }
+
+    @Unique
+    private void purefps$updateSearchBarLayout() {
+        if (this.purefps$searchBox == null) {
+            return;
+        }
+        int boxBaseX = this.width / 2 - 203;
+        if (purefps$isInSubfolder()) {
+            int offset = PUREFPS_BACK_BTN_W + PUREFPS_BACK_BTN_GAP;
+            this.purefps$searchBox.xPosition = boxBaseX + offset;
+            this.purefps$searchBox.width = Math.max(40, PUREFPS_SEARCH_BAR_TOTAL_W - offset);
+        } else {
+            this.purefps$searchBox.xPosition = boxBaseX;
+            this.purefps$searchBox.width = PUREFPS_SEARCH_BAR_TOTAL_W;
+        }
+    }
+
+    @Unique
+    private void purefps$playClickSound() {
+        if (this.mc != null && this.mc.getSoundHandler() != null) {
+            this.mc.getSoundHandler().playSound(
+                    PositionedSoundRecord.create(new ResourceLocation("gui.button.press"), 1.0F)
+            );
+        }
     }
 
     @Unique
@@ -223,7 +380,8 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
             for (ResourcePackListEntry entry : this.selectedResourcePacks) {
                 if (entry instanceof ResourcePackListEntryFound) {
                     ResourcePackListEntryFound found = (ResourcePackListEntryFound) entry;
-                    if (seen.add(found.func_148318_i())) {
+                    ResourcePackRepository.Entry repoEntry = found.func_148318_i();
+                    if (repoEntry != null && seen.add(repoEntry)) {
                         this.purefps$allDiscoveredPacks.add(found);
                     }
                 }
@@ -233,13 +391,14 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
             for (ResourcePackListEntry entry : this.availableResourcePacks) {
                 if (entry instanceof ResourcePackListEntryFound) {
                     ResourcePackListEntryFound found = (ResourcePackListEntryFound) entry;
-                    if (seen.add(found.func_148318_i())) {
+                    ResourcePackRepository.Entry repoEntry = found.func_148318_i();
+                    if (repoEntry != null && seen.add(repoEntry)) {
                         this.purefps$allDiscoveredPacks.add(found);
                     }
                 }
             }
         }
-        ResourcePackRepository repo = this.mc.getResourcePackRepository();
+        ResourcePackRepository repo = this.mc != null ? this.mc.getResourcePackRepository() : null;
         if (repo != null) {
             List<ResourcePackRepository.Entry> allRepoEntries = repo.getRepositoryEntriesAll();
             if (allRepoEntries != null) {
@@ -266,7 +425,7 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
     }
 
     @Unique
-    private void purefps$rebuildAvailablePacks() {
+    private void purefps$rebuildAvailablePacks(boolean resetScroll) {
         if (this.availableResourcePacks == null) {
             return;
         }
@@ -274,7 +433,10 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
         if (this.selectedResourcePacks != null) {
             for (ResourcePackListEntry e : this.selectedResourcePacks) {
                 if (e instanceof ResourcePackListEntryFound) {
-                    selectedSet.add(((ResourcePackListEntryFound) e).func_148318_i());
+                    ResourcePackRepository.Entry repoEntry = ((ResourcePackListEntryFound) e).func_148318_i();
+                    if (repoEntry != null) {
+                        selectedSet.add(repoEntry);
+                    }
                 }
             }
         }
@@ -284,25 +446,23 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
 
         this.availableResourcePacks.clear();
         GuiScreenResourcePacks self = (GuiScreenResourcePacks) (Object) this;
-        boolean atRoot = this.purefps$currentDir == null
-                || this.purefps$rootDir == null
-                || ResourcePackBrowserHelper.isSameDirectory(this.purefps$currentDir, this.purefps$rootDir);
+        boolean inSubfolder = purefps$isInSubfolder();
+        boolean atRoot = !inSubfolder;
         File fallbackRoot = ResourcePackBrowserHelper.resolveDefaultMinecraftResourcePacksDir();
 
         if (!hasQuery && this.purefps$rootDir != null && this.purefps$currentDir != null) {
-            if (!atRoot) {
-                File parent = this.purefps$currentDir.getParentFile();
-                final File targetParent = (parent != null && (ResourcePackBrowserHelper.isSameDirectory(parent, this.purefps$rootDir)
-                        || ResourcePackBrowserHelper.isInsideDirectory(parent, this.purefps$rootDir)))
-                        ? parent
-                        : this.purefps$rootDir;
-                this.availableResourcePacks.add(new ResourcePackBrowserHelper.FolderEntry(
-                        self, targetParent, true, 0,
-                        () -> {
-                            this.purefps$currentDir = targetParent;
-                            purefps$rebuildAvailablePacks();
-                        }
-                ));
+            if (inSubfolder) {
+                File targetParent = purefps$resolveParentDir();
+                if (targetParent != null) {
+                    this.availableResourcePacks.add(new ResourcePackBrowserHelper.FolderEntry(
+                            self, targetParent, true, 0,
+                            () -> {
+                                if (this.purefps$navigateToParent()) {
+                                    this.purefps$playClickSound();
+                                }
+                            }
+                    ));
+                }
             }
 
             List<File> subfolders = ResourcePackBrowserHelper.listSubfolders(this.purefps$currentDir);
@@ -326,7 +486,9 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
                         self, folder, false, countInSubtree,
                         () -> {
                             this.purefps$currentDir = folder;
-                            purefps$rebuildAvailablePacks();
+                            this.purefps$updateSearchBarLayout();
+                            this.purefps$rebuildAvailablePacks(true);
+                            this.purefps$playClickSound();
                         }
                 ));
             }
@@ -359,7 +521,7 @@ public abstract class MixinGuiScreenResourcePacks extends GuiScreen {
             }
         }
 
-        if (this.availableResourcePacksList != null) {
+        if (resetScroll && this.availableResourcePacksList != null) {
             this.availableResourcePacksList.scrollBy(-100000);
         }
         this.purefps$lastSelectedSignature = purefps$computeSelectedSignature();

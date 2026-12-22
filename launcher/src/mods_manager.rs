@@ -12,6 +12,13 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+const MAX_MOD_JAR_BYTES: u64 = 256 * 1024 * 1024;
+const MIN_MOD_JAR_BYTES: u64 = 22;
+const MAX_MOD_JAR_ENTRIES: usize = 65_536;
+const MAX_IMPORT_BATCH_FILES: usize = 512;
+const MAX_CRASH_TEXT_LINES: usize = 10_000;
+const MAX_COLLECTED_PACKAGES: usize = 256;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledModEntry {
     pub file_name: String,
@@ -48,11 +55,46 @@ pub fn is_core_mashclient_jar(file_name: &str) -> bool {
             || base.eq_ignore_ascii_case("purefps.jar"))
 }
 
+fn is_windows_reserved_device_name(file_name: &str) -> bool {
+    let first_part = file_name.split('.').next().unwrap_or("");
+    matches!(
+        first_part.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn is_safe_single_filename(file_name: &str) -> bool {
     let has_forbidden = file_name.bytes().any(|b| {
         b < 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*')
-    });
-    if file_name.is_empty() || file_name != file_name.trim() || file_name.contains("..") || has_forbidden {
+    }) || file_name.chars().any(char::is_control);
+    if file_name.is_empty()
+        || file_name.len() > 255
+        || file_name != file_name.trim()
+        || file_name.contains("..")
+        || has_forbidden
+        || is_windows_reserved_device_name(file_name)
+    {
         return false;
     }
     let mut comps = Path::new(file_name).components();
@@ -74,12 +116,32 @@ fn validate_mutable_mod(file_name: &str, core_err: &str) -> Result<(), String> {
 }
 
 fn is_valid_jar_archive(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file()
+        || meta.len() < MIN_MOD_JAR_BYTES
+        || meta.len() > MAX_MOD_JAR_BYTES
+    {
+        return false;
+    }
     let Ok(mut file) = File::open(path) else { return false; };
     let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).is_ok() && &magic == b"PK\x03\x04" && zip::ZipArchive::new(file).is_ok()
+    if file.read_exact(&mut magic).is_err() || &magic != b"PK\x03\x04" {
+        return false;
+    }
+    let Ok(archive) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    (1..=MAX_MOD_JAR_ENTRIES).contains(&archive.len())
 }
 
 fn resolve_confined_mod_file(mods_dir: &Path, file_name: &str) -> Result<PathBuf, String> {
+    let dir_meta = std::fs::symlink_metadata(mods_dir)
+        .map_err(|e| format!("Dossier mods invalide : {e}"))?;
+    if !dir_meta.file_type().is_dir() {
+        return Err("Dossier mods/ invalide (lien symbolique refusé par sécurité).".to_owned());
+    }
     let target = mods_dir.join(file_name);
     let meta = std::fs::symlink_metadata(&target).map_err(|_| format!("Mod introuvable : {file_name}"))?;
     if !meta.file_type().is_file() {
@@ -128,8 +190,22 @@ fn parse_mcmod_info_value(
     Some((str_field("modid"), str_field("name"), str_field("version")))
 }
 
+fn is_valid_java_pkg_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 64
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn inspect_jar_archive(path: &Path, collect_packages: bool) -> JarMetadata {
     let mut meta = JarMetadata::default();
+    let Ok(fmeta) = std::fs::symlink_metadata(path) else {
+        return meta;
+    };
+    if !fmeta.file_type().is_file() || fmeta.len() > MAX_MOD_JAR_BYTES {
+        return meta;
+    }
     let Ok(file) = File::open(path) else { return meta; };
     let Ok(mut archive) = zip::ZipArchive::new(file) else { return meta; };
 
@@ -151,6 +227,9 @@ fn inspect_jar_archive(path: &Path, collect_packages: bool) -> JarMetadata {
 
     if collect_packages {
         for i in 0..archive.len().min(4000) {
+            if meta.class_packages.len() >= MAX_COLLECTED_PACKAGES {
+                break;
+            }
             let Ok(entry) = archive.by_index_raw(i) else { continue; };
             let name = entry.name();
             if !name.ends_with(".class") || name.contains('$') || name.starts_with("META-INF/") {
@@ -160,19 +239,25 @@ fn inspect_jar_archive(path: &Path, collect_packages: bool) -> JarMetadata {
             let (Some(p0), Some(p1), Some(p2)) = (parts.next(), parts.next(), parts.next()) else {
                 continue;
             };
+            if !is_valid_java_pkg_segment(p0) || !is_valid_java_pkg_segment(p1) {
+                continue;
+            }
             let ignored = matches!(
                 (p0, p1),
-                ("net", "minecraft" | "minecraftforge")
+                ("java" | "sun" | "jdk" | "scala" | "kotlin", _)
+                    | ("net", "minecraft" | "minecraftforge")
                     | ("cpw", "mods")
-                    | ("org", "spongepowered" | "apache" | "lwjgl")
-                    | ("com", "google" | "mojang")
+                    | ("org", "spongepowered" | "apache" | "lwjgl" | "objectweb" | "slf4j" | "json")
+                    | ("com", "google" | "mojang" | "fasterxml" | "sun")
                     | ("io", "netty")
                     | ("dev", "purefps")
                     | ("javax", "annotation")
-                    | ("kotlin", "Metadata")
             );
             if !ignored {
                 let has_p3 = parts.next().is_some();
+                if has_p3 && !is_valid_java_pkg_segment(p2) {
+                    continue;
+                }
                 let cap = p0.len() + p1.len() + 1 + if has_p3 { p2.len() + 1 } else { 0 };
                 let mut pkg = String::with_capacity(cap);
                 pkg.push_str(p0);
@@ -192,6 +277,9 @@ fn inspect_jar_archive(path: &Path, collect_packages: bool) -> JarMetadata {
 
 fn collect_mod_files(game_dir: &str, include_disabled: bool) -> Vec<ModFileEntry> {
     let mods_dir = Path::new(game_dir).join("mods");
+    if !std::fs::symlink_metadata(&mods_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(&mods_dir) else {
         return Vec::new();
     };
@@ -273,9 +361,21 @@ pub fn list_installed_mods(game_dir: &str) -> Vec<InstalledModEntry> {
 }
 
 pub fn import_mod_jars(game_dir: &str, source_paths: &[PathBuf]) -> Result<usize, String> {
+    if source_paths.len() > MAX_IMPORT_BATCH_FILES {
+        return Err(format!(
+            "Trop de fichiers sélectionnés à la fois (maximum {MAX_IMPORT_BATCH_FILES})."
+        ));
+    }
     let mods_dir = Path::new(game_dir).join("mods");
+    if let Ok(meta) = std::fs::symlink_metadata(&mods_dir) {
+        if !meta.file_type().is_dir() {
+            return Err("Dossier mods/ invalide (lien symbolique refusé par sécurité).".to_owned());
+        }
+    }
     std::fs::create_dir_all(&mods_dir)
         .map_err(|e| format!("Création du dossier mods impossible: {e}"))?;
+    let canon_mods_dir = std::fs::canonicalize(&mods_dir)
+        .map_err(|e| format!("Dossier mods invalide : {e}"))?;
 
     let mut imported = 0usize;
     for src in source_paths {
@@ -295,12 +395,24 @@ pub fn import_mod_jars(game_dir: &str, source_paths: &[PathBuf]) -> Result<usize
                     .to_owned(),
             );
         }
+        let Ok(src_meta) = std::fs::symlink_metadata(src) else {
+            continue;
+        };
+        if src_meta.len() > MAX_MOD_JAR_BYTES {
+            return Err(format!(
+                "Le fichier '{fname}' dépasse la taille maximale autorisée ({} Mo).",
+                MAX_MOD_JAR_BYTES / (1024 * 1024)
+            ));
+        }
         if !is_valid_jar_archive(src) {
             return Err(format!(
                 "Le fichier '{fname}' n'est pas une archive JAR/ZIP valide."
             ));
         }
-        let dst = mods_dir.join(fname.as_ref());
+        let dst = canon_mods_dir.join(fname.as_ref());
+        if dst.parent() != Some(canon_mods_dir.as_path()) {
+            return Err("Chemin de destination hors du dossier mods/ refusé par sécurité.".to_owned());
+        }
         if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
             if !dst_meta.file_type().is_file() {
                 return Err(format!(
@@ -396,23 +508,42 @@ fn is_token_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
 }
 
-fn contains_delimited_token(haystack_low: &str, needle_low: &str) -> bool {
+fn is_filename_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn contains_delimited_by(
+    haystack_low: &str,
+    needle_low: &str,
+    is_word: fn(u8) -> bool,
+) -> bool {
     if needle_low.is_empty() {
         return false;
     }
     let bytes = haystack_low.as_bytes();
     let mut start = 0usize;
-    while let Some(rel) = haystack_low[start..].find(needle_low) {
+    while start < haystack_low.len() {
+        let Some(rel) = haystack_low[start..].find(needle_low) else {
+            break;
+        };
         let pos = start + rel;
         let end = pos + needle_low.len();
-        let left_ok = pos == 0 || !is_token_word_byte(bytes[pos - 1]);
-        let right_ok = end == bytes.len() || !is_token_word_byte(bytes[end]);
+        let left_ok = pos == 0 || !is_word(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
         if left_ok && right_ok {
             return true;
         }
-        start = end;
+        start = pos + haystack_low[pos..].chars().next().map_or(1, char::len_utf8);
     }
     false
+}
+
+fn contains_delimited_token(haystack_low: &str, needle_low: &str) -> bool {
+    contains_delimited_by(haystack_low, needle_low, is_token_word_byte)
+}
+
+fn contains_delimited_filename(haystack_low: &str, file_name_low: &str) -> bool {
+    contains_delimited_by(haystack_low, file_name_low, is_filename_word_byte)
 }
 
 /// Analyse un rapport de crash ou journal Forge et identifie le fichier `.jar` tiers le plus probable
@@ -450,10 +581,11 @@ pub fn identify_suspected_crash_mod(game_dir: &str, crash_text: &str) -> Option<
     candidates.sort_by(|a, b| a.file_name.cmp(&b.file_name));
 
     // 1. Mention explicite Forge : `Caught exception from <modid>` ou état d'erreur FML (`UE`, `UCE`, `UCHE`, `UCHIE`, `UCHIJE`, `UCHIJAE`)
-    for line in crash_text.lines() {
+    for line in crash_text.lines().take(MAX_CRASH_TEXT_LINES) {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("Caught exception from ") {
+        if let Some((_, rest)) = trimmed.split_once("Caught exception from ") {
             let blamed = rest
+                .trim_start()
                 .split(|c: char| c.is_whitespace() || matches!(c, '(' | ':'))
                 .next()
                 .unwrap_or("");
@@ -471,7 +603,7 @@ pub fn identify_suspected_crash_mod(game_dir: &str, crash_text: &str) -> Option<
         if is_fml_errored_line(trimmed) {
             let line_low = trimmed.to_ascii_lowercase();
             for c in &candidates {
-                if line_low.contains(&c.file_name_low) {
+                if contains_delimited_filename(&line_low, &c.file_name_low) {
                     return Some(c.file_name.clone());
                 }
                 if c.modid_low
@@ -485,7 +617,7 @@ pub fn identify_suspected_crash_mod(game_dir: &str, crash_text: &str) -> Option<
     }
 
     // 2. Correspondance directe dans la pile d'appels Java (`at com.example.mod.Class.method`)
-    for line in crash_text.lines() {
+    for line in crash_text.lines().take(MAX_CRASH_TEXT_LINES) {
         let trimmed = line.trim();
         let t = trimmed.strip_prefix("[STDERR] ").unwrap_or(trimmed).trim();
         let Some(frame) = t.strip_prefix("at ") else {
@@ -503,10 +635,16 @@ pub fn identify_suspected_crash_mod(game_dir: &str, crash_text: &str) -> Option<
     }
 
     // 3. Mention explicite du nom d'archive `.jar` sur une ligne d'erreur Mixin / CoreMod
-    let crash_low = crash_text.to_ascii_lowercase();
-    for line in crash_low.lines() {
-        if line.contains("mixin") || line.contains("coremod") || line.contains("transformer") {
-            if let Some(hit) = candidates.iter().find(|c| line.contains(&c.file_name_low)) {
+    for line in crash_text.lines().take(MAX_CRASH_TEXT_LINES) {
+        let line_low = line.to_ascii_lowercase();
+        if line_low.contains("mixin")
+            || line_low.contains("coremod")
+            || line_low.contains("transformer")
+        {
+            if let Some(hit) = candidates
+                .iter()
+                .find(|c| contains_delimited_filename(&line_low, &c.file_name_low))
+            {
                 return Some(hit.file_name.clone());
             }
         }
@@ -658,4 +796,74 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_filename_security_and_crash_blame_no_substring_false_positive() {
+        // Reserved Windows device names, traversal, separators, control chars, >255 chars
+        assert!(!is_safe_single_filename("CON.jar"));
+        assert!(!is_safe_single_filename("nul.jar.disabled"));
+        assert!(!is_safe_single_filename("COM1.jar"));
+        assert!(!is_safe_single_filename("../evil.jar"));
+        assert!(!is_safe_single_filename("sub/mod.jar"));
+        assert!(!is_safe_single_filename("sub\\mod.jar"));
+        assert!(!is_safe_single_filename("mod\0.jar"));
+        assert!(!is_safe_single_filename(&format!("{}.jar", "a".repeat(252))));
+
+        let tmp = std::env::temp_dir().join("mashclient_mods_fp_sec_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mods_dir = tmp.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        let game_dir_str = tmp.to_string_lossy().to_string();
+
+        write_dummy_mod_jar(
+            &mods_dir.join("mod.jar"),
+            "alpha",
+            "Alpha",
+            "1.0",
+            "net/alpha/Main.class",
+        );
+        write_dummy_mod_jar(
+            &mods_dir.join("mymod.jar"),
+            "beta",
+            "Beta",
+            "1.0",
+            "net/beta/Main.class",
+        );
+
+        // `mymod.jar` in Mixin/FML line must NOT falsely blame `mod.jar`
+        let mixin_err = "org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError in mymod.jar (émoji 🚀)\n";
+        assert_eq!(
+            identify_suspected_crash_mod(&game_dir_str, mixin_err).as_deref(),
+            Some("mymod.jar")
+        );
+
+        // Timestamped Forge log `Caught exception from beta` must blame `mymod.jar`
+        let fml_caught = "[12:34:56] [Client thread/ERROR] [FML]: Caught exception from beta (java.lang.IllegalStateException)\n";
+        assert_eq!(
+            identify_suspected_crash_mod(&game_dir_str, fml_caught).as_deref(),
+            Some("mymod.jar")
+        );
+
+        // Symlink inside mods/ pointing outside must be rejected on list/toggle/delete
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("outside.jar");
+            write_dummy_mod_jar(
+                &outside,
+                "escaped",
+                "Escaped",
+                "1.0",
+                "net/escaped/Main.class",
+            );
+            std::os::unix::fs::symlink(&outside, mods_dir.join("symlinked.jar")).unwrap();
+            assert!(!list_installed_mods(&game_dir_str)
+                .iter()
+                .any(|m| m.file_name == "symlinked.jar"));
+            assert!(toggle_mod_file(&game_dir_str, "symlinked.jar").is_err());
+            assert!(delete_mod_file(&game_dir_str, "symlinked.jar").is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
+

@@ -4,7 +4,6 @@
 //! - Sur MSVC (`windows-latest`), ce module n'est pas compilé car `WebView2LoaderStatic.lib` est utilisé.
 
 use core::ffi::{c_char, c_void, CStr};
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -32,6 +31,16 @@ struct WebView2Exports {
     get_ver_opts: Option<FnGetAvailableCoreWebView2BrowserVersionStringWithOptions>,
 }
 
+impl WebView2Exports {
+    fn is_empty(&self) -> bool {
+        self.compare.is_none()
+            && self.create_env.is_none()
+            && self.create_env_opts.is_none()
+            && self.get_ver.is_none()
+            && self.get_ver_opts.is_none()
+    }
+}
+
 const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
@@ -50,11 +59,7 @@ extern "system" {
 static EXPORTS: OnceLock<WebView2Exports> = OnceLock::new();
 
 fn embedded_dll_filename() -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in EMBEDDED_WEBVIEW2_LOADER_DLL {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = super::fnv1a64(EMBEDDED_WEBVIEW2_LOADER_DLL);
     format!("WebView2Loader_{hash:016x}.dll")
 }
 
@@ -65,8 +70,25 @@ fn matches_embedded_dll(path: &Path) -> bool {
         && std::fs::read(path).is_ok_and(|bytes| bytes.as_slice() == EMBEDDED_WEBVIEW2_LOADER_DLL)
 }
 
+fn is_safe_extraction_dir(dir: &Path) -> bool {
+    let clean = super::strip_windows_verbatim_prefix(dir);
+    if !clean.is_absolute() || super::is_unc_or_control_path(&clean.to_string_lossy()) {
+        return false;
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta.file_type().is_dir(),
+        Err(_) => true,
+    }
+}
+
 fn ensure_extracted_dll_at(dir: &Path) -> Option<PathBuf> {
+    if !is_safe_extraction_dir(dir) {
+        return None;
+    }
     std::fs::create_dir_all(dir).ok()?;
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
     let file_name = embedded_dll_filename();
     let dll_path = dir.join(&file_name);
 
@@ -96,18 +118,24 @@ fn load_exports() -> &'static WebView2Exports {
             return WebView2Exports::default();
         };
 
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let clean_path = super::strip_windows_verbatim_prefix(&path);
+        if !clean_path.is_absolute()
+            || super::is_unc_or_control_path(&clean_path.to_string_lossy())
+        {
+            return WebView2Exports::default();
+        }
+        let Some(wide) = super::encode_path_wide_null(&clean_path) else {
+            return WebView2Exports::default();
+        };
+
         unsafe {
-            let mut hmod = if path.is_absolute() {
-                LoadLibraryExW(
-                    wide.as_ptr(),
-                    core::ptr::null_mut(),
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-                )
-            } else {
-                core::ptr::null_mut()
-            };
+            let mut hmod = LoadLibraryExW(
+                wide.as_ptr(),
+                core::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
             if hmod.is_null() {
+                // Repli pour anciens Windows 7 sans KB2533623 : `clean_path` est déjà vérifié absolu et non-UNC.
                 hmod = LoadLibraryW(wide.as_ptr());
             }
             if hmod.is_null() {
@@ -148,17 +176,18 @@ fn load_exports() -> &'static WebView2Exports {
                 }),
             };
 
-            if exports.compare.is_none()
-                && exports.create_env.is_none()
-                && exports.create_env_opts.is_none()
-                && exports.get_ver.is_none()
-                && exports.get_ver_opts.is_none()
-            {
+            if exports.is_empty() {
                 let _ = FreeLibrary(hmod);
             }
+            // Note : lorsque les exports sont résolus, `hmod` reste intentionnellement chargé
+            // pour la durée de vie du processus afin que les pointeurs `'static` dans `EXPORTS` restent valides.
             exports
         }
     })
+}
+
+fn safe_exports() -> Option<&'static WebView2Exports> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load_exports)).ok()
 }
 
 #[no_mangle]
@@ -167,8 +196,8 @@ pub unsafe extern "system" fn CompareBrowserVersions(
     version2: *const u16,
     result: *mut i32,
 ) -> i32 {
-    match load_exports().compare {
-        Some(f) => unsafe { f(version1, version2, result) },
+    match safe_exports().and_then(|e| e.compare) {
+        Some(f) => f(version1, version2, result),
         None => E_FAIL,
     }
 }
@@ -177,8 +206,8 @@ pub unsafe extern "system" fn CompareBrowserVersions(
 pub unsafe extern "system" fn CreateCoreWebView2Environment(
     environment_created_handler: *mut c_void,
 ) -> i32 {
-    match load_exports().create_env {
-        Some(f) => unsafe { f(environment_created_handler) },
+    match safe_exports().and_then(|e| e.create_env) {
+        Some(f) => f(environment_created_handler),
         None => E_FAIL,
     }
 }
@@ -190,15 +219,13 @@ pub unsafe extern "system" fn CreateCoreWebView2EnvironmentWithOptions(
     environment_options: *mut c_void,
     environment_created_handler: *mut c_void,
 ) -> i32 {
-    match load_exports().create_env_opts {
-        Some(f) => unsafe {
-            f(
-                browser_executable_folder,
-                user_data_folder,
-                environment_options,
-                environment_created_handler,
-            )
-        },
+    match safe_exports().and_then(|e| e.create_env_opts) {
+        Some(f) => f(
+            browser_executable_folder,
+            user_data_folder,
+            environment_options,
+            environment_created_handler,
+        ),
         None => E_FAIL,
     }
 }
@@ -208,8 +235,8 @@ pub unsafe extern "system" fn GetAvailableCoreWebView2BrowserVersionString(
     browser_executable_folder: *const u16,
     version_info: *mut *mut u16,
 ) -> i32 {
-    match load_exports().get_ver {
-        Some(f) => unsafe { f(browser_executable_folder, version_info) },
+    match safe_exports().and_then(|e| e.get_ver) {
+        Some(f) => f(browser_executable_folder, version_info),
         None => E_FAIL,
     }
 }
@@ -220,8 +247,8 @@ pub unsafe extern "system" fn GetAvailableCoreWebView2BrowserVersionStringWithOp
     environment_options: *mut c_void,
     version_info: *mut *mut u16,
 ) -> i32 {
-    match load_exports().get_ver_opts {
-        Some(f) => unsafe { f(browser_executable_folder, environment_options, version_info) },
+    match safe_exports().and_then(|e| e.get_ver_opts) {
+        Some(f) => f(browser_executable_folder, environment_options, version_info),
         None => E_FAIL,
     }
 }

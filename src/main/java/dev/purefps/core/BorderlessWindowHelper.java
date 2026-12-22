@@ -127,15 +127,12 @@ public final class BorderlessWindowHelper {
 
     private static byte clientHardwareCursorBlank = -1; // -1=unset, 0=false, 1=true
 
-    private static boolean currentlyBorderless = false;
+    private static volatile boolean currentlyBorderless = false;
     private static int savedWindowedW = 1280;
     private static int savedWindowedH = 720;
+    private static final int MAX_BORDERLESS_DIM = 32768;
 
     private BorderlessWindowHelper() {
-    }
-
-    public static boolean isCurrentlyBorderless() {
-        return currentlyBorderless;
     }
 
     private static Win32Borderless user32() {
@@ -161,12 +158,8 @@ public final class BorderlessWindowHelper {
 
     private static Win32Dwm dwmapi() {
         if (cachedDwmapi == null && IS_WINDOWS) {
-            String sysRoot = System.getenv("SystemRoot");
-            if (sysRoot == null || sysRoot.trim().isEmpty()) {
-                sysRoot = "C:\\Windows";
-            }
-            File sysDwm = new File(new File(sysRoot.trim(), "System32"), "dwmapi.dll");
-            if (sysDwm.isFile()) {
+            File sysDwm = PureFPSIo.resolveWindowsSystem32File("dwmapi.dll");
+            if (sysDwm != null) {
                 cachedDwmapi = (Win32Dwm) Native.loadLibrary(sysDwm.getAbsolutePath(), Win32Dwm.class);
             }
         }
@@ -244,8 +237,9 @@ public final class BorderlessWindowHelper {
         if (u32 == null) {
             return null;
         }
-        if (cachedArrowCursor == null) {
-            cachedArrowCursor = u32.LoadCursorW(null, new Pointer(Win32Borderless.IDC_ARROW_ID));
+        if (cachedArrowCursor == null || Pointer.nativeValue(cachedArrowCursor) == 0L) {
+            Pointer loaded = u32.LoadCursorW(null, new Pointer(Win32Borderless.IDC_ARROW_ID));
+            cachedArrowCursor = (loaded != null && Pointer.nativeValue(loaded) != 0L) ? loaded : null;
         }
         if (cachedArrowCursor == null) {
             return null;
@@ -365,6 +359,7 @@ public final class BorderlessWindowHelper {
                     if (pointBuffer == null) {
                         pointBuffer = new Memory(8);
                     }
+                    pointBuffer.clear();
                     if (u32.GetCursorPos(pointBuffer)) {
                         boolean directlyOverHwnd = Display.isActive();
                         if (!directlyOverHwnd && Pointer.SIZE == 8) {
@@ -382,6 +377,7 @@ public final class BorderlessWindowHelper {
                             if (clientRectBuffer == null) {
                                 clientRectBuffer = new Memory(16);
                             }
+                            clientRectBuffer.clear();
                             if (u32.GetClientRect(hwnd, clientRectBuffer)) {
                                 int cw = clientRectBuffer.getInt(8) - clientRectBuffer.getInt(0);
                                 int ch = clientRectBuffer.getInt(12) - clientRectBuffer.getInt(4);
@@ -423,10 +419,11 @@ public final class BorderlessWindowHelper {
             if (hwnd == null) {
                 return;
             }
-            if (cachedBlackBrush == null) {
+            if (cachedBlackBrush == null || Pointer.nativeValue(cachedBlackBrush) == 0L) {
                 Win32Gdi gdi = gdi32();
                 if (gdi != null) {
-                    cachedBlackBrush = gdi.GetStockObject(Win32Gdi.BLACK_BRUSH);
+                    Pointer brush = gdi.GetStockObject(Win32Gdi.BLACK_BRUSH);
+                    cachedBlackBrush = (brush != null && Pointer.nativeValue(brush) != 0L) ? brush : null;
                 }
             }
             if (cachedBlackBrush != null) {
@@ -492,26 +489,6 @@ public final class BorderlessWindowHelper {
     }
 
     /**
-     * Active proprement la fenêtre Minecraft lorsqu'elle a été lancée directement sans le Launcher MashClient.
-     */
-    public static void activateWindowNow() {
-        if (!IS_WINDOWS || !Display.isCreated()) {
-            return;
-        }
-        try {
-            Pointer hwnd = getCachedHwndPointer(extractLwjglHwnd());
-            Win32Borderless u32 = user32();
-            if (hwnd == null || u32 == null) {
-                return;
-            }
-            u32.ShowWindow(hwnd, 5);
-            u32.BringWindowToTop(hwnd);
-            u32.SetForegroundWindow(hwnd);
-        } catch (Exception | LinkageError ignored) {
-        }
-    }
-
-    /**
      * Calcule la géométrie Plein Écran Sans Bordure :
      * - Par défaut (dwmSafePlusOne == false) : résolution native EXACTE {0, 0, deskW, deskH} (ex: 1920x1080) ->
      *   Alt-Tab instantané sans écran noir ET Hardware Independent Flip / MPO + alignement FBO/Depth 16x16/32x32 !
@@ -522,9 +499,13 @@ public final class BorderlessWindowHelper {
             int virtX, int virtY, int virtW, int virtH
     ) {
         if (!dwmSafePlusOne) {
-            return new int[]{0, 0, Math.max(854, deskW), Math.max(480, deskH)};
+            return new int[]{0, 0, clampDim(deskW, 854), clampDim(deskH, 480)};
         }
         return resolveDwmSafeBorderlessBounds(deskW, deskH, virtX, virtY, virtW, virtH);
+    }
+
+    private static int clampDim(int value, int minVal) {
+        return PureFPSMath.clampInt(value, minVal, MAX_BORDERLESS_DIM);
     }
 
     /**
@@ -534,8 +515,8 @@ public final class BorderlessWindowHelper {
     public static int[] resolveDwmSafeBorderlessBounds(
             int deskW, int deskH, int virtX, int virtY, int virtW, int virtH
     ) {
-        int w = Math.max(854, deskW);
-        int h = Math.max(480, deskH);
+        int w = clampDim(deskW, 854);
+        int h = clampDim(deskH, 480);
         if (virtW <= 0 || virtH <= 0) {
             return new int[]{0, 0, w, h + 1};
         }
@@ -555,8 +536,8 @@ public final class BorderlessWindowHelper {
     }
 
     public static int[] computeDwmSafeBorderlessBounds(int deskW, int deskH) {
-        int w = Math.max(854, deskW);
-        int h = Math.max(480, deskH);
+        int w = clampDim(deskW, 854);
+        int h = clampDim(deskH, 480);
         if (IS_WINDOWS) {
             try {
                 Win32Borderless u32 = user32();
@@ -575,7 +556,7 @@ public final class BorderlessWindowHelper {
 
     public static int[] computeActiveBorderlessBounds(int deskW, int deskH) {
         if (!PureFPSConfig.borderlessDwmSafe) {
-            return new int[]{0, 0, Math.max(854, deskW), Math.max(480, deskH)};
+            return new int[]{0, 0, clampDim(deskW, 854), clampDim(deskH, 480)};
         }
         return computeDwmSafeBorderlessBounds(deskW, deskH);
     }
@@ -604,10 +585,10 @@ public final class BorderlessWindowHelper {
             int[] bounds = computeActiveBorderlessBounds(desk[0], desk[1]);
 
             if (mc != null) {
-                if (mc.displayWidth > 0 && mc.displayWidth < desk[0]) {
+                if (mc.displayWidth >= 854 && mc.displayWidth < desk[0]) {
                     savedWindowedW = mc.displayWidth;
                 }
-                if (mc.displayHeight > 0 && mc.displayHeight < desk[1]) {
+                if (mc.displayHeight >= 480 && mc.displayHeight < desk[1]) {
                     savedWindowedH = mc.displayHeight;
                 }
                 mc.displayWidth = bounds[2];
@@ -654,7 +635,7 @@ public final class BorderlessWindowHelper {
             int targetH;
 
             if (enterBorderless) {
-                if (Display.getWidth() < deskW && Display.getHeight() < deskH) {
+                if (Display.isCreated() && Display.getWidth() < deskW && Display.getHeight() < deskH) {
                     savedWindowedW = Math.max(854, Display.getWidth());
                     savedWindowedH = Math.max(480, Display.getHeight());
                 }
@@ -664,8 +645,8 @@ public final class BorderlessWindowHelper {
                 targetW = bounds[2];
                 targetH = bounds[3];
             } else {
-                targetW = Math.min(savedWindowedW, Math.max(854, deskW - 120));
-                targetH = Math.min(savedWindowedH, Math.max(480, deskH - 120));
+                targetW = Math.max(854, Math.min(savedWindowedW, Math.max(854, deskW - 120)));
+                targetH = Math.max(480, Math.min(savedWindowedH, Math.max(480, deskH - 120)));
                 targetX = Math.max(0, (deskW - targetW) / 2);
                 targetY = Math.max(0, (deskH - targetH) / 2);
             }
@@ -759,6 +740,7 @@ public final class BorderlessWindowHelper {
             cachedDisplayImplForHwnd = null;
             cachedHwndValue = 0L;
             cachedHwndPointer = null;
+            clientHardwareCursorBlank = -1;
         }
     }
 
@@ -800,6 +782,10 @@ public final class BorderlessWindowHelper {
                     cachedDisplayImplForHwnd = impl;
                     cachedHwndValue = v;
                     cachedHwndPointer = new Pointer(v);
+                } else {
+                    cachedDisplayImplForHwnd = null;
+                    cachedHwndValue = 0L;
+                    cachedHwndPointer = null;
                 }
                 return v;
             }

@@ -21,7 +21,7 @@ public class MixinRenderXPOrb {
     )
     private void purefps$cullDistantXpOrbs(EntityXPOrb entity, double x, double y, double z, float entityYaw, float partialTicks, CallbackInfo ci) {
         if (PureFPSConfig.enabled && PureFPSConfig.fastDroppedItems) {
-            double maxDist = Math.min(PureFPSConfig.maxEntityRenderDistance, 36);
+            double maxDist = Math.max(0, Math.min(PureFPSConfig.maxEntityRenderDistance, 36));
             if (x * x + y * y + z * z > maxDist * maxDist) {
                 PureFPSConfig.frameEntitiesAccumulator++;
                 ci.cancel();

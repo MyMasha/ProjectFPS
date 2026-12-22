@@ -63,6 +63,12 @@ public class MixinFramebuffer {
                 || (!(PureFPSConfig.enabled && PureFPSConfig.fastFboBlit) && !VulkanBackendHelper.isVulkanActive())
                 || this.framebufferObject < 0
                 || this.framebufferTexture <= 0
+                || width <= 0
+                || height <= 0
+                || this.framebufferWidth <= 0
+                || this.framebufferHeight <= 0
+                || this.framebufferTextureWidth <= 0
+                || this.framebufferTextureHeight <= 0
                 || !OpenGlHelper.isFramebufferEnabled()) {
             return;
         }

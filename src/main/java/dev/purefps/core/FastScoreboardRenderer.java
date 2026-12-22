@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class FastScoreboardRenderer {
 
     private static final int MAX_LINES = 15;
+    private static final String RED_PREFIX = EnumChatFormatting.RED.toString();
     private static final String[] RED_POINTS_LUT = buildRedPointsLut();
     private static final Score[] FILTERED_BUFFER = new Score[MAX_LINES];
     private static final AtomicInteger SCOREBOARD_REVISION = new AtomicInteger(1);
@@ -54,10 +55,9 @@ public final class FastScoreboardRenderer {
     }
 
     private static String[] buildRedPointsLut() {
-        String prefix = EnumChatFormatting.RED.toString();
         String[] lut = new String[100];
         for (int i = 0; i < lut.length; i++) {
-            lut[i] = prefix + i;
+            lut[i] = RED_PREFIX + i;
         }
         return lut;
     }
@@ -66,7 +66,7 @@ public final class FastScoreboardRenderer {
         if (points >= 0 && points < RED_POINTS_LUT.length) {
             return RED_POINTS_LUT[points];
         }
-        return EnumChatFormatting.RED.toString() + points;
+        return RED_PREFIX + points;
     }
 
     public static void notifyScoreboardMutated() {
@@ -77,18 +77,25 @@ public final class FastScoreboardRenderer {
         return SCOREBOARD_REVISION.get();
     }
 
-    public static void clearCache() {
-        cachedRevision = -1;
-        cachedObjective = null;
-        cachedFont = null;
+    private static void resetLineCache() {
         cachedCount = 0;
         cachedTitle = "";
         cachedTitleWidth = 0;
         cachedMaxWidth = 0;
-        Arrays.fill(FILTERED_BUFFER, null);
         Arrays.fill(CACHED_NAMES, null);
         Arrays.fill(CACHED_POINTS, null);
         Arrays.fill(CACHED_POINTS_WIDTH, 0);
+    }
+
+    public static void clearCache() {
+        cachedRevision = -1;
+        cachedObjective = null;
+        cachedFont = null;
+        cachedHideNumbers = false;
+        cachedNickHider = false;
+        cachedNickReplacement = null;
+        Arrays.fill(FILTERED_BUFFER, null);
+        resetLineCache();
     }
 
     static boolean hasCachedReferencesForTest() {
@@ -130,7 +137,7 @@ public final class FastScoreboardRenderer {
         }
 
         int maxWidth = cachedMaxWidth;
-        int fontHeight = font.FONT_HEIGHT;
+        int fontHeight = Math.max(1, font.FONT_HEIGHT);
         int bodyHeight = count * fontHeight;
         int bottomY = scaledRes.getScaledHeight() / 2 + bodyHeight / 3 + MashFlags.scoreboardOffsetY;
         int rightMargin = 3;
@@ -146,7 +153,9 @@ public final class FastScoreboardRenderer {
         int titleX = leftX + maxWidth / 2 - cachedTitleWidth / 2;
         FastFontBatcher.beginOuterBatch();
         try {
-            font.drawString(cachedTitle, titleX, topRowY - fontHeight, 553648127);
+            if (cachedTitle != null) {
+                font.drawString(cachedTitle, titleX, topRowY - fontHeight, 553648127);
+            }
 
             for (int i = 0; i < count; i++) {
                 int rowY = bottomY - (i + 1) * fontHeight;
@@ -184,7 +193,7 @@ public final class FastScoreboardRenderer {
         Scoreboard scoreboard = objective.getScoreboard();
         Collection<Score> sorted = (scoreboard != null) ? scoreboard.getSortedScores(objective) : null;
         if (sorted == null || sorted.isEmpty()) {
-            cachedCount = 0;
+            resetLineCache();
             return;
         }
 
@@ -203,11 +212,12 @@ public final class FastScoreboardRenderer {
         }
 
         int count = Math.min(totalValid, MAX_LINES);
-        cachedCount = count;
         if (count == 0) {
             Arrays.fill(ring, null);
+            resetLineCache();
             return;
         }
+        cachedCount = count;
 
         int startRingIdx = totalValid > MAX_LINES ? (totalValid % MAX_LINES) : 0;
         String title = objective.getDisplayName();
@@ -223,6 +233,9 @@ public final class FastScoreboardRenderer {
             String rawName = score.getPlayerName();
             ScorePlayerTeam team = scoreboard.getPlayersTeam(rawName);
             String formattedName = ScorePlayerTeam.formatPlayerName(team, rawName);
+            if (formattedName == null) {
+                formattedName = "";
+            }
             CACHED_NAMES[i] = formattedName;
 
             int nameWidth = font.getStringWidth(formattedName);
@@ -261,15 +274,16 @@ public final class FastScoreboardRenderer {
         GlStateManager.enableBlend();
         GlStateManager.disableTexture2D();
         GlStateManager.tryBlendFuncSeparate(770, 771, 1, 771);
-
-        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
-        putColoredRect(wr, left, headerTop, right, headerBottom, 0, 0, 0, 96);
-        putColoredRect(wr, left, headerBottom, right, bodyBottom, 0, 0, 0, 80);
-        tessellator.draw();
-
-        GlStateManager.enableTexture2D();
-        GlStateManager.disableBlend();
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        try {
+            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
+            putColoredRect(wr, left, headerTop, right, headerBottom, 0, 0, 0, 96);
+            putColoredRect(wr, left, headerBottom, right, bodyBottom, 0, 0, 0, 80);
+            tessellator.draw();
+        } finally {
+            GlStateManager.enableTexture2D();
+            GlStateManager.disableBlend();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        }
     }
 
     private static void putColoredRect(WorldRenderer wr, int left, int top, int right, int bottom, int r, int g, int b, int a) {

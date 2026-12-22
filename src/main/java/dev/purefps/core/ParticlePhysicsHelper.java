@@ -66,7 +66,8 @@ public final class ParticlePhysicsHelper {
     }
 
     public static void moveParticleFast(EntityFX fx, double dx, double dy, double dz) {
-        if ((dx == 0.0D && dy == 0.0D && dz == 0.0D)
+        if (fx == null
+                || (dx == 0.0D && dy == 0.0D && dz == 0.0D)
                 || !Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
             return;
         }
@@ -83,7 +84,10 @@ public final class ParticlePhysicsHelper {
         double curMaxY = bb.maxY;
         double curMaxZ = bb.maxZ;
         if (!Double.isFinite(curMinX) || !Double.isFinite(curMinY) || !Double.isFinite(curMinZ)
-                || !Double.isFinite(curMaxX) || !Double.isFinite(curMaxY) || !Double.isFinite(curMaxZ)) {
+                || !Double.isFinite(curMaxX) || !Double.isFinite(curMaxY) || !Double.isFinite(curMaxZ)
+                || !Double.isFinite(curMinX + dx) || !Double.isFinite(curMaxX + dx)
+                || !Double.isFinite(curMinY + dy) || !Double.isFinite(curMaxY + dy)
+                || !Double.isFinite(curMinZ + dz) || !Double.isFinite(curMaxZ + dz)) {
             return;
         }
 
@@ -111,6 +115,14 @@ public final class ParticlePhysicsHelper {
         int minZ = MathHelper.floor_double(sweepMinZ);
         int maxZ = MathHelper.floor_double(sweepMaxZ + 1.0D);
 
+        // Protection anti-freeze contre les vélocités aberrantes (paquets serveur/mod)
+        if ((long) maxX - (long) minX > 32L
+                || (long) maxZ - (long) minZ > 32L
+                || (long) maxY - (long) minY > 64L) {
+            setOrMutateParticleBB(fx, bb, curMinX + dx, curMinY + dy, curMinZ + dz, curMaxX + dx, curMaxY + dy, curMaxZ + dz);
+            return;
+        }
+
         Scratch sc = SCRATCH.get();
         BlockPos.MutableBlockPos mpos = sc.pos;
         List<AxisAlignedBB> boxes = sc.boxes;
@@ -123,11 +135,11 @@ public final class ParticlePhysicsHelper {
         int cachedChunkX = Integer.MIN_VALUE;
         int cachedChunkZ = Integer.MIN_VALUE;
         ExtendedBlockStorage[] cachedStorages = null;
-        Chunk cachedChunk = null;
 
         int yStart = Math.max(0, minY);
         int yEnd = Math.min(256, maxY);
 
+        try {
         for (int x = minX; x < maxX; x++) {
             int cx = x >> 4;
             int lx = x & 15;
@@ -138,15 +150,14 @@ public final class ParticlePhysicsHelper {
                     cachedChunkX = cx;
                     cachedChunkZ = cz;
                     if (isClient) {
-                        cachedChunk = world.getChunkFromChunkCoords(cx, cz);
-                        cachedStorages = (cachedChunk != null && !cachedChunk.isEmpty())
-                                ? cachedChunk.getBlockStorageArray()
+                        Chunk chunk = world.getChunkFromChunkCoords(cx, cz);
+                        cachedStorages = (chunk != null && !chunk.isEmpty())
+                                ? chunk.getBlockStorageArray()
                                 : null;
                     } else if (world.isBlockLoaded(mpos.set(x, 64, z))) {
-                        cachedChunk = world.getChunkFromChunkCoords(cx, cz);
-                        cachedStorages = cachedChunk != null ? cachedChunk.getBlockStorageArray() : null;
+                        Chunk chunk = world.getChunkFromChunkCoords(cx, cz);
+                        cachedStorages = chunk != null ? chunk.getBlockStorageArray() : null;
                     } else {
-                        cachedChunk = null;
                         cachedStorages = null;
                     }
                 }
@@ -160,7 +171,7 @@ public final class ParticlePhysicsHelper {
 
                 for (int y = yStart; y < yEnd; y++) {
                     int sy = y >> 4;
-                    if (sy >= cachedStorages.length) {
+                    if (sy < 0 || sy >= cachedStorages.length) {
                         break;
                     }
                     if (sy != cachedSubY) {
@@ -173,7 +184,11 @@ public final class ParticlePhysicsHelper {
                         y = (sy << 4) + 15;
                         continue;
                     }
-                    char raw = subData[((y & 15) << 8) | xzOff];
+                    int blockIdx = ((y & 15) << 8) | xzOff;
+                    if (blockIdx >= subData.length) {
+                        continue;
+                    }
+                    char raw = subData[blockIdx];
                     if (raw == 0) {
                         continue;
                     }
@@ -182,7 +197,7 @@ public final class ParticlePhysicsHelper {
                         continue;
                     }
                     Block block = state.getBlock();
-                    if (block == Blocks.air) {
+                    if (block == null || block == Blocks.air) {
                         continue;
                     }
                     if (!sweptReady) {
@@ -214,21 +229,30 @@ public final class ParticlePhysicsHelper {
 
         int size = boxes.size();
         for (int i = 0; i < size; i++) {
-            dy = boxes.get(i).calculateYOffset(work, dy);
+            AxisAlignedBB box = boxes.get(i);
+            if (box != null) {
+                dy = box.calculateYOffset(work, dy);
+            }
         }
         curMinY += dy;
         curMaxY += dy;
         work = updateWorkBox(work, canMutateWork, curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ);
 
         for (int i = 0; i < size; i++) {
-            dx = boxes.get(i).calculateXOffset(work, dx);
+            AxisAlignedBB box = boxes.get(i);
+            if (box != null) {
+                dx = box.calculateXOffset(work, dx);
+            }
         }
         curMinX += dx;
         curMaxX += dx;
         work = updateWorkBox(work, canMutateWork, curMinX, curMinY, curMinZ, curMaxX, curMaxY, curMaxZ);
 
         for (int i = 0; i < size; i++) {
-            dz = boxes.get(i).calculateZOffset(work, dz);
+            AxisAlignedBB box = boxes.get(i);
+            if (box != null) {
+                dz = box.calculateZOffset(work, dz);
+            }
         }
         curMinZ += dz;
         curMaxZ += dz;
@@ -249,6 +273,8 @@ public final class ParticlePhysicsHelper {
         if (origDy != dy) {
             fx.motionY = 0.0D;
         }
-        boxes.clear();
+        } finally {
+            boxes.clear();
+        }
     }
 }

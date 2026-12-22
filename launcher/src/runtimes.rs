@@ -5,19 +5,23 @@
 
 use crate::config::{app_storage_dir, LauncherPrefs};
 use crate::fs_utils::{
-    copy_file_atomic, extract_zip_to_dir as extract_zip_bounded, replace_file_atomic,
-    unique_part_path, write_bytes_atomic,
+    copy_file_atomic, extract_zip_to_dir as extract_zip_bounded, is_hex_of_len, is_regular_file,
+    read_regular_file_head_lossy, replace_file_atomic, unique_part_path, write_bytes_atomic,
+    write_text_atomic,
 };
 use crate::net::{
     build_no_redirect_agent, fetch_trusted_github_api_get, fetch_trusted_text_asset,
     open_trusted_github_asset_stream, GhApiError,
 };
+use crate::platform::is_unc_or_control_path;
 use crate::updater::{parse_sha256sums, sanitize_repo, sha256_file_hex};
 use crate::AppEvent;
 use serde::Deserialize;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tao::event_loop::EventLoopProxy;
 
 pub const VULKAN_ZINK_ASSET_NAME: &str = "mashclient-vulkan-zink-win64.zip";
@@ -36,6 +40,173 @@ const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 8_192;
 const MAX_CHECKSUM_TEXT_BYTES: u64 = 64 * 1024;
+const MAX_RUNTIME_DIR_DEPTH: usize = 24;
+const MAX_LWJGL_DLL_BYTES: u64 = 32 * 1024 * 1024;
+const JAVA_VERSION_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn read_regular_file_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Lecture '{}' impossible : {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Lecture '{}' refusée : fichier régulier requis.",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "Fichier '{}' trop volumineux (limite {} octets).",
+            path.display(),
+            max_bytes
+        ));
+    }
+    let f = File::open(path).map_err(|e| format!("Ouverture '{}' : {e}", path.display()))?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Lecture '{}' : {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "Fichier '{}' a dépassé la limite autorisée pendant la lecture.",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn remove_path_no_follow(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn has_parent_dir_or_unsafe(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.trim().is_empty()
+        || is_unc_or_control_path(&raw)
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_confined_regular_file(root: &Path, candidate: &Path) -> bool {
+    if !is_regular_file(candidate) {
+        return false;
+    }
+    match (std::fs::canonicalize(root), std::fs::canonicalize(candidate)) {
+        (Ok(canon_root), Ok(canon_cand)) => canon_cand.starts_with(&canon_root),
+        _ => false,
+    }
+}
+
+fn parse_java_version_output(output: &str) -> Option<(bool, bool, u32)> {
+    let low = output.to_ascii_lowercase();
+    let mut saw_version_line = false;
+    let mut is_j8 = false;
+    let mut update: u32 = 0;
+
+    for line in low.lines() {
+        if let Some((_, after)) = line.split_once("version \"") {
+            let ver = after.split('"').next().unwrap_or("").trim();
+            if !ver.is_empty() {
+                saw_version_line = true;
+                if ver.starts_with("1.8") {
+                    is_j8 = true;
+                    update = parse_java8_update_number(ver).unwrap_or(0);
+                }
+                break;
+            }
+        }
+    }
+    if !saw_version_line {
+        return None;
+    }
+    let is_64 = low.contains("64-bit") || low.contains("amd64") || low.contains("x86_64");
+    Some((is_j8, is_64, update))
+}
+
+fn run_command_capture_with_timeout(
+    exe: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_output_bytes: u64,
+) -> Option<String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let out_handle = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.by_ref().take(max_output_bytes).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+            buf
+        })
+    });
+    let err_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.by_ref().take(max_output_bytes).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            buf
+        })
+    });
+
+    let start = Instant::now();
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let out_bytes = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let err_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    if !finished {
+        return None;
+    }
+    let mut combined = String::with_capacity(err_bytes.len() + out_bytes.len() + 1);
+    combined.push_str(&String::from_utf8_lossy(&err_bytes));
+    if !combined.is_empty() && !out_bytes.is_empty() {
+        combined.push('\n');
+    }
+    combined.push_str(&String::from_utf8_lossy(&out_bytes));
+    (!combined.trim().is_empty()).then_some(combined)
+}
+
+fn probe_java_version_subprocess(java_path: &Path) -> Option<(bool, bool, u32)> {
+    let fname = java_path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if !matches!(fname.as_str(), "javaw.exe" | "java.exe" | "javaw" | "java") {
+        return None;
+    }
+    // `javaw.exe` n'émet rien sur stderr sous Windows : utiliser le binaire frère `java.exe` s'il existe.
+    let cli_exe = match fname.as_str() {
+        "javaw.exe" => java_path.with_file_name("java.exe"),
+        "javaw" => java_path.with_file_name("java"),
+        _ => java_path.to_path_buf(),
+    };
+    if !cli_exe.is_file() || is_unc_or_control_path(&cli_exe.to_string_lossy()) {
+        return None;
+    }
+    let raw = run_command_capture_with_timeout(&cli_exe, &["-version"], JAVA_VERSION_PROBE_TIMEOUT, 8 * 1024)?;
+    parse_java_version_output(&raw)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Java8Probe {
@@ -72,9 +243,19 @@ pub fn parse_java8_update_number(raw: &str) -> Option<u32> {
     low.contains("jre-legacy").then_some(51)
 }
 
-/// Inspecte une installation Java à partir du chemin `.../bin/javaw.exe` (sans lancer de sous-processus bloquant).
+/// Inspecte une installation Java à partir du chemin `.../bin/javaw.exe` (lecture `release` bornée +
+/// repli `java -version` avec timeout strict si nécessaire).
 pub fn probe_java8_executable(java_path: &Path) -> Java8Probe {
     let path_str = java_path.to_string_lossy();
+    if path_str.trim().is_empty() || is_unc_or_control_path(&path_str) || !java_path.is_file() {
+        return Java8Probe {
+            is_java8: false,
+            is_64bit: false,
+            update_version: 0,
+            label: "Java 8 non détecté".to_owned(),
+        };
+    }
+
     let path_low = path_str.to_ascii_lowercase();
     let jre_root = java_path.parent().and_then(|b| b.parent());
 
@@ -85,7 +266,7 @@ pub fn probe_java8_executable(java_path: &Path) -> Java8Probe {
 
     if let Some(root) = jre_root {
         let release_file = root.join("release");
-        if let Ok(rel_text) = std::fs::read_to_string(release_file) {
+        if let Some(rel_text) = read_regular_file_head_lossy(&release_file, 16 * 1024) {
             for line in rel_text.lines() {
                 if let Some(v) = line.strip_prefix("JAVA_VERSION=") {
                     saw_release_java_version = true;
@@ -110,14 +291,18 @@ pub fn probe_java8_executable(java_path: &Path) -> Java8Probe {
             is_j8 = true;
             update = Some(440);
             is_64 = true;
+        } else if let Some((sub_j8, sub_64, sub_upd)) = probe_java_version_subprocess(java_path) {
+            is_j8 = sub_j8;
+            is_64 = sub_64;
+            if sub_j8 {
+                update = Some(sub_upd);
+            }
         }
     }
 
     let upd = update.unwrap_or(0);
     let arch_tag = if is_64 { "64-bit" } else { "32-bit" };
-    let label = if !java_path.is_file() {
-        "Java 8 non détecté".to_owned()
-    } else if is_j8 && !is_64 {
+    let label = if is_j8 && !is_64 {
         if upd > 0 {
             format!("Java 8u{upd} ({arch_tag} — 64-bit requis)")
         } else {
@@ -146,8 +331,11 @@ pub fn managed_temurin_jre8_dir() -> PathBuf {
 }
 
 pub fn find_javaw_inside_dir(root: &Path) -> Option<PathBuf> {
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
     let direct = root.join("bin").join("javaw.exe");
-    if direct.is_file() {
+    if is_confined_regular_file(root, &direct) {
         return Some(direct);
     }
     let entries = std::fs::read_dir(root).ok()?;
@@ -157,11 +345,11 @@ pub fn find_javaw_inside_dir(root: &Path) -> Option<PathBuf> {
         }
         let p = entry.path();
         let nested = p.join("bin").join("javaw.exe");
-        if nested.is_file() {
+        if is_confined_regular_file(root, &nested) {
             return Some(nested);
         }
         let nested_jre = p.join("jre").join("bin").join("javaw.exe");
-        if nested_jre.is_file() {
+        if is_confined_regular_file(root, &nested_jre) {
             return Some(nested_jre);
         }
     }
@@ -201,9 +389,9 @@ fn verify_file_sha256_or_remove(
 }
 
 fn needs_file_sync(src: &Path, dst: &Path) -> bool {
-    match (std::fs::metadata(src), std::fs::metadata(dst)) {
-        (Ok(sm), Ok(dm)) => sm.len() != dm.len(),
-        (Ok(_), Err(_)) => true,
+    match (std::fs::symlink_metadata(src), std::fs::symlink_metadata(dst)) {
+        (Ok(sm), Ok(dm)) => !dm.file_type().is_file() || sm.len() != dm.len(),
+        (Ok(sm), Err(_)) => sm.file_type().is_file(),
         _ => false,
     }
 }
@@ -229,7 +417,11 @@ fn stream_download_to_file(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = unique_part_path(dest);
-    let mut out = File::create(&tmp).map_err(|e| format!("Création fichier temporaire: {e}"))?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("Création fichier temporaire: {e}"))?;
     let mut reader = resp.into_reader();
     let mut buf = [0u8; 65_536];
     let mut downloaded = 0u64;
@@ -249,8 +441,12 @@ fn stream_download_to_file(
             }
             out.write_all(&buf[..n])
                 .map_err(|e| format!("Écriture disque: {e}"))?;
-            if let Some(pct) = (downloaded * 100).checked_div(total).map(|p| p.min(99) as u8) {
-                if pct >= last_pct + 10 {
+            if let Some(pct) = downloaded
+                .saturating_mul(100)
+                .checked_div(total)
+                .map(|p| p.min(99) as u8)
+            {
+                if pct >= last_pct.saturating_add(10) {
                     last_pct = pct;
                     on_progress(pct);
                 }
@@ -355,7 +551,7 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
                 None
             }
         })
-        .filter(|h| h.len() == 64)
+        .filter(|h| is_hex_of_len(h, 64))
         .ok_or_else(|| {
             "Installation Eclipse Temurin JRE 8 refusée : empreinte SHA-256 Adoptium invalide."
                 .to_owned()
@@ -390,25 +586,33 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
         "[Java 8] Extraction du runtime Temurin Java 8 64-bit...".to_owned(),
     ));
     let staging_root = runtimes_dir.join("temurin-jre8-staging");
-    let _ = std::fs::remove_dir_all(&staging_root);
+    remove_path_no_follow(&staging_root);
     let extract_res = extract_zip_to_dir(&zip_dest, &staging_root);
     let _ = std::fs::remove_file(&zip_dest);
     if let Err(e) = extract_res {
-        let _ = std::fs::remove_dir_all(&staging_root);
+        remove_path_no_follow(&staging_root);
         return Err(e);
     }
 
-    if find_javaw_inside_dir(&staging_root).is_none() {
-        let _ = std::fs::remove_dir_all(&staging_root);
+    let Some(staged_javaw) = find_javaw_inside_dir(&staging_root) else {
+        remove_path_no_follow(&staging_root);
         return Err("javaw.exe introuvable après extraction de Temurin JRE 8.".to_owned());
+    };
+    let staged_probe = probe_java8_executable(&staged_javaw);
+    if !staged_probe.is_java8 || !staged_probe.is_64bit {
+        remove_path_no_follow(&staging_root);
+        return Err(format!(
+            "Archive Temurin JRE 8 rejetée : runtime inattendu ({}).",
+            staged_probe.label
+        ));
     }
 
     let backup_root = runtimes_dir.join("temurin-jre8-backup");
-    let _ = std::fs::remove_dir_all(&backup_root);
-    let had_existing = install_root.exists();
+    remove_path_no_follow(&backup_root);
+    let had_existing = std::fs::symlink_metadata(&install_root).is_ok();
     if had_existing {
         if let Err(e) = std::fs::rename(&install_root, &backup_root) {
-            let _ = std::fs::remove_dir_all(&staging_root);
+            remove_path_no_follow(&staging_root);
             return Err(format!(
                 "Impossible de remplacer le dossier Temurin JRE 8 existant : {e}"
             ));
@@ -418,13 +622,13 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
         if had_existing {
             let _ = std::fs::rename(&backup_root, &install_root);
         }
-        let _ = std::fs::remove_dir_all(&staging_root);
+        remove_path_no_follow(&staging_root);
         return Err(format!(
             "Finalisation de l'installation Temurin JRE 8 impossible : {e}"
         ));
     }
     if had_existing {
-        let _ = std::fs::remove_dir_all(&backup_root);
+        remove_path_no_follow(&backup_root);
     }
 
     let javaw = find_javaw_inside_dir(&install_root)
@@ -440,10 +644,29 @@ pub fn install_temurin_jre8(proxy: &EventLoopProxy<AppEvent>) -> Result<(String,
 /// Résout le dossier `.minecraft` actif (partagé entre les moteurs OpenGL et Vulkan Bêta
 /// afin que les Resource Packs, mondes, serveurs et réglages restent toujours présents).
 pub fn resolve_active_game_dir(prefs: &LauncherPrefs) -> String {
-    prefs.game_dir.clone()
+    if prefs.game_dir.trim().is_empty() {
+        app_storage_dir().to_string_lossy().into_owned()
+    } else {
+        prefs.game_dir.clone()
+    }
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    copy_dir_recursive_depth(src, dst, 0)
+}
+
+fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+    if depth >= MAX_RUNTIME_DIR_DEPTH {
+        return Err(std::io::Error::other(
+            "Profondeur maximale de copie de dossier runtime dépassée",
+        ));
+    }
+    if std::fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Destination de copie runtime est un lien symbolique",
+        ));
+    }
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -453,9 +676,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
         let dst_path = dst.join(entry.file_name());
         if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &dst_path)?;
+            copy_dir_recursive_depth(&entry.path(), &dst_path, depth + 1)?;
         } else if ty.is_file() {
-            std::fs::copy(entry.path(), dst_path)?;
+            copy_file_atomic(&entry.path(), &dst_path)?;
         }
     }
     Ok(())
@@ -466,9 +689,28 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 pub fn ensure_vulkan_instance_initialized(prefs: &LauncherPrefs) -> Result<String, String> {
     let game_dir_str = resolve_active_game_dir(prefs);
     let game_dir = Path::new(&game_dir_str);
+    if has_parent_dir_or_unsafe(game_dir) {
+        return Err("Chemin du dossier de jeu Minecraft invalide ou non sécurisé.".to_owned());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(game_dir) {
+        if !meta.file_type().is_dir() {
+            return Err(
+                "Le dossier de jeu Minecraft doit être un répertoire réel (lien symbolique refusé)."
+                    .to_owned(),
+            );
+        }
+    }
 
     for sub in ["config", "mods", "resourcepacks", "shaderpacks"] {
-        std::fs::create_dir_all(game_dir.join(sub))
+        let sub_path = game_dir.join(sub);
+        if let Ok(meta) = std::fs::symlink_metadata(&sub_path) {
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "Sous-dossier Minecraft '{sub}' invalide (lien symbolique ou fichier non-dossier refusé)."
+                ));
+            }
+        }
+        std::fs::create_dir_all(&sub_path)
             .map_err(|e| format!("Création dossier Minecraft ({sub}) : {e}"))?;
     }
 
@@ -480,19 +722,29 @@ fn vulkan_zink_cache_dir() -> PathBuf {
 }
 
 fn has_valid_vulkan_zink_bundle(dir: &Path) -> bool {
-    std::fs::metadata(dir.join(VULKAN_CORE_DLL))
-        .map(|m| m.is_file() && m.len() > 65_536)
+    std::fs::symlink_metadata(dir.join(VULKAN_CORE_DLL))
+        .map(|m| m.file_type().is_file() && m.len() > 65_536 && m.len() <= MAX_ZIP_ENTRY_BYTES)
         .unwrap_or(false)
 }
 
 fn find_dll_recursively(root: &Path, dll_name: &str) -> Option<PathBuf> {
+    find_dll_recursively_depth(root, dll_name, 0)
+}
+
+fn find_dll_recursively_depth(root: &Path, dll_name: &str, depth: usize) -> Option<PathBuf> {
+    if depth >= MAX_RUNTIME_DIR_DEPTH {
+        return None;
+    }
     let direct = root.join(dll_name);
-    if direct.is_file() {
+    if is_regular_file(&direct) {
         return Some(direct);
     }
-    let x64_sub = root.join("x64").join(dll_name);
-    if x64_sub.is_file() {
-        return Some(x64_sub);
+    let x64_dir = root.join("x64");
+    if std::fs::symlink_metadata(&x64_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        let x64_sub = x64_dir.join(dll_name);
+        if is_regular_file(&x64_sub) {
+            return Some(x64_sub);
+        }
     }
     let entries = std::fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
@@ -512,7 +764,7 @@ fn find_dll_recursively(root: &Path, dll_name: &str) -> Option<PathBuf> {
             return Some(p);
         }
         if ty.is_dir() {
-            if let Some(hit) = find_dll_recursively(&p, dll_name) {
+            if let Some(hit) = find_dll_recursively_depth(&p, dll_name, depth + 1) {
                 return Some(hit);
             }
         }
@@ -549,7 +801,7 @@ fn ensure_vulkan_zink_dlls_downloaded(
 
     // 1. Recherche locale sécurisée (dossier updates/ uniquement en Release ; exe_dir autorisé uniquement en Debug)
     //    Chaque archive locale doit passer le contrôle d'empreinte SHA-256 épinglée avant extraction.
-    #[allow(unused_mut)]
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut local_candidates = vec![app_storage_dir().join("updates").join(VULKAN_ZINK_ASSET_NAME)];
     #[cfg(debug_assertions)]
     if let Ok(exe) = std::env::current_exe() {
@@ -558,18 +810,18 @@ fn ensure_vulkan_zink_dlls_downloaded(
         }
     }
     for cand in local_candidates {
-        if cand.is_file() {
+        if is_regular_file(&cand) {
             let valid_local_sha = sha256_file_hex(&cand)
                 .is_ok_and(|got| got.eq_ignore_ascii_case(PINNED_ZINK_ZIP_SHA256));
             if !valid_local_sha {
                 continue;
             }
             let staging = cache_dir.join("staging");
-            let _ = std::fs::remove_dir_all(&staging);
+            remove_path_no_follow(&staging);
             if extract_zip_to_dir(&cand, &staging).is_ok() {
                 let _ = copy_zink_dlls_from_staging(&staging, &cache_dir);
             }
-            let _ = std::fs::remove_dir_all(&staging);
+            remove_path_no_follow(&staging);
             if has_valid_vulkan_zink_bundle(&cache_dir) {
                 return Ok(cache_dir);
             }
@@ -622,7 +874,7 @@ fn ensure_vulkan_zink_dlls_downloaded(
                     let parsed = parse_sha256sums(&raw_sums);
                     expected_sha256 = parsed
                         .get(&VULKAN_ZINK_ASSET_NAME.to_ascii_lowercase())
-                        .filter(|h| h.len() == 64)
+                        .filter(|h| is_hex_of_len(h, 64))
                         .cloned();
                 }
             }
@@ -657,16 +909,16 @@ fn ensure_vulkan_zink_dlls_downloaded(
     })?;
 
     let staging = cache_dir.join("staging");
-    let _ = std::fs::remove_dir_all(&staging);
+    remove_path_no_follow(&staging);
     let extract_res = extract_zip_to_dir(&zip_dest, &staging);
     let _ = std::fs::remove_file(&zip_dest);
     if let Err(e) = extract_res {
-        let _ = std::fs::remove_dir_all(&staging);
+        remove_path_no_follow(&staging);
         return Err(e);
     }
 
     let copy_res = copy_zink_dlls_from_staging(&staging, &cache_dir);
-    let _ = std::fs::remove_dir_all(&staging);
+    remove_path_no_follow(&staging);
     copy_res?;
 
     let _ = proxy.send_event(AppEvent::LogLine(
@@ -676,7 +928,7 @@ fn ensure_vulkan_zink_dlls_downloaded(
 }
 
 fn mirror_directory_fast(src: &Path, dst: &Path) -> Result<(), String> {
-    if dst.exists() {
+    if std::fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_dir()) {
         return Ok(());
     }
     // Copie native directe sans invoquer cmd.exe /C mklink (élimine tout risque d'injection de commande shell)
@@ -692,6 +944,16 @@ pub fn prepare_isolated_vulkan_jre(
     prefs: &LauncherPrefs,
     proxy: &EventLoopProxy<AppEvent>,
 ) -> Result<PathBuf, String> {
+    if has_parent_dir_or_unsafe(base_java_path) {
+        return Err("Chemin Java 8 invalide ou non sécurisé.".to_owned());
+    }
+    let java_fname = base_java_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(java_fname.as_str(), "javaw.exe" | "java.exe" | "javaw" | "java") {
+        return Err("Exécutable Java 8 invalide.".to_owned());
+    }
     if !base_java_path.is_file() {
         return Err(format!(
             "Exécutable Java 8 introuvable ({}) — installez Java 8 récent dans Paramètres.",
@@ -718,7 +980,7 @@ pub fn prepare_isolated_vulkan_jre(
     let vk_jre_root = app_storage_dir().join("runtimes").join("vulkan-jre8");
     let stamp_path = vk_jre_root.join(".source_jre.txt");
     let expected_stamp = effective_jre_root.to_string_lossy().to_string();
-    let current_stamp = std::fs::read_to_string(&stamp_path).unwrap_or_default();
+    let current_stamp = read_regular_file_head_lossy(&stamp_path, 4 * 1024).unwrap_or_default();
 
     let vk_bin = vk_jre_root.join("bin");
     let vk_javaw = vk_bin.join("javaw.exe");
@@ -726,23 +988,27 @@ pub fn prepare_isolated_vulkan_jre(
     let vk_cacerts = vk_jre_root.join("lib").join("security").join("cacerts");
 
     if current_stamp.trim() != expected_stamp.trim()
-        || !vk_javaw.is_file()
-        || !vk_rt_jar.is_file()
-        || !vk_cacerts.is_file()
+        || !is_regular_file(&vk_javaw)
+        || !is_regular_file(&vk_rt_jar)
+        || !is_regular_file(&vk_cacerts)
     {
         let _ = proxy.send_event(AppEvent::LogLine(
             "[Vulkan Bêta] Préparation de l'environnement Java 8 isolé Vulkan...".to_owned(),
         ));
-        if vk_jre_root.exists() {
-            // Retire proprement toute jonction `lib` avant nettoyage pour ne jamais toucher au JRE source
-            let vk_lib = vk_jre_root.join("lib");
-            if vk_lib.exists() {
-                let _ = std::fs::remove_dir(&vk_lib);
-            }
-            if let Err(e) = std::fs::remove_dir_all(&vk_jre_root) {
-                return Err(format!(
-                    "Impossible de réinitialiser le JRE Vulkan isolé (fermez toute instance Minecraft ouverte) : {e}"
-                ));
+        if let Ok(meta) = std::fs::symlink_metadata(&vk_jre_root) {
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&vk_jre_root);
+            } else {
+                // Retire proprement toute jonction `lib` avant nettoyage pour ne jamais toucher au JRE source
+                let vk_lib = vk_jre_root.join("lib");
+                if std::fs::symlink_metadata(&vk_lib).is_ok() {
+                    let _ = std::fs::remove_dir(&vk_lib);
+                }
+                if let Err(e) = std::fs::remove_dir_all(&vk_jre_root) {
+                    return Err(format!(
+                        "Impossible de réinitialiser le JRE Vulkan isolé (fermez toute instance Minecraft ouverte) : {e}"
+                    ));
+                }
             }
         }
         std::fs::create_dir_all(&vk_bin).map_err(|e| e.to_string())?;
@@ -752,17 +1018,18 @@ pub fn prepare_isolated_vulkan_jre(
         mirror_directory_fast(&effective_jre_root.join("lib"), &vk_jre_root.join("lib"))?;
 
         let rel_src = effective_jre_root.join("release");
-        if rel_src.is_file() {
-            let _ = std::fs::copy(&rel_src, vk_jre_root.join("release"));
+        if is_regular_file(&rel_src) {
+            let _ = copy_file_atomic(&rel_src, &vk_jre_root.join("release"));
         }
-        let _ = std::fs::write(&stamp_path, &expected_stamp);
+        let _ = write_text_atomic(&stamp_path, &expected_stamp, false);
     }
 
     // Active la redirection DotLocal Windows (`javaw.exe.local`) pour contourner KnownDLLs\opengl32.dll
     for dotlocal in ["javaw.exe.local", "java.exe.local"] {
         let dl_path = vk_bin.join(dotlocal);
-        if !dl_path.is_file() {
-            std::fs::write(&dl_path, b"").map_err(|e| format!("Création {dotlocal} : {e}"))?;
+        if !is_regular_file(&dl_path) {
+            write_bytes_atomic(&dl_path, b"", false)
+                .map_err(|e| format!("Création {dotlocal} : {e}"))?;
         }
     }
 
@@ -796,10 +1063,18 @@ pub fn patch_opengl32_dll_references_in_place(buf: &mut [u8]) -> usize {
 }
 
 fn deploy_vulkan_zink_to_target_dir(zink_dir: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+    if has_parent_dir_or_unsafe(target_dir) {
+        return Err("Dossier cible Vulkan invalide ou non sécurisé.".to_owned());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(target_dir) {
+        if !meta.file_type().is_dir() {
+            return Err("Dossier cible Vulkan invalide (lien symbolique refusé).".to_owned());
+        }
+    }
     std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
     for dll in std::iter::once(&VULKAN_CORE_DLL).chain(VULKAN_OPTIONAL_COMPANION_DLLS.iter()) {
         let src_dll = zink_dir.join(dll);
-        if !src_dll.is_file() {
+        if !is_regular_file(&src_dll) {
             if *dll == VULKAN_CORE_DLL {
                 return Err(format!(
                     "Bibliothèque principale Vulkan '{VULKAN_CORE_DLL}' introuvable dans le cache Zink."
@@ -818,7 +1093,7 @@ fn deploy_vulkan_zink_to_target_dir(zink_dir: &Path, target_dir: &Path) -> Resul
     let core_dst = target_dir.join(VULKAN_CORE_DLL);
     let alias_dst = target_dir.join("zinkgl32.dll");
     if needs_file_sync(&core_dst, &alias_dst) {
-        let mut bytes = std::fs::read(&core_dst)
+        let mut bytes = read_regular_file_bounded_bytes(&core_dst, MAX_ZIP_ENTRY_BYTES)
             .map_err(|e| format!("Lecture '{VULKAN_CORE_DLL}' pour zinkgl32.dll : {e}"))?;
         patch_opengl32_dll_references_in_place(&mut bytes);
         write_bytes_atomic(&alias_dst, &bytes, false)
@@ -826,8 +1101,10 @@ fn deploy_vulkan_zink_to_target_dir(zink_dir: &Path, target_dir: &Path) -> Resul
     }
 
     let lwjgl_dst = target_dir.join("lwjgl64.dll");
-    if lwjgl_dst.is_file() && alias_dst.is_file() {
-        if let Ok(mut lwjgl_bytes) = std::fs::read(&lwjgl_dst) {
+    if is_regular_file(&lwjgl_dst) && is_regular_file(&alias_dst) {
+        if let Ok(mut lwjgl_bytes) =
+            read_regular_file_bounded_bytes(&lwjgl_dst, MAX_LWJGL_DLL_BYTES)
+        {
             if patch_opengl32_dll_references_in_place(&mut lwjgl_bytes) > 0 {
                 write_bytes_atomic(&lwjgl_dst, &lwjgl_bytes, false)
                     .map_err(|e| format!("Remplacement '{}': {e}", lwjgl_dst.display()))?;
@@ -846,6 +1123,9 @@ pub fn deploy_vulkan_zink_dlls_to_dir(
     prefs: &LauncherPrefs,
     proxy: &EventLoopProxy<AppEvent>,
 ) -> Result<PathBuf, String> {
+    if has_parent_dir_or_unsafe(target_dir) {
+        return Err("Dossier cible Vulkan invalide ou non sécurisé.".to_owned());
+    }
     let zink_dir = ensure_vulkan_zink_dlls_downloaded(prefs, proxy)?;
     deploy_vulkan_zink_to_target_dir(&zink_dir, target_dir)
 }
@@ -985,4 +1265,73 @@ mod tests {
             b"prefix\0zinkgl32.dll\0middle\0zinkgl32.dll\0suffix"
         );
     }
+
+    #[test]
+    fn test_parse_java_version_output_and_traversal_guards() {
+        assert_eq!(
+            parse_java_version_output(
+                "openjdk version \"1.8.0_442\"\nOpenJDK 64-Bit Server VM (build 25.442-b06, mixed mode)\n"
+            ),
+            Some((true, true, 442))
+        );
+        assert_eq!(
+            parse_java_version_output(
+                "java version \"1.8.0_202\"\nJava HotSpot(TM) Client VM (build 25.202-b08, mixed mode)\n"
+            ),
+            Some((true, false, 202))
+        );
+        assert_eq!(
+            parse_java_version_output(
+                "openjdk version \"17.0.10\"\nOpenJDK 64-Bit Server VM\n"
+            ),
+            Some((false, true, 0))
+        );
+
+        let bad_prefs = LauncherPrefs {
+            game_dir: "/tmp/safe/../escape".to_owned(),
+            ..Default::default()
+        };
+        assert!(ensure_vulkan_instance_initialized(&bad_prefs).is_err());
+
+        let unc_prefs = LauncherPrefs {
+            game_dir: r"\\evil-host\share\mc".to_owned(),
+            ..Default::default()
+        };
+        assert!(ensure_vulkan_instance_initialized(&unc_prefs).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_javaw_rejects_symlink_escape_and_command_timeout() {
+        let tmp = std::env::temp_dir().join("mashclient_runtimes_sec_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("jre_root");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("javaw.exe");
+        std::fs::write(&target, b"MZ").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("bin").join("javaw.exe")).unwrap();
+
+        assert_eq!(find_javaw_inside_dir(&root), None);
+
+        // Verify hung subprocess is killed cleanly on timeout without hanging
+        if let Some(sleep_bin) = [Path::new("/bin/sleep"), Path::new("/usr/bin/sleep")]
+            .into_iter()
+            .find(|p| p.is_file())
+        {
+            let start = Instant::now();
+            let res = run_command_capture_with_timeout(
+                sleep_bin,
+                &["5"],
+                Duration::from_millis(120),
+                1024,
+            );
+            assert!(res.is_none());
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
+

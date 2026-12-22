@@ -51,17 +51,30 @@ public abstract class MixinFrustum implements MixinBridges.FastFrustumAccess {
 
     @Inject(method = "setPosition", at = @At("RETURN"))
     private void purefps$cacheScalarFrustumPlanes(double x, double y, double z, CallbackInfo ci) {
+        if (this.clippingHelper == null) {
+            this.purefps$planesReady = false;
+            return;
+        }
         float[][] f = this.clippingHelper.frustum;
         if (f != null && f.length >= 6) {
             float[] p0 = f[0], p1 = f[1], p2 = f[2], p3 = f[3], p4 = f[4], p5 = f[5];
-            this.purefps$f0x = p0[0]; this.purefps$f0y = p0[1]; this.purefps$f0z = p0[2]; this.purefps$f0w = p0[3];
-            this.purefps$f1x = p1[0]; this.purefps$f1y = p1[1]; this.purefps$f1z = p1[2]; this.purefps$f1w = p1[3];
-            this.purefps$f2x = p2[0]; this.purefps$f2y = p2[1]; this.purefps$f2z = p2[2]; this.purefps$f2w = p2[3];
-            this.purefps$f3x = p3[0]; this.purefps$f3y = p3[1]; this.purefps$f3z = p3[2]; this.purefps$f3w = p3[3];
-            this.purefps$f4x = p4[0]; this.purefps$f4y = p4[1]; this.purefps$f4z = p4[2]; this.purefps$f4w = p4[3];
-            this.purefps$f5x = p5[0]; this.purefps$f5y = p5[1]; this.purefps$f5z = p5[2]; this.purefps$f5w = p5[3];
-            this.purefps$planesReady = true;
+            if (p0 != null && p0.length >= 4
+                    && p1 != null && p1.length >= 4
+                    && p2 != null && p2.length >= 4
+                    && p3 != null && p3.length >= 4
+                    && p4 != null && p4.length >= 4
+                    && p5 != null && p5.length >= 4) {
+                this.purefps$f0x = p0[0]; this.purefps$f0y = p0[1]; this.purefps$f0z = p0[2]; this.purefps$f0w = p0[3];
+                this.purefps$f1x = p1[0]; this.purefps$f1y = p1[1]; this.purefps$f1z = p1[2]; this.purefps$f1w = p1[3];
+                this.purefps$f2x = p2[0]; this.purefps$f2y = p2[1]; this.purefps$f2z = p2[2]; this.purefps$f2w = p2[3];
+                this.purefps$f3x = p3[0]; this.purefps$f3y = p3[1]; this.purefps$f3z = p3[2]; this.purefps$f3w = p3[3];
+                this.purefps$f4x = p4[0]; this.purefps$f4y = p4[1]; this.purefps$f4z = p4[2]; this.purefps$f4w = p4[3];
+                this.purefps$f5x = p5[0]; this.purefps$f5y = p5[1]; this.purefps$f5z = p5[2]; this.purefps$f5w = p5[3];
+                this.purefps$planesReady = true;
+                return;
+            }
         }
+        this.purefps$planesReady = false;
     }
 
     /**
@@ -110,7 +123,7 @@ public abstract class MixinFrustum implements MixinBridges.FastFrustumAccess {
             nx = this.purefps$f5x; ny = this.purefps$f5y; nz = this.purefps$f5z;
             return nx * (nx >= 0.0F ? x2 : x1) + ny * (ny >= 0.0F ? y2 : y1) + nz * (nz >= 0.0F ? z2 : z1) + this.purefps$f5w > 0.0F;
         }
-        return this.clippingHelper.isBoxInFrustum(dx1, dy1, dz1, dx2, dy2, dz2);
+        return this.clippingHelper == null || this.clippingHelper.isBoxInFrustum(dx1, dy1, dz1, dx2, dy2, dz2);
     }
 
     @Override

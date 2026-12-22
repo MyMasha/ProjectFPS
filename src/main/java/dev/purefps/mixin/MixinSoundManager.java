@@ -67,9 +67,9 @@ public abstract class MixinSoundManager {
     };
 
     @Unique
-    private static Field purefps$sndSystemField;
+    private static volatile Field purefps$sndSystemField;
     @Unique
-    private static boolean purefps$sndSystemFieldResolved = false;
+    private static volatile boolean purefps$sndSystemFieldResolved = false;
 
     @Shadow
     @Final
@@ -197,11 +197,11 @@ public abstract class MixinSoundManager {
             return;
         }
         float base = cir.getReturnValueF();
-        if (base <= 0.0F) {
+        if (Float.isNaN(base) || base <= 0.0F) {
             return;
         }
         float mult = LowLatencyAudioConfigurator.computeModuleVolumeScale(sound.getSoundLocation().getResourcePath());
-        if (mult != 1.0F) {
+        if (!Float.isNaN(mult) && mult != 1.0F) {
             cir.setReturnValue(MathHelper.clamp_float(base * mult, 0.0F, 1.0F));
         }
     }
@@ -215,9 +215,10 @@ public abstract class MixinSoundManager {
         if (!PureFPSConfig.enabled || sound == null || sound.getSoundLocation() == null) {
             return;
         }
+        float base = cir.getReturnValueF();
         float mult = LowLatencyAudioConfigurator.computeModulePitchScale(sound.getSoundLocation().getResourcePath());
-        if (mult != 1.0F) {
-            cir.setReturnValue(MathHelper.clamp_float(cir.getReturnValueF() * mult, 0.5F, 2.0F));
+        if (!Float.isNaN(base) && !Float.isNaN(mult) && mult != 1.0F) {
+            cir.setReturnValue(MathHelper.clamp_float(base * mult, 0.5F, 2.0F));
         }
     }
 
@@ -231,6 +232,9 @@ public abstract class MixinSoundManager {
         float x = (float) (player.prevPosX + (player.posX - player.prevPosX) * (double) partialTicks);
         float y = (float) (player.prevPosY + (player.posY - player.prevPosY) * (double) partialTicks + (double) player.getEyeHeight());
         float z = (float) (player.prevPosZ + (player.posZ - player.prevPosZ) * (double) partialTicks);
+        if (Float.isNaN(x) || Float.isNaN(y) || Float.isNaN(z) || Float.isNaN(yaw) || Float.isNaN(pitch)) {
+            return;
+        }
 
         if (this.purefps$hasLastListener
                 && Math.abs(x - this.purefps$lastListX) < 1.0E-4F

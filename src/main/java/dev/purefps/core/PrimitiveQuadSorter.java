@@ -24,7 +24,8 @@ public final class PrimitiveQuadSorter {
             float cameraY,
             float cameraZ
     ) {
-        if (rawIntBuffer == null || rawFloatBuffer == null || vertexIntSize <= 0) {
+        if (rawIntBuffer == null || rawFloatBuffer == null || vertexIntSize < 3
+                || !Float.isFinite(cameraX) || !Float.isFinite(cameraY) || !Float.isFinite(cameraZ)) {
             return;
         }
         int quadCount = vertexCount / 4;
@@ -32,11 +33,14 @@ public final class PrimitiveQuadSorter {
             return;
         }
 
-        int quadIntStride = vertexIntSize * 4;
-        int requiredInts = quadCount * quadIntStride;
-        if (requiredInts <= 0 || requiredInts > rawIntBuffer.capacity() || requiredInts > rawFloatBuffer.capacity()) {
+        long quadIntStrideLong = (long) vertexIntSize * 4L;
+        long requiredIntsLong = (long) quadCount * quadIntStrideLong;
+        if (quadIntStrideLong > Integer.MAX_VALUE || requiredIntsLong <= 0L
+                || requiredIntsLong > rawIntBuffer.capacity() || requiredIntsLong > rawFloatBuffer.capacity()) {
             return;
         }
+        int quadIntStride = (int) quadIntStrideLong;
+        int requiredInts = (int) requiredIntsLong;
 
         SortScratch scratch = SCRATCH.get();
         scratch.ensureCapacity(quadCount, quadIntStride);
@@ -84,7 +88,7 @@ public final class PrimitiveQuadSorter {
                 float dz = (z0 + z1 + z2 + z3) * 0.25f - cameraZ;
 
                 float dist = dx * dx + dy * dy + dz * dz;
-                distances[i] = Float.isNaN(dist) ? 0.0f : dist;
+                distances[i] = Float.isNaN(dist) ? 0.0f : (Float.isInfinite(dist) ? Float.MAX_VALUE : dist);
                 indices[i] = i;
                 visited[i] = false;
             }
@@ -129,6 +133,7 @@ public final class PrimitiveQuadSorter {
                 visited[start] = true;
             }
         } finally {
+            rawFloatBuffer.position(0);
             rawFloatBuffer.limit(savedFloatLimit);
             rawFloatBuffer.position(savedFloatPos);
             rawIntBuffer.position(0);
@@ -214,13 +219,13 @@ public final class PrimitiveQuadSorter {
 
         void ensureCapacity(int quadCount, int quadIntStride) {
             if (distances.length < quadCount) {
-                int newCap = Math.max(quadCount, distances.length * 2);
+                int newCap = Math.max(quadCount, (int) Math.min(Integer.MAX_VALUE, (long) distances.length * 2L));
                 distances = new float[newCap];
                 indices = new int[newCap];
                 visited = new boolean[newCap];
             }
             if (tempQuad.length < quadIntStride) {
-                int newStride = Math.max(quadIntStride, tempQuad.length * 2);
+                int newStride = Math.max(quadIntStride, (int) Math.min(Integer.MAX_VALUE, (long) tempQuad.length * 2L));
                 tempQuad = new int[newStride];
                 moveQuad = new int[newStride];
             }
