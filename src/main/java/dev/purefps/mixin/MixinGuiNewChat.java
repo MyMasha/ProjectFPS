@@ -6,10 +6,16 @@ import dev.purefps.module.MashFlags;
 import dev.purefps.module.MashModules;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.ChatLine;
+import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiNewChat;
+import net.minecraft.client.renderer.GlStateManager;
+import net.minecraft.client.renderer.Tessellator;
+import net.minecraft.client.renderer.WorldRenderer;
+import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.IChatComponent;
+import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -29,6 +35,10 @@ import java.util.Locale;
  */
 @Mixin(GuiNewChat.class)
 public abstract class MixinGuiNewChat extends Gui {
+
+    @Shadow
+    @Final
+    private Minecraft mc;
 
     @Shadow
     @Final
@@ -102,20 +112,201 @@ public abstract class MixinGuiNewChat extends Gui {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/GuiNewChat;drawRect(IIIII)V", ordinal = 0)
     )
     private void purefps$conditionalChatBackground(int left, int top, int right, int bottom, int color) {
-        if (!PureFPSConfig.enabled || !PureFPSConfig.transparentChat) {
-            drawRect(left, top, right, bottom, color);
+        if (PureFPSConfig.enabled && PureFPSConfig.transparentChat) {
+            return;
         }
+        if (PureFPSConfig.enabled && this.purefps$chatBatchActive) {
+            this.purefps$queueChatBgRect(left, top, right, bottom, color);
+            return;
+        }
+        drawRect(left, top, right, bottom, color);
     }
 
     @Unique
     private boolean purefps$chatBatchActive = false;
+
+    @Unique
+    private ChatLine purefps$currentChatLine = null;
+
+    @Unique
+    private int purefps$bgRectCount = 0;
+    @Unique
+    private int[] purefps$bgLeft = new int[32];
+    @Unique
+    private int[] purefps$bgTop = new int[32];
+    @Unique
+    private int[] purefps$bgRight = new int[32];
+    @Unique
+    private int[] purefps$bgBottom = new int[32];
+    @Unique
+    private int[] purefps$bgColor = new int[32];
+
+    @Unique
+    private int purefps$deferredTextCount = 0;
+    @Unique
+    private String[] purefps$deferredText = new String[32];
+    @Unique
+    private float[] purefps$deferredX = new float[32];
+    @Unique
+    private float[] purefps$deferredY = new float[32];
+    @Unique
+    private int[] purefps$deferredColor = new int[32];
+
+    @Unique
+    private void purefps$queueChatBgRect(int left, int top, int right, int bottom, int color) {
+        int idx = this.purefps$bgRectCount;
+        if (idx >= this.purefps$bgColor.length) {
+            int nextCap = this.purefps$bgColor.length << 1;
+            this.purefps$bgLeft = java.util.Arrays.copyOf(this.purefps$bgLeft, nextCap);
+            this.purefps$bgTop = java.util.Arrays.copyOf(this.purefps$bgTop, nextCap);
+            this.purefps$bgRight = java.util.Arrays.copyOf(this.purefps$bgRight, nextCap);
+            this.purefps$bgBottom = java.util.Arrays.copyOf(this.purefps$bgBottom, nextCap);
+            this.purefps$bgColor = java.util.Arrays.copyOf(this.purefps$bgColor, nextCap);
+        }
+        this.purefps$bgLeft[idx] = left;
+        this.purefps$bgTop[idx] = top;
+        this.purefps$bgRight[idx] = right;
+        this.purefps$bgBottom[idx] = bottom;
+        this.purefps$bgColor[idx] = color;
+        this.purefps$bgRectCount = idx + 1;
+    }
+
+    @Unique
+    private void purefps$queueDeferredChatText(String text, float x, float y, int color) {
+        int idx = this.purefps$deferredTextCount;
+        if (idx >= this.purefps$deferredColor.length) {
+            int nextCap = this.purefps$deferredColor.length << 1;
+            this.purefps$deferredText = java.util.Arrays.copyOf(this.purefps$deferredText, nextCap);
+            this.purefps$deferredX = java.util.Arrays.copyOf(this.purefps$deferredX, nextCap);
+            this.purefps$deferredY = java.util.Arrays.copyOf(this.purefps$deferredY, nextCap);
+            this.purefps$deferredColor = java.util.Arrays.copyOf(this.purefps$deferredColor, nextCap);
+        }
+        this.purefps$deferredText[idx] = text;
+        this.purefps$deferredX[idx] = x;
+        this.purefps$deferredY[idx] = y;
+        this.purefps$deferredColor[idx] = color;
+        this.purefps$deferredTextCount = idx + 1;
+    }
+
+    @Unique
+    private void purefps$flushChatBackgroundRects() {
+        int count = this.purefps$bgRectCount;
+        if (count <= 0) {
+            return;
+        }
+        this.purefps$bgRectCount = 0;
+        Tessellator tessellator = Tessellator.getInstance();
+        WorldRenderer wr = tessellator.getWorldRenderer();
+        GlStateManager.enableBlend();
+        GlStateManager.disableTexture2D();
+        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+        try {
+            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
+            for (int i = 0; i < count; i++) {
+                int left = this.purefps$bgLeft[i];
+                int top = this.purefps$bgTop[i];
+                int right = this.purefps$bgRight[i];
+                int bottom = this.purefps$bgBottom[i];
+                if (left < right) {
+                    int tmp = left;
+                    left = right;
+                    right = tmp;
+                }
+                if (top < bottom) {
+                    int tmp = top;
+                    top = bottom;
+                    bottom = tmp;
+                }
+                int c = this.purefps$bgColor[i];
+                int a = (c >>> 24) & 255;
+                int r = (c >>> 16) & 255;
+                int g = (c >>> 8) & 255;
+                int b = c & 255;
+                wr.pos((double) left, (double) bottom, 0.0D).color(r, g, b, a).endVertex();
+                wr.pos((double) right, (double) bottom, 0.0D).color(r, g, b, a).endVertex();
+                wr.pos((double) right, (double) top, 0.0D).color(r, g, b, a).endVertex();
+                wr.pos((double) left, (double) top, 0.0D).color(r, g, b, a).endVertex();
+            }
+            tessellator.draw();
+        } finally {
+            GlStateManager.enableTexture2D();
+            GlStateManager.disableBlend();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        }
+    }
+
+    @Unique
+    private void purefps$flushDeferredChatText() {
+        int count = this.purefps$deferredTextCount;
+        if (count <= 0) {
+            return;
+        }
+        this.purefps$deferredTextCount = 0;
+        FontRenderer font = this.mc != null ? this.mc.fontRendererObj : null;
+        if (font == null) {
+            java.util.Arrays.fill(this.purefps$deferredText, 0, count, null);
+            return;
+        }
+        GlStateManager.enableBlend();
+        GlStateManager.enableTexture2D();
+        try {
+            for (int i = 0; i < count; i++) {
+                String text = this.purefps$deferredText[i];
+                this.purefps$deferredText[i] = null;
+                if (text != null) {
+                    font.drawStringWithShadow(text, this.purefps$deferredX[i], this.purefps$deferredY[i], this.purefps$deferredColor[i]);
+                }
+            }
+        } finally {
+            java.util.Arrays.fill(this.purefps$deferredText, 0, count, null);
+            GlStateManager.disableAlpha();
+            GlStateManager.disableBlend();
+        }
+    }
+
+    @Redirect(
+            method = "drawChat",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/ChatLine;getChatComponent()Lnet/minecraft/util/IChatComponent;")
+    )
+    private IChatComponent purefps$trackChatLineForCache(ChatLine chatLine) {
+        this.purefps$currentChatLine = chatLine;
+        return chatLine.getChatComponent();
+    }
+
+    @Redirect(
+            method = "drawChat",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/util/IChatComponent;getFormattedText()Ljava/lang/String;")
+    )
+    private String purefps$getCachedChatLineText(IChatComponent component) {
+        ChatLine line = this.purefps$currentChatLine;
+        this.purefps$currentChatLine = null;
+        if (PureFPSConfig.enabled && line instanceof dev.purefps.core.MixinBridges.ChatLineCache) {
+            return ((dev.purefps.core.MixinBridges.ChatLineCache) line).purefps$getCachedFormattedText();
+        }
+        return component.getFormattedText();
+    }
+
+    @Redirect(
+            method = "drawChat",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/FontRenderer;drawStringWithShadow(Ljava/lang/String;FFI)I")
+    )
+    private int purefps$deferChatTextBehindBatchedRects(FontRenderer fontRenderer, String text, float x, float y, int color) {
+        if (this.purefps$chatBatchActive && this.purefps$bgRectCount > 0) {
+            this.purefps$queueDeferredChatText(text, x, y, color);
+            return 0;
+        }
+        return fontRenderer.drawStringWithShadow(text, x, y, color);
+    }
 
     @Redirect(
             method = "drawChat",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;scale(FFF)V", ordinal = 0)
     )
     private void purefps$beginChatTextBatch(float x, float y, float z) {
-        net.minecraft.client.renderer.GlStateManager.scale(x, y, z);
+        this.purefps$bgRectCount = 0;
+        this.purefps$deferredTextCount = 0;
+        this.purefps$currentChatLine = null;
+        GlStateManager.scale(x, y, z);
         if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer && !this.purefps$chatBatchActive) {
             dev.purefps.core.FastFontBatcher.beginOuterBatch();
             this.purefps$chatBatchActive = true;
@@ -128,12 +319,14 @@ public abstract class MixinGuiNewChat extends Gui {
     )
     private void purefps$flushChatTextBeforeScrollbar(float x, float y, float z) {
         if (this.purefps$chatBatchActive) {
-            net.minecraft.client.renderer.GlStateManager.enableBlend();
-            net.minecraft.client.renderer.GlStateManager.enableTexture2D();
+            this.purefps$flushChatBackgroundRects();
+            this.purefps$flushDeferredChatText();
+            GlStateManager.enableBlend();
+            GlStateManager.enableTexture2D();
             dev.purefps.core.FastFontBatcher.flushIfPending();
-            net.minecraft.client.renderer.GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         }
-        net.minecraft.client.renderer.GlStateManager.translate(x, y, z);
+        GlStateManager.translate(x, y, z);
     }
 
     @Redirect(
@@ -141,24 +334,36 @@ public abstract class MixinGuiNewChat extends Gui {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;popMatrix()V", ordinal = 0)
     )
     private void purefps$endChatTextBatch() {
+        this.purefps$currentChatLine = null;
         if (this.purefps$chatBatchActive) {
             this.purefps$chatBatchActive = false;
-            net.minecraft.client.renderer.GlStateManager.enableBlend();
-            net.minecraft.client.renderer.GlStateManager.enableTexture2D();
-            dev.purefps.core.FastFontBatcher.endOuterBatch();
-            net.minecraft.client.renderer.GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            try {
+                this.purefps$flushChatBackgroundRects();
+                this.purefps$flushDeferredChatText();
+                GlStateManager.enableBlend();
+                GlStateManager.enableTexture2D();
+            } finally {
+                dev.purefps.core.FastFontBatcher.endOuterBatch();
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            }
         }
-        net.minecraft.client.renderer.GlStateManager.popMatrix();
+        GlStateManager.popMatrix();
     }
 
     @Inject(method = "drawChat", at = @At("RETURN"))
     private void purefps$endChatTextBatchFallback(int updateCounter, CallbackInfo ci) {
+        this.purefps$currentChatLine = null;
         if (this.purefps$chatBatchActive) {
             this.purefps$chatBatchActive = false;
-            net.minecraft.client.renderer.GlStateManager.enableBlend();
-            net.minecraft.client.renderer.GlStateManager.enableTexture2D();
-            dev.purefps.core.FastFontBatcher.endOuterBatch();
-            net.minecraft.client.renderer.GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            try {
+                this.purefps$flushChatBackgroundRects();
+                this.purefps$flushDeferredChatText();
+                GlStateManager.enableBlend();
+                GlStateManager.enableTexture2D();
+            } finally {
+                dev.purefps.core.FastFontBatcher.endOuterBatch();
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            }
         }
     }
 

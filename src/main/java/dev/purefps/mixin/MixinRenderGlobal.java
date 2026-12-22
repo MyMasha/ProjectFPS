@@ -2,19 +2,22 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.ChunkRegionManager;
-import dev.purefps.core.WorldLookupCaches;
-import dev.purefps.core.FastArrayQueueList;
+import dev.purefps.core.EntityShadowBatcher;
+import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.FastNametagRenderer;
 import dev.purefps.core.FastVisGraphBFS;
 import dev.purefps.core.MenuUnloadManager;
-import dev.purefps.core.OcclusionCuller;
 import dev.purefps.core.MixinBridges;
+import dev.purefps.core.OcclusionCuller;
 import dev.purefps.core.SmartChunkUpdateScheduler;
 import dev.purefps.core.TntTimerRenderer;
+import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.module.MashFlags;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.renderer.ChunkRenderContainer;
+import net.minecraft.client.renderer.DestroyBlockProgress;
+import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.RenderGlobal;
 import net.minecraft.client.renderer.RenderHelper;
@@ -22,13 +25,31 @@ import net.minecraft.client.renderer.ViewFrustum;
 import net.minecraft.client.renderer.chunk.ChunkRenderDispatcher;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
 import net.minecraft.client.renderer.chunk.RenderChunk;
+import net.minecraft.client.renderer.culling.ClippingHelper;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.culling.ICamera;
+import net.minecraft.client.renderer.entity.RenderManager;
+import net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher;
+import net.minecraft.client.renderer.vertex.VertexBuffer;
+import net.minecraft.client.shader.Framebuffer;
+import net.minecraft.client.shader.ShaderGroup;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.projectile.EntityWitherSkull;
+import net.minecraft.tileentity.TileEntity;
+import net.minecraft.tileentity.TileEntityChest;
+import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.BlockPos;
+import net.minecraft.util.ClassInheritanceMultiMap;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.EnumWorldBlockLayer;
+import net.minecraft.util.MathHelper;
+import net.minecraft.util.Vector3d;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
+import net.minecraftforge.client.MinecraftForgeClient;
+import org.lwjgl.util.vector.Vector3f;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -36,30 +57,34 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import sun.misc.Unsafe;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.EnumSet;
 import java.util.Iterator;
-import java.util.LinkedList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Optimisation haute-fréquence de RenderGlobal (MashClient 4.5.15) :
- * 1. File BFS circulaire zéro-allocation (FastArrayQueueList) et liste renderInfos réutilisée.
- * 2. Cache de getVisibleFacings(BlockPos) avec lecture directe ExtendedBlockStorage + WorldLookupCaches.
- * 3. renderBlockLayer court-circuitant les couches vides (0 enableLightmap / 0 glEnableClientState)
- *    et omettant les états clients VAO-0 lorsque les VAOs matériels des arènes sont actifs.
- * 4. Bake initial 360° de toute la carte une seule fois, puis gel strict des chunks hors rayon joueur ±1.
+ * Optimisation haute-fréquence de RenderGlobal :
+ * 1. setupTerrain : BFS zéro-allocation avec pool d'instances ContainerLocalRenderInformation,
+ *    bitmasks 6 bits, tableau visitedStamp par index plat ViewFrustum, file int[] sans boxing,
+ *    double-buffer LinkedHashSet<RenderChunk> et lookup direct sans BlockPos.
+ * 2. renderEntities : collecte pass-1 réutilisable (early-out O(1) en pass 1 si vide),
+ *    boucles indexées + MixinClassInheritanceMultiMapAccessor, EntityShadowBatcher,
+ *    FastNametagRenderer, TntTimerRenderer et FastFontBatcher intégrés, saut de damagedBlocks vide.
+ * 3. Cache de getVisibleFacings(BlockPos) (non muté par setupTerrain !) + court-circuit renderBlockLayer
+ *    + garde single-quad (vCount > 4) sur updateTransparencyLater.
  */
 @Mixin(RenderGlobal.class)
 public class MixinRenderGlobal {
-
-    @Unique
-    private static final FastArrayQueueList<Object> PUREFPS_BFS_QUEUE = new FastArrayQueueList<Object>(1024);
 
     @Unique
     private static final ArrayList<Object> PUREFPS_RENDER_INFOS = new ArrayList<Object>(2048);
@@ -75,9 +100,154 @@ public class MixinRenderGlobal {
             "render_SOLID", "render_CUTOUT_MIPPED", "render_CUTOUT", "render_TRANSLUCENT"
     };
 
+    @Unique
+    private static final EnumFacing[] PUREFPS_OPPOSITE_FACINGS = buildOppositeFacings();
+    @Unique
+    private static final int[] PUREFPS_OPPOSITE_BITS = buildOppositeBits();
+    @Unique
+    private static final int[] PUREFPS_STEP_X = buildSteps(0);
+    @Unique
+    private static final int[] PUREFPS_STEP_Y = buildSteps(1);
+    @Unique
+    private static final int[] PUREFPS_STEP_Z = buildSteps(2);
+    @Unique
+    private static final int[] PUREFPS_OFFSET_X16 = buildOffsets16(0);
+    @Unique
+    private static final int[] PUREFPS_OFFSET_Y16 = buildOffsets16(1);
+    @Unique
+    private static final int[] PUREFPS_OFFSET_Z16 = buildOffsets16(2);
+
+    @Unique
+    private static boolean purefps$infoReflectInit = false;
+    @Unique
+    private static Unsafe purefps$unsafe = null;
+    @Unique
+    private static Constructor<?> purefps$infoCtor = null;
+    @Unique
+    private static boolean purefps$infoCtorFiveArgs = false;
+    @Unique
+    private static Field purefps$infoChunkField = null;
+    @Unique
+    private static Field purefps$infoFacingField = null;
+    @Unique
+    private static Field purefps$infoCounterField = null;
+    @Unique
+    private static long purefps$infoChunkOffset = -1L;
+    @Unique
+    private static long purefps$infoFacingOffset = -1L;
+    @Unique
+    private static long purefps$infoCounterOffset = -1L;
+
+    @Unique
+    private static EnumFacing[] buildOppositeFacings() {
+        EnumFacing[] facings = WorldLookupCaches.FACINGS;
+        EnumFacing[] out = new EnumFacing[6];
+        for (int i = 0; i < 6; i++) {
+            out[i] = facings[i].getOpposite();
+        }
+        return out;
+    }
+
+    @Unique
+    private static int[] buildOppositeBits() {
+        EnumFacing[] facings = WorldLookupCaches.FACINGS;
+        int[] out = new int[6];
+        for (int i = 0; i < 6; i++) {
+            out[i] = 1 << facings[i].getOpposite().ordinal();
+        }
+        return out;
+    }
+
+    @Unique
+    private static int[] buildSteps(int axis) {
+        EnumFacing[] facings = WorldLookupCaches.FACINGS;
+        int[] out = new int[6];
+        for (int i = 0; i < 6; i++) {
+            EnumFacing f = facings[i];
+            out[i] = axis == 0 ? f.getFrontOffsetX() : (axis == 1 ? f.getFrontOffsetY() : f.getFrontOffsetZ());
+        }
+        return out;
+    }
+
+    @Unique
+    private static int[] buildOffsets16(int axis) {
+        int[] steps = buildSteps(axis);
+        for (int i = 0; i < 6; i++) {
+            steps[i] <<= 4;
+        }
+        return steps;
+    }
+
+    @Unique
+    private static void purefps$initRenderInfoReflection() {
+        if (purefps$infoReflectInit) {
+            return;
+        }
+        purefps$infoReflectInit = true;
+        Unsafe unsafe = null;
+        try {
+            Field uf = Unsafe.class.getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            unsafe = (Unsafe) uf.get(null);
+        } catch (Throwable ignored) {
+            unsafe = null;
+        }
+        purefps$unsafe = unsafe;
+
+        try {
+            Class<?> infoClass = Class.forName("net.minecraft.client.renderer.RenderGlobal$ContainerLocalRenderInformation");
+            for (Constructor<?> c : infoClass.getDeclaredConstructors()) {
+                Class<?>[] params = c.getParameterTypes();
+                if (params.length == 4
+                        && params[0] == RenderGlobal.class
+                        && params[1] == RenderChunk.class
+                        && params[2] == EnumFacing.class
+                        && params[3] == int.class) {
+                    c.setAccessible(true);
+                    purefps$infoCtor = c;
+                    purefps$infoCtorFiveArgs = false;
+                    break;
+                }
+                if (params.length == 5
+                        && params[0] == RenderGlobal.class
+                        && params[1] == RenderChunk.class
+                        && params[2] == EnumFacing.class
+                        && params[3] == int.class) {
+                    c.setAccessible(true);
+                    purefps$infoCtor = c;
+                    purefps$infoCtorFiveArgs = true;
+                }
+            }
+            for (Field f : infoClass.getDeclaredFields()) {
+                Class<?> type = f.getType();
+                if (type == RenderChunk.class && purefps$infoChunkField == null) {
+                    f.setAccessible(true);
+                    purefps$infoChunkField = f;
+                } else if (type == EnumFacing.class && purefps$infoFacingField == null) {
+                    f.setAccessible(true);
+                    purefps$infoFacingField = f;
+                } else if (type == int.class && purefps$infoCounterField == null) {
+                    f.setAccessible(true);
+                    purefps$infoCounterField = f;
+                }
+            }
+            if (unsafe != null && purefps$infoChunkField != null && purefps$infoFacingField != null && purefps$infoCounterField != null) {
+                purefps$infoChunkOffset = unsafe.objectFieldOffset(purefps$infoChunkField);
+                purefps$infoFacingOffset = unsafe.objectFieldOffset(purefps$infoFacingField);
+                purefps$infoCounterOffset = unsafe.objectFieldOffset(purefps$infoCounterField);
+            }
+        } catch (Throwable ignored) {
+            // Repli sûr si la classe interne change
+        }
+    }
+
     @Shadow
     @Final
     private Minecraft mc;
+
+    @Shadow
+    @Final
+    private RenderManager renderManager;
 
     @Shadow
     private WorldClient theWorld;
@@ -92,10 +262,42 @@ public class MixinRenderGlobal {
     private List<?> renderInfos;
 
     @Shadow
+    @Final
+    private Set<TileEntity> setTileEntities;
+
+    @Shadow
+    @Final
+    private Map<Integer, DestroyBlockProgress> damagedBlocks;
+
+    @Shadow
+    private Framebuffer entityOutlineFramebuffer;
+
+    @Shadow
+    private ShaderGroup entityOutlineShader;
+
+    @Shadow
     private ChunkRenderContainer renderContainer;
 
     @Shadow
     private ChunkRenderDispatcher renderDispatcher;
+
+    @Shadow
+    private double frustumUpdatePosX;
+
+    @Shadow
+    private double frustumUpdatePosY;
+
+    @Shadow
+    private double frustumUpdatePosZ;
+
+    @Shadow
+    private int frustumUpdatePosChunkX;
+
+    @Shadow
+    private int frustumUpdatePosChunkY;
+
+    @Shadow
+    private int frustumUpdatePosChunkZ;
 
     @Shadow
     private double lastViewEntityX;
@@ -113,6 +315,31 @@ public class MixinRenderGlobal {
     private double lastViewEntityYaw;
 
     @Shadow
+    private int renderDistanceChunks;
+
+    @Shadow
+    private int renderEntitiesStartupCounter;
+
+    @Shadow
+    private int countEntitiesTotal;
+
+    @Shadow
+    private int countEntitiesRendered;
+
+    @Shadow
+    private int countEntitiesHidden;
+
+    @Shadow
+    private boolean debugFixTerrainFrustum;
+
+    @Shadow
+    private ClippingHelper debugFixedClippingHelper;
+
+    @Shadow
+    @Final
+    private Vector3d debugTerrainFrustumPosition;
+
+    @Shadow
     private double prevRenderSortX;
 
     @Shadow
@@ -125,8 +352,29 @@ public class MixinRenderGlobal {
     private boolean displayListEntitiesDirty;
 
     @Shadow
-    private boolean isPositionInRenderChunk(BlockPos pos, RenderChunk renderChunk) {
+    protected boolean isRenderEntityOutlines() {
         return false;
+    }
+
+    @Shadow
+    private void fixTerrainFrustum(double x, double y, double z) {
+    }
+
+    @Shadow
+    protected Vector3f getViewVector(Entity entityIn, double partialTicks) {
+        return null;
+    }
+
+    @Shadow
+    private void preRenderDamagedBlocks() {
+    }
+
+    @Shadow
+    private void postRenderDamagedBlocks() {
+    }
+
+    @Shadow
+    public void loadRenderers() {
     }
 
     @Unique
@@ -150,13 +398,139 @@ public class MixinRenderGlobal {
     @Unique
     private Set<EnumFacing> purefps$visCacheResult = null;
 
+    // Pool BFS zéro-allocation
+    @Unique
+    private Object[] purefps$infoPool = new Object[0];
+    @Unique
+    private RenderChunk[] purefps$poolChunks = new RenderChunk[0];
+    @Unique
+    private byte[] purefps$poolFacingOrd = new byte[0];
+    @Unique
+    private byte[] purefps$poolFacingMask = new byte[0];
+    @Unique
+    private int[] purefps$poolCounter = new int[0];
+    @Unique
+    private int[] purefps$poolCx = new int[0];
+    @Unique
+    private int[] purefps$poolCy = new int[0];
+    @Unique
+    private int[] purefps$poolCz = new int[0];
+    @Unique
+    private int[] purefps$poolX = new int[0];
+    @Unique
+    private int[] purefps$poolY = new int[0];
+    @Unique
+    private int[] purefps$poolZ = new int[0];
+    @Unique
+    private int[] purefps$bfsQueue = new int[0];
+    @Unique
+    private int[] purefps$visitedStamp = new int[0];
+    @Unique
+    private int purefps$currentStamp = 0;
+    @Unique
+    private int purefps$poolHighWater = 0;
+
+    // Double-buffer pour chunksToUpdate (supprime Sets.newLinkedHashSet() par frame)
+    @Unique
+    private final LinkedHashSet<RenderChunk> purefps$chunksToUpdateA = new LinkedHashSet<RenderChunk>(256);
+    @Unique
+    private final LinkedHashSet<RenderChunk> purefps$chunksToUpdateB = new LinkedHashSet<RenderChunk>(256);
+
+    // Listes pass-1 réutilisables pour renderEntities
+    @Unique
+    private final ArrayList<Entity> purefps$pass1Entities = new ArrayList<Entity>(32);
+    @Unique
+    private final ArrayList<TileEntity> purefps$pass1TileEntities = new ArrayList<TileEntity>(16);
+    @Unique
+    private boolean purefps$hasPass1Weather = false;
+
+    @Unique
+    private void purefps$ensureBfsCapacity(int totalChunks) {
+        if (this.purefps$visitedStamp.length < totalChunks) {
+            this.purefps$visitedStamp = new int[totalChunks];
+            this.purefps$currentStamp = 0;
+        }
+        if (this.purefps$bfsQueue.length < totalChunks) {
+            this.purefps$bfsQueue = new int[totalChunks];
+        }
+        if (this.purefps$poolChunks.length < totalChunks) {
+            int newCap = Math.max(totalChunks, Math.max(256, this.purefps$poolChunks.length << 1));
+            this.purefps$infoPool = Arrays.copyOf(this.purefps$infoPool, newCap);
+            this.purefps$poolChunks = Arrays.copyOf(this.purefps$poolChunks, newCap);
+            this.purefps$poolFacingOrd = Arrays.copyOf(this.purefps$poolFacingOrd, newCap);
+            this.purefps$poolFacingMask = Arrays.copyOf(this.purefps$poolFacingMask, newCap);
+            this.purefps$poolCounter = Arrays.copyOf(this.purefps$poolCounter, newCap);
+            this.purefps$poolCx = Arrays.copyOf(this.purefps$poolCx, newCap);
+            this.purefps$poolCy = Arrays.copyOf(this.purefps$poolCy, newCap);
+            this.purefps$poolCz = Arrays.copyOf(this.purefps$poolCz, newCap);
+            this.purefps$poolX = Arrays.copyOf(this.purefps$poolX, newCap);
+            this.purefps$poolY = Arrays.copyOf(this.purefps$poolY, newCap);
+            this.purefps$poolZ = Arrays.copyOf(this.purefps$poolZ, newCap);
+        }
+    }
+
+    @Unique
+    private Object purefps$acquireRenderInfo(int slot, RenderChunk rc, int facingOrd, int counter) {
+        if (!purefps$infoReflectInit) {
+            purefps$initRenderInfoReflection();
+        }
+        EnumFacing facing = (facingOrd >= 0 && facingOrd < 6) ? WorldLookupCaches.FACINGS[facingOrd] : null;
+        Object info = this.purefps$infoPool[slot];
+        if (info != null) {
+            if (purefps$unsafe != null && purefps$infoChunkOffset >= 0L) {
+                purefps$unsafe.putObject(info, purefps$infoChunkOffset, rc);
+                purefps$unsafe.putObject(info, purefps$infoFacingOffset, facing);
+                purefps$unsafe.putInt(info, purefps$infoCounterOffset, counter);
+                return info;
+            }
+            if (purefps$infoChunkField != null && purefps$infoFacingField != null && purefps$infoCounterField != null) {
+                try {
+                    purefps$infoChunkField.set(info, rc);
+                    purefps$infoFacingField.set(info, facing);
+                    purefps$infoCounterField.setInt(info, counter);
+                    return info;
+                } catch (Throwable ignored) {
+                    // Repli ci-dessous
+                }
+            }
+        }
+        if (purefps$infoCtor != null) {
+            try {
+                info = purefps$infoCtorFiveArgs
+                        ? purefps$infoCtor.newInstance(this, rc, facing, Integer.valueOf(counter), null)
+                        : purefps$infoCtor.newInstance(this, rc, facing, Integer.valueOf(counter));
+                if (purefps$infoChunkOffset >= 0L || purefps$infoChunkField != null) {
+                    this.purefps$infoPool[slot] = info;
+                }
+                return info;
+            } catch (Throwable t) {
+                throw new IllegalStateException("Failed to instantiate ContainerLocalRenderInformation", t);
+            }
+        }
+        throw new IllegalStateException("ContainerLocalRenderInformation constructor not found");
+    }
+
     @Unique
     private void purefps$resetRenderCaches() {
         this.purefps$settledYaw = Float.NaN;
         this.purefps$visCacheResult = null;
         PUREFPS_RENDER_INFOS.clear();
-        PUREFPS_BFS_QUEUE.clear();
         PUREFPS_VIS_BITSET.clear();
+        if (this.purefps$poolHighWater > 0) {
+            int clearEnd = Math.min(this.purefps$poolHighWater, this.purefps$poolChunks.length);
+            Arrays.fill(this.purefps$poolChunks, 0, clearEnd, null);
+            Arrays.fill(this.purefps$infoPool, 0, Math.min(clearEnd, this.purefps$infoPool.length), null);
+            this.purefps$poolHighWater = 0;
+        }
+        if (this.purefps$visitedStamp.length > 0) {
+            Arrays.fill(this.purefps$visitedStamp, 0);
+        }
+        this.purefps$currentStamp = 0;
+        this.purefps$chunksToUpdateA.clear();
+        this.purefps$chunksToUpdateB.clear();
+        this.purefps$pass1Entities.clear();
+        this.purefps$pass1TileEntities.clear();
+        this.purefps$hasPass1Weather = false;
         MenuUnloadManager.onWorldChangeOrUnload();
     }
 
@@ -249,8 +623,8 @@ public class MixinRenderGlobal {
 
     /**
      * @author MashClient
-     * @reason Court-circuite immédiatement les couches vides (0 enableLightmap, 0 StringBuilder, 0 glEnableClientState)
-     *         et élimine l'allocation Iterator sur renderInfos
+     * @reason Court-circuite immédiatement les couches vides, garde single-quad (vCount > 4) pour
+     *         updateTransparencyLater et élimine l'allocation Iterator sur renderInfos
      */
     @Overwrite
     public int renderBlockLayer(EnumWorldBlockLayer blockLayerIn, double partialTicks, int pass, Entity entityIn) {
@@ -270,15 +644,27 @@ public class MixinRenderGlobal {
                 this.prevRenderSortX = entityIn.posX;
                 this.prevRenderSortY = entityIn.posY;
                 this.prevRenderSortZ = entityIn.posZ;
+                boolean useVbo = OpenGlHelper.useVbo();
+                int layerOrd = blockLayerIn.ordinal();
                 int resorted = 0;
-                for (int i = 0; i < infoCount; i++) {
+                for (int i = 0; i < infoCount && resorted < 15; i++) {
                     Object infoObj = infos.get(i);
                     if (infoObj == null) {
                         continue;
                     }
                     RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
                     CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
-                    if (cc != null && cc.isLayerStarted(blockLayerIn) && resorted++ < 15) {
+                    if (cc != null && cc.isLayerStarted(blockLayerIn)) {
+                        if (useVbo) {
+                            VertexBuffer vb = rc.getVertexBufferByLayer(layerOrd);
+                            if (vb instanceof MixinBridges.FastVertexBuffer) {
+                                int vCount = ((MixinBridges.FastVertexBuffer) vb).purefps$getVertexCount();
+                                if (vCount <= 4) {
+                                    continue;
+                                }
+                            }
+                        }
+                        resorted++;
                         this.renderDispatcher.updateTransparencyLater(rc);
                     }
                 }
@@ -420,111 +806,459 @@ public class MixinRenderGlobal {
         }
     }
 
-    @Inject(method = "setupTerrain", at = @At("HEAD"))
-    private void purefps$captureCameraAndFilterMicroJitter(
+    /**
+     * @author MashClient
+     * @reason BFS zéro-allocation (pool ContainerLocalRenderInformation, bitmask 6 bits, visitedStamp int[],
+     *         file int[] sans boxing, double-buffer chunksToUpdate, lookup ViewFrustum sans BlockPos)
+     *         + filtrage micro-jitter lazyTerrainSetup + mutation-safe getVisibleFacings.
+     */
+    @Overwrite
+    public void setupTerrain(
             Entity viewEntity,
             double partialTicks,
             ICamera camera,
             int frameCount,
-            boolean playerSpectator,
-            CallbackInfo ci
+            boolean playerSpectator
     ) {
         OcclusionCuller.setActiveCamera(camera);
-        if (viewEntity == null || !PureFPSConfig.enabled || !PureFPSConfig.lazyTerrainSetup) {
+
+        if (viewEntity != null && PureFPSConfig.enabled && PureFPSConfig.lazyTerrainSetup) {
+            if (this.displayListEntitiesDirty
+                    || this.chunksToUpdate == null
+                    || !this.chunksToUpdate.isEmpty()
+                    || this.renderInfos == null
+                    || this.renderInfos.isEmpty()
+                    || Float.isNaN(this.purefps$settledYaw)) {
+                this.purefps$settledYaw = viewEntity.rotationYaw;
+                this.purefps$settledPitch = viewEntity.rotationPitch;
+            } else {
+                double mdx = viewEntity.posX - this.lastViewEntityX;
+                double mdy = viewEntity.posY - this.lastViewEntityY;
+                double mdz = viewEntity.posZ - this.lastViewEntityZ;
+                if (mdx * mdx + mdy * mdy + mdz * mdz <= 16.0D) {
+                    float dYaw = Math.abs(viewEntity.rotationYaw - this.purefps$settledYaw);
+                    float dPitch = Math.abs(viewEntity.rotationPitch - this.purefps$settledPitch);
+                    if (dYaw < 0.22F && dPitch < 0.22F) {
+                        this.lastViewEntityYaw = (double) viewEntity.rotationYaw;
+                        this.lastViewEntityPitch = (double) viewEntity.rotationPitch;
+                    } else {
+                        this.purefps$settledYaw = viewEntity.rotationYaw;
+                        this.purefps$settledPitch = viewEntity.rotationPitch;
+                    }
+                } else {
+                    this.purefps$settledYaw = viewEntity.rotationYaw;
+                    this.purefps$settledPitch = viewEntity.rotationPitch;
+                }
+            }
+        } else {
             this.purefps$settledYaw = Float.NaN;
+        }
+
+        if (this.mc.gameSettings.renderDistanceChunks != this.renderDistanceChunks) {
+            this.loadRenderers();
+        }
+        if (this.theWorld == null || this.viewFrustum == null || viewEntity == null) {
             return;
         }
 
-        if (this.displayListEntitiesDirty
-                || this.chunksToUpdate == null
+        this.theWorld.theProfiler.startSection("camera");
+        double d0 = viewEntity.posX - this.frustumUpdatePosX;
+        double d1 = viewEntity.posY - this.frustumUpdatePosY;
+        double d2 = viewEntity.posZ - this.frustumUpdatePosZ;
+        if (this.frustumUpdatePosChunkX != viewEntity.chunkCoordX
+                || this.frustumUpdatePosChunkY != viewEntity.chunkCoordY
+                || this.frustumUpdatePosChunkZ != viewEntity.chunkCoordZ
+                || d0 * d0 + d1 * d1 + d2 * d2 > 16.0D) {
+            this.frustumUpdatePosX = viewEntity.posX;
+            this.frustumUpdatePosY = viewEntity.posY;
+            this.frustumUpdatePosZ = viewEntity.posZ;
+            this.frustumUpdatePosChunkX = viewEntity.chunkCoordX;
+            this.frustumUpdatePosChunkY = viewEntity.chunkCoordY;
+            this.frustumUpdatePosChunkZ = viewEntity.chunkCoordZ;
+            this.viewFrustum.updateChunkPositions(viewEntity.posX, viewEntity.posZ);
+        }
+
+        this.theWorld.theProfiler.endStartSection("renderlistcamera");
+        double interpX = viewEntity.lastTickPosX + (viewEntity.posX - viewEntity.lastTickPosX) * partialTicks;
+        double interpY = viewEntity.lastTickPosY + (viewEntity.posY - viewEntity.lastTickPosY) * partialTicks;
+        double interpZ = viewEntity.lastTickPosZ + (viewEntity.posZ - viewEntity.lastTickPosZ) * partialTicks;
+        this.renderContainer.initialize(interpX, interpY, interpZ);
+
+        this.theWorld.theProfiler.endStartSection("cull");
+        if (this.debugFixedClippingHelper != null) {
+            Frustum frustum = new Frustum(this.debugFixedClippingHelper);
+            frustum.setPosition(
+                    this.debugTerrainFrustumPosition.x,
+                    this.debugTerrainFrustumPosition.y,
+                    this.debugTerrainFrustumPosition.z
+            );
+            camera = frustum;
+        }
+
+        this.mc.mcProfiler.endStartSection("culling");
+        int eyeX = MathHelper.floor_double(interpX);
+        int eyeY = MathHelper.floor_double(interpY + (double) viewEntity.getEyeHeight());
+        int eyeZ = MathHelper.floor_double(interpZ);
+        BlockPos eyePos = WorldLookupCaches.acquirePos(eyeX, eyeY, eyeZ);
+
+        MixinBridges.FastViewFrustumAccess fastFrustum = (MixinBridges.FastViewFrustumAccess) this.viewFrustum;
+        RenderChunk startChunk = fastFrustum.purefps$getRenderChunk(eyeX, eyeY, eyeZ);
+
+        int camChunkX = MathHelper.floor_double(interpX / 16.0D) << 4;
+        int camChunkY = MathHelper.floor_double(interpY / 16.0D) << 4;
+        int camChunkZ = MathHelper.floor_double(interpZ / 16.0D) << 4;
+
+        this.displayListEntitiesDirty = this.displayListEntitiesDirty
                 || !this.chunksToUpdate.isEmpty()
-                || this.renderInfos == null
-                || this.renderInfos.isEmpty()
-                || Float.isNaN(this.purefps$settledYaw)) {
-            this.purefps$settledYaw = viewEntity.rotationYaw;
-            this.purefps$settledPitch = viewEntity.rotationPitch;
-            return;
-        }
+                || viewEntity.posX != this.lastViewEntityX
+                || viewEntity.posY != this.lastViewEntityY
+                || viewEntity.posZ != this.lastViewEntityZ
+                || (double) viewEntity.rotationPitch != this.lastViewEntityPitch
+                || (double) viewEntity.rotationYaw != this.lastViewEntityYaw;
+        this.lastViewEntityX = viewEntity.posX;
+        this.lastViewEntityY = viewEntity.posY;
+        this.lastViewEntityZ = viewEntity.posZ;
+        this.lastViewEntityPitch = (double) viewEntity.rotationPitch;
+        this.lastViewEntityYaw = (double) viewEntity.rotationYaw;
 
-        double mdx = viewEntity.posX - this.lastViewEntityX;
-        double mdy = viewEntity.posY - this.lastViewEntityY;
-        double mdz = viewEntity.posZ - this.lastViewEntityZ;
-        if (mdx * mdx + mdy * mdy + mdz * mdz <= 16.0D) {
-            float dYaw = Math.abs(viewEntity.rotationYaw - this.purefps$settledYaw);
-            float dPitch = Math.abs(viewEntity.rotationPitch - this.purefps$settledPitch);
-            if (dYaw < 0.22F && dPitch < 0.22F) {
-                this.lastViewEntityYaw = (double) viewEntity.rotationYaw;
-                this.lastViewEntityPitch = (double) viewEntity.rotationPitch;
-                return;
+        boolean hasFixedFrustum = this.debugFixedClippingHelper != null;
+        if (!hasFixedFrustum && this.displayListEntitiesDirty) {
+            this.displayListEntitiesDirty = false;
+            ArrayList<Object> infos = PUREFPS_RENDER_INFOS;
+            infos.clear();
+            this.renderInfos = infos;
+
+            RenderChunk[] chunks = this.viewFrustum.renderChunks;
+            if (chunks != null && chunks.length > 0) {
+                int totalChunks = chunks.length;
+                int rd = this.renderDistanceChunks;
+                int cxCount = (rd << 1) + 1;
+                int cyCount = 16;
+                int czCount = cxCount;
+                if (cxCount * cyCount * czCount != totalChunks && cyCount > 0) {
+                    int horiz = (int) Math.round(Math.sqrt((double) totalChunks / (double) cyCount));
+                    if (horiz > 0 && horiz * horiz * cyCount == totalChunks) {
+                        cxCount = horiz;
+                        czCount = horiz;
+                    }
+                }
+                if (cxCount > 0 && cyCount > 0 && czCount > 0) {
+                    this.purefps$ensureBfsCapacity(totalChunks);
+
+                int[] visited = this.purefps$visitedStamp;
+                int stamp = ++this.purefps$currentStamp;
+                if (stamp == 0 || stamp == Integer.MIN_VALUE) {
+                    Arrays.fill(visited, 0);
+                    this.purefps$currentStamp = 1;
+                    stamp = 1;
+                }
+
+                RenderChunk[] poolChunks = this.purefps$poolChunks;
+                byte[] poolFacingOrd = this.purefps$poolFacingOrd;
+                byte[] poolFacingMask = this.purefps$poolFacingMask;
+                int[] poolCounter = this.purefps$poolCounter;
+                int[] poolCx = this.purefps$poolCx;
+                int[] poolCy = this.purefps$poolCy;
+                int[] poolCz = this.purefps$poolCz;
+                int[] poolX = this.purefps$poolX;
+                int[] poolY = this.purefps$poolY;
+                int[] poolZ = this.purefps$poolZ;
+                int[] queue = this.purefps$bfsQueue;
+
+                int head = 0;
+                int tail = 0;
+                int poolUsed = 0;
+                boolean renderChunksMany = this.mc.renderChunksMany;
+
+                if (startChunk != null) {
+                    boolean cameraEnclosed = false;
+                    // Ne JAMAIS muter le Set retourné par getVisibleFacings (cache purefps$visCacheResult)
+                    Set<EnumFacing> visSet = this.getVisibleFacings(eyePos);
+                    int visSize = visSet.size();
+                    if (visSize == 1) {
+                        Vector3f viewVec = this.getViewVector(viewEntity, partialTicks);
+                        EnumFacing oppViewFacing = EnumFacing.getFacingFromVector(viewVec.x, viewVec.y, viewVec.z).getOpposite();
+                        if (visSet.contains(oppViewFacing)) {
+                            visSize = 0;
+                        }
+                    }
+                    if (visSize == 0) {
+                        cameraEnclosed = true;
+                    }
+
+                    if (cameraEnclosed && !playerSpectator) {
+                        infos.add(this.purefps$acquireRenderInfo(0, startChunk, -1, 0));
+                        poolChunks[0] = startChunk;
+                        poolUsed = 1;
+                    } else {
+                        if (playerSpectator && this.theWorld.getBlockState(eyePos).getBlock().isOpaqueCube()) {
+                            renderChunksMany = false;
+                        }
+                        BlockPos sp = startChunk.getPosition();
+                        int sx = sp.getX();
+                        int sy = sp.getY();
+                        int sz = sp.getZ();
+                        int scx = (sx >> 4) % cxCount;
+                        if (scx < 0) {
+                            scx += cxCount;
+                        }
+                        int scy = sy >> 4;
+                        int scz = (sz >> 4) % czCount;
+                        if (scz < 0) {
+                            scz += czCount;
+                        }
+                        if (scy >= 0 && scy < cyCount) {
+                            int sFlat = (scz * cyCount + scy) * cxCount + scx;
+                            if (sFlat >= 0 && sFlat < totalChunks) {
+                                visited[sFlat] = stamp;
+                            }
+                        }
+                        startChunk.setFrameIndex(frameCount);
+                        int slot = poolUsed++;
+                        poolChunks[slot] = startChunk;
+                        poolFacingOrd[slot] = -1;
+                        poolFacingMask[slot] = 0;
+                        poolCounter[slot] = 0;
+                        poolCx[slot] = scx;
+                        poolCy[slot] = scy;
+                        poolCz[slot] = scz;
+                        poolX[slot] = sx;
+                        poolY[slot] = sy;
+                        poolZ[slot] = sz;
+                        queue[tail++] = slot;
+                    }
+                } else {
+                    int startY = eyeY > 0 ? 248 : 8;
+                    for (int k = -rd; k <= rd; k++) {
+                        int wx = (k << 4) + 8;
+                        for (int l = -rd; l <= rd; l++) {
+                            int wz = (l << 4) + 8;
+                            RenderChunk rc = fastFrustum.purefps$getRenderChunk(wx, startY, wz);
+                            if (rc == null || !camera.isBoundingBoxInFrustum(rc.boundingBox)) {
+                                continue;
+                            }
+                            BlockPos p = rc.getPosition();
+                            int px = p.getX();
+                            int py = p.getY();
+                            int pz = p.getZ();
+                            int cx = (px >> 4) % cxCount;
+                            if (cx < 0) {
+                                cx += cxCount;
+                            }
+                            int cy = py >> 4;
+                            int cz = (pz >> 4) % czCount;
+                            if (cz < 0) {
+                                cz += czCount;
+                            }
+                            if (cy < 0 || cy >= cyCount) {
+                                continue;
+                            }
+                            int fIdx = (cz * cyCount + cy) * cxCount + cx;
+                            if (fIdx < 0 || fIdx >= totalChunks || visited[fIdx] == stamp) {
+                                continue;
+                            }
+                            visited[fIdx] = stamp;
+                            rc.setFrameIndex(frameCount);
+                            int slot = poolUsed++;
+                            poolChunks[slot] = rc;
+                            poolFacingOrd[slot] = -1;
+                            poolFacingMask[slot] = 0;
+                            poolCounter[slot] = 0;
+                            poolCx[slot] = cx;
+                            poolCy[slot] = cy;
+                            poolCz[slot] = cz;
+                            poolX[slot] = px;
+                            poolY[slot] = py;
+                            poolZ[slot] = pz;
+                            queue[tail++] = slot;
+                        }
+                    }
+                }
+
+                int maxDist = rd << 4;
+                EnumFacing[] facings = WorldLookupCaches.FACINGS;
+                MixinBridges.FastFrustumAccess fastFrustumCam =
+                        (camera instanceof MixinBridges.FastFrustumAccess) ? (MixinBridges.FastFrustumAccess) camera : null;
+
+                while (head < tail) {
+                    int slot = queue[head++];
+                    RenderChunk rc = poolChunks[slot];
+                    int fOrd = poolFacingOrd[slot];
+                    int parentMask = poolFacingMask[slot] & 0x3F;
+                    int parentCounter = poolCounter[slot];
+                    int cx = poolCx[slot];
+                    int cy = poolCy[slot];
+                    int cz = poolCz[slot];
+                    int rcx = poolX[slot];
+                    int rcy = poolY[slot];
+                    int rcz = poolZ[slot];
+
+                    infos.add(this.purefps$acquireRenderInfo(slot, rc, fOrd, parentCounter));
+
+                    EnumFacing parentOpp = (fOrd >= 0) ? PUREFPS_OPPOSITE_FACINGS[fOrd] : null;
+                    CompiledChunk compiled = (renderChunksMany && fOrd >= 0) ? rc.getCompiledChunk() : null;
+
+                    for (int f = 0; f < 6; f++) {
+                        if (renderChunksMany && (parentMask & PUREFPS_OPPOSITE_BITS[f]) != 0) {
+                            continue;
+                        }
+                        if (renderChunksMany && parentOpp != null && (compiled == null || !compiled.isVisible(parentOpp, facings[f]))) {
+                            continue;
+                        }
+                        int ny = rcy + PUREFPS_OFFSET_Y16[f];
+                        if (ny < 0 || ny >= 256) {
+                            continue;
+                        }
+                        int nx = rcx + PUREFPS_OFFSET_X16[f];
+                        if (Math.abs(camChunkX - nx) > maxDist) {
+                            continue;
+                        }
+                        int nz = rcz + PUREFPS_OFFSET_Z16[f];
+                        if (Math.abs(camChunkZ - nz) > maxDist) {
+                            continue;
+                        }
+                        int ncy = cy + PUREFPS_STEP_Y[f];
+                        if (ncy < 0 || ncy >= cyCount) {
+                            continue;
+                        }
+                        int ncx = cx + PUREFPS_STEP_X[f];
+                        if (ncx < 0) {
+                            ncx += cxCount;
+                        } else if (ncx >= cxCount) {
+                            ncx -= cxCount;
+                        }
+                        int ncz = cz + PUREFPS_STEP_Z[f];
+                        if (ncz < 0) {
+                            ncz += czCount;
+                        } else if (ncz >= czCount) {
+                            ncz -= czCount;
+                        }
+                        int nFlat = (ncz * cyCount + ncy) * cxCount + ncx;
+                        if (nFlat < 0 || nFlat >= totalChunks || visited[nFlat] == stamp) {
+                            continue;
+                        }
+                        RenderChunk neighbor = chunks[nFlat];
+                        if (neighbor == null) {
+                            continue;
+                        }
+                        visited[nFlat] = stamp;
+                        if (!neighbor.setFrameIndex(frameCount)) {
+                            continue;
+                        }
+                        boolean inFrustum;
+                        AxisAlignedBB bb = neighbor.boundingBox;
+                        if (fastFrustumCam != null && bb != null) {
+                            inFrustum = fastFrustumCam.purefps$isSphereOrBoxInFrustum(bb.minX, bb.minY, bb.minZ, bb.maxX, bb.maxY, bb.maxZ);
+                        } else {
+                            inFrustum = camera.isBoundingBoxInFrustum(bb);
+                        }
+                        if (!inFrustum) {
+                            continue;
+                        }
+                        int nSlot = poolUsed++;
+                        poolChunks[nSlot] = neighbor;
+                        poolFacingOrd[nSlot] = (byte) f;
+                        poolFacingMask[nSlot] = (byte) (parentMask | (1 << f));
+                        poolCounter[nSlot] = parentCounter + 1;
+                        poolCx[nSlot] = ncx;
+                        poolCy[nSlot] = ncy;
+                        poolCz[nSlot] = ncz;
+                        poolX[nSlot] = nx;
+                        poolY[nSlot] = ny;
+                        poolZ[nSlot] = nz;
+                        queue[tail++] = nSlot;
+                    }
+                }
+
+                    if (poolUsed > this.purefps$poolHighWater) {
+                        this.purefps$poolHighWater = poolUsed;
+                    }
+                }
             }
         }
 
-        this.purefps$settledYaw = viewEntity.rotationYaw;
-        this.purefps$settledPitch = viewEntity.rotationPitch;
-    }
-
-    @SuppressWarnings("unchecked")
-    @Redirect(
-            method = "setupTerrain",
-            at = @At(
-                    value = "INVOKE",
-                    target = "Lcom/google/common/collect/Lists;newArrayList()Ljava/util/ArrayList;",
-                    remap = false
-            )
-    )
-    private <E> ArrayList<E> purefps$reusedRenderInfosList() {
-        if (PureFPSConfig.enabled) {
-            PUREFPS_RENDER_INFOS.clear();
-            return (ArrayList<E>) PUREFPS_RENDER_INFOS;
+        if (this.debugFixTerrainFrustum) {
+            this.fixTerrainFrustum(interpX, interpY, interpZ);
+            this.debugFixTerrainFrustum = false;
         }
-        return new ArrayList<E>();
-    }
 
-    @SuppressWarnings("unchecked")
-    @Redirect(
-            method = "setupTerrain",
-            at = @At(
-                    value = "INVOKE",
-                    target = "Lcom/google/common/collect/Lists;newLinkedList()Ljava/util/LinkedList;",
-                    remap = false
-            )
-    )
-    private <E> LinkedList<E> purefps$reusedBfsQueue() {
-        if (PureFPSConfig.enabled) {
-            PUREFPS_BFS_QUEUE.clear();
-            return (LinkedList<E>) PUREFPS_BFS_QUEUE;
+        this.renderDispatcher.clearChunkUpdates();
+        Set<RenderChunk> prevUpdates = this.chunksToUpdate;
+        LinkedHashSet<RenderChunk> nextUpdates = (prevUpdates == this.purefps$chunksToUpdateA)
+                ? this.purefps$chunksToUpdateB
+                : this.purefps$chunksToUpdateA;
+        nextUpdates.clear();
+        this.chunksToUpdate = nextUpdates;
+
+        boolean prevEmpty = (prevUpdates == null || prevUpdates.isEmpty());
+        boolean asyncOnly = PureFPSConfig.enabled && PureFPSConfig.multiThreadedChunkBuild;
+        List<?> activeInfos = this.renderInfos;
+        int activeCount = activeInfos != null ? activeInfos.size() : 0;
+
+        for (int i = 0; i < activeCount; i++) {
+            Object infoObj = activeInfos.get(i);
+            if (infoObj == null) {
+                continue;
+            }
+            RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
+            if (rc == null) {
+                continue;
+            }
+            if (rc.isNeedsUpdate() || (!prevEmpty && prevUpdates.contains(rc))) {
+                this.displayListEntitiesDirty = true;
+                boolean buildNear = false;
+                if (!asyncOnly) {
+                    BlockPos rcPos = rc.getPosition();
+                    if (rcPos != null
+                            && Math.abs(camChunkX - rcPos.getX()) <= 16
+                            && Math.abs(camChunkY - rcPos.getY()) <= 16
+                            && Math.abs(camChunkZ - rcPos.getZ()) <= 16) {
+                        buildNear = true;
+                    }
+                }
+                if (buildNear) {
+                    this.mc.mcProfiler.startSection("build near");
+                    this.renderDispatcher.updateChunkNow(rc);
+                    rc.setNeedsUpdate(false);
+                    this.mc.mcProfiler.endSection();
+                } else {
+                    nextUpdates.add(rc);
+                }
+            }
         }
-        return new LinkedList<E>();
-    }
 
-    @Redirect(
-            method = "setupTerrain",
-            at = @At(value = "INVOKE", target = "Lnet/minecraft/util/EnumFacing;values()[Lnet/minecraft/util/EnumFacing;")
-    )
-    private EnumFacing[] purefps$setupTerrainCachedFacings() {
-        return (PureFPSConfig.enabled && PureFPSConfig.zeroAllocEnumCache)
-                ? WorldLookupCaches.FACINGS
-                : EnumFacing.values();
-    }
-
-    @Redirect(
-            method = "setupTerrain",
-            at = @At(
-                    value = "INVOKE",
-                    target = "Lnet/minecraft/client/renderer/RenderGlobal;isPositionInRenderChunk(Lnet/minecraft/util/BlockPos;Lnet/minecraft/client/renderer/chunk/RenderChunk;)Z"
-            )
-    )
-    private boolean purefps$preferAsyncChunkRebuild(RenderGlobal self, BlockPos pos, RenderChunk renderChunk) {
-        // Évite le rebuild/upload synchrone "build near" (updateChunkNow + setNeedsUpdate(false))
-        // sur le Client thread : bascule sur la branche async vanilla (chunksToUpdate.add).
-        if (PureFPSConfig.enabled && PureFPSConfig.multiThreadedChunkBuild) {
-            return false;
+        if (!prevEmpty) {
+            nextUpdates.addAll(prevUpdates);
         }
-        return this.isPositionInRenderChunk(pos, renderChunk);
+        this.mc.mcProfiler.endSection();
     }
 
-    @Inject(method = "renderEntities", at = @At("HEAD"))
-    private void purefps$captureCameraOnEntities(Entity renderViewEntity, ICamera camera, float partialTicks, CallbackInfo ci) {
+    /**
+     * @author MashClient
+     * @reason Collecte pass-1 réutilisable (early-out O(1) en pass 1), boucles indexées zéro-Iterator
+     *         via MixinClassInheritanceMultiMapAccessor, batching ombres/nametags/TNT/polices intégré,
+     *         WorldLookupCaches.acquirePos et saut de pre/postRenderDamagedBlocks quand vide.
+     */
+    @Overwrite
+    public void renderEntities(Entity renderViewEntity, ICamera camera, float partialTicks) {
+        int pass = MinecraftForgeClient.getRenderPass();
+        if (this.renderEntitiesStartupCounter > 0) {
+            if (pass > 0) {
+                return;
+            }
+            this.renderEntitiesStartupCounter--;
+            return;
+        }
+
+        if (pass == 1
+                && this.purefps$pass1Entities.isEmpty()
+                && this.purefps$pass1TileEntities.isEmpty()
+                && !this.purefps$hasPass1Weather
+                && this.damagedBlocks.isEmpty()
+                && !this.isRenderEntityOutlines()) {
+            return;
+        }
+
         OcclusionCuller.setActiveCamera(camera);
         if (PureFPSConfig.enabled && (PureFPSConfig.fastNametags || PureFPSConfig.transparentNametags)) {
             FastNametagRenderer.beginBatch();
@@ -536,10 +1270,315 @@ public class MixinRenderGlobal {
         } else if (TntTimerRenderer.isBatchActive()) {
             TntTimerRenderer.clearBatch();
         }
+        if (pass == 0) {
+            this.purefps$pass1Entities.clear();
+            this.purefps$pass1TileEntities.clear();
+            this.purefps$hasPass1Weather = false;
+            EntityShadowBatcher.beginFrame();
+        }
+        FastFontBatcher.beginOuterBatch();
+
+        try {
+            WorldClient world = this.theWorld;
+            Minecraft minecraft = this.mc;
+            RenderManager rm = this.renderManager;
+            double viewX = renderViewEntity.prevPosX + (renderViewEntity.posX - renderViewEntity.prevPosX) * (double) partialTicks;
+            double viewY = renderViewEntity.prevPosY + (renderViewEntity.posY - renderViewEntity.prevPosY) * (double) partialTicks;
+            double viewZ = renderViewEntity.prevPosZ + (renderViewEntity.posZ - renderViewEntity.prevPosZ) * (double) partialTicks;
+
+            world.theProfiler.startSection("prepare");
+            TileEntityRendererDispatcher teDispatcher = TileEntityRendererDispatcher.instance;
+            Entity activeViewEntity = minecraft.getRenderViewEntity();
+            teDispatcher.cacheActiveRenderInfo(world, minecraft.getTextureManager(), minecraft.fontRendererObj, activeViewEntity, partialTicks);
+            rm.cacheActiveRenderInfo(world, minecraft.fontRendererObj, activeViewEntity, minecraft.pointedEntity, minecraft.gameSettings, partialTicks);
+
+            if (pass == 0) {
+                this.countEntitiesTotal = 0;
+                this.countEntitiesRendered = 0;
+                this.countEntitiesHidden = 0;
+            }
+
+            double playerX = activeViewEntity.lastTickPosX + (activeViewEntity.posX - activeViewEntity.lastTickPosX) * (double) partialTicks;
+            double playerY = activeViewEntity.lastTickPosY + (activeViewEntity.posY - activeViewEntity.lastTickPosY) * (double) partialTicks;
+            double playerZ = activeViewEntity.lastTickPosZ + (activeViewEntity.posZ - activeViewEntity.lastTickPosZ) * (double) partialTicks;
+            TileEntityRendererDispatcher.staticPlayerX = playerX;
+            TileEntityRendererDispatcher.staticPlayerY = playerY;
+            TileEntityRendererDispatcher.staticPlayerZ = playerZ;
+            rm.setRenderPosition(playerX, playerY, playerZ);
+            minecraft.entityRenderer.enableLightmap();
+
+            world.theProfiler.endStartSection("global");
+            List<Entity> loadedEntities = world.getLoadedEntityList();
+            if (pass == 0) {
+                this.countEntitiesTotal = loadedEntities.size();
+            }
+
+            if (pass == 0 || this.purefps$hasPass1Weather) {
+                List<Entity> weatherEffects = world.weatherEffects;
+                int weatherCount = weatherEffects.size();
+                for (int i = 0; i < weatherCount; i++) {
+                    Entity weather = weatherEffects.get(i);
+                    if (pass == 0 && weather.shouldRenderInPass(1)) {
+                        this.purefps$hasPass1Weather = true;
+                    }
+                    if (!weather.shouldRenderInPass(pass)) {
+                        continue;
+                    }
+                    this.countEntitiesRendered++;
+                    if (weather.isInRangeToRender3d(viewX, viewY, viewZ)) {
+                        rm.renderEntitySimple(weather, partialTicks);
+                    }
+                }
+            }
+
+            boolean isSleeping = activeViewEntity instanceof EntityLivingBase && ((EntityLivingBase) activeViewEntity).isPlayerSleeping();
+            boolean isFirstPerson = minecraft.gameSettings.thirdPersonView == 0;
+            Entity player = minecraft.thePlayer;
+
+            if (this.isRenderEntityOutlines()) {
+                GlStateManager.depthFunc(519);
+                GlStateManager.disableFog();
+                this.entityOutlineFramebuffer.framebufferClear();
+                this.entityOutlineFramebuffer.bindFramebuffer(false);
+                world.theProfiler.endStartSection("entityOutlines");
+                RenderHelper.disableStandardItemLighting();
+                rm.setRenderOutlines(true);
+
+                int loadedCount = loadedEntities.size();
+                for (int i = 0; i < loadedCount; i++) {
+                    Entity entity = loadedEntities.get(i);
+                    if (!entity.shouldRenderInPass(pass)) {
+                        continue;
+                    }
+                    boolean inRangeAndVisible = entity.isInRangeToRender3d(viewX, viewY, viewZ)
+                            && (entity.ignoreFrustumCheck || camera.isBoundingBoxInFrustum(entity.getEntityBoundingBox()) || entity.riddenByEntity == player)
+                            && entity instanceof EntityPlayer;
+                    if ((entity != activeViewEntity || !isFirstPerson || isSleeping) && inRangeAndVisible) {
+                        rm.renderEntitySimple(entity, partialTicks);
+                    }
+                }
+
+                rm.setRenderOutlines(false);
+                RenderHelper.enableStandardItemLighting();
+                GlStateManager.depthMask(false);
+                this.entityOutlineShader.loadShaderGroup(partialTicks);
+                GlStateManager.enableLighting();
+                GlStateManager.depthMask(true);
+                minecraft.getFramebuffer().bindFramebuffer(false);
+                GlStateManager.enableFog();
+                GlStateManager.enableBlend();
+                GlStateManager.enableColorMaterial();
+                GlStateManager.depthFunc(515);
+                GlStateManager.enableDepth();
+                GlStateManager.enableAlpha();
+            }
+
+            world.theProfiler.endStartSection("entities");
+            if (pass == 0) {
+                List<?> infos = this.renderInfos;
+                int infoCount = infos != null ? infos.size() : 0;
+                for (int i = 0; i < infoCount; i++) {
+                    Object infoObj = infos.get(i);
+                    if (infoObj == null) {
+                        continue;
+                    }
+                    RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
+                    if (rc == null) {
+                        continue;
+                    }
+                    BlockPos rcPos = rc.getPosition();
+                    Chunk chunk = world.getChunkFromChunkCoords(rcPos.getX() >> 4, rcPos.getZ() >> 4);
+                    if (chunk == null) {
+                        continue;
+                    }
+                    ClassInheritanceMultiMap<Entity>[] entityLists = chunk.getEntityLists();
+                    int sectionY = rcPos.getY() >> 4;
+                    if (entityLists == null || sectionY < 0 || sectionY >= entityLists.length) {
+                        continue;
+                    }
+                    ClassInheritanceMultiMap<Entity> entityMap = entityLists[sectionY];
+                    if (entityMap == null || entityMap.isEmpty()) {
+                        continue;
+                    }
+                    @SuppressWarnings("unchecked")
+                    List<Entity> entities = ((MixinClassInheritanceMultiMapAccessor<Entity>) (Object) entityMap).purefps$getValues();
+                    int entityCount = entities != null ? entities.size() : 0;
+                    for (int j = 0; j < entityCount; j++) {
+                        Entity entity = entities.get(j);
+                        if (entity == null) {
+                            continue;
+                        }
+                        if (entity.shouldRenderInPass(1)) {
+                            this.purefps$pass1Entities.add(entity);
+                        }
+                        if (!entity.shouldRenderInPass(0)) {
+                            continue;
+                        }
+                        this.purefps$renderSingleEntity(entity, rm, world, camera, player, activeViewEntity,
+                                viewX, viewY, viewZ, partialTicks, isFirstPerson, isSleeping);
+                    }
+                }
+            } else {
+                int p1Count = this.purefps$pass1Entities.size();
+                for (int i = 0; i < p1Count; i++) {
+                    Entity entity = this.purefps$pass1Entities.get(i);
+                    if (entity == null || !entity.shouldRenderInPass(pass)) {
+                        continue;
+                    }
+                    this.purefps$renderSingleEntity(entity, rm, world, camera, player, activeViewEntity,
+                            viewX, viewY, viewZ, partialTicks, isFirstPerson, isSleeping);
+                }
+            }
+
+            world.theProfiler.endStartSection("blockentities");
+            RenderHelper.enableStandardItemLighting();
+            teDispatcher.preDrawBatch();
+
+            if (pass == 0) {
+                List<?> infos = this.renderInfos;
+                int infoCount = infos != null ? infos.size() : 0;
+                for (int i = 0; i < infoCount; i++) {
+                    Object infoObj = infos.get(i);
+                    if (infoObj == null) {
+                        continue;
+                    }
+                    RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
+                    CompiledChunk compiled = rc != null ? rc.getCompiledChunk() : null;
+                    if (compiled == null) {
+                        continue;
+                    }
+                    List<TileEntity> tes = compiled.getTileEntities();
+                    int teCount = tes != null ? tes.size() : 0;
+                    for (int j = 0; j < teCount; j++) {
+                        TileEntity te = tes.get(j);
+                        if (te == null) {
+                            continue;
+                        }
+                        if (te.shouldRenderInPass(1)) {
+                            this.purefps$pass1TileEntities.add(te);
+                        }
+                        if (te.shouldRenderInPass(0) && camera.isBoundingBoxInFrustum(te.getRenderBoundingBox())) {
+                            teDispatcher.renderTileEntity(te, partialTicks, -1);
+                        }
+                    }
+                }
+
+                synchronized (this.setTileEntities) {
+                    for (TileEntity te : this.setTileEntities) {
+                        if (te == null) {
+                            continue;
+                        }
+                        if (te.shouldRenderInPass(1)) {
+                            this.purefps$pass1TileEntities.add(te);
+                        }
+                        if (te.shouldRenderInPass(0) && camera.isBoundingBoxInFrustum(te.getRenderBoundingBox())) {
+                            teDispatcher.renderTileEntity(te, partialTicks, -1);
+                        }
+                    }
+                }
+            } else {
+                int p1TeCount = this.purefps$pass1TileEntities.size();
+                for (int i = 0; i < p1TeCount; i++) {
+                    TileEntity te = this.purefps$pass1TileEntities.get(i);
+                    if (te != null && te.shouldRenderInPass(pass) && camera.isBoundingBoxInFrustum(te.getRenderBoundingBox())) {
+                        teDispatcher.renderTileEntity(te, partialTicks, -1);
+                    }
+                }
+            }
+
+            teDispatcher.drawBatch(pass);
+
+            if (!this.damagedBlocks.isEmpty()) {
+                this.preRenderDamagedBlocks();
+                for (DestroyBlockProgress progress : this.damagedBlocks.values()) {
+                    BlockPos blockpos = progress.getPosition();
+                    TileEntity te = world.getTileEntity(blockpos);
+                    if (te instanceof TileEntityChest) {
+                        TileEntityChest chest = (TileEntityChest) te;
+                        if (chest.adjacentChestXNeg != null) {
+                            blockpos = WorldLookupCaches.offset(blockpos, EnumFacing.WEST);
+                            te = world.getTileEntity(blockpos);
+                        } else if (chest.adjacentChestZNeg != null) {
+                            blockpos = WorldLookupCaches.offset(blockpos, EnumFacing.NORTH);
+                            te = world.getTileEntity(blockpos);
+                        }
+                    }
+                    world.getBlockState(blockpos).getBlock();
+                    if (te != null
+                            && te.shouldRenderInPass(pass)
+                            && te.canRenderBreaking()
+                            && camera.isBoundingBoxInFrustum(te.getRenderBoundingBox())) {
+                        teDispatcher.renderTileEntity(te, partialTicks, progress.getPartialBlockDamage());
+                    }
+                }
+                this.postRenderDamagedBlocks();
+            }
+
+            minecraft.entityRenderer.disableLightmap();
+            minecraft.mcProfiler.endSection();
+
+            if (pass == 0) {
+                EntityShadowBatcher.flush();
+            }
+
+            this.purefps$flushTextBatches();
+        } finally {
+            if (pass == 0) {
+                EntityShadowBatcher.reset();
+            } else {
+                this.purefps$pass1Entities.clear();
+                this.purefps$pass1TileEntities.clear();
+                this.purefps$hasPass1Weather = false;
+            }
+            if (FastNametagRenderer.isBatchActive()) {
+                FastNametagRenderer.clearBatch();
+            }
+            if (TntTimerRenderer.isBatchActive()) {
+                TntTimerRenderer.clearBatch();
+            }
+            FastFontBatcher.endOuterBatch();
+        }
     }
 
-    @Inject(method = "renderEntities", at = @At("RETURN"))
-    private void purefps$flushEntityTextBatches(Entity renderViewEntity, ICamera camera, float partialTicks, CallbackInfo ci) {
+    @Unique
+    private void purefps$renderSingleEntity(
+            Entity entity,
+            RenderManager rm,
+            WorldClient world,
+            ICamera camera,
+            Entity player,
+            Entity activeViewEntity,
+            double viewX,
+            double viewY,
+            double viewZ,
+            float partialTicks,
+            boolean isFirstPerson,
+            boolean isSleeping
+    ) {
+        boolean shouldRender = rm.shouldRender(entity, camera, viewX, viewY, viewZ) || entity.riddenByEntity == player;
+        if (shouldRender) {
+            if (entity == activeViewEntity && isFirstPerson && !isSleeping) {
+                return;
+            }
+            if (entity.posY < 0.0D
+                    || entity.posY >= 256.0D
+                    || world.isBlockLoaded(WorldLookupCaches.acquirePos(
+                        MathHelper.floor_double(entity.posX),
+                        MathHelper.floor_double(entity.posY),
+                        MathHelper.floor_double(entity.posZ)))) {
+                this.countEntitiesRendered++;
+                rm.renderEntitySimple(entity, partialTicks);
+                return;
+            }
+            return;
+        }
+        if (entity instanceof EntityWitherSkull) {
+            this.mc.getRenderManager().renderWitherSkull(entity, partialTicks);
+        }
+    }
+
+    @Unique
+    private void purefps$flushTextBatches() {
         try {
             if (FastNametagRenderer.isBatchActive()) {
                 try {

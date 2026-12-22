@@ -12,13 +12,16 @@ import net.minecraft.entity.boss.EntityDragon;
 import net.minecraft.entity.boss.EntityWither;
 import net.minecraft.entity.item.EntityFallingBlock;
 import net.minecraft.entity.item.EntityTNTPrimed;
+import net.minecraft.entity.monster.EntityCreeper;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.projectile.EntityFireball;
+import net.minecraft.entity.projectile.EntityWitherSkull;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.MathHelper;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
@@ -59,6 +62,9 @@ public final class SmartChunkUpdateScheduler {
     private static final int INITIAL_SCAN_SLOTS_PER_FRAME = 128;
     private static final int INITIAL_DISPATCH_MAX_PER_FRAME = 6;
     private static final int INITIAL_DISPATCH_MIN_PER_FRAME = 2;
+    private static final int MAX_DESTRUCTIVE_ENTITIES = 256;
+
+    private static final ArrayList<Entity> DESTRUCTIVE_ENTITIES = new ArrayList<Entity>(32);
 
     private static final AtomicLongArray URGENT_KEYS = new AtomicLongArray(TABLE_SIZE);
     private static final AtomicLongArray URGENT_EXPIRY = new AtomicLongArray(TABLE_SIZE);
@@ -126,6 +132,56 @@ public final class SmartChunkUpdateScheduler {
         lastChunkLoadMs = System.currentTimeMillis();
         lastEntitySnapshotMs = 0L;
         TERRAIN_MUTATION_REVISION.incrementAndGet();
+        synchronized (DESTRUCTIVE_ENTITIES) {
+            DESTRUCTIVE_ENTITIES.clear();
+        }
+    }
+
+    private static boolean isTrackedDestructiveEntity(Entity e) {
+        return e instanceof EntityTNTPrimed
+                || e instanceof EntityCreeper
+                || e instanceof EntityFireball
+                || e instanceof EntityWitherSkull
+                || e instanceof EntityDragon
+                || e instanceof EntityWither
+                || e instanceof EntityFallingBlock;
+    }
+
+    public static void onEntityAdded(Entity entity) {
+        if (entity == null || !isTrackedDestructiveEntity(entity)) {
+            return;
+        }
+        // Note: on enregistre TOUS les EntityWither même invisibles au spawn (metadata S1C Hypixel BossBar)
+        synchronized (DESTRUCTIVE_ENTITIES) {
+            int size = DESTRUCTIVE_ENTITIES.size();
+            if (size >= MAX_DESTRUCTIVE_ENTITIES) {
+                return;
+            }
+            for (int i = 0; i < size; i++) {
+                if (DESTRUCTIVE_ENTITIES.get(i) == entity) {
+                    return;
+                }
+            }
+            DESTRUCTIVE_ENTITIES.add(entity);
+        }
+    }
+
+    public static void onEntityRemoved(Entity entity) {
+        if (entity == null) {
+            return;
+        }
+        synchronized (DESTRUCTIVE_ENTITIES) {
+            int lastIdx = DESTRUCTIVE_ENTITIES.size() - 1;
+            for (int i = lastIdx; i >= 0; i--) {
+                if (DESTRUCTIVE_ENTITIES.get(i) == entity) {
+                    if (i != lastIdx) {
+                        DESTRUCTIVE_ENTITIES.set(i, DESTRUCTIVE_ENTITIES.get(lastIdx));
+                    }
+                    DESTRUCTIVE_ENTITIES.remove(lastIdx);
+                    return;
+                }
+            }
+        }
     }
 
     public static void onViewFrustumShifted() {
@@ -306,6 +362,27 @@ public final class SmartChunkUpdateScheduler {
             System.arraycopy(chunkZ, 0, zs, 0, safeCount);
             activePlayerCount = safeCount;
         }
+    }
+
+    static int getTrackedDestructiveEntityCountForTest() {
+        synchronized (DESTRUCTIVE_ENTITIES) {
+            return DESTRUCTIVE_ENTITIES.size();
+        }
+    }
+
+    static boolean containsTrackedDestructiveEntityForTest(Entity entity) {
+        synchronized (DESTRUCTIVE_ENTITIES) {
+            for (int i = 0, size = DESTRUCTIVE_ENTITIES.size(); i < size; i++) {
+                if (DESTRUCTIVE_ENTITIES.get(i) == entity) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    static void snapshotWorldPlayersAndProjectilesForTest(WorldClient world, long nowMs) {
+        snapshotWorldPlayersAndProjectiles(world, null, nowMs);
     }
 
     private static void markUrgentWithNeighbors(int cx, int cy, int cz, long expiryMs) {
@@ -643,19 +720,23 @@ public final class SmartChunkUpdateScheduler {
         }
         activePlayerCount = count;
 
-        List<Entity> entities = world.loadedEntityList;
-        if (entities != null) {
-            long expiry = nowMs + PROJECTILE_TTL_MS;
-            for (int i = 0, n = entities.size(); i < n && i < entities.size(); i++) {
-                Entity e = entities.get(i);
-                if (e == null || e.isDead || (e instanceof EntityWither && e.isInvisible())) {
-                    continue;
-                }
-                if (e instanceof EntityFireball
-                        || e instanceof EntityTNTPrimed
-                        || e instanceof EntityFallingBlock
-                        || e instanceof EntityDragon
-                        || e instanceof EntityWither) {
+        synchronized (DESTRUCTIVE_ENTITIES) {
+            int size = DESTRUCTIVE_ENTITIES.size();
+            if (size > 0) {
+                long expiry = nowMs + PROJECTILE_TTL_MS;
+                for (int i = size - 1; i >= 0; i--) {
+                    Entity e = DESTRUCTIVE_ENTITIES.get(i);
+                    if (e == null || e.isDead || e.worldObj != world) {
+                        int lastIdx = DESTRUCTIVE_ENTITIES.size() - 1;
+                        if (i != lastIdx) {
+                            DESTRUCTIVE_ENTITIES.set(i, DESTRUCTIVE_ENTITIES.get(lastIdx));
+                        }
+                        DESTRUCTIVE_ENTITIES.remove(lastIdx);
+                        continue;
+                    }
+                    if (e.isInvisible()) {
+                        continue;
+                    }
                     if (Double.isFinite(e.posX) && Double.isFinite(e.posY) && Double.isFinite(e.posZ)) {
                         markUrgentWithNeighbors(
                                 MathHelper.floor_double(e.posX) >> 4,

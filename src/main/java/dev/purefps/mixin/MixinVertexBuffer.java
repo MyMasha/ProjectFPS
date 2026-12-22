@@ -29,7 +29,7 @@ import java.nio.ByteBuffer;
  * - Supporte un EBO uint16 dédié par chunk TRANSLUCENT (tri alpha index-only 9,3x plus léger).
  */
 @Mixin(VertexBuffer.class)
-public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer {
+public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer, MixinBridges.TranslucentStateHolder {
 
     @Shadow
     private int glBufferId;
@@ -82,6 +82,9 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
 
     @Unique
     private int[] purefps$faceCounts = null;
+
+    @Unique
+    private Object purefps$translucentState = null;
 
     @Redirect(
             method = "<init>",
@@ -244,6 +247,16 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
     @Override
     public int[] purefps$getFaceCounts() {
         return this.purefps$faceCounts;
+    }
+
+    @Override
+    public Object purefps$getTranslucentState() {
+        return this.purefps$translucentState;
+    }
+
+    @Override
+    public void purefps$setTranslucentState(Object state) {
+        this.purefps$translucentState = state;
     }
 
     @Inject(method = "bufferData", at = @At("HEAD"), cancellable = true)

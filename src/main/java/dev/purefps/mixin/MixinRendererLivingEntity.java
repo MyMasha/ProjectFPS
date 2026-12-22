@@ -2,13 +2,29 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastFontCaches;
+import dev.purefps.core.FastNametagRenderer;
+import dev.purefps.core.FastScoreboardRenderer;
+import dev.purefps.core.MixinBridges;
 import dev.purefps.module.MashFlags;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.FontRenderer;
+import net.minecraft.client.renderer.GlStateManager;
+import net.minecraft.client.renderer.Tessellator;
+import net.minecraft.client.renderer.WorldRenderer;
+import net.minecraft.client.renderer.entity.Render;
+import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.client.renderer.entity.RendererLivingEntity;
+import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.util.EnumChatFormatting;
+import net.minecraftforge.client.event.RenderLivingEvent;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.fml.common.eventhandler.EventBus;
+import net.minecraftforge.fml.common.eventhandler.ListenerList;
+import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -17,6 +33,7 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.lang.reflect.Field;
 import java.nio.FloatBuffer;
 
 /**
@@ -26,9 +43,23 @@ import java.nio.FloatBuffer;
  *    dans renderLayers sur chaque joueur indemne (hurtTime <= 0 && deathTime <= 0 && combineTextures == false).
  * 3. Calcule la distance spectateur UNE SEULE FOIS par entité dans doRender pour LayerArmorBase/Arrow/Cape/HeldItem.
  * 4. Applique le module Hit Color (pvp_hit_color) et l'affichage du pseudo en F5 (vis_nametags).
+ * 5. @Overwrite renderName : garde zéro-alloc Forge Specials.Pre/Post, cache DisplayNameCache, et batching sneaking.
  */
 @Mixin(RendererLivingEntity.class)
-public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> {
+public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> extends Render<T> {
+
+    @Unique
+    private static int purefps$eventBusId = -2;
+
+    @Unique
+    private static ListenerList purefps$specialsPreList = null;
+
+    @Unique
+    private static ListenerList purefps$specialsPostList = null;
+
+    protected MixinRendererLivingEntity(RenderManager renderManagerIn) {
+        super(renderManagerIn);
+    }
 
     @Shadow
     protected FloatBuffer brightnessBuffer;
@@ -38,6 +69,50 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> {
 
     @Shadow
     protected abstract int getColorMultiplier(T entitylivingbaseIn, float lightBrightness, float partialTickTime);
+
+    @Shadow
+    protected abstract boolean canRenderName(T entity);
+
+    @Unique
+    private static int purefps$resolveEventBusId() {
+        int id = purefps$eventBusId;
+        if (id != -2) {
+            return id;
+        }
+        try {
+            Field f = EventBus.class.getDeclaredField("busID");
+            f.setAccessible(true);
+            id = f.getInt(MinecraftForge.EVENT_BUS);
+        } catch (Throwable ignored) {
+            id = -1;
+        }
+        purefps$eventBusId = id;
+        return id;
+    }
+
+    @Unique
+    private static boolean purefps$hasSpecialsListeners(boolean pre) {
+        int busId = purefps$resolveEventBusId();
+        if (busId < 0) {
+            return true;
+        }
+        try {
+            ListenerList list = pre ? purefps$specialsPreList : purefps$specialsPostList;
+            if (list == null) {
+                list = pre
+                        ? new RenderLivingEvent.Specials.Pre<EntityLivingBase>(null, null, 0.0D, 0.0D, 0.0D).getListenerList()
+                        : new RenderLivingEvent.Specials.Post<EntityLivingBase>(null, null, 0.0D, 0.0D, 0.0D).getListenerList();
+                if (pre) {
+                    purefps$specialsPreList = list;
+                } else {
+                    purefps$specialsPostList = list;
+                }
+            }
+            return list.getListeners(busId).length > 0;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
 
     @Unique
     private Entity purefps$prevCtxEntity;
@@ -205,6 +280,98 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> {
         if (!dev.purefps.core.EntityModelBatcher.isBatching()
                 && dev.purefps.core.EntityModelBatcher.hasPendingVerts()) {
             dev.purefps.core.EntityModelBatcher.flush();
+        }
+    }
+
+    /**
+     * @author PureFPS
+     * @reason Garde zéro-alloc Forge Specials.Pre/Post, cache DisplayNameCache, et routage sneaking vers FastNametagRenderer
+     */
+    @Overwrite
+    @SuppressWarnings("unchecked")
+    public void renderName(T entity, double x, double y, double z) {
+        if (entity == null) {
+            return;
+        }
+        if (purefps$hasSpecialsListeners(true)
+                && MinecraftForge.EVENT_BUS.post(
+                        new RenderLivingEvent.Specials.Pre<T>(entity, (RendererLivingEntity<T>) (Object) this, x, y, z))) {
+            return;
+        }
+        if (this.canRenderName(entity) && this.renderManager != null && this.renderManager.livingPlayer != null) {
+            double distSq = entity.getDistanceSqToEntity(this.renderManager.livingPlayer);
+            boolean sneaking = entity.isSneaking();
+            float maxRange = sneaking ? RendererLivingEntity.NAME_TAG_RANGE_SNEAK : RendererLivingEntity.NAME_TAG_RANGE;
+            if (distSq < (double) (maxRange * maxRange)) {
+                String str = (PureFPSConfig.enabled && entity instanceof MixinBridges.DisplayNameCache)
+                        ? ((MixinBridges.DisplayNameCache) entity).purefps$getCachedFormattedDisplayName(
+                                FastScoreboardRenderer.getRevisionForTest(),
+                                entity.ticksExisted
+                        )
+                        : entity.getDisplayName().getFormattedText();
+                if (str == null) {
+                    str = "";
+                }
+                double adjY = y - (entity.isChild() ? (double) (entity.height / 2.0F) : 0.0D);
+                if (sneaking) {
+                    if (PureFPSConfig.enabled && (PureFPSConfig.fastNametags || PureFPSConfig.transparentNametags)) {
+                        FastNametagRenderer.renderSinglePassLabel(
+                                entity,
+                                str,
+                                x,
+                                adjY,
+                                z,
+                                (int) RendererLivingEntity.NAME_TAG_RANGE_SNEAK,
+                                this.renderManager,
+                                this.getFontRendererFromRenderManager(),
+                                true
+                        );
+                    } else {
+                        GlStateManager.alphaFunc(516, 0.1F);
+                        FontRenderer fr = this.getFontRendererFromRenderManager();
+                        GlStateManager.pushMatrix();
+                        try {
+                            GlStateManager.translate((float) x, (float) adjY + entity.height + 0.5F, (float) z);
+                            GL11.glNormal3f(0.0F, 1.0F, 0.0F);
+                            GlStateManager.rotate(-this.renderManager.playerViewY, 0.0F, 1.0F, 0.0F);
+                            GlStateManager.rotate(this.renderManager.playerViewX, 1.0F, 0.0F, 0.0F);
+                            GlStateManager.scale(-0.02666667F, -0.02666667F, 0.02666667F);
+                            GlStateManager.translate(0.0F, 9.374999F, 0.0F);
+                            GlStateManager.disableLighting();
+                            GlStateManager.depthMask(false);
+                            GlStateManager.enableBlend();
+                            GlStateManager.disableTexture2D();
+                            GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+                            int hw = fr.getStringWidth(str) / 2;
+                            Tessellator tess = Tessellator.getInstance();
+                            WorldRenderer wr = tess.getWorldRenderer();
+                            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
+                            wr.pos((double) (-hw - 1), -1.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                            wr.pos((double) (-hw - 1), 8.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                            wr.pos((double) (hw + 1), 8.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                            wr.pos((double) (hw + 1), -1.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                            tess.draw();
+                            GlStateManager.enableTexture2D();
+                            GlStateManager.depthMask(true);
+                            fr.drawString(str, -hw, 0, 553648127);
+                        } finally {
+                            GlStateManager.enableLighting();
+                            GlStateManager.disableBlend();
+                            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                            GlStateManager.popMatrix();
+                        }
+                    }
+                } else {
+                    if (!FastNametagRenderer.isBatchActive()) {
+                        GlStateManager.alphaFunc(516, 0.1F);
+                    }
+                    this.renderOffsetLivingLabel(entity, x, adjY, z, str, 0.02666667F, distSq);
+                }
+            }
+        }
+        if (purefps$hasSpecialsListeners(false)) {
+            MinecraftForge.EVENT_BUS.post(
+                    new RenderLivingEvent.Specials.Post<T>(entity, (RendererLivingEntity<T>) (Object) this, x, y, z));
         }
     }
 

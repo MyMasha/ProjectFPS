@@ -2603,11 +2603,184 @@ public class PureFPSCoreTest {
     @Test
     public void testMixinBridgesAllDuckInterfacesPublic() {
         Class<?>[] bridges = MixinBridges.class.getDeclaredClasses();
-        assertEquals("Expected all 9 Mixin duck interfaces consolidated in MixinBridges", 9, bridges.length);
+        assertEquals("Expected all 13 Mixin duck interfaces consolidated in MixinBridges", 13, bridges.length);
         for (Class<?> iface : bridges) {
             assertTrue("Expected interface: " + iface.getName(), iface.isInterface());
             assertTrue("Expected public modifier: " + iface.getName(), java.lang.reflect.Modifier.isPublic(iface.getModifiers()));
             assertTrue("Expected at least one bridge method: " + iface.getName(), iface.getDeclaredMethods().length > 0);
+        }
+    }
+
+    @Test
+    public void testFastFontBatcherMultiTextureBucketsShadowBeforeFg() {
+        FastFontBatcher.finishFlushReset();
+        try {
+            // Interleaved ASCII (tex 10) and Unicode (tex 20) in shadow pass + decoration
+            FastFontBatcher.setShadowPass(true);
+            FastFontBatcher.appendAsciiGlyph(10, 0.0F, 0.0F, 8, 16, 5.99F, 0.0F, 0.2F, 0.2F, 0.2F, 1.0F);
+            FastFontBatcher.appendUnicodeGlyph(20, 6.0F, 0.0F, 0.0F, 0.0F, 0.0625F, 0.0625F, 4.0F, 0.0F, 0.2F, 0.2F, 0.2F, 1.0F);
+            FastFontBatcher.appendAsciiGlyph(10, 12.0F, 0.0F, 16, 16, 5.99F, 0.0F, 0.2F, 0.2F, 0.2F, 1.0F);
+            FastFontBatcher.appendDecorationQuad(0.0F, 7.0F, 18.0F, 8.0F, 0.2F, 0.2F, 0.2F, 1.0F);
+
+            // Foreground pass with ASCII (tex 10), Unicode (tex 20) and a third Unicode page (tex 30) + decoration
+            FastFontBatcher.setShadowPass(false);
+            FastFontBatcher.appendUnicodeGlyph(30, 0.0F, 0.0F, 0.0F, 0.0F, 0.0625F, 0.0625F, 4.0F, 0.0F, 1.0F, 1.0F, 1.0F, 1.0F);
+            FastFontBatcher.appendAsciiGlyph(10, 6.0F, 0.0F, 8, 16, 5.99F, 0.0F, 1.0F, 1.0F, 1.0F, 1.0F);
+            FastFontBatcher.appendUnicodeGlyph(20, 12.0F, 0.0F, 0.0F, 0.0F, 0.0625F, 0.0625F, 4.0F, 0.0F, 1.0F, 1.0F, 1.0F, 1.0F);
+            FastFontBatcher.appendAsciiGlyph(10, 18.0F, 0.0F, 24, 16, 5.99F, 0.0F, 1.0F, 1.0F, 1.0F, 1.0F);
+            FastFontBatcher.appendDecorationQuad(0.0F, 7.0F, 24.0F, 8.0F, 1.0F, 1.0F, 1.0F, 1.0F);
+
+            java.util.List<String> order = FastFontBatcher.drainFlushOrderForTest();
+            assertEquals(
+                    java.util.Arrays.asList(
+                            "shadow:10:8",
+                            "shadow:20:4",
+                            "shadowDecor:4",
+                            "fg:30:4",
+                            "fg:10:8",
+                            "fg:20:4",
+                            "fgDecor:4"
+                    ),
+                    order
+            );
+            assertFalse(FastFontBatcher.hasPendingDecorations());
+        } finally {
+            FastFontBatcher.finishFlushReset();
+        }
+    }
+
+    @Test
+    public void testBorderlessWindowHelperUnfocusedGrace1500ms() {
+        assertEquals(1_500_000_000L, BorderlessWindowHelper.UNFOCUSED_GRACE_NS);
+        try {
+            // Active or uncreated display never enters unfocused limiter
+            BorderlessWindowHelper.updateCachedDisplayState(true, true);
+            assertFalse(BorderlessWindowHelper.isUnfocusedGraceElapsed(BorderlessWindowHelper.UNFOCUSED_GRACE_NS));
+
+            BorderlessWindowHelper.updateCachedDisplayState(false, false);
+            assertFalse(BorderlessWindowHelper.isUnfocusedGraceElapsed(BorderlessWindowHelper.UNFOCUSED_GRACE_NS));
+
+            // Immediately after losing focus -> still inside 1500 ms grace window
+            BorderlessWindowHelper.updateCachedDisplayState(true, false);
+            assertFalse(BorderlessWindowHelper.isUnfocusedGraceElapsed(BorderlessWindowHelper.UNFOCUSED_GRACE_NS));
+
+            // Just before 1500 ms elapsed -> still inside grace window
+            BorderlessWindowHelper.setFocusLostAtNsForTest(
+                    System.nanoTime() - (BorderlessWindowHelper.UNFOCUSED_GRACE_NS - 50_000_000L)
+            );
+            assertFalse(BorderlessWindowHelper.isUnfocusedGraceElapsed(BorderlessWindowHelper.UNFOCUSED_GRACE_NS));
+
+            // At / beyond 1500 ms elapsed -> grace window elapsed
+            BorderlessWindowHelper.setFocusLostAtNsForTest(
+                    System.nanoTime() - BorderlessWindowHelper.UNFOCUSED_GRACE_NS - 5_000_000L
+            );
+            assertTrue(BorderlessWindowHelper.isUnfocusedGraceElapsed(BorderlessWindowHelper.UNFOCUSED_GRACE_NS));
+
+            // Regaining focus resets grace tracking
+            BorderlessWindowHelper.updateCachedDisplayState(true, true);
+            assertFalse(BorderlessWindowHelper.isUnfocusedGraceElapsed(BorderlessWindowHelper.UNFOCUSED_GRACE_NS));
+        } finally {
+            BorderlessWindowHelper.updateCachedDisplayState(false, true);
+        }
+    }
+
+    private static class TestInvisibleAwareWither extends net.minecraft.entity.boss.EntityWither {
+        boolean testInvisible;
+
+        TestInvisibleAwareWither(net.minecraft.world.World worldIn) {
+            super(worldIn);
+        }
+
+        @Override
+        public boolean isInvisible() {
+            return this.testInvisible;
+        }
+    }
+
+    private static class TestTntPrimed extends net.minecraft.entity.item.EntityTNTPrimed {
+        TestTntPrimed(net.minecraft.world.World worldIn) {
+            super(worldIn);
+        }
+
+        @Override
+        public boolean isInvisible() {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T allocateInstanceForTest(Class<T> type) throws Exception {
+        java.lang.reflect.Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        f.setAccessible(true);
+        sun.misc.Unsafe unsafe = (sun.misc.Unsafe) f.get(null);
+        return (T) unsafe.allocateInstance(type);
+    }
+
+    @Test
+    public void testSmartChunkUpdateSchedulerDestructiveEntityTrackingAndWitherVisibility() throws Exception {
+        SmartChunkUpdateScheduler.clear();
+        try {
+            net.minecraft.client.multiplayer.WorldClient world =
+                    allocateInstanceForTest(net.minecraft.client.multiplayer.WorldClient.class);
+            net.minecraft.client.multiplayer.WorldClient otherWorld =
+                    allocateInstanceForTest(net.minecraft.client.multiplayer.WorldClient.class);
+
+            net.minecraft.entity.passive.EntityPig ignoredPig =
+                    allocateInstanceForTest(net.minecraft.entity.passive.EntityPig.class);
+            ignoredPig.worldObj = world;
+            TestTntPrimed tnt = allocateInstanceForTest(TestTntPrimed.class);
+            tnt.setEntityId(1);
+            tnt.worldObj = world;
+            tnt.posX = 160.5D;
+            tnt.posY = 64.0D;
+            tnt.posZ = 160.5D;
+            TestTntPrimed wrongWorldTnt = allocateInstanceForTest(TestTntPrimed.class);
+            wrongWorldTnt.setEntityId(2);
+            wrongWorldTnt.worldObj = otherWorld;
+            TestInvisibleAwareWither wither = allocateInstanceForTest(TestInvisibleAwareWither.class);
+            wither.setEntityId(3);
+            wither.worldObj = world;
+            wither.posX = 320.5D;
+            wither.posY = 80.0D;
+            wither.posZ = -159.5D;
+            wither.testInvisible = true;
+
+            // Non-destructive ignored, duplicates deduplicated, invisible EntityWither still registered
+            SmartChunkUpdateScheduler.onEntityAdded(null);
+            SmartChunkUpdateScheduler.onEntityAdded(ignoredPig);
+            SmartChunkUpdateScheduler.onEntityAdded(tnt);
+            SmartChunkUpdateScheduler.onEntityAdded(tnt);
+            SmartChunkUpdateScheduler.onEntityAdded(wrongWorldTnt);
+            SmartChunkUpdateScheduler.onEntityAdded(wither);
+            assertEquals(3, SmartChunkUpdateScheduler.getTrackedDestructiveEntityCountForTest());
+            assertTrue(SmartChunkUpdateScheduler.containsTrackedDestructiveEntityForTest(tnt));
+            assertTrue(SmartChunkUpdateScheduler.containsTrackedDestructiveEntityForTest(wither));
+            assertFalse(SmartChunkUpdateScheduler.containsTrackedDestructiveEntityForTest(ignoredPig));
+
+            // Snapshot while wither is invisible: wrong-world pruned, tnt marks (10,4,10), invisible wither does NOT mark (20,5,-10)
+            long now = System.currentTimeMillis();
+            SmartChunkUpdateScheduler.snapshotWorldPlayersAndProjectilesForTest(world, now);
+            assertEquals(2, SmartChunkUpdateScheduler.getTrackedDestructiveEntityCountForTest());
+            assertFalse(SmartChunkUpdateScheduler.containsTrackedDestructiveEntityForTest(wrongWorldTnt));
+            assertTrue(SmartChunkUpdateScheduler.containsTrackedDestructiveEntityForTest(wither));
+            assertTrue(SmartChunkUpdateScheduler.isUrgentSubchunk(10, 4, 10, now));
+            assertFalse(SmartChunkUpdateScheduler.isUrgentSubchunk(20, 5, -10, now));
+
+            // Wither transitions invisible -> visible: now marks (20,5,-10) and neighbors urgent
+            wither.testInvisible = false;
+            SmartChunkUpdateScheduler.snapshotWorldPlayersAndProjectilesForTest(world, now);
+            assertTrue(SmartChunkUpdateScheduler.isUrgentSubchunk(20, 5, -10, now));
+            assertTrue(SmartChunkUpdateScheduler.isUrgentSubchunk(21, 5, -10, now));
+
+            // Explicit removal + dead pruning
+            SmartChunkUpdateScheduler.onEntityRemoved(tnt);
+            assertEquals(1, SmartChunkUpdateScheduler.getTrackedDestructiveEntityCountForTest());
+            assertFalse(SmartChunkUpdateScheduler.containsTrackedDestructiveEntityForTest(tnt));
+            wither.isDead = true;
+            SmartChunkUpdateScheduler.snapshotWorldPlayersAndProjectilesForTest(world, now);
+            assertEquals(0, SmartChunkUpdateScheduler.getTrackedDestructiveEntityCountForTest());
+        } finally {
+            SmartChunkUpdateScheduler.clear();
         }
     }
 }

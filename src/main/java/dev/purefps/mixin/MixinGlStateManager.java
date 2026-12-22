@@ -78,7 +78,7 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void pushMatrix() {
-        if (dev.purefps.core.EntityModelBatcher.capturing) {
+        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
             dev.purefps.core.EntityModelBatcher.onPushMatrix();
             return;
         }
@@ -94,7 +94,7 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void popMatrix() {
-        if (dev.purefps.core.EntityModelBatcher.capturing) {
+        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
             dev.purefps.core.EntityModelBatcher.onPopMatrix();
             return;
         }
@@ -110,7 +110,7 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void rotate(float angle, float x, float y, float z) {
-        if (dev.purefps.core.EntityModelBatcher.capturing) {
+        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
             dev.purefps.core.EntityModelBatcher.onRotateDegrees(angle, x, y, z);
             return;
         }
@@ -126,7 +126,7 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void scale(float x, float y, float z) {
-        if (dev.purefps.core.EntityModelBatcher.capturing) {
+        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
             dev.purefps.core.EntityModelBatcher.onScale(x, y, z);
             return;
         }
@@ -142,7 +142,7 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void scale(double x, double y, double z) {
-        if (dev.purefps.core.EntityModelBatcher.capturing) {
+        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
             dev.purefps.core.EntityModelBatcher.onScale((float) x, (float) y, (float) z);
             return;
         }
@@ -158,7 +158,7 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void translate(float x, float y, float z) {
-        if (dev.purefps.core.EntityModelBatcher.capturing) {
+        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
             dev.purefps.core.EntityModelBatcher.onTranslate(x, y, z);
             return;
         }
@@ -174,7 +174,7 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void translate(double x, double y, double z) {
-        if (dev.purefps.core.EntityModelBatcher.capturing) {
+        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
             dev.purefps.core.EntityModelBatcher.onTranslate((float) x, (float) y, (float) z);
             return;
         }

@@ -133,4 +133,34 @@ public final class MixinBridges {
 
         int[] purefps$getFaceCounts();
     }
+
+    /**
+     * Accès direct O(1) à ViewFrustum.getRenderChunk(BlockPos) sans allouer de BlockPos.
+     */
+    public interface FastViewFrustumAccess {
+        net.minecraft.client.renderer.chunk.RenderChunk purefps$getRenderChunk(int blockX, int blockY, int blockZ);
+    }
+
+    /**
+     * Cache du nom d'affichage formaté d'une entité indexé par révision scoreboard et tick courant.
+     */
+    public interface DisplayNameCache {
+        String purefps$getCachedFormattedDisplayName(int scoreboardRev, int currentTick);
+    }
+
+    /**
+     * Cache du texte formaté (getFormattedText()) d'une ChatLine.
+     */
+    public interface ChatLineCache {
+        String purefps$getCachedFormattedText();
+    }
+
+    /**
+     * Stocke l'état translucide pré-trié attaché à un RenderChunk / VertexBuffer.
+     */
+    public interface TranslucentStateHolder {
+        Object purefps$getTranslucentState();
+
+        void purefps$setTranslucentState(Object state);
+    }
 }

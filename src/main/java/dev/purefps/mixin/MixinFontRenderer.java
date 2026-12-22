@@ -162,19 +162,20 @@ public abstract class MixinFontRenderer {
         this.resetStyles();
         text = FastFontCaches.applyNickHider(text);
         this.purefps$stringBatchDepth++;
+        boolean prevShadowPass = FastFontBatcher.isShadowPass();
         int i;
         try {
             if (dropShadow) {
+                FastFontBatcher.setShadowPass(true);
                 i = this.renderString(text, x + 1.0F, y + 1.0F, color, true);
-                if (FastFontBatcher.hasPendingDecorations()) {
-                    // Garantit que le souligné/barré de l'ombre est dessiné SOUS le texte principal
-                    FastFontBatcher.flushIfPending();
-                }
+                FastFontBatcher.setShadowPass(false);
                 i = Math.max(i, this.renderString(text, x, y, color, false));
             } else {
+                FastFontBatcher.setShadowPass(false);
                 i = this.renderString(text, x, y, color, false);
             }
         } finally {
+            FastFontBatcher.setShadowPass(prevShadowPass);
             this.purefps$endStringBatch();
         }
         return i;
@@ -190,9 +191,12 @@ public abstract class MixinFontRenderer {
     private int purefps$batchRenderStringAligned(FontRenderer self, String text, float x, float y, int color, boolean dropShadow) {
         String processed = FastFontCaches.applyNickHider(text);
         this.purefps$stringBatchDepth++;
+        boolean prevShadowPass = FastFontBatcher.isShadowPass();
+        FastFontBatcher.setShadowPass(dropShadow);
         try {
             return this.renderString(processed, x, y, color, dropShadow);
         } finally {
+            FastFontBatcher.setShadowPass(prevShadowPass);
             this.purefps$endStringBatch();
         }
     }

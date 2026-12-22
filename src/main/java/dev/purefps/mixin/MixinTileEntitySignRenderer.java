@@ -2,19 +2,24 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.config.PureFPSProfile;
+import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.MixinBridges;
+import dev.purefps.core.TileEntityBatcher;
 import dev.purefps.module.MashFlags;
 import net.minecraft.client.gui.FontRenderer;
+import net.minecraft.client.model.ModelSign;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.tileentity.TileEntitySignRenderer;
 import net.minecraft.client.renderer.tileentity.TileEntitySpecialRenderer;
+import net.minecraft.init.Blocks;
 import net.minecraft.tileentity.TileEntitySign;
 import net.minecraft.util.IChatComponent;
 import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -26,6 +31,26 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(TileEntitySignRenderer.class)
 public abstract class MixinTileEntitySignRenderer extends TileEntitySpecialRenderer<TileEntitySign> {
+
+    @Redirect(
+            method = "renderTileEntityAt(Lnet/minecraft/tileentity/TileEntitySign;DDDFI)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/model/ModelSign;renderSign()V")
+    )
+    private void purefps$batchSignModel(ModelSign model) {
+        if (model == null) {
+            return;
+        }
+        if (PureFPSConfig.enabled && EntityModelBatcher.isSupported()) {
+            EntityModelBatcher.beginBatch();
+            try {
+                model.renderSign();
+            } finally {
+                EntityModelBatcher.endBatch();
+            }
+            return;
+        }
+        model.renderSign();
+    }
 
     @Inject(
             method = "renderTileEntityAt(Lnet/minecraft/tileentity/TileEntitySign;DDDFI)V",
@@ -61,49 +86,61 @@ public abstract class MixinTileEntitySignRenderer extends TileEntitySpecialRende
 
         try {
             if (!skipDistantText) {
-                FontRenderer fontRenderer = this.getFontRenderer();
-                if (fontRenderer != null) {
-                    float signScale = 0.6666667F;
-                    float textScale = 0.015625F * signScale;
-                    GlStateManager.translate(0.0F, 0.5F * signScale, 0.07F * signScale);
-                    GlStateManager.scale(textScale, -textScale, textScale);
-                    GL11.glNormal3f(0.0F, 0.0F, -1.0F * textScale);
-                    GlStateManager.depthMask(false);
+                if (TileEntityBatcher.isActive()
+                        && destroyStage < 0
+                        && te.lineBeingEdited < 0
+                        && PureFPSConfig.fastFontRenderer
+                        && te.signText != null
+                        && te.signText.length == 4
+                        && TileEntityBatcher.canDeferSign()) {
+                    boolean standing = (te.getBlockType() == Blocks.standing_sign);
+                    int blockMeta = te.getBlockMetadata();
+                    TileEntityBatcher.deferSignText(te, x, y, z, blockMeta, standing, TileEntityBatcher.getCurrentLight());
+                } else {
+                    FontRenderer fontRenderer = this.getFontRenderer();
+                    if (fontRenderer != null) {
+                        float signScale = 0.6666667F;
+                        float textScale = 0.015625F * signScale;
+                        GlStateManager.translate(0.0F, 0.5F * signScale, 0.07F * signScale);
+                        GlStateManager.scale(textScale, -textScale, textScale);
+                        GL11.glNormal3f(0.0F, 0.0F, -1.0F * textScale);
+                        GlStateManager.depthMask(false);
 
-                    boolean batchedSign = PureFPSConfig.fastFontRenderer;
-                    boolean outerStarted = false;
-                    try {
-                        if (batchedSign) {
-                            FastFontBatcher.beginOuterBatch();
-                            outerStarted = true;
-                        }
-                        MixinBridges.SignTextCacheAccess cache = (MixinBridges.SignTextCacheAccess) te;
-                        if (te.signText != null) {
-                            int lineCount = te.signText.length;
-                            int baseY = -lineCount * 5;
-                            for (int k = 0; k < lineCount; ++k) {
-                                IChatComponent comp = te.signText[k];
-                                if (comp == null) {
-                                    continue;
-                                }
-                                String line = cache.purefps$getCachedLine(k, comp, fontRenderer);
-                                if (line == null) {
-                                    line = "";
-                                }
-                                if (k == te.lineBeingEdited) {
-                                    String edited = "> " + line + " <";
-                                    fontRenderer.drawString(edited, -fontRenderer.getStringWidth(edited) / 2, k * 10 + baseY, 0);
-                                } else if (!line.isEmpty()) {
-                                    int halfW = (k < 4) ? cache.purefps$getCachedHalfWidth(k) : (fontRenderer.getStringWidth(line) / 2);
-                                    fontRenderer.drawString(line, -halfW, k * 10 + baseY, 0);
+                        boolean batchedSign = PureFPSConfig.fastFontRenderer;
+                        boolean outerStarted = false;
+                        try {
+                            if (batchedSign) {
+                                FastFontBatcher.beginOuterBatch();
+                                outerStarted = true;
+                            }
+                            MixinBridges.SignTextCacheAccess cache = (MixinBridges.SignTextCacheAccess) te;
+                            if (te.signText != null) {
+                                int lineCount = te.signText.length;
+                                int baseY = -lineCount * 5;
+                                for (int k = 0; k < lineCount; ++k) {
+                                    IChatComponent comp = te.signText[k];
+                                    if (comp == null) {
+                                        continue;
+                                    }
+                                    String line = cache.purefps$getCachedLine(k, comp, fontRenderer);
+                                    if (line == null) {
+                                        line = "";
+                                    }
+                                    if (k == te.lineBeingEdited) {
+                                        String edited = "> " + line + " <";
+                                        fontRenderer.drawString(edited, -fontRenderer.getStringWidth(edited) / 2, k * 10 + baseY, 0);
+                                    } else if (!line.isEmpty()) {
+                                        int halfW = (k < 4) ? cache.purefps$getCachedHalfWidth(k) : (fontRenderer.getStringWidth(line) / 2);
+                                        fontRenderer.drawString(line, -halfW, k * 10 + baseY, 0);
+                                    }
                                 }
                             }
+                        } finally {
+                            if (outerStarted) {
+                                FastFontBatcher.endOuterBatch();
+                            }
+                            GlStateManager.depthMask(true);
                         }
-                    } finally {
-                        if (outerStarted) {
-                            FastFontBatcher.endOuterBatch();
-                        }
-                        GlStateManager.depthMask(true);
                     }
                 }
             }

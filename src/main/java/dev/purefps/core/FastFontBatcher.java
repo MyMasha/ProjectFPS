@@ -18,14 +18,19 @@ import java.nio.ByteOrder;
  * - Utilise un Ring Buffer VBO persistant cohérent triple-bufférisé (512 Ko x 3, GL44/ARB_buffer_storage)
  *   + VAO GL30 + GL32.glDrawElementsBaseVertex (fallback glBufferSubData si absent),
  *   éliminant glMapBufferRange/glUnmapBuffer et les 50-200 glBufferData(GL_STREAM_DRAW) par frame.
- * - Supporte les glyphes ASCII, les pages Unicode (flush uniquement au changement de texture de page),
- *   les décorations §m/§n (batchées en un seul draw sans texture) et la transformation CPU optionnelle (scale/offset).
+ * - 2 banques de 8 buckets multi-textures (shadow + fg) et 2 tampons de décorations (shadowDecor + fgDecor),
+ *   vidés dans l'ordre strict : shadowBuckets -> shadowDecor -> fgBuckets -> fgDecor.
+ *   Élimine tout flush mid-string sur les symboles Unicode Hypixel (✪❤»✦⚔✓) tout en garantissant
+ *   qu'aucune ombre ne recouvre l'avant-plan.
+ * - Supporte la transformation CPU 2D (scale/offset) et la base 3D complète (origine + vecteurs Right/Down)
+ *   pour les panneaux et nametags sans changement de matrice GL par objet.
  */
 public final class FastFontBatcher {
 
     // 24 octets par sommet : XYZ (12o) + UV (8o) + RGBA (4o)
     public static final int VERTEX_STRIDE_BYTES = 24;
     private static final int VERTS_PER_QUAD = 4;
+    private static final int MAX_BUCKETS = 8;
     private static final int MAX_GLYPHS_PER_FLUSH = 2048;
     private static final int MAX_VERTS_PER_FLUSH = MAX_GLYPHS_PER_FLUSH * VERTS_PER_QUAD;
     private static final int BUFFER_CAPACITY_BYTES = MAX_VERTS_PER_FLUSH * VERTEX_STRIDE_BYTES;
@@ -40,8 +45,30 @@ public final class FastFontBatcher {
 
     private static final boolean IS_LITTLE_ENDIAN = (ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN);
 
-    private static ByteBuffer vertexBuffer = null;
-    private static ByteBuffer decorBuffer = null;
+    private static final class TexBucket {
+        int texId = -1;
+        int verts = 0;
+        ByteBuffer buf = null;
+
+        ByteBuffer ensureBuf() {
+            if (this.buf == null) {
+                this.buf = ByteBuffer.allocateDirect(BUFFER_CAPACITY_BYTES).order(ByteOrder.nativeOrder());
+            }
+            return this.buf;
+        }
+    }
+
+    private static final TexBucket[] shadowBuckets = allocateBuckets();
+    private static final TexBucket[] fgBuckets = allocateBuckets();
+    private static int shadowBucketCount = 0;
+    private static int fgBucketCount = 0;
+
+    private static ByteBuffer shadowDecorBuf = null;
+    private static ByteBuffer fgDecorBuf = null;
+    private static int shadowDecorVerts = 0;
+    private static int fgDecorVerts = 0;
+
+    private static boolean shadowPass = false;
 
     private static final PersistentRingBuffer RING =
             new PersistentRingBuffer(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, VERTEX_STRIDE_BYTES);
@@ -53,9 +80,6 @@ public final class FastFontBatcher {
     private static boolean vboFailed = false;
 
     private static int outerBatchDepth = 0;
-    private static int activeTexId = -1;
-    private static int batchedVertices = 0;
-    private static int batchedDecorVertices = 0;
 
     private static float lastColorR = 1.0F;
     private static float lastColorG = 1.0F;
@@ -71,21 +95,49 @@ public final class FastFontBatcher {
     private static float cpuOffsetZ = 0.0F;
     private static float cpuScale = 1.0F;
 
+    // Base 3D CPU optionnelle (panneaux/nametags transformés directement dans l'espace caméra-relatif)
+    private static boolean cpuBasis3DActive = false;
+    private static float basisOx = 0.0F;
+    private static float basisOy = 0.0F;
+    private static float basisOz = 0.0F;
+    private static float basisRx = 1.0F;
+    private static float basisRy = 0.0F;
+    private static float basisRz = 0.0F;
+    private static float basisDx = 0.0F;
+    private static float basisDy = 1.0F;
+    private static float basisDz = 0.0F;
+
     private FastFontBatcher() {
     }
 
-    private static ByteBuffer ensureBuffer() {
-        if (vertexBuffer == null) {
-            vertexBuffer = ByteBuffer.allocateDirect(BUFFER_CAPACITY_BYTES).order(ByteOrder.nativeOrder());
+    private static TexBucket[] allocateBuckets() {
+        TexBucket[] arr = new TexBucket[MAX_BUCKETS];
+        for (int i = 0; i < MAX_BUCKETS; i++) {
+            arr[i] = new TexBucket();
         }
-        return vertexBuffer;
+        return arr;
     }
 
-    private static ByteBuffer ensureDecorBuffer() {
-        if (decorBuffer == null) {
-            decorBuffer = ByteBuffer.allocateDirect(DECOR_CAPACITY_BYTES).order(ByteOrder.nativeOrder());
+    private static ByteBuffer ensureShadowDecorBuffer() {
+        if (shadowDecorBuf == null) {
+            shadowDecorBuf = ByteBuffer.allocateDirect(DECOR_CAPACITY_BYTES).order(ByteOrder.nativeOrder());
         }
-        return decorBuffer;
+        return shadowDecorBuf;
+    }
+
+    private static ByteBuffer ensureFgDecorBuffer() {
+        if (fgDecorBuf == null) {
+            fgDecorBuf = ByteBuffer.allocateDirect(DECOR_CAPACITY_BYTES).order(ByteOrder.nativeOrder());
+        }
+        return fgDecorBuf;
+    }
+
+    public static void setShadowPass(boolean shadow) {
+        shadowPass = shadow;
+    }
+
+    public static boolean isShadowPass() {
+        return shadowPass;
     }
 
     public static void beginOuterBatch() {
@@ -106,7 +158,11 @@ public final class FastFontBatcher {
     }
 
     public static boolean hasPendingDecorations() {
-        return batchedDecorVertices > 0;
+        return shadowDecorVerts > 0 || fgDecorVerts > 0;
+    }
+
+    private static boolean hasAnyPendingVertices() {
+        return shadowBucketCount > 0 || fgBucketCount > 0 || shadowDecorVerts > 0 || fgDecorVerts > 0;
     }
 
     public static void setCpuTransform(float offsetX, float offsetY, float offsetZ, float scale) {
@@ -123,6 +179,78 @@ public final class FastFontBatcher {
         cpuOffsetY = 0.0F;
         cpuOffsetZ = 0.0F;
         cpuScale = 1.0F;
+    }
+
+    public static void setCpuBasis3D(
+            float ox, float oy, float oz,
+            float rx, float ry, float rz,
+            float dx, float dy, float dz
+    ) {
+        cpuBasis3DActive = true;
+        basisOx = Float.isFinite(ox) ? ox : 0.0F;
+        basisOy = Float.isFinite(oy) ? oy : 0.0F;
+        basisOz = Float.isFinite(oz) ? oz : 0.0F;
+        basisRx = Float.isFinite(rx) ? rx : 1.0F;
+        basisRy = Float.isFinite(ry) ? ry : 0.0F;
+        basisRz = Float.isFinite(rz) ? rz : 0.0F;
+        basisDx = Float.isFinite(dx) ? dx : 0.0F;
+        basisDy = Float.isFinite(dy) ? dy : 1.0F;
+        basisDz = Float.isFinite(dz) ? dz : 0.0F;
+    }
+
+    public static void clearCpuBasis3D() {
+        cpuBasis3DActive = false;
+        basisOx = 0.0F;
+        basisOy = 0.0F;
+        basisOz = 0.0F;
+        basisRx = 1.0F;
+        basisRy = 0.0F;
+        basisRz = 0.0F;
+        basisDx = 0.0F;
+        basisDy = 1.0F;
+        basisDz = 0.0F;
+    }
+
+    private static TexBucket acquireActiveBucket(int texId) {
+        boolean isShadow = shadowPass;
+        TexBucket[] bank = isShadow ? shadowBuckets : fgBuckets;
+        int count = isShadow ? shadowBucketCount : fgBucketCount;
+        for (int i = 0; i < count; i++) {
+            TexBucket b = bank[i];
+            if (b.texId == texId) {
+                if (b.verts + VERTS_PER_QUAD > MAX_VERTS_PER_FLUSH) {
+                    flush();
+                    return allocateFreshBucket(texId, isShadow);
+                }
+                return b;
+            }
+        }
+        if (count >= MAX_BUCKETS) {
+            flush();
+            return allocateFreshBucket(texId, isShadow);
+        }
+        TexBucket b = bank[count];
+        b.texId = texId;
+        b.verts = 0;
+        if (isShadow) {
+            shadowBucketCount = count + 1;
+        } else {
+            fgBucketCount = count + 1;
+        }
+        return b;
+    }
+
+    private static TexBucket allocateFreshBucket(int texId, boolean isShadow) {
+        TexBucket[] bank = isShadow ? shadowBuckets : fgBuckets;
+        TexBucket b = bank[0];
+        b.texId = texId;
+        b.verts = 0;
+        if (isShadow) {
+            shadowBucketCount = 1;
+        } else {
+            fgBucketCount = 1;
+        }
+        return b;
     }
 
     /**
@@ -157,10 +285,7 @@ public final class FastFontBatcher {
         if (texId <= 0) {
             return;
         }
-        if ((batchedVertices > 0 && activeTexId != texId) || batchedVertices + VERTS_PER_QUAD > MAX_VERTS_PER_FLUSH) {
-            flush();
-        }
-        activeTexId = texId;
+        TexBucket bucket = acquireActiveBucket(texId);
         int rgba = packRgbaCached(r, g, b, a);
 
         float x0Top = posX + italicOff;
@@ -169,70 +294,96 @@ public final class FastFontBatcher {
         float x1Bot = posX + glyphW - italicOff;
         float y0 = posY;
         float y1 = posY + 7.99F;
-        float z = 0.0F;
 
-        if (cpuTransformActive) {
-            x0Top = cpuOffsetX + x0Top * cpuScale;
-            x0Bot = cpuOffsetX + x0Bot * cpuScale;
-            x1Top = cpuOffsetX + x1Top * cpuScale;
-            x1Bot = cpuOffsetX + x1Bot * cpuScale;
-            y0 = cpuOffsetY + y0 * cpuScale;
-            y1 = cpuOffsetY + y1 * cpuScale;
-            z = cpuOffsetZ;
-        }
-
-        ByteBuffer buf = ensureBuffer();
-        int off = batchedVertices * VERTEX_STRIDE_BYTES;
+        ByteBuffer buf = bucket.ensureBuf();
+        int off = bucket.verts * VERTEX_STRIDE_BYTES;
         int quadBytes = VERTS_PER_QUAD * VERTEX_STRIDE_BYTES;
         if (off < 0 || off + quadBytes > buf.capacity()) {
             return;
         }
-        if (batchedVertices == 0 || buf.limit() < off + quadBytes) {
+        if (bucket.verts == 0 || buf.limit() < off + quadBytes) {
             buf.clear();
         }
         // Ordre QuadIndexBuffer {0,1,2, 2,3,0} : v0=TL, v1=BL, v2=BR, v3=TR (winding strictement identique Vanilla)
-        putVertex(buf, off, x0Top, y0, z, u0, v0, rgba);
-        putVertex(buf, off + 24, x0Bot, y1, z, u0, v1, rgba);
-        putVertex(buf, off + 48, x1Bot, y1, z, u1, v1, rgba);
-        putVertex(buf, off + 72, x1Top, y0, z, u1, v0, rgba);
-        batchedVertices += VERTS_PER_QUAD;
+        if (cpuBasis3DActive) {
+            putVertexBasis3D(buf, off, x0Top, y0, u0, v0, rgba);
+            putVertexBasis3D(buf, off + 24, x0Bot, y1, u0, v1, rgba);
+            putVertexBasis3D(buf, off + 48, x1Bot, y1, u1, v1, rgba);
+            putVertexBasis3D(buf, off + 72, x1Top, y0, u1, v0, rgba);
+        } else if (cpuTransformActive) {
+            float z = cpuOffsetZ;
+            putVertex(buf, off, cpuOffsetX + x0Top * cpuScale, cpuOffsetY + y0 * cpuScale, z, u0, v0, rgba);
+            putVertex(buf, off + 24, cpuOffsetX + x0Bot * cpuScale, cpuOffsetY + y1 * cpuScale, z, u0, v1, rgba);
+            putVertex(buf, off + 48, cpuOffsetX + x1Bot * cpuScale, cpuOffsetY + y1 * cpuScale, z, u1, v1, rgba);
+            putVertex(buf, off + 72, cpuOffsetX + x1Top * cpuScale, cpuOffsetY + y0 * cpuScale, z, u1, v0, rgba);
+        } else {
+            putVertex(buf, off, x0Top, y0, 0.0F, u0, v0, rgba);
+            putVertex(buf, off + 24, x0Bot, y1, 0.0F, u0, v1, rgba);
+            putVertex(buf, off + 48, x1Bot, y1, 0.0F, u1, v1, rgba);
+            putVertex(buf, off + 72, x1Top, y0, 0.0F, u1, v0, rgba);
+        }
+        bucket.verts += VERTS_PER_QUAD;
     }
 
     /**
-     * Accumule un quad de décoration sans texture (§m barré / §n souligné) dessiné en 1 seul draw au flush.
+     * Accumule un quad de décoration sans texture (§m barré / §n souligné) dans la banque active (shadow ou fg).
      */
     public static void appendDecorationQuad(
             float x0, float y0, float x1, float y1, float r, float g, float b, float a
     ) {
-        if (batchedDecorVertices + VERTS_PER_QUAD > MAX_DECOR_VERTS) {
+        boolean isShadow = shadowPass;
+        int curVerts = isShadow ? shadowDecorVerts : fgDecorVerts;
+        if (curVerts + VERTS_PER_QUAD > MAX_DECOR_VERTS) {
             flush();
+            curVerts = 0;
         }
         int rgba = packRgbaCached(r, g, b, a);
-        float z = 0.0F;
-        if (cpuTransformActive) {
-            x0 = cpuOffsetX + x0 * cpuScale;
-            x1 = cpuOffsetX + x1 * cpuScale;
-            y0 = cpuOffsetY + y0 * cpuScale;
-            y1 = cpuOffsetY + y1 * cpuScale;
-            z = cpuOffsetZ;
-        }
-
-        ByteBuffer dbuf = ensureDecorBuffer();
-        int off = batchedDecorVertices * VERTEX_STRIDE_BYTES;
+        ByteBuffer dbuf = isShadow ? ensureShadowDecorBuffer() : ensureFgDecorBuffer();
+        int off = curVerts * VERTEX_STRIDE_BYTES;
         int quadBytes = VERTS_PER_QUAD * VERTEX_STRIDE_BYTES;
         if (off < 0 || off + quadBytes > dbuf.capacity()) {
             return;
         }
-        if (batchedDecorVertices == 0 || dbuf.limit() < off + quadBytes) {
+        if (curVerts == 0 || dbuf.limit() < off + quadBytes) {
             dbuf.clear();
         }
 
         // Quad plein CCW : TL, BL, BR, TR (correspond à {0,1,2, 2,3,0})
-        putVertex(dbuf, off, x0, y0, z, 0.0F, 0.0F, rgba);
-        putVertex(dbuf, off + 24, x0, y1, z, 0.0F, 0.0F, rgba);
-        putVertex(dbuf, off + 48, x1, y1, z, 0.0F, 0.0F, rgba);
-        putVertex(dbuf, off + 72, x1, y0, z, 0.0F, 0.0F, rgba);
-        batchedDecorVertices += VERTS_PER_QUAD;
+        if (cpuBasis3DActive) {
+            putVertexBasis3D(dbuf, off, x0, y0, 0.0F, 0.0F, rgba);
+            putVertexBasis3D(dbuf, off + 24, x0, y1, 0.0F, 0.0F, rgba);
+            putVertexBasis3D(dbuf, off + 48, x1, y1, 0.0F, 0.0F, rgba);
+            putVertexBasis3D(dbuf, off + 72, x1, y0, 0.0F, 0.0F, rgba);
+        } else if (cpuTransformActive) {
+            float tx0 = cpuOffsetX + x0 * cpuScale;
+            float tx1 = cpuOffsetX + x1 * cpuScale;
+            float ty0 = cpuOffsetY + y0 * cpuScale;
+            float ty1 = cpuOffsetY + y1 * cpuScale;
+            float z = cpuOffsetZ;
+            putVertex(dbuf, off, tx0, ty0, z, 0.0F, 0.0F, rgba);
+            putVertex(dbuf, off + 24, tx0, ty1, z, 0.0F, 0.0F, rgba);
+            putVertex(dbuf, off + 48, tx1, ty1, z, 0.0F, 0.0F, rgba);
+            putVertex(dbuf, off + 72, tx1, ty0, z, 0.0F, 0.0F, rgba);
+        } else {
+            putVertex(dbuf, off, x0, y0, 0.0F, 0.0F, 0.0F, rgba);
+            putVertex(dbuf, off + 24, x0, y1, 0.0F, 0.0F, 0.0F, rgba);
+            putVertex(dbuf, off + 48, x1, y1, 0.0F, 0.0F, 0.0F, rgba);
+            putVertex(dbuf, off + 72, x1, y0, 0.0F, 0.0F, 0.0F, rgba);
+        }
+        if (isShadow) {
+            shadowDecorVerts = curVerts + VERTS_PER_QUAD;
+        } else {
+            fgDecorVerts = curVerts + VERTS_PER_QUAD;
+        }
+    }
+
+    private static void putVertexBasis3D(ByteBuffer buf, int off, float lx, float ly, float u, float v, int rgba) {
+        buf.putFloat(off, basisOx + lx * basisRx + ly * basisDx);
+        buf.putFloat(off + 4, basisOy + lx * basisRy + ly * basisDy);
+        buf.putFloat(off + 8, basisOz + lx * basisRz + ly * basisDz);
+        buf.putFloat(off + 12, u);
+        buf.putFloat(off + 16, v);
+        buf.putInt(off + 20, rgba);
     }
 
     private static void putVertex(ByteBuffer buf, int off, float x, float y, float z, float u, float v, int rgba) {
@@ -268,7 +419,7 @@ public final class FastFontBatcher {
     }
 
     public static void flushIfPending() {
-        if (batchedVertices > 0 || batchedDecorVertices > 0) {
+        if (hasAnyPendingVertices()) {
             flush();
         }
     }
@@ -276,18 +427,46 @@ public final class FastFontBatcher {
     // --- Helpers de test unitaire (sans contexte GL) ---
 
     static ByteBuffer prepareFlushSliceForTest() {
-        int verts = batchedVertices;
-        batchedVertices = 0;
-        ByteBuffer buf = ensureBuffer();
+        if (fgBucketCount > 0) {
+            TexBucket b = fgBuckets[0];
+            int verts = b.verts;
+            b.verts = 0;
+            b.texId = -1;
+            fgBucketCount = 0;
+            ByteBuffer buf = b.ensureBuf();
+            buf.position(0);
+            buf.limit(verts * VERTEX_STRIDE_BYTES);
+            return buf;
+        }
+        if (shadowBucketCount > 0) {
+            TexBucket b = shadowBuckets[0];
+            int verts = b.verts;
+            b.verts = 0;
+            b.texId = -1;
+            shadowBucketCount = 0;
+            ByteBuffer buf = b.ensureBuf();
+            buf.position(0);
+            buf.limit(verts * VERTEX_STRIDE_BYTES);
+            return buf;
+        }
+        ByteBuffer buf = fgBuckets[0].ensureBuf();
         buf.position(0);
-        buf.limit(verts * VERTEX_STRIDE_BYTES);
+        buf.limit(0);
         return buf;
     }
 
     static ByteBuffer prepareDecorSliceForTest() {
-        int verts = batchedDecorVertices;
-        batchedDecorVertices = 0;
-        ByteBuffer buf = ensureDecorBuffer();
+        if (fgDecorVerts > 0) {
+            int verts = fgDecorVerts;
+            fgDecorVerts = 0;
+            ByteBuffer buf = ensureFgDecorBuffer();
+            buf.position(0);
+            buf.limit(verts * VERTEX_STRIDE_BYTES);
+            return buf;
+        }
+        int verts = shadowDecorVerts;
+        shadowDecorVerts = 0;
+        ByteBuffer buf = ensureShadowDecorBuffer();
         buf.position(0);
         buf.limit(verts * VERTEX_STRIDE_BYTES);
         return buf;
@@ -301,19 +480,60 @@ public final class FastFontBatcher {
         ringWriteVert = 0;
     }
 
-    private static void clearScratchBuffers() {
-        if (vertexBuffer != null) {
-            vertexBuffer.clear();
+    static java.util.List<String> drainFlushOrderForTest() {
+        java.util.ArrayList<String> order = new java.util.ArrayList<String>();
+        for (int i = 0; i < shadowBucketCount; i++) {
+            TexBucket b = shadowBuckets[i];
+            if (b.verts > 0 && b.texId > 0) {
+                order.add("shadow:" + b.texId + ":" + b.verts);
+            }
         }
-        if (decorBuffer != null) {
-            decorBuffer.clear();
+        if (shadowDecorVerts > 0) {
+            order.add("shadowDecor:" + shadowDecorVerts);
+        }
+        for (int i = 0; i < fgBucketCount; i++) {
+            TexBucket b = fgBuckets[i];
+            if (b.verts > 0 && b.texId > 0) {
+                order.add("fg:" + b.texId + ":" + b.verts);
+            }
+        }
+        if (fgDecorVerts > 0) {
+            order.add("fgDecor:" + fgDecorVerts);
+        }
+        finishFlushReset();
+        return order;
+    }
+
+    private static void clearScratchBuffers() {
+        for (int i = 0; i < MAX_BUCKETS; i++) {
+            TexBucket sb = shadowBuckets[i];
+            sb.verts = 0;
+            sb.texId = -1;
+            if (sb.buf != null) {
+                sb.buf.clear();
+            }
+            TexBucket fb = fgBuckets[i];
+            fb.verts = 0;
+            fb.texId = -1;
+            if (fb.buf != null) {
+                fb.buf.clear();
+            }
+        }
+        if (shadowDecorBuf != null) {
+            shadowDecorBuf.clear();
+        }
+        if (fgDecorBuf != null) {
+            fgDecorBuf.clear();
         }
     }
 
     static void finishFlushReset() {
         clearScratchBuffers();
-        batchedVertices = 0;
-        batchedDecorVertices = 0;
+        shadowBucketCount = 0;
+        fgBucketCount = 0;
+        shadowDecorVerts = 0;
+        fgDecorVerts = 0;
+        shadowPass = false;
     }
 
     private static int advanceRingWriteVert(int verts) {
@@ -427,30 +647,63 @@ public final class FastFontBatcher {
         }
     }
 
+    private static int drawBucketBank(TexBucket[] bank, int count, int boundTex, boolean useRingVao, boolean useLegacyVbo) {
+        for (int i = 0; i < count; i++) {
+            TexBucket b = bank[i];
+            if (b.verts > 0 && b.texId > 0 && b.buf != null) {
+                if (b.texId != boundTex) {
+                    GlStateManager.bindTexture(b.texId);
+                    boundTex = b.texId;
+                }
+                drawBatchBuffer(b.buf, b.verts, true, useRingVao, useLegacyVbo);
+            }
+        }
+        return boundTex;
+    }
+
     public static void flush() {
-        int verts = batchedVertices;
-        int decorVerts = batchedDecorVertices;
-        if (verts <= 0 && decorVerts <= 0) {
-            finishFlushReset();
+        int sCount = shadowBucketCount;
+        int fCount = fgBucketCount;
+        int sDecor = shadowDecorVerts;
+        int fDecor = fgDecorVerts;
+        if (sCount <= 0 && fCount <= 0 && sDecor <= 0 && fDecor <= 0) {
+            clearScratchBuffers();
+            shadowBucketCount = 0;
+            fgBucketCount = 0;
+            shadowDecorVerts = 0;
+            fgDecorVerts = 0;
             return;
         }
-        batchedVertices = 0;
-        batchedDecorVertices = 0;
-        int texId = activeTexId;
+        shadowBucketCount = 0;
+        fgBucketCount = 0;
+        shadowDecorVerts = 0;
+        fgDecorVerts = 0;
 
         int mode = resolveCaps();
         boolean useRingVao = (mode == 1) && !vboFailed;
         boolean useLegacyVbo = !useRingVao && (mode == 2) && !vboFailed;
 
         try {
-            if (verts > 0 && texId > 0) {
-                GlStateManager.bindTexture(texId);
-                drawBatchBuffer(ensureBuffer(), verts, true, useRingVao, useLegacyVbo);
+            // Ordre strict garanti : shadowBuckets -> shadowDecor -> fgBuckets -> fgDecor
+            int boundTex = -1;
+            if (sCount > 0) {
+                boundTex = drawBucketBank(shadowBuckets, sCount, boundTex, useRingVao, useLegacyVbo);
             }
-            if (decorVerts > 0) {
+            if (sDecor > 0 && shadowDecorBuf != null) {
                 GlStateManager.disableTexture2D();
                 try {
-                    drawBatchBuffer(ensureDecorBuffer(), decorVerts, false, useRingVao, useLegacyVbo);
+                    drawBatchBuffer(shadowDecorBuf, sDecor, false, useRingVao, useLegacyVbo);
+                } finally {
+                    GlStateManager.enableTexture2D();
+                }
+            }
+            if (fCount > 0) {
+                drawBucketBank(fgBuckets, fCount, boundTex, useRingVao, useLegacyVbo);
+            }
+            if (fDecor > 0 && fgDecorBuf != null) {
+                GlStateManager.disableTexture2D();
+                try {
+                    drawBatchBuffer(fgDecorBuf, fDecor, false, useRingVao, useLegacyVbo);
                 } finally {
                     GlStateManager.enableTexture2D();
                 }
@@ -536,7 +789,6 @@ public final class FastFontBatcher {
 
     public static void invalidateGlState() {
         flushIfPending();
-        activeTexId = -1;
         colorCacheValid = false;
         finishFlushReset();
     }
@@ -545,12 +797,17 @@ public final class FastFontBatcher {
         invalidateGlState();
         outerBatchDepth = 0;
         clearCpuTransform();
+        clearCpuBasis3D();
         glyphVaoId = GlStateCache.deleteVaoSafe(glyphVaoId);
         decorVaoId = GlStateCache.deleteVaoSafe(decorVaoId);
         vaoRingGeneration = -1;
         RING.destroy();
-        vertexBuffer = null;
-        decorBuffer = null;
+        for (int i = 0; i < MAX_BUCKETS; i++) {
+            shadowBuckets[i].buf = null;
+            fgBuckets[i].buf = null;
+        }
+        shadowDecorBuf = null;
+        fgDecorBuf = null;
         ringWriteVert = 0;
         capsState = 0;
         vboFailed = false;

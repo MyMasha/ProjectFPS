@@ -560,7 +560,7 @@ public final class BorderlessWindowHelper {
     }
 
     public static int[] computeActiveBorderlessBounds(int deskW, int deskH) {
-        if (!PureFPSConfig.borderlessDwmSafe && !VulkanBackendHelper.isVulkanActive()) {
+        if (!PureFPSConfig.borderlessDwmSafe) {
             return new int[]{0, 0, clampDim(deskW, 854), clampDim(deskH, 480)};
         }
         return computeDwmSafeBorderlessBounds(deskW, deskH);
@@ -650,7 +650,7 @@ public final class BorderlessWindowHelper {
     /**
      * Bascule en direct (sans redémarrer) entre :
      * - "windowed"   : fenêtre décorée redimensionnable (WS_OVERLAPPEDWINDOW, 1280x720 centrée)
-     * - "borderless" : fenêtre sans bordure couvrant le moniteur (+1px si borderlessDwmSafe ou Vulkan)
+     * - "borderless" : fenêtre sans bordure couvrant le moniteur (+1px si borderlessDwmSafe)
      * - "fullscreen" : plein écran exclusif natif (Display.setFullscreen(true))
      */
     public static void applyDisplayModeLive(Minecraft mc, String mode) {
@@ -830,15 +830,25 @@ public final class BorderlessWindowHelper {
         }
     }
 
+    public static final long UNFOCUSED_GRACE_NS = 1_500_000_000L;
+
     private static Object cachedDisplayImplForHwnd = null;
     private static long cachedHwndValue = 0L;
     private static Pointer cachedHwndPointer = null;
     private static volatile boolean cachedDisplayCreated = false;
     private static volatile boolean cachedDisplayActive = true;
+    private static volatile long cachedFocusLostAtNs = 0L;
 
     public static void updateCachedDisplayState(boolean created, boolean active) {
+        boolean wasActive = cachedDisplayActive;
         cachedDisplayCreated = created;
         cachedDisplayActive = active;
+        if (!created || active) {
+            cachedFocusLostAtNs = 0L;
+        } else if (wasActive || cachedFocusLostAtNs == 0L) {
+            long now = System.nanoTime();
+            cachedFocusLostAtNs = (now == 0L) ? 1L : now;
+        }
         if (!created) {
             cachedDisplayImplForHwnd = null;
             cachedHwndValue = 0L;
@@ -853,6 +863,21 @@ public final class BorderlessWindowHelper {
 
     public static boolean isCachedDisplayActive() {
         return cachedDisplayActive;
+    }
+
+    public static boolean isUnfocusedGraceElapsed(long graceNs) {
+        if (cachedDisplayActive || !cachedDisplayCreated) {
+            return false;
+        }
+        long lostAt = cachedFocusLostAtNs;
+        if (lostAt == 0L) {
+            return false;
+        }
+        return (System.nanoTime() - lostAt) >= Math.max(0L, graceNs);
+    }
+
+    static void setFocusLostAtNsForTest(long focusLostAtNs) {
+        cachedFocusLostAtNs = focusLostAtNs;
     }
 
     private static Pointer getCachedHwndPointer(long hwndVal) {

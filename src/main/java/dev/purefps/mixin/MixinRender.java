@@ -2,6 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.MixinBridges;
+import dev.purefps.core.EntityShadowBatcher;
 import dev.purefps.core.FastNametagRenderer;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.renderer.culling.ICamera;
@@ -27,6 +28,9 @@ public abstract class MixinRender<T extends Entity> {
     @Shadow
     @Final
     protected RenderManager renderManager;
+
+    @Shadow
+    protected float shadowSize;
 
     @Shadow
     protected abstract void renderName(T entity, double x, double y, double z);
@@ -101,6 +105,21 @@ public abstract class MixinRender<T extends Entity> {
         double dz = entityIn.posZ - this.renderManager.viewerPosZ;
         if ((dx * dx + dy * dy + dz * dz) > 576.0D) {
             ci.cancel();
+            return;
+        }
+        if (EntityShadowBatcher.isBatching() && this.shadowSize > 0.0F) {
+            if (EntityShadowBatcher.submitShadow(
+                    (Render<?>) (Object) this,
+                    entityIn,
+                    x,
+                    y,
+                    z,
+                    shadowAlpha,
+                    partialTicks,
+                    this.shadowSize
+            )) {
+                ci.cancel();
+            }
         }
     }
 

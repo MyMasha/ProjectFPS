@@ -102,10 +102,12 @@ public abstract class MixinMinecraft {
                 if (!Display.isVisible()) {
                     return baseUnfocused;
                 }
-                if (this.theWorld == null || this.currentScreen != null) {
-                    return Math.max(30, baseUnfocused);
+                if (BorderlessWindowHelper.isUnfocusedGraceElapsed(BorderlessWindowHelper.UNFOCUSED_GRACE_NS)) {
+                    if (this.theWorld == null || this.currentScreen != null) {
+                        return Math.max(30, baseUnfocused);
+                    }
+                    return Math.max(60, baseUnfocused);
                 }
-                return Math.max(60, baseUnfocused);
             }
         }
         if (this.theWorld == null && this.currentScreen != null) {
@@ -322,6 +324,8 @@ public abstract class MixinMinecraft {
             try { dev.purefps.core.FastFontBatcher.deleteGlResources(); } catch (Throwable ignored) {}
             try { dev.purefps.client.ui.SmoothFontRenderer.disposeAll(); } catch (Throwable ignored) {}
             try { dev.purefps.core.EntityModelBatcher.cleanup(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.EntityShadowBatcher.cleanup(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.TileEntityBatcher.cleanup(); } catch (Throwable ignored) {}
             try { dev.purefps.core.FastItemModelCache.clear(); } catch (Throwable ignored) {}
             try { dev.purefps.core.ImmediateVboUploader.cleanup(); } catch (Throwable ignored) {}
             try { dev.purefps.core.ChunkRegionManager.clearAll(); } catch (Throwable ignored) {}

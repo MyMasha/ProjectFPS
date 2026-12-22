@@ -255,12 +255,21 @@ public final class TerrainShaderProgram {
      * Retourne false pour basculer proprement sur le chemin fixed-function existant.
      */
     public static boolean beginLayer() {
+        return beginLayer(false);
+    }
+
+    /**
+     * Active le shader terrain pour la passe courante.
+     * Lorsque allowBlend est true (couche TRANSLUCENT), GL_BLEND reste autorisé :
+     * VS_SRC/FS_SRC préservent intégralement color.a = tex.a * vColor.a et discard <= uAlphaTestRef.
+     */
+    public static boolean beginLayer(boolean allowBlend) {
         if (!ensureStateReflectionReady() || !ensureShaderReady() || programId <= 0) {
             return false;
         }
         try {
-            // Garde de sécurité : si un état spécial est actif (blend/lighting/logicOp), fallback fixed-function
-            if (boolCurrentStateField.getBoolean(blendBoolObj)
+            // Garde de sécurité : si un état spécial est actif (blend si non autorisé / lighting / logicOp), fallback fixed-function
+            if ((!allowBlend && boolCurrentStateField.getBoolean(blendBoolObj))
                     || boolCurrentStateField.getBoolean(lightingBoolObj)
                     || boolCurrentStateField.getBoolean(colorLogicBoolObj)) {
                 return false;

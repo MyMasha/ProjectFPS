@@ -17,6 +17,10 @@ import net.minecraft.client.gui.GuiScreen;
  */
 public final class MenuUnloadManager {
 
+    public interface TablistCacheTarget {
+        void purefps$invalidateTabCache();
+    }
+
     private MenuUnloadManager() {
     }
 
@@ -53,6 +57,10 @@ public final class MenuUnloadManager {
         OcclusionCuller.setActiveCamera(null);
         RenderContexts.clearLivingRefs();
         RealPingEstimator.reset();
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc != null && mc.ingameGUI != null && mc.ingameGUI.getTabList() instanceof TablistCacheTarget) {
+            ((TablistCacheTarget) mc.ingameGUI.getTabList()).purefps$invalidateTabCache();
+        }
         PureFPSConfig.unloadedIslandCoresTotal = 0;
         PureFPSConfig.throttledStaticUpdatesTotal = 0;
     }

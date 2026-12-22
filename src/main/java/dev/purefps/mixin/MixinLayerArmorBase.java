@@ -15,6 +15,7 @@ import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.item.ItemArmor;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.ResourceLocation;
+import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -34,6 +35,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(LayerArmorBase.class)
 public abstract class MixinLayerArmorBase<T extends ModelBase> {
+
+    @Shadow
+    @Final
+    protected static ResourceLocation ENCHANTED_ITEM_GLINT_RES;
 
     @Shadow
     @Final
@@ -104,19 +109,21 @@ public abstract class MixinLayerArmorBase<T extends ModelBase> {
     @Unique
     private boolean purefps$inMergedLayer = false;
 
-    // Tampons zéro-allocation pour grouper les 3 slots layer_1 (4 = casque, 3 = plastron, 1 = bottes)
+    // Tampons zéro-allocation pour grouper les 4 slots d'armure (4 = casque, 3 = plastron, 2 = jambières, 1 = bottes)
     @Unique
-    private final int[] purefps$l1Slots = new int[3];
+    private final int[] purefps$l1Slots = new int[4];
     @Unique
-    private final ModelBase[] purefps$l1Models = new ModelBase[3];
+    private final ModelBase[] purefps$l1Models = new ModelBase[4];
     @Unique
-    private final ResourceLocation[] purefps$l1Tex = new ResourceLocation[3];
+    private final ResourceLocation[] purefps$l1Tex = new ResourceLocation[4];
     @Unique
-    private final boolean[] purefps$l1Dyed = new boolean[3];
+    private final boolean[] purefps$l1Dyed = new boolean[4];
     @Unique
-    private final boolean[] purefps$l1Glint = new boolean[3];
+    private final boolean[] purefps$l1Glint = new boolean[4];
     @Unique
-    private final boolean[] purefps$l1Done = new boolean[3];
+    private final boolean[] purefps$l1Batchable = new boolean[4];
+    @Unique
+    private final boolean[] purefps$l1Done = new boolean[4];
 
     @Inject(
             method = "getArmorResource(Lnet/minecraft/entity/Entity;Lnet/minecraft/item/ItemStack;ILjava/lang/String;)Lnet/minecraft/util/ResourceLocation;",
@@ -198,8 +205,9 @@ public abstract class MixinLayerArmorBase<T extends ModelBase> {
         ci.cancel();
         try {
             int count = 0;
-            for (int idx = 0; idx < 3; idx++) {
-                int slot = (idx == 0) ? 4 : ((idx == 1) ? 3 : 1);
+            boolean hasBatchableGlint = false;
+            for (int idx = 0; idx < 4; idx++) {
+                int slot = 4 - idx;
                 ItemStack stack = this.getCurrentArmor(entity, slot);
                 if (stack == null || !(stack.getItem() instanceof ItemArmor)) {
                     continue;
@@ -215,21 +223,27 @@ public abstract class MixinLayerArmorBase<T extends ModelBase> {
                 if (model == null) {
                     continue;
                 }
+                boolean isLeggings = (slot == 2);
                 boolean dyed = itemArmor.getColor(stack) != -1;
                 boolean batchable = EntityModelBatcher.isBatchableLivingModel(model);
+                boolean glint = !this.skipRenderGlint && stack.hasEffect();
                 ResourceLocation tex = (!dyed && batchable)
-                        ? this.getArmorResource(entity, stack, 1, null)
+                        ? this.getArmorResource(entity, stack, isLeggings ? 2 : 1, null)
                         : null;
                 this.purefps$l1Slots[count] = slot;
                 this.purefps$l1Models[count] = model;
                 this.purefps$l1Tex[count] = tex;
                 this.purefps$l1Dyed[count] = dyed;
-                this.purefps$l1Glint[count] = !this.skipRenderGlint && stack.hasEffect();
+                this.purefps$l1Glint[count] = glint;
+                this.purefps$l1Batchable[count] = batchable;
                 this.purefps$l1Done[count] = false;
+                if (glint && batchable) {
+                    hasBatchableGlint = true;
+                }
                 count++;
             }
 
-            // Passe 1 : regroupe les slots layer_1 non teintés partageant la même texture en un seul batch GPU
+            // Passe 1 : regroupe les slots non teintés partageant la même texture en un seul batch GPU
             for (int i = 0; i < count; i++) {
                 if (this.purefps$l1Done[i] || this.purefps$l1Dyed[i] || this.purefps$l1Tex[i] == null) {
                     continue;
@@ -259,32 +273,99 @@ public abstract class MixinLayerArmorBase<T extends ModelBase> {
                 }
             }
 
-            // Passe 2 : armures teintées (cuir + overlay) ou modèles moddés non-batchables via le chemin vanilla
-            for (int i = 0; i < count; i++) {
-                if (!this.purefps$l1Done[i]) {
-                    this.purefps$l1Done[i] = true;
-                    this.purefps$l1Glint[i] = false;
-                    this.renderLayer(entity, limbSwing, limbSwingAmount, partialTicks, ageInTicks, netHeadYaw, headPitch, scale, this.purefps$l1Slots[i]);
+            // Passe 2 : armures teintées (cuir + overlay) ou modèles moddés non-batchables via le chemin vanilla (sans glint)
+            boolean savedSkipGlint = this.skipRenderGlint;
+            try {
+                this.skipRenderGlint = true;
+                for (int i = 0; i < count; i++) {
+                    if (!this.purefps$l1Done[i]) {
+                        this.purefps$l1Done[i] = true;
+                        this.renderLayer(entity, limbSwing, limbSwingAmount, partialTicks, ageInTicks, netHeadYaw, headPitch, scale, this.purefps$l1Slots[i]);
+                    }
+                }
+            } finally {
+                this.skipRenderGlint = savedSkipGlint;
+            }
+
+            // Passe 3 : reflets d'enchantement fusionnés (1 upload CPU->GPU, 2 draws au lieu de jusqu'à 8)
+            boolean fallbackBatchableGlint = false;
+            if (hasBatchableGlint) {
+                int glintVerts;
+                int prevDepth = EntityModelBatcher.getBatchDepth();
+                EntityModelBatcher.beginBatch();
+                try {
+                    for (int i = 0; i < count; i++) {
+                        if (this.purefps$l1Glint[i] && this.purefps$l1Batchable[i]) {
+                            T modelI = (T) this.purefps$l1Models[i];
+                            this.setModelPartVisible(modelI, this.purefps$l1Slots[i]);
+                            modelI.render(entity, limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale);
+                        }
+                    }
+                    glintVerts = EntityModelBatcher.endBatchAndUploadSlice();
+                } catch (RuntimeException | Error t) {
+                    while (EntityModelBatcher.getBatchDepth() > prevDepth) {
+                        EntityModelBatcher.abortBatch();
+                    }
+                    throw t;
+                } finally {
+                    while (EntityModelBatcher.getBatchDepth() > prevDepth) {
+                        EntityModelBatcher.abortBatch();
+                    }
+                }
+
+                if (glintVerts > 0) {
+                    float glintTime = (float) entity.ticksExisted + partialTicks;
+                    this.renderer.bindTexture(ENCHANTED_ITEM_GLINT_RES);
+                    GlStateManager.enableBlend();
+                    GlStateManager.depthFunc(GL11.GL_EQUAL);
+                    GlStateManager.depthMask(false);
+                    GlStateManager.color(0.5F, 0.5F, 0.5F, 1.0F);
+                    GlStateManager.disableLighting();
+                    GlStateManager.blendFunc(GL11.GL_SRC_COLOR, GL11.GL_ONE);
+                    float f7 = 0.76F;
+                    GlStateManager.color(0.5F * f7, 0.25F * f7, 0.8F * f7, 1.0F);
+                    try {
+                        for (int pass = 0; pass < 2; pass++) {
+                            GlStateManager.matrixMode(GL11.GL_TEXTURE);
+                            GlStateManager.loadIdentity();
+                            float texScale = 0.33333334F;
+                            GlStateManager.scale(texScale, texScale, texScale);
+                            GlStateManager.rotate(30.0F - (float) pass * 60.0F, 0.0F, 0.0F, 1.0F);
+                            GlStateManager.translate(0.0F, glintTime * (0.001F + (float) pass * 0.003F) * 20.0F, 0.0F);
+                            GlStateManager.matrixMode(GL11.GL_MODELVIEW);
+                            EntityModelBatcher.drawLastSlice();
+                        }
+                    } finally {
+                        EntityModelBatcher.clearLastSlice();
+                        GlStateManager.matrixMode(GL11.GL_TEXTURE);
+                        GlStateManager.loadIdentity();
+                        GlStateManager.matrixMode(GL11.GL_MODELVIEW);
+                        GlStateManager.enableLighting();
+                        GlStateManager.depthMask(true);
+                        GlStateManager.depthFunc(GL11.GL_LEQUAL);
+                        GlStateManager.disableBlend();
+                        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                    }
+                } else if (glintVerts < 0) {
+                    fallbackBatchableGlint = true;
                 }
             }
 
-            // Passe 3 : reflets d'enchantement APRÈS endBatch() pour préserver les transforms GL_TEXTURE
+            // Fallback glint vanilla pour les modèles moddés non-batchables (ou overflow de slice)
             for (int i = 0; i < count; i++) {
-                if (this.purefps$l1Glint[i]) {
+                if (this.purefps$l1Glint[i] && (!this.purefps$l1Batchable[i] || fallbackBatchableGlint)) {
                     T modelI = (T) this.purefps$l1Models[i];
                     this.setModelPartVisible(modelI, this.purefps$l1Slots[i]);
                     this.renderGlint(entity, modelI, limbSwing, limbSwingAmount, partialTicks, ageInTicks, netHeadYaw, headPitch, scale);
                 }
             }
-
-            // Passe 4 : jambières (layer_2)
-            this.renderLayer(entity, limbSwing, limbSwingAmount, partialTicks, ageInTicks, netHeadYaw, headPitch, scale, 2);
         } finally {
-            for (int k = 0; k < 3; k++) {
+            for (int k = 0; k < 4; k++) {
                 this.purefps$l1Models[k] = null;
                 this.purefps$l1Tex[k] = null;
                 this.purefps$l1Done[k] = false;
                 this.purefps$l1Glint[k] = false;
+                this.purefps$l1Batchable[k] = false;
             }
             this.purefps$inMergedLayer = false;
             this.purefps$restoreGlintLod();

@@ -86,6 +86,17 @@ public final class EntityModelBatcher {
     private static int vaoEboId = -1;
     private static boolean vaoIndexed = false;
 
+    // État de la dernière tranche GPU retenue pour replay multi-passes (ex. glint armure 2 passes / 1 upload)
+    private static int sliceOverflowFlushes = 0;
+    private static boolean lastSliceValid = false;
+    private static int lastSliceVboId = -1;
+    private static int lastSliceGeneration = -1;
+    private static int lastSliceEboId = -1;
+    private static int lastSliceFirstVert = 0;
+    private static int lastSliceVertCount = 0;
+    private static boolean lastSliceIndexed = false;
+    private static boolean lastSliceUseVao = false;
+
     static {
         setIdentity(0);
     }
@@ -166,6 +177,8 @@ public final class EntityModelBatcher {
             resetStack();
             queuedVerts = 0;
             writeByteOffset = 0;
+            sliceOverflowFlushes = 0;
+            clearLastSlice();
             CPU_BUF.clear();
             batchIndexed = ensureIndexedReady();
             capturing = true;
@@ -194,8 +207,139 @@ public final class EntityModelBatcher {
         batchIndexed = false;
         queuedVerts = 0;
         writeByteOffset = 0;
+        sliceOverflowFlushes = 0;
+        clearLastSlice();
         CPU_BUF.clear();
         resetStack();
+    }
+
+    /**
+     * Termine un batch et upload ses sommets UNE seule fois dans le ring buffer GPU sans dessiner,
+     * afin de pouvoir redessiner la même tranche plusieurs fois via {@link #drawLastSlice()}.
+     * Retourne le nombre de sommets retenus (> 0), 0 si vide, ou -1 en cas d'overflow/échec.
+     */
+    public static int endBatchAndUploadSlice() {
+        if (batchDepth <= 0) {
+            return 0;
+        }
+        batchDepth--;
+        if (batchDepth > 0) {
+            return 0;
+        }
+        capturing = false;
+        clearLastSlice();
+        try {
+            int count = queuedVerts;
+            int byteLen = writeByteOffset;
+            boolean overflowed = sliceOverflowFlushes > 0;
+            queuedVerts = 0;
+            writeByteOffset = 0;
+            sliceOverflowFlushes = 0;
+
+            if (overflowed) {
+                if (count > 0) {
+                    queuedVerts = count;
+                    writeByteOffset = byteLen;
+                    flush();
+                } else {
+                    CPU_BUF.clear();
+                }
+                return -1;
+            }
+            if (count <= 0 || !isSupported()) {
+                CPU_BUF.clear();
+                return 0;
+            }
+            final boolean useIndexed = batchIndexed;
+            if (useIndexed) {
+                count &= ~3;
+                if (count <= 0) {
+                    CPU_BUF.clear();
+                    return 0;
+                }
+            }
+            CPU_BUF.position(0);
+            CPU_BUF.limit(byteLen);
+            int eboId = -1;
+            if (useIndexed) {
+                int eboCap = Math.min(Math.max(count, MAX_BATCH_VERTS), QuadIndexBuffer.MAX_USHORT_VERTICES);
+                eboId = QuadIndexBuffer.ensureIndexBufferReady(eboCap);
+                if (eboId <= 0) {
+                    indexedSupported = false;
+                    return -1;
+                }
+            }
+            boolean wantVao = vaoSupported && (!useIndexed || gl32Supported);
+            boolean keepBound = !wantVao;
+            long byteOff = RING.upload(CPU_BUF, byteLen, keepBound);
+            if (keepBound) {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            }
+            if (byteOff < 0L) {
+                if (RING.isFailed()) {
+                    glFailed = true;
+                }
+                return -1;
+            }
+            int vboId = RING.getBufferId();
+            int gen = RING.getGeneration();
+            boolean useVao = wantVao && syncRingVao(vboId, gen, eboId, useIndexed);
+            lastSliceVboId = vboId;
+            lastSliceGeneration = gen;
+            lastSliceEboId = eboId;
+            lastSliceFirstVert = (int) (byteOff / VERTEX_STRIDE);
+            lastSliceVertCount = count;
+            lastSliceIndexed = useIndexed;
+            lastSliceUseVao = useVao;
+            lastSliceValid = true;
+            return count;
+        } finally {
+            CPU_BUF.clear();
+            resetStack();
+        }
+    }
+
+    /**
+     * Redessine la dernière tranche uploadée par {@link #endBatchAndUploadSlice()} sans aucun re-upload GPU.
+     */
+    public static void drawLastSlice() {
+        if (!lastSliceValid || lastSliceVertCount <= 0 || glFailed) {
+            return;
+        }
+        if (RING.getBufferId() != lastSliceVboId || RING.getGeneration() != lastSliceGeneration) {
+            clearLastSlice();
+            return;
+        }
+        if (lastSliceUseVao && ringVaoId > 0
+                && vaoRingGeneration == lastSliceGeneration
+                && vaoIndexed == lastSliceIndexed
+                && (!lastSliceIndexed || vaoEboId == lastSliceEboId)) {
+            GL30.glBindVertexArray(ringVaoId);
+            try {
+                if (lastSliceIndexed) {
+                    drawIndexedBaseVertexSlices(lastSliceFirstVert, lastSliceVertCount);
+                } else {
+                    GL11.glDrawArrays(GL11.GL_TRIANGLES, lastSliceFirstVert, lastSliceVertCount);
+                }
+            } finally {
+                GL30.glBindVertexArray(0);
+            }
+        } else if (lastSliceIndexed) {
+            drawIndexedNonVao(lastSliceVboId, lastSliceEboId, lastSliceFirstVert, lastSliceVertCount, false);
+        } else {
+            drawNonVao(lastSliceVboId, lastSliceFirstVert, lastSliceVertCount, false);
+        }
+    }
+
+    public static void clearLastSlice() {
+        lastSliceValid = false;
+        lastSliceVboId = -1;
+        lastSliceGeneration = -1;
+        lastSliceEboId = -1;
+        lastSliceFirstVert = 0;
+        lastSliceVertCount = 0;
+        lastSliceIndexed = false;
+        lastSliceUseVao = false;
     }
 
     // ---- Pile matricielle CPU (compatible OpenGL column-major) ----
@@ -954,6 +1098,10 @@ public final class EntityModelBatcher {
     }
 
     public static void flush() {
+        clearLastSlice();
+        if (batchDepth > 0) {
+            sliceOverflowFlushes++;
+        }
         int count = queuedVerts;
         if (count <= 0) {
             CPU_BUF.clear();

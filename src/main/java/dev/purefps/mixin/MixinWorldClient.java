@@ -69,6 +69,16 @@ public class MixinWorldClient {
         }
     }
 
+    @Inject(method = "onEntityAdded", at = @At("HEAD"))
+    private void purefps$trackDestructiveEntityAdded(Entity entityIn, CallbackInfo ci) {
+        SmartChunkUpdateScheduler.onEntityAdded(entityIn);
+    }
+
+    @Inject(method = "onEntityRemoved", at = @At("HEAD"))
+    private void purefps$trackDestructiveEntityRemoved(Entity entityIn, CallbackInfo ci) {
+        SmartChunkUpdateScheduler.onEntityRemoved(entityIn);
+    }
+
     @Inject(method = "addEntityToWorld", at = @At("HEAD"))
     private void purefps$markExplosiveOrDestructiveEntityUrgent(int entityID, Entity entityToSpawn, CallbackInfo ci) {
         if (PureFPSConfig.enabled && PureFPSConfig.smartChunkUpdates && entityToSpawn != null) {

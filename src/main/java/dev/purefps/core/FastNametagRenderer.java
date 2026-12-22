@@ -189,6 +189,23 @@ public final class FastNametagRenderer {
             RenderManager renderManager,
             FontRenderer fontRenderer
     ) {
+        renderSinglePassLabel(
+                entity, str, x, y, z, maxDistance, renderManager, fontRenderer,
+                entity != null && entity.isSneaking()
+        );
+    }
+
+    public static void renderSinglePassLabel(
+            Entity entity,
+            String str,
+            double x,
+            double y,
+            double z,
+            int maxDistance,
+            RenderManager renderManager,
+            FontRenderer fontRenderer,
+            boolean sneaking
+    ) {
         if (entity == null || str == null || str.isEmpty() || fontRenderer == null
                 || renderManager == null || renderManager.livingPlayer == null
                 || maxDistance <= 0
@@ -207,7 +224,6 @@ public final class FastNametagRenderer {
         float viewX = renderManager.playerViewX;
         int yOffset = "deadmau5".equals(str) ? -10 : 0;
         int halfWidth = fontRenderer.getStringWidth(str) >> 1;
-        boolean sneaking = entity.isSneaking();
 
         if (batchActive) {
             LabelEntry entry = acquireLabelEntry();
@@ -304,8 +320,9 @@ public final class FastNametagRenderer {
                 try {
                     for (int i = start; i < end; i++) {
                         LabelEntry e = labelQueue[i];
+                        float sneakYOff = e.sneaking ? 9.374999F : 0.0F;
                         float lx = BASIS.projectX(e.ox, e.oy, e.oz);
-                        float ly = BASIS.projectY(e.ox, e.oy, e.oz);
+                        float ly = BASIS.projectY(e.ox, e.oy, e.oz) + sneakYOff;
                         float lz = BASIS.projectZ(e.ox, e.oy, e.oz);
                         int hw = e.halfWidth;
                         int yOff = e.yOffset;
@@ -325,8 +342,9 @@ public final class FastNametagRenderer {
                 try {
                     for (int i = start; i < end; i++) {
                         LabelEntry e = labelQueue[i];
+                        float sneakYOff = e.sneaking ? 9.374999F : 0.0F;
                         float lx = BASIS.projectX(e.ox, e.oy, e.oz);
-                        float ly = BASIS.projectY(e.ox, e.oy, e.oz);
+                        float ly = BASIS.projectY(e.ox, e.oy, e.oz) + sneakYOff;
                         float lz = BASIS.projectZ(e.ox, e.oy, e.oz);
                         FastFontBatcher.setCpuTransform(lx, ly, lz, 1.0F);
                         fr.drawString(e.text, -e.halfWidth, e.yOffset, e.sneaking ? 0x20FFFFFF : -1);
@@ -338,8 +356,9 @@ public final class FastNametagRenderer {
             } else {
                 for (int i = start; i < end; i++) {
                     LabelEntry e = labelQueue[i];
+                    float sneakYOff = e.sneaking ? 9.374999F : 0.0F;
                     float lx = BASIS.projectX(e.ox, e.oy, e.oz);
-                    float ly = BASIS.projectY(e.ox, e.oy, e.oz);
+                    float ly = BASIS.projectY(e.ox, e.oy, e.oz) + sneakYOff;
                     float lz = BASIS.projectZ(e.ox, e.oy, e.oz);
                     GlStateManager.pushMatrix();
                     try {

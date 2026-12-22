@@ -106,6 +106,8 @@ public final class ChunkRegionManager {
             new WeakHashMap<WorldRenderer, SortedTranslucentIndices>();
     private static final Map<VertexBuffer, TranslucentState> TRANSLUCENT_STATES =
             new WeakHashMap<VertexBuffer, TranslucentState>();
+    private static final SortedTranslucentIndices SINGLE_QUAD_TRANSLUCENT_INDICES =
+            new SortedTranslucentIndices(null, 4, 1);
     private static boolean pendingStaticTranslucentVbo = false;
 
     private static final ThreadLocal<TranslucentSortScratch> TRANSLUCENT_SORT_SCRATCH =
@@ -377,10 +379,9 @@ public final class ChunkRegionManager {
     public static boolean canSkipVao0ClientStates(EnumWorldBlockLayer layer) {
         return PureFPSConfig.enabled
                 && PureFPSConfig.regionMultiDraw
-                && layer != EnumWorldBlockLayer.TRANSLUCENT
                 && hasGL30Vao
                 && PureFPSConfig.hardwareRegionVao
-                && isMultiDrawSupported();
+                && (layer == EnumWorldBlockLayer.TRANSLUCENT ? isSupported() : isMultiDrawSupported());
     }
 
     public static void enableBlockClientStates() {
@@ -1858,6 +1859,16 @@ public final class ChunkRegionManager {
             clearPendingTranslucentIndices(wr);
             return false;
         }
+        if (quadCount == 1 && vertexCount == 4) {
+            SortedTranslucentIndices prev;
+            synchronized (PENDING_TRANSLUCENT_INDICES) {
+                prev = PENDING_TRANSLUCENT_INDICES.put(wr, SINGLE_QUAD_TRANSLUCENT_INDICES);
+            }
+            if (prev != null) {
+                releaseTranslucentIndexBuffer(prev.indexBuffer);
+            }
+            return true;
+        }
         ByteBuffer idxBuf = acquireTranslucentIndexBuffer(quadCount * 12);
         int written = computeSortedTranslucentUshortIndices(
                 rawFloatBuffer, vertexCount, vertexIntSize, cameraX, cameraY, cameraZ, idxBuf
@@ -1902,11 +1913,38 @@ public final class ChunkRegionManager {
         }
     }
 
+    private static TranslucentState getTranslucentState(VertexBuffer vb) {
+        if (vb instanceof MixinBridges.TranslucentStateHolder) {
+            Object raw = ((MixinBridges.TranslucentStateHolder) vb).purefps$getTranslucentState();
+            return raw instanceof TranslucentState ? (TranslucentState) raw : null;
+        }
+        return TRANSLUCENT_STATES.get(vb);
+    }
+
+    private static void putTranslucentState(VertexBuffer vb, TranslucentState state) {
+        if (vb instanceof MixinBridges.TranslucentStateHolder) {
+            ((MixinBridges.TranslucentStateHolder) vb).purefps$setTranslucentState(state);
+        }
+        TRANSLUCENT_STATES.put(vb, state);
+    }
+
     public static void invalidateTranslucentState(VertexBuffer vb) {
         if (vb == null) {
             return;
         }
-        TranslucentState st = TRANSLUCENT_STATES.remove(vb);
+        TranslucentState st = null;
+        if (vb instanceof MixinBridges.TranslucentStateHolder) {
+            MixinBridges.TranslucentStateHolder holder = (MixinBridges.TranslucentStateHolder) vb;
+            Object raw = holder.purefps$getTranslucentState();
+            if (raw instanceof TranslucentState) {
+                st = (TranslucentState) raw;
+            }
+            holder.purefps$setTranslucentState(null);
+        }
+        TranslucentState mapSt = TRANSLUCENT_STATES.remove(vb);
+        if (st == null) {
+            st = mapSt;
+        }
         if (st != null && st.vaoId > 0) {
             scheduleVaoDelete(st.vaoId);
             st.vaoId = -1;
@@ -1983,19 +2021,19 @@ public final class ChunkRegionManager {
             ByteBuffer srcBytes = wr.getByteBuffer();
             int quadCount = entry.quadCount;
             int quadVertexCount = quadCount << 2;
+            boolean singleQuad = (quadCount == 1);
             if (quadCount <= 0
                     || quadCount > QuadIndexBuffer.MAX_USHORT_QUADS
                     || srcBytes == null
                     || wr.getVertexCount() != entry.vertexCount
                     || srcBytes.limit() < quadCount * 112
-                    || entry.indexBuffer == null
-                    || entry.indexBuffer.limit() != quadCount * 12
+                    || (!singleQuad && (entry.indexBuffer == null || entry.indexBuffer.limit() != quadCount * 12))
                     || !QuadIndexBuffer.isSupported()) {
                 return false;
             }
 
             MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
-            TranslucentState state = TRANSLUCENT_STATES.get(vb);
+            TranslucentState state = getTranslucentState(vb);
             int curVbo = fvb.purefps$getGlBufferId();
             boolean vboMatches = (state != null
                     && compiledChunk != null
@@ -2026,8 +2064,16 @@ public final class ChunkRegionManager {
                 }
             }
 
-            fvb.purefps$uploadCustomIndexBuffer(entry.indexBuffer, quadCount);
-            int eboId = fvb.purefps$getCustomIndexBufferId();
+            int eboId;
+            if (singleQuad) {
+                // 1 seul quad : réutilise l'EBO statique partagé (zéro allocation d'EBO dynamique)
+                fvb.purefps$uploadCustomIndexBuffer(null, 0);
+                unbindVaoIfSupported();
+                eboId = QuadIndexBuffer.ensureIndexBufferReady(QuadIndexBuffer.MAX_USHORT_VERTICES);
+            } else {
+                fvb.purefps$uploadCustomIndexBuffer(entry.indexBuffer, quadCount);
+                eboId = fvb.purefps$getCustomIndexBufferId();
+            }
             if (eboId <= 0) {
                 invalidateTranslucentState(vb);
                 return true;
@@ -2035,9 +2081,12 @@ public final class ChunkRegionManager {
 
             if (state == null) {
                 state = new TranslucentState(compiledChunk);
-                TRANSLUCENT_STATES.put(vb, state);
-            } else if (state.compiledChunk.get() != compiledChunk) {
-                state.compiledChunk = new WeakReference<CompiledChunk>(compiledChunk);
+                putTranslucentState(vb, state);
+            } else {
+                if (state.compiledChunk.get() != compiledChunk) {
+                    state.compiledChunk = new WeakReference<CompiledChunk>(compiledChunk);
+                }
+                putTranslucentState(vb, state);
             }
             state.vboId = curVbo;
             state.eboId = eboId;
@@ -2459,11 +2508,6 @@ public final class ChunkRegionManager {
             }
         }
 
-        if (callerSkippedVao0 && !vao0StatesEnabledHere) {
-            enableBlockClientStates();
-            vao0StatesEnabledHere = true;
-        }
-
         boolean allowChunkVao = (layerOrd == 3)
                 && PureFPSConfig.enabled
                 && PureFPSConfig.regionMultiDraw
@@ -2476,7 +2520,10 @@ public final class ChunkRegionManager {
         int boundEbo = -1;
         boolean fallbackVboBound = false;
 
-        GlStateManager.pushMatrix();
+        boolean usingShader = TerrainShaderProgram.beginLayer(true);
+        if (!usingShader) {
+            GlStateManager.pushMatrix();
+        }
         int fallbackDrawn = 0;
         boolean onLightmapUnit = false;
         try {
@@ -2514,29 +2561,50 @@ public final class ChunkRegionManager {
                 float targetX = (float) ((double) pos.getX() - viewX);
                 float targetY = (float) ((double) pos.getY() - viewY);
                 float targetZ = (float) ((double) pos.getZ() - viewZ);
-                float dx = targetX - prevX;
-                float dy = targetY - prevY;
-                float dz = targetZ - prevZ;
-                if (dx != 0.0F || dy != 0.0F || dz != 0.0F) {
-                    GL11.glTranslatef(dx, dy, dz);
-                    prevX = targetX;
-                    prevY = targetY;
-                    prevZ = targetZ;
+                if (usingShader) {
+                    TerrainShaderProgram.setRegionOrigin(targetX, targetY, targetZ);
+                } else {
+                    float dx = targetX - prevX;
+                    float dy = targetY - prevY;
+                    float dz = targetZ - prevZ;
+                    if (dx != 0.0F || dy != 0.0F || dz != 0.0F) {
+                        GL11.glTranslatef(dx, dy, dz);
+                        prevX = targetX;
+                        prevY = targetY;
+                        prevZ = targetZ;
+                    }
                 }
 
                 int customEbo = fvb.purefps$getCustomIndexBufferId();
-                if (allowChunkVao && customEbo > 0 && !fvb.purefps$isTriangleBuffer() && (vCount & 3) == 0) {
-                    TranslucentState ts = TRANSLUCENT_STATES.get(vb);
-                    if (ts != null && !ts.vaoFailed && (ts.vaoId <= 0 || ts.vaoVboId != glBuf || ts.vaoEboId != customEbo)) {
+                int chunkEbo = customEbo;
+                if (chunkEbo <= 0 && vCount == 4 && allowChunkVao && !fvb.purefps$isTriangleBuffer()) {
+                    if (!indexChecked) {
                         if (chunkVaoBound) {
                             GL30.glBindVertexArray(0);
                             chunkVaoBound = false;
+                            boundEbo = -1;
+                        }
+                        indexSupported = QuadIndexBuffer.isSupported();
+                        if (indexSupported) {
+                            ushortEbo = QuadIndexBuffer.ensureIndexBufferReady(QuadIndexBuffer.MAX_USHORT_VERTICES);
+                        }
+                        indexChecked = true;
+                    }
+                    chunkEbo = ushortEbo;
+                }
+                if (allowChunkVao && chunkEbo > 0 && !fvb.purefps$isTriangleBuffer() && (vCount & 3) == 0) {
+                    TranslucentState ts = getTranslucentState(vb);
+                    if (ts != null && !ts.vaoFailed && (ts.vaoId <= 0 || ts.vaoVboId != glBuf || ts.vaoEboId != chunkEbo)) {
+                        if (chunkVaoBound) {
+                            GL30.glBindVertexArray(0);
+                            chunkVaoBound = false;
+                            boundEbo = -1;
                         }
                         if (onLightmapUnit) {
                             OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
                             onLightmapUnit = false;
                         }
-                        rebuildTranslucentVao(ts, glBuf, customEbo);
+                        rebuildTranslucentVao(ts, glBuf, chunkEbo);
                     }
                     if (ts != null && ts.vaoId > 0) {
                         GL30.glBindVertexArray(ts.vaoId);
@@ -2556,6 +2624,11 @@ public final class ChunkRegionManager {
                     GL30.glBindVertexArray(0);
                     chunkVaoBound = false;
                     boundEbo = -1;
+                }
+
+                if (callerSkippedVao0 && !vao0StatesEnabledHere) {
+                    enableBlockClientStates();
+                    vao0StatesEnabledHere = true;
                 }
 
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, glBuf);
@@ -2634,7 +2707,11 @@ public final class ChunkRegionManager {
             if (onLightmapUnit) {
                 OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
             }
-            GlStateManager.popMatrix();
+            if (usingShader) {
+                TerrainShaderProgram.endLayer();
+            } else {
+                GlStateManager.popMatrix();
+            }
             if (vao0StatesEnabledHere) {
                 disableBlockClientStates();
             }
@@ -2688,6 +2765,9 @@ public final class ChunkRegionManager {
                 VertexBuffer vb = e.getKey();
                 if (vb instanceof MixinBridges.FastVertexBuffer) {
                     ((MixinBridges.FastVertexBuffer) vb).purefps$uploadCustomIndexBuffer(null, 0);
+                }
+                if (vb instanceof MixinBridges.TranslucentStateHolder) {
+                    ((MixinBridges.TranslucentStateHolder) vb).purefps$setTranslucentState(null);
                 }
                 TranslucentState st = e.getValue();
                 if (st != null) {

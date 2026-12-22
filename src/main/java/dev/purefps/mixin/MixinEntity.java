@@ -4,7 +4,11 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.core.MixinBridges;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.item.EntityArmorStand;
+import net.minecraft.scoreboard.Team;
 import net.minecraft.util.BlockPos;
+import net.minecraft.util.IChatComponent;
 import net.minecraft.util.MathHelper;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.Chunk;
@@ -21,7 +25,7 @@ import org.spongepowered.asm.mixin.Unique;
  * 3. @Overwrite zéro-allocation avec lecture directe Chunk/ExtendedBlockStorage sur getBrightnessForRender / getBrightness.
  */
 @Mixin(Entity.class)
-public abstract class MixinEntity implements MixinBridges.EntityCullCache {
+public abstract class MixinEntity implements MixinBridges.EntityCullCache, MixinBridges.DisplayNameCache {
 
     @Shadow
     public World worldObj;
@@ -43,6 +47,24 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache {
 
     @Shadow
     public abstract int getEntityId();
+
+    @Shadow
+    public abstract IChatComponent getDisplayName();
+
+    @Shadow
+    public abstract String getCustomNameTag();
+
+    @Unique
+    private int purefps$displayNameRev = Integer.MIN_VALUE;
+
+    @Unique
+    private String purefps$displayNameCustom = null;
+
+    @Unique
+    private Team purefps$displayNameTeam = null;
+
+    @Unique
+    private String purefps$cachedDisplayName = null;
 
     @Unique
     private int purefps$lastCullCheckTick = -999;
@@ -115,6 +137,38 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache {
         this.purefps$lastCullCamPos = packedCamPos;
         this.purefps$lastCullEntPos = packedEntPos;
         this.purefps$cachedOccluded = occluded;
+    }
+
+    @Override
+    public String purefps$getCachedFormattedDisplayName(int scoreboardRev, int currentTick) {
+        if ((Object) this instanceof EntityArmorStand) {
+            String custom = this.getCustomNameTag();
+            return custom != null ? custom : "";
+        }
+        if (currentTick < 20) {
+            IChatComponent comp = this.getDisplayName();
+            String fresh = comp != null ? comp.getFormattedText() : "";
+            return fresh != null ? fresh : "";
+        }
+        String customName = this.getCustomNameTag();
+        Team team = ((Object) this instanceof EntityLivingBase) ? ((EntityLivingBase) (Object) this).getTeam() : null;
+        if (this.purefps$cachedDisplayName != null
+                && this.purefps$displayNameRev == scoreboardRev
+                && this.purefps$displayNameTeam == team
+                && (customName == this.purefps$displayNameCustom
+                    || (customName != null && customName.equals(this.purefps$displayNameCustom)))) {
+            return this.purefps$cachedDisplayName;
+        }
+        IChatComponent comp = this.getDisplayName();
+        String formatted = comp != null ? comp.getFormattedText() : "";
+        if (formatted == null) {
+            formatted = "";
+        }
+        this.purefps$displayNameRev = scoreboardRev;
+        this.purefps$displayNameCustom = customName;
+        this.purefps$displayNameTeam = team;
+        this.purefps$cachedDisplayName = formatted;
+        return formatted;
     }
 
     /**

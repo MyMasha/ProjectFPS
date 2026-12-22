@@ -1,6 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.MixinBridges;
 import dev.purefps.core.SmartChunkUpdateScheduler;
 import net.minecraft.client.renderer.ViewFrustum;
 import net.minecraft.client.renderer.chunk.RenderChunk;
@@ -12,12 +13,11 @@ import org.spongepowered.asm.mixin.Shadow;
 
 /**
  * Élimine les 10 000 à 17 424 allocations de `new BlockPos(m, q, o)` effectuées par Vanilla
- * dans ViewFrustum.updateChunkPositions à CHAQUE franchissement d'une bordure de chunk de 16 blocs :
- * compare d'abord les entiers primitifs (x, y, z) et n'alloue un BlockPos que pour la tranche
- * de sections réellement déplacées (~3 % de la grille).
+ * dans ViewFrustum.updateChunkPositions à CHAQUE franchissement d'une bordure de chunk de 16 blocs,
+ * et expose un lookup direct O(1) zéro-allocation via {@link MixinBridges.FastViewFrustumAccess}.
  */
 @Mixin(ViewFrustum.class)
-public abstract class MixinViewFrustum {
+public abstract class MixinViewFrustum implements MixinBridges.FastViewFrustumAccess {
 
     @Shadow
     protected int countChunksY;
@@ -34,6 +34,31 @@ public abstract class MixinViewFrustum {
     @Shadow
     private int func_178157_a(int baseCoord, int spanBlocks, int chunkIndex) {
         return 0;
+    }
+
+    @Override
+    public RenderChunk purefps$getRenderChunk(int blockX, int blockY, int blockZ) {
+        int cxCount = this.countChunksX;
+        int cyCount = this.countChunksY;
+        int czCount = this.countChunksZ;
+        RenderChunk[] chunks = this.renderChunks;
+        if (chunks == null || cxCount <= 0 || cyCount <= 0 || czCount <= 0) {
+            return null;
+        }
+        int cy = blockY >> 4;
+        if (cy < 0 || cy >= cyCount) {
+            return null;
+        }
+        int cx = (blockX >> 4) % cxCount;
+        if (cx < 0) {
+            cx += cxCount;
+        }
+        int cz = (blockZ >> 4) % czCount;
+        if (cz < 0) {
+            cz += czCount;
+        }
+        int idx = (cz * cyCount + cy) * cxCount + cx;
+        return (idx >= 0 && idx < chunks.length) ? chunks[idx] : null;
     }
 
     /**

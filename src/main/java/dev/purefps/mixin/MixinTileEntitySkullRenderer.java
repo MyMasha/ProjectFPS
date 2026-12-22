@@ -3,10 +3,14 @@ package dev.purefps.mixin;
 import com.mojang.authlib.GameProfile;
 import com.mojang.authlib.minecraft.MinecraftProfileTexture;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.FastSkullCache;
+import net.minecraft.client.model.ModelBase;
+import net.minecraft.client.model.ModelHumanoidHead;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.tileentity.TileEntitySkullRenderer;
 import net.minecraft.client.resources.SkinManager;
+import net.minecraft.entity.Entity;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.ResourceLocation;
 import org.spongepowered.asm.mixin.Mixin;
@@ -54,6 +58,41 @@ public abstract class MixinTileEntitySkullRenderer {
             return FastSkullCache.consumeFastSkullTexture();
         }
         return skinManager != null ? skinManager.loadSkin(texture, type) : null;
+    }
+
+    @Redirect(
+            method = "renderSkull",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/model/ModelBase;render(Lnet/minecraft/entity/Entity;FFFFFF)V"
+            )
+    )
+    private void purefps$batchSkullModel(
+            ModelBase model,
+            Entity entity,
+            float limbSwing,
+            float limbSwingAmount,
+            float ageInTicks,
+            float netHeadYaw,
+            float headPitch,
+            float scale
+    ) {
+        if (model == null) {
+            return;
+        }
+        if (PureFPSConfig.enabled
+                && model instanceof ModelHumanoidHead
+                && EntityModelBatcher.isSupported()
+                && EntityModelBatcher.isBatchableLivingModel(model)) {
+            EntityModelBatcher.beginBatch();
+            try {
+                model.render(entity, limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale);
+            } finally {
+                EntityModelBatcher.endBatch();
+            }
+            return;
+        }
+        model.render(entity, limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale);
     }
 
     @Inject(
