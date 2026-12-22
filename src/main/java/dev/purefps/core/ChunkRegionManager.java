@@ -3,6 +3,7 @@ package dev.purefps.core;
 import dev.purefps.config.PureFPSConfig;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
+import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
 import net.minecraft.client.renderer.chunk.RenderChunk;
 import net.minecraft.client.renderer.vertex.VertexBuffer;
@@ -21,6 +22,7 @@ import org.lwjgl.opengl.GL40;
 import org.lwjgl.opengl.GL43;
 import org.lwjgl.opengl.GLContext;
 
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -35,6 +37,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -54,7 +57,6 @@ public final class ChunkRegionManager {
     public static final int INDIRECT_CMD_BYTES = 20;
     private static final int INDIRECT_RING_CAPACITY_CMDS = 16384;
     private static final int INDIRECT_RING_CAPACITY_BYTES = INDIRECT_RING_CAPACITY_CMDS * INDIRECT_CMD_BYTES;
-    private static final int MAP_FLAGS_UNSYNC = GL30.GL_MAP_WRITE_BIT | GL30.GL_MAP_UNSYNCHRONIZED_BIT;
 
     public static final float[] STATIC_ANTI_SEAM_MATRIX = computeStaticAntiSeamMatrix();
 
@@ -84,9 +86,58 @@ public final class ChunkRegionManager {
     // File de libération différée 3 frames (zéro hazard mémoire si le GPU lit encore frames N-1 / N-2)
     public static final int DEFERRED_FREE_FRAMES = 3;
     private static final ArrayDeque<DeferredSlotFree> DEFERRED_FREES = new ArrayDeque<DeferredSlotFree>(64);
+    private static final ArrayDeque<DeferredGlDelete> DEFERRED_BUFFER_DELETES = new ArrayDeque<DeferredGlDelete>(32);
+    private static final ArrayDeque<DeferredGlDelete> DEFERRED_VAO_DELETES = new ArrayDeque<DeferredGlDelete>(32);
+    private static final List<RecycledArenaBuffer> RECYCLED_ARENAS = new ArrayList<RecycledArenaBuffer>(6);
+    private static final int MAX_RECYCLED_ARENAS = 6;
     private static long currentFrameIndex = 0L;
     private static long lastArenaPruneMs = 0L;
-    private static final long EMPTY_ARENA_GRACE_MS = 5_000L;
+    private static final long EMPTY_ARENA_GRACE_MS = 500L;
+    private static final long EMPTY_ARENA_RECYCLE_TTL_MS = 5_000L;
+    private static final int DENSE_FACE_CULL_THRESHOLD_QUADS = 256;
+
+    // État du tri alpha index-only (EBO 16-bit + VAO par chunk TRANSLUCENT)
+    private static final int TRANSLUCENT_INDEX_POOL_CAP = 32;
+    private static final int TRANSLUCENT_INDEX_DEFAULT_BYTES = 16384; // ~1365 quads
+    private static final ConcurrentLinkedQueue<ByteBuffer> TRANSLUCENT_INDEX_POOL =
+            new ConcurrentLinkedQueue<ByteBuffer>();
+    private static final AtomicInteger TRANSLUCENT_INDEX_POOL_COUNT = new AtomicInteger(0);
+    private static final Map<WorldRenderer, SortedTranslucentIndices> PENDING_TRANSLUCENT_INDICES =
+            new WeakHashMap<WorldRenderer, SortedTranslucentIndices>();
+    private static final Map<VertexBuffer, TranslucentState> TRANSLUCENT_STATES =
+            new WeakHashMap<VertexBuffer, TranslucentState>();
+    private static boolean pendingStaticTranslucentVbo = false;
+
+    private static final ThreadLocal<TranslucentSortScratch> TRANSLUCENT_SORT_SCRATCH =
+            ThreadLocal.withInitial(TranslucentSortScratch::new);
+
+    // Staging Ring persistant triple-bufférisé pour batcher les copies vers les arènes régionales
+    private static final int STAGING_RING_REGION_BYTES = 2 * 1024 * 1024; // 2 Mo x 3 = 6 Mo (Zink BAR friendly)
+    private static final int STAGING_RING_ALIGN_BYTES = 16;
+    private static final int COPY_BOXES_SUBDATA_THRESHOLD = 64;
+    private static final int COPY_BOXES_QUIET_DRAWS = 32;
+    private static final long COPY_BOXES_QUIET_FRAMES = 32L;
+    private static final PersistentRingBuffer STAGING_RING =
+            new PersistentRingBuffer(GL31.GL_COPY_READ_BUFFER, STAGING_RING_REGION_BYTES, STAGING_RING_ALIGN_BYTES);
+    private static final List<RegionLayerArena> PENDING_UPLOAD_ARENAS = new ArrayList<RegionLayerArena>(16);
+    private static final Map<RegionLayerArena, CopyBoxState> ARENA_COPY_BOXES =
+            new IdentityHashMap<RegionLayerArena, CopyBoxState>();
+    private static int pendingArenaCopyCount = 0;
+    private static int stagingTrackedOffset = 0;
+    private static int pendingStagingBufId = -1;
+    private static int pendingStagingGen = -1;
+    private static volatile boolean stagingRingFailed = false;
+
+    private static final class CopyBoxState {
+        int vboId;
+        int copyBoxesSinceDraw;
+        int drawsSinceLastCopy;
+        long lastCopyFrame;
+
+        CopyBoxState(int vboId) {
+            this.vboId = vboId;
+        }
+    }
 
     // Passage zéro-allocation entre ChunkUploadTask.run() et uploadChunkLayerToArena() sur le thread GL principal
     private static ByteBuffer pendingPrebakedBuf = null;
@@ -128,15 +179,20 @@ public final class ChunkRegionManager {
 
     private static final ThreadLocal<WorkerScratch> WORKER_SCRATCH = ThreadLocal.withInitial(WorkerScratch::new);
 
-    private static ByteBuffer stagingBuffer = ByteBuffer.allocateDirect(262144).order(ByteOrder.nativeOrder());
-    private static ByteBuffer indirectCmdScratch = ByteBuffer.allocateDirect(4096 * INDIRECT_CMD_BYTES).order(ByteOrder.nativeOrder());
-    private static ByteBuffer indirectMappedScratch = null;
-    private static IntBuffer multiFirstBuf = BufferUtils.createIntBuffer(512);
-    private static IntBuffer multiCountBuf = BufferUtils.createIntBuffer(512);
+    private static final int INITIAL_STAGING_BUFFER_BYTES = 262144;
+    private static final int MAX_STAGING_BUFFER_BYTES = 16 * 1024 * 1024;
+    private static final int INITIAL_INDIRECT_SCRATCH_CMDS = 4096;
+    private static final int INITIAL_INDIRECT_SCRATCH_BYTES = INITIAL_INDIRECT_SCRATCH_CMDS * INDIRECT_CMD_BYTES;
+    private static final int MAX_INDIRECT_SCRATCH_BYTES = 4 * 1024 * 1024;
+    private static final int INITIAL_MULTIDRAW_SCRATCH_INTS = 512;
 
-    private static int uploadStagingVboId = -1;
-    private static int indirectRingVboId = -1;
-    private static int indirectRingWriteCmd = 0;
+    private static ByteBuffer stagingBuffer = ByteBuffer.allocateDirect(INITIAL_STAGING_BUFFER_BYTES).order(ByteOrder.nativeOrder());
+    private static ByteBuffer indirectCmdScratch = ByteBuffer.allocateDirect(INITIAL_INDIRECT_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
+    private static IntBuffer multiFirstBuf = BufferUtils.createIntBuffer(INITIAL_MULTIDRAW_SCRATCH_INTS);
+    private static IntBuffer multiCountBuf = BufferUtils.createIntBuffer(INITIAL_MULTIDRAW_SCRATCH_INTS);
+
+    private static final PersistentRingBuffer INDIRECT_RING =
+            new PersistentRingBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, INDIRECT_RING_CAPACITY_BYTES, INDIRECT_CMD_BYTES);
     private static volatile boolean indirectRingFailed = false;
 
     private static volatile boolean glCapsInitialized = false;
@@ -158,6 +214,71 @@ public final class ChunkRegionManager {
             this.firstVertex = firstVertex;
             this.allocVertices = allocVertices;
             this.retireFrame = retireFrame;
+        }
+    }
+
+    private static final class DeferredGlDelete {
+        final int id;
+        final long retireFrame;
+
+        DeferredGlDelete(int id, long retireFrame) {
+            this.id = id;
+            this.retireFrame = retireFrame;
+        }
+    }
+
+    private static final class RecycledArenaBuffer {
+        final int vboId;
+        final int vaoId;
+        final int capacityVertices;
+        final boolean indexedQuads;
+        final long idleSinceMs;
+
+        RecycledArenaBuffer(int vboId, int vaoId, int capacityVertices, boolean indexedQuads, long idleSinceMs) {
+            this.vboId = vboId;
+            this.vaoId = vaoId;
+            this.capacityVertices = capacityVertices;
+            this.indexedQuads = indexedQuads;
+            this.idleSinceMs = idleSinceMs;
+        }
+    }
+
+    private static final class SortedTranslucentIndices {
+        final ByteBuffer indexBuffer;
+        final int vertexCount;
+        final int quadCount;
+
+        SortedTranslucentIndices(ByteBuffer indexBuffer, int vertexCount, int quadCount) {
+            this.indexBuffer = indexBuffer;
+            this.vertexCount = vertexCount;
+            this.quadCount = quadCount;
+        }
+    }
+
+    private static final class TranslucentState {
+        WeakReference<CompiledChunk> compiledChunk;
+        int vboId = -1;
+        int eboId = -1;
+        int vaoId = -1;
+        int vaoVboId = -1;
+        int vaoEboId = -1;
+        boolean vaoFailed = false;
+
+        TranslucentState(CompiledChunk cc) {
+            this.compiledChunk = new WeakReference<CompiledChunk>(cc);
+        }
+    }
+
+    private static final class TranslucentSortScratch {
+        float[] distances = new float[512];
+        int[] indices = new int[512];
+
+        void ensureCapacity(int quadCount) {
+            if (distances.length < quadCount) {
+                int newCap = Math.max(quadCount, (int) Math.min(Integer.MAX_VALUE, (long) distances.length * 2L));
+                distances = new float[newCap];
+                indices = new int[newCap];
+            }
         }
     }
 
@@ -249,6 +370,10 @@ public final class ChunkRegionManager {
                 && PureFPSConfig.hardwareRegionVao;
     }
 
+    public static boolean isTranslucentIndexSortReadyForWorkers() {
+        return glCapsInitialized && hasGL15 && OpenGlHelper.useVbo();
+    }
+
     public static boolean canSkipVao0ClientStates(EnumWorldBlockLayer layer) {
         return PureFPSConfig.enabled
                 && PureFPSConfig.regionMultiDraw
@@ -324,6 +449,21 @@ public final class ChunkRegionManager {
         DEFERRED_FREES.addLast(new DeferredSlotFree(arena, firstVertex, allocVertices, currentFrameIndex + DEFERRED_FREE_FRAMES));
     }
 
+    public static void scheduleBufferDelete(int bufferId) {
+        if (bufferId <= 0) {
+            return;
+        }
+        GlStateCache.onBufferDeleted(bufferId);
+        DEFERRED_BUFFER_DELETES.addLast(new DeferredGlDelete(bufferId, currentFrameIndex + DEFERRED_FREE_FRAMES));
+    }
+
+    public static void scheduleVaoDelete(int vaoId) {
+        if (vaoId <= 0) {
+            return;
+        }
+        DEFERRED_VAO_DELETES.addLast(new DeferredGlDelete(vaoId, currentFrameIndex + DEFERRED_FREE_FRAMES));
+    }
+
     public static void onFrameStart() {
         currentFrameIndex++;
         SmartAnimations.onFrameStart();
@@ -347,7 +487,33 @@ public final class ChunkRegionManager {
             }
         }
 
-        if (!ARENAS.isEmpty() && (nowMs - lastArenaPruneMs >= 1000L || nowMs < lastArenaPruneMs)) {
+        while (!DEFERRED_BUFFER_DELETES.isEmpty()) {
+            DeferredGlDelete head = DEFERRED_BUFFER_DELETES.peekFirst();
+            if (head == null) {
+                DEFERRED_BUFFER_DELETES.pollFirst();
+                continue;
+            }
+            if (head.retireFrame > frameIndex) {
+                break;
+            }
+            DEFERRED_BUFFER_DELETES.pollFirst();
+            GlStateCache.deleteBufferSafe(head.id);
+        }
+
+        while (!DEFERRED_VAO_DELETES.isEmpty()) {
+            DeferredGlDelete head = DEFERRED_VAO_DELETES.peekFirst();
+            if (head == null) {
+                DEFERRED_VAO_DELETES.pollFirst();
+                continue;
+            }
+            if (head.retireFrame > frameIndex) {
+                break;
+            }
+            DEFERRED_VAO_DELETES.pollFirst();
+            GlStateCache.deleteVaoSafe(head.id);
+        }
+
+        if ((!ARENAS.isEmpty() || !RECYCLED_ARENAS.isEmpty()) && (nowMs - lastArenaPruneMs >= 250L || nowMs < lastArenaPruneMs)) {
             lastArenaPruneMs = nowMs;
             Iterator<Map.Entry<Long, RegionLayerArena>> it = ARENAS.entrySet().iterator();
             while (it.hasNext()) {
@@ -356,18 +522,87 @@ public final class ChunkRegionManager {
                     it.remove();
                     continue;
                 }
-                if (arena.allocator.getLiveAllocations() == 0) {
+                if (arena.allocator.getLiveAllocations() == 0
+                        && !arena.pendingUploadQueued
+                        && arena.pendingCopyCount == 0
+                        && !hasPendingDeferredFree(arena)) {
                     if (arena.emptySinceMs == 0L || nowMs < arena.emptySinceMs) {
                         arena.emptySinceMs = nowMs;
                     } else if ((nowMs - arena.emptySinceMs) >= EMPTY_ARENA_GRACE_MS) {
-                        arena.destroy();
+                        if (arena.vboId > 0 && RECYCLED_ARENAS.size() < MAX_RECYCLED_ARENAS) {
+                            RECYCLED_ARENAS.add(new RecycledArenaBuffer(
+                                    arena.vboId, arena.vaoId, arena.capacityVertices, arena.indexedQuads, nowMs
+                            ));
+                            arena.vboId = -1;
+                            arena.vaoId = -1;
+                            arena.capacityVertices = 0;
+                            arena.batchSize = 0;
+                            arena.allocator.reset();
+                        } else {
+                            arena.destroy();
+                        }
+                        ARENA_COPY_BOXES.remove(arena);
                         it.remove();
                     }
                 } else {
                     arena.emptySinceMs = 0L;
                 }
             }
+
+            if (!RECYCLED_ARENAS.isEmpty()) {
+                for (int i = RECYCLED_ARENAS.size() - 1; i >= 0; i--) {
+                    RecycledArenaBuffer rec = RECYCLED_ARENAS.get(i);
+                    if (rec == null) {
+                        RECYCLED_ARENAS.remove(i);
+                        continue;
+                    }
+                    if (nowMs < rec.idleSinceMs || (nowMs - rec.idleSinceMs) >= EMPTY_ARENA_RECYCLE_TTL_MS) {
+                        GlStateCache.deleteVaoSafe(rec.vaoId);
+                        GlStateCache.deleteBufferSafe(rec.vboId);
+                        RECYCLED_ARENAS.remove(i);
+                    }
+                }
+            }
         }
+    }
+
+    private static boolean hasPendingDeferredFree(RegionLayerArena arena) {
+        if (DEFERRED_FREES.isEmpty() || arena == null) {
+            return false;
+        }
+        for (DeferredSlotFree d : DEFERRED_FREES) {
+            if (d != null && d.arena == arena) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static RecycledArenaBuffer pollRecycledArenaBuffer(boolean indexedQuads, int requiredVertices) {
+        if (RECYCLED_ARENAS.isEmpty()) {
+            return null;
+        }
+        int bestIdx = -1;
+        int bestCap = Integer.MAX_VALUE;
+        int fallbackIdx = -1;
+        int fallbackCap = -1;
+        for (int i = 0; i < RECYCLED_ARENAS.size(); i++) {
+            RecycledArenaBuffer r = RECYCLED_ARENAS.get(i);
+            if (r == null || r.indexedQuads != indexedQuads || r.vboId <= 0) {
+                continue;
+            }
+            if (r.capacityVertices >= requiredVertices) {
+                if (r.capacityVertices < bestCap) {
+                    bestCap = r.capacityVertices;
+                    bestIdx = i;
+                }
+            } else if (r.capacityVertices > fallbackCap) {
+                fallbackCap = r.capacityVertices;
+                fallbackIdx = i;
+            }
+        }
+        int pick = (bestIdx >= 0) ? bestIdx : fallbackIdx;
+        return (pick >= 0) ? RECYCLED_ARENAS.remove(pick) : null;
     }
 
     // --- Helpers de tests unitaires ---
@@ -378,6 +613,8 @@ public final class ChunkRegionManager {
 
     static void clearDeferredFreesForTest() {
         DEFERRED_FREES.clear();
+        DEFERRED_BUFFER_DELETES.clear();
+        DEFERRED_VAO_DELETES.clear();
         currentFrameIndex = 0L;
     }
 
@@ -925,8 +1162,9 @@ public final class ChunkRegionManager {
             return;
         }
         long doubled = (long) stagingBuffer.capacity() << 1;
-        int newCap = (int) Math.min(Math.max(doubled, (long) requiredBytes), (long) Integer.MAX_VALUE);
-        stagingBuffer = ByteBuffer.allocateDirect(newCap).order(ByteOrder.nativeOrder());
+        long target = Math.max(doubled, (long) requiredBytes);
+        int cap = (int) Math.min(target, (long) Math.max(MAX_STAGING_BUFFER_BYTES, requiredBytes));
+        stagingBuffer = ByteBuffer.allocateDirect(cap).order(ByteOrder.nativeOrder());
     }
 
     public static ByteBuffer prepareChunkAntiSeamBuffer(ByteBuffer srcBytes, int vertexCount) {
@@ -1172,43 +1410,645 @@ public final class ChunkRegionManager {
         return emitted;
     }
 
-    private static void uploadToArenaZeroStall(int arenaVboId, long dstByteOffset, ByteBuffer uploadBuf) {
-        if (arenaVboId <= 0 || dstByteOffset < 0L || uploadBuf == null) {
+    private static int alignUpStaging(int value) {
+        if (value <= 0) {
+            return 0;
+        }
+        int rem = value & (STAGING_RING_ALIGN_BYTES - 1);
+        if (rem == 0) {
+            return value;
+        }
+        long aligned = (long) value + (long) (STAGING_RING_ALIGN_BYTES - rem);
+        return aligned > Integer.MAX_VALUE ? -1 : (int) aligned;
+    }
+
+    private static CopyBoxState getOrCreateCopyBoxState(RegionLayerArena arena) {
+        CopyBoxState st = ARENA_COPY_BOXES.get(arena);
+        if (st == null) {
+            st = new CopyBoxState(arena.vboId);
+            ARENA_COPY_BOXES.put(arena, st);
+        } else if (st.vboId != arena.vboId) {
+            st.vboId = arena.vboId;
+            st.copyBoxesSinceDraw = 0;
+            st.drawsSinceLastCopy = 0;
+            st.lastCopyFrame = currentFrameIndex;
+        }
+        return st;
+    }
+
+    private static void onArenaDrawn(RegionLayerArena arena) {
+        CopyBoxState st = ARENA_COPY_BOXES.get(arena);
+        if (st == null || st.copyBoxesSinceDraw == 0) {
+            return;
+        }
+        if (st.vboId != arena.vboId) {
+            st.vboId = arena.vboId;
+            st.copyBoxesSinceDraw = 0;
+            st.drawsSinceLastCopy = 0;
+            st.lastCopyFrame = currentFrameIndex;
+            return;
+        }
+        st.drawsSinceLastCopy++;
+        long elapsedFrames = currentFrameIndex - st.lastCopyFrame;
+        if (elapsedFrames < 0L || (elapsedFrames >= COPY_BOXES_QUIET_FRAMES && st.drawsSinceLastCopy >= COPY_BOXES_QUIET_DRAWS)) {
+            st.copyBoxesSinceDraw = 0;
+            st.drawsSinceLastCopy = 0;
+        }
+    }
+
+    private static boolean hasPendingCopyAtDst(RegionLayerArena arena, long dstByteOffset) {
+        int n = arena.pendingCopyCount;
+        long[] dsts = arena.pendingCopyDst;
+        for (int i = 0; i < n; i++) {
+            if (dsts[i] == dstByteOffset) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Déduplique les copies en attente visant le même créneau (arena, dstByteOffset) dans la même frame.
+     * @return true si une nouvelle entrée a été ajoutée, false si un créneau existant a été remplacé.
+     */
+    private static boolean queueOrReplacePendingCopy(RegionLayerArena arena, long srcOffset, long dstByteOffset, int byteLen) {
+        int n = arena.pendingCopyCount;
+        long[] dsts = arena.pendingCopyDst;
+        for (int i = 0; i < n; i++) {
+            if (dsts[i] == dstByteOffset) {
+                arena.pendingCopySrc[i] = srcOffset;
+                arena.pendingCopyLen[i] = byteLen;
+                return false;
+            }
+        }
+        int before = arena.pendingCopyCount;
+        arena.queuePendingCopy(srcOffset, dstByteOffset, byteLen);
+        return arena.pendingCopyCount > before;
+    }
+
+    /**
+     * Annule toute copie staging non-flushée visant un ancien créneau remplacé avant flush.
+     */
+    private static void cancelPendingCopyForSlot(RegionLayerArena arena, long dstByteOffset) {
+        if (arena == null || arena.pendingCopyCount <= 0 || dstByteOffset < 0L) {
+            return;
+        }
+        for (int i = arena.pendingCopyCount - 1; i >= 0; i--) {
+            if (arena.pendingCopyDst[i] == dstByteOffset) {
+                int last = arena.pendingCopyCount - 1;
+                if (i < last) {
+                    arena.pendingCopySrc[i] = arena.pendingCopySrc[last];
+                    arena.pendingCopyDst[i] = arena.pendingCopyDst[last];
+                    arena.pendingCopyLen[i] = arena.pendingCopyLen[last];
+                }
+                arena.pendingCopyCount = last;
+                if (pendingArenaCopyCount > 0) {
+                    pendingArenaCopyCount--;
+                }
+            }
+        }
+        if (arena.pendingCopyCount == 0 && arena.pendingUploadQueued) {
+            arena.clearPendingCopies();
+            PENDING_UPLOAD_ARENAS.remove(arena);
+        }
+    }
+
+    private static void uploadToArenaZeroStall(RegionLayerArena arena, long dstByteOffset, ByteBuffer uploadBuf) {
+        if (arena == null || arena.vboId <= 0 || dstByteOffset < 0L || uploadBuf == null) {
             return;
         }
         int byteLen = uploadBuf.remaining();
         if (byteLen <= 0) {
             return;
         }
-        if (hasGL31Copy) {
-            if (uploadStagingVboId <= 0) {
-                uploadStagingVboId = OpenGlHelper.glGenBuffers();
-            }
-            if (uploadStagingVboId > 0) {
-                // Orphaning du staging VBO + copie GPU->GPU : zéro stall implicite sur arenaVboId !
-                try {
-                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, uploadStagingVboId);
-                    GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, uploadBuf, GL15.GL_STREAM_DRAW);
-                } finally {
-                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-                }
+        CopyBoxState copyState = getOrCreateCopyBoxState(arena);
+        boolean duplicatePendingDst = arena.pendingCopyCount > 0 && hasPendingCopyAtDst(arena, dstByteOffset);
+        boolean copyBurstThresholdReached = copyState.copyBoxesSinceDraw >= COPY_BOXES_SUBDATA_THRESHOLD
+                || (!duplicatePendingDst
+                && (copyState.copyBoxesSinceDraw + arena.pendingCopyCount) >= COPY_BOXES_SUBDATA_THRESHOLD);
 
-                try {
-                    GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, uploadStagingVboId);
-                    GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, arenaVboId);
-                    GL31.glCopyBufferSubData(GL31.GL_COPY_READ_BUFFER, GL31.GL_COPY_WRITE_BUFFER, 0L, dstByteOffset, byteLen);
-                } finally {
-                    GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, 0);
-                    GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, 0);
+        int alignedLen = alignUpStaging(byteLen);
+        // Garde BAR Zink + anti-warning "> 100 copy boxes" :
+        // si un chunk géant dépasse la région du ring (2 Mo) ou si l'arène accumule > 64 copy boxes en rafale,
+        // bascule proprement sur GL15.glBufferSubData direct (VAO et INDIRECT_RING intacts).
+        if (!copyBurstThresholdReached && hasGL31Copy && !stagingRingFailed && alignedLen > 0 && alignedLen <= STAGING_RING_REGION_BYTES) {
+            int regionBytes = STAGING_RING.getRegionBytes();
+            boolean ringActive = (STAGING_RING.getBufferId() > 0);
+            // Flush préventif avant tout wrap/grow pour ne jamais écraser/orphaner une copie en attente
+            if (pendingArenaCopyCount > 0 && (!ringActive
+                    || alignedLen > regionBytes
+                    || stagingTrackedOffset > regionBytes - alignedLen)) {
+                flushPendingArenaUploads();
+                regionBytes = STAGING_RING.getRegionBytes();
+            }
+
+            // Re-vérifie le seuil après un éventuel flush préventif (qui a pu incrémenter copyBoxesSinceDraw).
+            boolean postFlushDuplicate = arena.pendingCopyCount > 0 && hasPendingCopyAtDst(arena, dstByteOffset);
+            if (copyState.copyBoxesSinceDraw < COPY_BOXES_SUBDATA_THRESHOLD
+                    && (postFlushDuplicate
+                    || (copyState.copyBoxesSinceDraw + arena.pendingCopyCount) < COPY_BOXES_SUBDATA_THRESHOLD)) {
+                long srcOffset = STAGING_RING.upload(uploadBuf, byteLen, false);
+                if (srcOffset >= 0L) {
+                    int curBufId = STAGING_RING.getBufferId();
+                    int curGen = STAGING_RING.getGeneration();
+                    int curRegionBytes = STAGING_RING.getRegionBytes();
+                    if (pendingArenaCopyCount > 0 && (curBufId != pendingStagingBufId || curGen != pendingStagingGen)) {
+                        // Cas défensif : ne devrait pas arriver grâce au flush préventif ci-dessus
+                        flushPendingArenaUploads();
+                    }
+                    pendingStagingBufId = curBufId;
+                    pendingStagingGen = curGen;
+                    stagingTrackedOffset = (curRegionBytes > 0)
+                            ? ((int) (srcOffset % (long) curRegionBytes) + alignedLen)
+                            : 0;
+
+                    if (!arena.pendingUploadQueued) {
+                        arena.pendingUploadQueued = true;
+                        PENDING_UPLOAD_ARENAS.add(arena);
+                    }
+                    if (queueOrReplacePendingCopy(arena, srcOffset, dstByteOffset, byteLen)) {
+                        pendingArenaCopyCount++;
+                    }
+                    copyState.lastCopyFrame = currentFrameIndex;
+                    copyState.drawsSinceLastCopy = 0;
+                    return;
                 }
-                return;
+                if (STAGING_RING.isFailed()) {
+                    stagingRingFailed = true;
+                }
             }
         }
+        // Garantit l'ordre strict avant un glBufferSubData direct si d'anciennes copies sont encore en file.
+        if (arena.pendingCopyCount > 0) {
+            cancelPendingCopyForSlot(arena, dstByteOffset);
+            if (arena.pendingCopyCount > 0) {
+                flushPendingArenaUploads();
+            }
+        }
+        copyState.lastCopyFrame = currentFrameIndex;
+        copyState.drawsSinceLastCopy = 0;
         try {
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arena.vboId);
             GL15.glBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, dstByteOffset, uploadBuf);
         } finally {
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+        }
+    }
+
+    /**
+     * Vide en une seule séquence groupée toutes les copies en attente depuis STAGING_RING vers les arènes
+     * (1 glBindBuffer(GL_COPY_READ_BUFFER) par frame + 1 glBindBuffer(GL_COPY_WRITE_BUFFER) par arène modifiée).
+     */
+    public static void flushPendingArenaUploads() {
+        if (pendingArenaCopyCount <= 0) {
+            return;
+        }
+        int arenaListSize = PENDING_UPLOAD_ARENAS.size();
+        if (arenaListSize == 0) {
+            pendingArenaCopyCount = 0;
+            return;
+        }
+        int stagingBufId = pendingStagingBufId;
+        boolean readBound = false;
+        boolean writeBound = false;
+        try {
+            if (stagingBufId > 0) {
+                GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, stagingBufId);
+                readBound = true;
+                for (int a = 0; a < arenaListSize; a++) {
+                    RegionLayerArena arena = PENDING_UPLOAD_ARENAS.get(a);
+                    if (arena == null) {
+                        continue;
+                    }
+                    int n = arena.pendingCopyCount;
+                    if (n > 0 && arena.vboId > 0) {
+                        CopyBoxState copyState = getOrCreateCopyBoxState(arena);
+                        GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, arena.vboId);
+                        writeBound = true;
+                        for (int i = 0; i < n; i++) {
+                            GL31.glCopyBufferSubData(
+                                    GL31.GL_COPY_READ_BUFFER,
+                                    GL31.GL_COPY_WRITE_BUFFER,
+                                    arena.pendingCopySrc[i],
+                                    arena.pendingCopyDst[i],
+                                    arena.pendingCopyLen[i]
+                            );
+                        }
+                        copyState.copyBoxesSinceDraw += n;
+                        copyState.lastCopyFrame = currentFrameIndex;
+                        copyState.drawsSinceLastCopy = 0;
+                    }
+                    arena.clearPendingCopies();
+                }
+            } else {
+                for (int a = 0; a < arenaListSize; a++) {
+                    RegionLayerArena arena = PENDING_UPLOAD_ARENAS.get(a);
+                    if (arena != null) {
+                        arena.clearPendingCopies();
+                    }
+                }
+            }
+        } finally {
+            if (writeBound) {
+                try {
+                    GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, 0);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            if (readBound) {
+                try {
+                    GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, 0);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            for (int a = 0; a < arenaListSize; a++) {
+                RegionLayerArena arena = PENDING_UPLOAD_ARENAS.get(a);
+                if (arena != null) {
+                    arena.clearPendingCopies();
+                }
+            }
+            PENDING_UPLOAD_ARENAS.clear();
+            pendingArenaCopyCount = 0;
+        }
+    }
+
+    // --- Tri alpha TRANSLUCENT index-only (EBO 16-bit + VAO par chunk) ---
+
+    private static ByteBuffer acquireTranslucentIndexBuffer(int requiredBytes) {
+        ByteBuffer candidate = TRANSLUCENT_INDEX_POOL.poll();
+        if (candidate != null) {
+            decrementNonNegative(TRANSLUCENT_INDEX_POOL_COUNT);
+            if (candidate.capacity() >= requiredBytes) {
+                candidate.clear();
+                return candidate;
+            }
+        }
+        int cap = Math.max(TRANSLUCENT_INDEX_DEFAULT_BYTES, requiredBytes);
+        return ByteBuffer.allocateDirect(cap).order(ByteOrder.nativeOrder());
+    }
+
+    private static void releaseTranslucentIndexBuffer(ByteBuffer buf) {
+        if (buf == null || !buf.isDirect() || buf.isReadOnly() || buf.capacity() < TRANSLUCENT_INDEX_DEFAULT_BYTES) {
+            return;
+        }
+        if (TRANSLUCENT_INDEX_POOL_COUNT.get() >= TRANSLUCENT_INDEX_POOL_CAP) {
+            return;
+        }
+        buf.clear();
+        if (TRANSLUCENT_INDEX_POOL_COUNT.incrementAndGet() <= TRANSLUCENT_INDEX_POOL_CAP) {
+            TRANSLUCENT_INDEX_POOL.offer(buf);
+        } else {
+            decrementNonNegative(TRANSLUCENT_INDEX_POOL_COUNT);
+        }
+    }
+
+    private static void swapInts(int[] arr, int a, int b) {
+        int tmp = arr[a];
+        arr[a] = arr[b];
+        arr[b] = tmp;
+    }
+
+    private static void sortIndicesDesc(int[] indices, float[] distances, int low, int high) {
+        while (low < high) {
+            if (high - low < 24) {
+                for (int i = low + 1; i <= high; i++) {
+                    int idx = indices[i];
+                    float dist = distances[idx];
+                    int j = i - 1;
+                    while (j >= low && dist > distances[indices[j]]) {
+                        indices[j + 1] = indices[j];
+                        j--;
+                    }
+                    indices[j + 1] = idx;
+                }
+                return;
+            }
+            int mid = (low + high) >>> 1;
+            if (distances[indices[mid]] > distances[indices[low]]) swapInts(indices, low, mid);
+            if (distances[indices[high]] > distances[indices[low]]) swapInts(indices, low, high);
+            if (distances[indices[high]] > distances[indices[mid]]) swapInts(indices, mid, high);
+
+            float pivotDist = distances[indices[mid]];
+            int i = low;
+            int j = high;
+            while (i <= j) {
+                while (i <= high && distances[indices[i]] > pivotDist) i++;
+                while (j >= low && distances[indices[j]] < pivotDist) j--;
+                if (i <= j) {
+                    swapInts(indices, i, j);
+                    i++;
+                    j--;
+                }
+            }
+            if (j - low < high - i) {
+                if (low < j) sortIndicesDesc(indices, distances, low, j);
+                low = i;
+            } else {
+                if (i < high) sortIndicesDesc(indices, distances, i, high);
+                high = j;
+            }
+        }
+    }
+
+    /**
+     * Calcule l'EBO 16-bit trié du plus loin au plus proche (12 octets/quad) sans permuter le VBO source.
+     */
+    public static int computeSortedTranslucentUshortIndices(
+            FloatBuffer rawFloatBuffer,
+            int vertexCount,
+            int vertexIntSize,
+            float cameraX,
+            float cameraY,
+            float cameraZ,
+            ByteBuffer outUshortIndices
+    ) {
+        if (rawFloatBuffer == null || outUshortIndices == null || vertexIntSize < 3
+                || !Float.isFinite(cameraX) || !Float.isFinite(cameraY) || !Float.isFinite(cameraZ)) {
+            return 0;
+        }
+        int quadCount = vertexCount >>> 2;
+        if (quadCount <= 0 || quadCount > QuadIndexBuffer.MAX_USHORT_QUADS) {
+            return 0;
+        }
+        long quadIntStrideLong = (long) vertexIntSize * 4L;
+        long requiredIntsLong = (long) quadCount * quadIntStrideLong;
+        int outBytes = quadCount * 12;
+        if (quadIntStrideLong > Integer.MAX_VALUE || requiredIntsLong <= 0L
+                || requiredIntsLong > rawFloatBuffer.capacity() || outBytes > outUshortIndices.capacity()) {
+            return 0;
+        }
+        int quadIntStride = (int) quadIntStrideLong;
+        int requiredInts = (int) requiredIntsLong;
+
+        TranslucentSortScratch scratch = TRANSLUCENT_SORT_SCRATCH.get();
+        scratch.ensureCapacity(quadCount);
+        float[] distances = scratch.distances;
+        int[] indices = scratch.indices;
+
+        int savedLimit = rawFloatBuffer.limit();
+        int savedPos = rawFloatBuffer.position();
+        try {
+            if (savedLimit < requiredInts) {
+                rawFloatBuffer.limit(requiredInts);
+            }
+            for (int i = 0; i < quadCount; i++) {
+                int base = i * quadIntStride;
+                float x0 = rawFloatBuffer.get(base);
+                float y0 = rawFloatBuffer.get(base + 1);
+                float z0 = rawFloatBuffer.get(base + 2);
+                int v1 = base + vertexIntSize;
+                float x1 = rawFloatBuffer.get(v1);
+                float y1 = rawFloatBuffer.get(v1 + 1);
+                float z1 = rawFloatBuffer.get(v1 + 2);
+                int v2 = v1 + vertexIntSize;
+                float x2 = rawFloatBuffer.get(v2);
+                float y2 = rawFloatBuffer.get(v2 + 1);
+                float z2 = rawFloatBuffer.get(v2 + 2);
+                int v3 = v2 + vertexIntSize;
+                float x3 = rawFloatBuffer.get(v3);
+                float y3 = rawFloatBuffer.get(v3 + 1);
+                float z3 = rawFloatBuffer.get(v3 + 2);
+
+                float dx = (x0 + x1 + x2 + x3) * 0.25F - cameraX;
+                float dy = (y0 + y1 + y2 + y3) * 0.25F - cameraY;
+                float dz = (z0 + z1 + z2 + z3) * 0.25F - cameraZ;
+                float dist = dx * dx + dy * dy + dz * dz;
+                distances[i] = Float.isNaN(dist) ? 0.0F : (Float.isInfinite(dist) ? Float.MAX_VALUE : dist);
+                indices[i] = i;
+            }
+        } finally {
+            rawFloatBuffer.position(0);
+            rawFloatBuffer.limit(savedLimit);
+            rawFloatBuffer.position(savedPos);
+        }
+
+        if (quadCount > 1) {
+            sortIndicesDesc(indices, distances, 0, quadCount - 1);
+        }
+
+        outUshortIndices.clear();
+        for (int i = 0, off = 0; i < quadCount; i++, off += 12) {
+            int base = indices[i] << 2;
+            outUshortIndices.putShort(off, (short) base);
+            outUshortIndices.putShort(off + 2, (short) (base + 1));
+            outUshortIndices.putShort(off + 4, (short) (base + 2));
+            outUshortIndices.putShort(off + 6, (short) (base + 2));
+            outUshortIndices.putShort(off + 8, (short) (base + 3));
+            outUshortIndices.putShort(off + 10, (short) base);
+        }
+        outUshortIndices.position(0);
+        outUshortIndices.limit(outBytes);
+        return quadCount;
+    }
+
+    public static boolean sortTranslucentToPendingIndices(
+            WorldRenderer wr,
+            FloatBuffer rawFloatBuffer,
+            int vertexCount,
+            int vertexIntSize,
+            float cameraX,
+            float cameraY,
+            float cameraZ
+    ) {
+        if (wr == null || rawFloatBuffer == null) {
+            return false;
+        }
+        int quadCount = vertexCount >>> 2;
+        if (quadCount <= 0 || quadCount > QuadIndexBuffer.MAX_USHORT_QUADS) {
+            clearPendingTranslucentIndices(wr);
+            return false;
+        }
+        ByteBuffer idxBuf = acquireTranslucentIndexBuffer(quadCount * 12);
+        int written = computeSortedTranslucentUshortIndices(
+                rawFloatBuffer, vertexCount, vertexIntSize, cameraX, cameraY, cameraZ, idxBuf
+        );
+        if (written != quadCount) {
+            releaseTranslucentIndexBuffer(idxBuf);
+            clearPendingTranslucentIndices(wr);
+            return false;
+        }
+        SortedTranslucentIndices prev;
+        synchronized (PENDING_TRANSLUCENT_INDICES) {
+            prev = PENDING_TRANSLUCENT_INDICES.put(wr, new SortedTranslucentIndices(idxBuf, vertexCount, quadCount));
+        }
+        if (prev != null) {
+            releaseTranslucentIndexBuffer(prev.indexBuffer);
+        }
+        return true;
+    }
+
+    public static void clearPendingTranslucentIndices(WorldRenderer wr) {
+        if (wr == null) {
+            return;
+        }
+        SortedTranslucentIndices prev;
+        synchronized (PENDING_TRANSLUCENT_INDICES) {
+            prev = PENDING_TRANSLUCENT_INDICES.remove(wr);
+        }
+        if (prev != null) {
+            releaseTranslucentIndexBuffer(prev.indexBuffer);
+        }
+    }
+
+    public static boolean consumePendingStaticTranslucentVbo() {
+        boolean v = pendingStaticTranslucentVbo;
+        pendingStaticTranslucentVbo = false;
+        return v;
+    }
+
+    public static void unbindVaoIfSupported() {
+        if (hasGL30Vao) {
+            GL30.glBindVertexArray(0);
+        }
+    }
+
+    public static void invalidateTranslucentState(VertexBuffer vb) {
+        if (vb == null) {
+            return;
+        }
+        TranslucentState st = TRANSLUCENT_STATES.remove(vb);
+        if (st != null && st.vaoId > 0) {
+            scheduleVaoDelete(st.vaoId);
+            st.vaoId = -1;
+        }
+    }
+
+    private static void rebuildTranslucentVao(TranslucentState st, int vboId, int eboId) {
+        if (st == null || vboId <= 0 || eboId <= 0 || st.vaoFailed || !hasGL30Vao) {
+            return;
+        }
+        boolean boundVao = false;
+        try {
+            OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+            if (st.vaoId <= 0) {
+                st.vaoId = GL30.glGenVertexArrays();
+            }
+            if (st.vaoId <= 0) {
+                st.vaoFailed = true;
+                return;
+            }
+            GL30.glBindVertexArray(st.vaoId);
+            boundVao = true;
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
+            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+            enableBlockClientStates();
+            setupBlockArrayPointers();
+            GL30.glBindVertexArray(0);
+            boundVao = false;
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            st.vaoVboId = vboId;
+            st.vaoEboId = eboId;
+        } catch (Exception | LinkageError ignored) {
+            try {
+                OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+            } catch (Exception | LinkageError ignored2) {
+            }
+            if (boundVao) {
+                try {
+                    GL30.glBindVertexArray(0);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
+            try {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            } catch (Exception | LinkageError ignored2) {
+            }
+            GlStateCache.invalidateArrayBuffer();
+            if (st.vaoId > 0) {
+                scheduleVaoDelete(st.vaoId);
+                st.vaoId = -1;
+            }
+            st.vaoFailed = true;
+        }
+    }
+
+    /**
+     * Upload TRANSLUCENT sur le thread GL principal :
+     * - Rebuild : uploade le VBO statique (GL_STATIC_DRAW) + l'EBO 16-bit trié + VAO.
+     * - ResortTransparency : réutilise le VBO GPU existant (0 octet vertex ré-uploadé) et ne met à jour
+     *   que l'EBO 16-bit (12 B/quad, 9,3x plus léger que le VBO).
+     */
+    public static boolean uploadTranslucentChunk(WorldRenderer wr, VertexBuffer vb, CompiledChunk compiledChunk) {
+        if (wr == null || vb == null) {
+            return false;
+        }
+        SortedTranslucentIndices entry;
+        synchronized (PENDING_TRANSLUCENT_INDICES) {
+            entry = PENDING_TRANSLUCENT_INDICES.remove(wr);
+        }
+        if (entry == null) {
+            return false;
+        }
+        try {
+            ByteBuffer srcBytes = wr.getByteBuffer();
+            int quadCount = entry.quadCount;
+            int quadVertexCount = quadCount << 2;
+            if (quadCount <= 0
+                    || quadCount > QuadIndexBuffer.MAX_USHORT_QUADS
+                    || srcBytes == null
+                    || wr.getVertexCount() != entry.vertexCount
+                    || srcBytes.limit() < quadCount * 112
+                    || entry.indexBuffer == null
+                    || entry.indexBuffer.limit() != quadCount * 12
+                    || !QuadIndexBuffer.isSupported()) {
+                return false;
+            }
+
+            MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
+            TranslucentState state = TRANSLUCENT_STATES.get(vb);
+            int curVbo = fvb.purefps$getGlBufferId();
+            boolean vboMatches = (state != null
+                    && compiledChunk != null
+                    && state.compiledChunk.get() == compiledChunk
+                    && curVbo > 0
+                    && state.vboId == curVbo
+                    && fvb.purefps$getVertexCount() == quadVertexCount
+                    && !fvb.purefps$isTriangleBuffer());
+
+            if (!vboMatches) {
+                pendingStaticTranslucentVbo = true;
+                boolean vboUploaded = false;
+                try {
+                    vb.bufferData(srcBytes);
+                    vboUploaded = true;
+                } finally {
+                    pendingStaticTranslucentVbo = false;
+                    if (!vboUploaded) {
+                        fvb.purefps$uploadCustomIndexBuffer(null, 0);
+                        invalidateTranslucentState(vb);
+                    }
+                }
+                curVbo = fvb.purefps$getGlBufferId();
+                if (curVbo <= 0 || fvb.purefps$getVertexCount() != quadVertexCount || fvb.purefps$isTriangleBuffer()) {
+                    fvb.purefps$uploadCustomIndexBuffer(null, 0);
+                    invalidateTranslucentState(vb);
+                    return true;
+                }
+            }
+
+            fvb.purefps$uploadCustomIndexBuffer(entry.indexBuffer, quadCount);
+            int eboId = fvb.purefps$getCustomIndexBufferId();
+            if (eboId <= 0) {
+                invalidateTranslucentState(vb);
+                return true;
+            }
+
+            if (state == null) {
+                state = new TranslucentState(compiledChunk);
+                TRANSLUCENT_STATES.put(vb, state);
+            } else if (state.compiledChunk.get() != compiledChunk) {
+                state.compiledChunk = new WeakReference<CompiledChunk>(compiledChunk);
+            }
+            state.vboId = curVbo;
+            state.eboId = eboId;
+
+            if (hasGL30Vao && PureFPSConfig.hardwareRegionVao && !state.vaoFailed
+                    && (state.vaoId <= 0 || state.vaoVboId != curVbo || state.vaoEboId != eboId)) {
+                rebuildTranslucentVao(state, curVbo, eboId);
+            }
+            return true;
+        } finally {
+            releaseTranslucentIndexBuffer(entry.indexBuffer);
         }
     }
 
@@ -1240,14 +2080,7 @@ public final class ChunkRegionManager {
 
         RegionLayerArena arena = ARENAS.get(key);
         boolean wantIndexed = isIndirectDrawSupported();
-        if (arena == null) {
-            int originX = posX & ~255;
-            int originZ = posZ & ~255;
-            arena = new RegionLayerArena(key, layerOrd, originX, originZ, wantIndexed);
-            ARENAS.put(key, arena);
-        }
-
-        boolean indexedMode = arena.indexedQuads;
+        boolean indexedMode = (arena != null) ? arena.indexedQuads : wantIndexed;
         long storedVertexCountLong = indexedMode ? (long) quadVertexCount : ((long) (quadVertexCount >>> 2) * 6L);
         long requiredBytesLong = storedVertexCountLong * (long) RegionLayerArena.VERTEX_STRIDE_BYTES;
         if (storedVertexCountLong <= 0L || storedVertexCountLong > Integer.MAX_VALUE
@@ -1258,6 +2091,17 @@ public final class ChunkRegionManager {
             return;
         }
         int storedVertexCount = (int) storedVertexCountLong;
+
+        if (arena == null) {
+            int originX = posX & ~255;
+            int originZ = posZ & ~255;
+            arena = new RegionLayerArena(key, layerOrd, originX, originZ, wantIndexed);
+            RecycledArenaBuffer recycled = pollRecycledArenaBuffer(wantIndexed, storedVertexCount);
+            if (recycled != null) {
+                arena.adoptRecycledBuffer(recycled.vboId, recycled.vaoId, recycled.capacityVertices);
+            }
+            ARENAS.put(key, arena);
+        }
 
         float localX = (float) (posX - arena.originX);
         float localY = (float) posY;
@@ -1290,6 +2134,10 @@ public final class ChunkRegionManager {
         int requiredCap = arena.allocator.getHighWaterMark();
         boolean useVao = hasGL30Vao && PureFPSConfig.hardwareRegionVao;
         if (newFirst >= 0) {
+            // Si un resize va copier oldVbo -> newVbo, s'assurer que les copies staging en attente sont déjà appliquées
+            if (arena.vboId > 0 && requiredCap > arena.capacityVertices && pendingArenaCopyCount > 0) {
+                flushPendingArenaUploads();
+            }
             arena.ensureCapacity(requiredCap, prevHwm, hasGL31Copy, useVao);
         }
 
@@ -1306,11 +2154,12 @@ public final class ChunkRegionManager {
 
         // Diffère la libération de l'ancien slot de 3 frames (zéro hazard mémoire GPU)
         if (prevArena != null && prevArena.vboId > 0 && prevFirst >= 0 && prevAlloc > 0) {
+            cancelPendingCopyForSlot(prevArena, (long) prevFirst * (long) RegionLayerArena.VERTEX_STRIDE_BYTES);
             scheduleArenaSlotFree(prevArena, prevFirst, prevAlloc);
         }
 
         uploadToArenaZeroStall(
-                arena.vboId,
+                arena,
                 (long) newFirst * (long) RegionLayerArena.VERTEX_STRIDE_BYTES,
                 uploadBuf
         );
@@ -1331,80 +2180,19 @@ public final class ChunkRegionManager {
         }
         int byteLen = (int) byteLenLong;
 
-        boolean bound = false;
-        boolean newlyAllocated = false;
         try {
-            if (indirectRingVboId <= 0) {
-                int gen = OpenGlHelper.glGenBuffers();
-                if (gen <= 0) {
+            long byteOffset = INDIRECT_RING.upload(cmdBytes, byteLen, true);
+            if (byteOffset < 0L) {
+                if (INDIRECT_RING.isFailed()) {
                     indirectRingFailed = true;
-                    return -1L;
                 }
-                indirectRingVboId = gen;
-                newlyAllocated = true;
-                GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, indirectRingVboId);
-                bound = true;
-                GL15.glBufferData(GL40.GL_DRAW_INDIRECT_BUFFER, INDIRECT_RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-                indirectRingWriteCmd = 0;
-            } else {
-                GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, indirectRingVboId);
-                bound = true;
+                return -1L;
             }
-
-            if (cmdCount > INDIRECT_RING_CAPACITY_CMDS) {
-                GL15.glBufferData(GL40.GL_DRAW_INDIRECT_BUFFER, cmdBytes, GL15.GL_STREAM_DRAW);
-                indirectRingWriteCmd = 0;
-                return 0L;
-            }
-            if (indirectRingWriteCmd > INDIRECT_RING_CAPACITY_CMDS - cmdCount) {
-                GL15.glBufferData(GL40.GL_DRAW_INDIRECT_BUFFER, INDIRECT_RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-                indirectRingWriteCmd = 0;
-            }
-            long byteOffset = (long) indirectRingWriteCmd * (long) INDIRECT_CMD_BYTES;
-            indirectRingWriteCmd += cmdCount;
-
-            if (hasGL30Vao) {
-                int savedPos = cmdBytes.position();
-                ByteBuffer mapped = GL30.glMapBufferRange(
-                        GL40.GL_DRAW_INDIRECT_BUFFER,
-                        byteOffset,
-                        byteLen,
-                        MAP_FLAGS_UNSYNC,
-                        indirectMappedScratch
-                );
-                if (mapped != null) {
-                    indirectMappedScratch = mapped;
-                    boolean unmappedOk = false;
-                    try {
-                        if (mapped.capacity() >= cmdBytes.remaining()) {
-                            mapped.clear();
-                            mapped.put(cmdBytes);
-                            unmappedOk = true;
-                        }
-                    } finally {
-                        boolean glOk = GL15.glUnmapBuffer(GL40.GL_DRAW_INDIRECT_BUFFER);
-                        if (!glOk) {
-                            unmappedOk = false;
-                        }
-                    }
-                    if (unmappedOk) {
-                        return byteOffset;
-                    }
-                    cmdBytes.position(savedPos);
-                }
-            }
-            GL15.glBufferSubData(GL40.GL_DRAW_INDIRECT_BUFFER, byteOffset, cmdBytes);
             return byteOffset;
         } catch (RuntimeException | Error t) {
-            if (bound) {
-                try {
-                    GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, 0);
-                } catch (Exception | LinkageError ignored) {
-                }
-            }
-            if (newlyAllocated) {
-                indirectRingVboId = GlStateCache.deleteBufferSafe(indirectRingVboId);
-                indirectRingWriteCmd = 0;
+            try {
+                GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, 0);
+            } catch (Exception | LinkageError ignored) {
             }
             indirectRingFailed = true;
             if (t instanceof VirtualMachineError) {
@@ -1427,6 +2215,10 @@ public final class ChunkRegionManager {
         int count = renderChunks.size();
         if (count == 0) {
             return;
+        }
+
+        if (pendingArenaCopyCount > 0) {
+            flushPendingArenaUploads();
         }
 
         int layerOrd = layer.ordinal();
@@ -1461,11 +2253,16 @@ public final class ChunkRegionManager {
                 int firstVert = fvb.purefps$getArenaFirstVertex();
                 if (arena != null && arena.vboId > 0 && firstVert >= 0) {
                     boolean wasEmpty = (arena.batchSize == 0);
-                    // Wave 4.1 : 6-Direction Face-Plane Culling (-45 % sommets Vertex Shader sans perte visuelle)
+                    // Coalescing MDI : ne découper en 6 directions que les sections denses (> 256 quads)
+                    // afin de laisser addDrawCommand fusionner les plages contiguës (-3x à -4x commandes MDI).
+                    int denseThresholdVerts = arena.indexedQuads
+                            ? (DENSE_FACE_CULL_THRESHOLD_QUADS << 2)
+                            : (DENSE_FACE_CULL_THRESHOLD_QUADS * 6);
                     int[] faceStarts = fvb.purefps$getFaceStarts();
                     int[] faceCounts = fvb.purefps$getFaceCounts();
                     BlockPos bp = rc.getPosition();
-                    if (faceStarts != null && faceCounts != null
+                    if (vCount > denseThresholdVerts
+                            && faceStarts != null && faceCounts != null
                             && faceStarts.length >= FACE_BUCKET_COUNT
                             && faceCounts.length >= FACE_BUCKET_COUNT
                             && bp != null) {
@@ -1499,7 +2296,10 @@ public final class ChunkRegionManager {
                 boolean arrayBufferBound = false;
                 OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
 
-                GlStateManager.pushMatrix();
+                boolean usingShader = TerrainShaderProgram.beginLayer();
+                if (!usingShader) {
+                    GlStateManager.pushMatrix();
+                }
                 try {
                     float prevTx = 0.0F;
                     float prevTy = 0.0F;
@@ -1516,14 +2316,18 @@ public final class ChunkRegionManager {
 
                         float tx = (float) ((double) arena.originX - viewX);
                         float tz = (float) ((double) arena.originZ - viewZ);
-                        float dx = tx - prevTx;
-                        float dy = ty - prevTy;
-                        float dz = tz - prevTz;
-                        if (dx != 0.0F || dy != 0.0F || dz != 0.0F) {
-                            GL11.glTranslatef(dx, dy, dz);
-                            prevTx = tx;
-                            prevTy = ty;
-                            prevTz = tz;
+                        if (usingShader) {
+                            TerrainShaderProgram.setRegionOrigin(tx, ty, tz);
+                        } else {
+                            float dx = tx - prevTx;
+                            float dy = ty - prevTy;
+                            float dz = tz - prevTz;
+                            if (dx != 0.0F || dy != 0.0F || dz != 0.0F) {
+                                GL11.glTranslatef(dx, dy, dz);
+                                prevTx = tx;
+                                prevTy = ty;
+                                prevTz = tz;
+                            }
                         }
 
                         if (allowVao && arena.vaoId > 0) {
@@ -1557,7 +2361,7 @@ public final class ChunkRegionManager {
                                 int maxCmdBytes = (int) maxCmdBytesLong;
                                 if (indirectCmdScratch.capacity() < maxCmdBytes) {
                                     long doubled = (long) indirectCmdScratch.capacity() << 1;
-                                    int newCap = (int) Math.min(Math.max(doubled, maxCmdBytesLong), (long) Integer.MAX_VALUE);
+                                    int newCap = (int) Math.min(Math.max(doubled, maxCmdBytesLong), (long) Math.max(MAX_INDIRECT_SCRATCH_BYTES, maxCmdBytes));
                                     indirectCmdScratch = ByteBuffer.allocateDirect(newCap).order(ByteOrder.nativeOrder());
                                 }
                                 int emitted = encodeIndirectCommands(arena.batchFirst, arena.batchCount, n, indirectCmdScratch);
@@ -1619,6 +2423,7 @@ public final class ChunkRegionManager {
                             }
                         }
 
+                        onArenaDrawn(arena);
                         PureFPSConfig.frameMultiDrawsAccumulator++;
                     }
                 } finally {
@@ -1634,7 +2439,11 @@ public final class ChunkRegionManager {
                     if (arrayBufferBound) {
                         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
                     }
-                    GlStateManager.popMatrix();
+                    if (usingShader) {
+                        TerrainShaderProgram.endLayer();
+                    } else {
+                        GlStateManager.popMatrix();
+                    }
                     ACTIVE_BATCH_ARENAS.clear();
                 }
             }
@@ -1655,6 +2464,12 @@ public final class ChunkRegionManager {
             vao0StatesEnabledHere = true;
         }
 
+        boolean allowChunkVao = (layerOrd == 3)
+                && PureFPSConfig.enabled
+                && PureFPSConfig.regionMultiDraw
+                && hasGL30Vao
+                && PureFPSConfig.hardwareRegionVao;
+        boolean chunkVaoBound = false;
         boolean indexSupported = false;
         boolean indexChecked = false;
         int ushortEbo = -1;
@@ -1709,6 +2524,40 @@ public final class ChunkRegionManager {
                     prevZ = targetZ;
                 }
 
+                int customEbo = fvb.purefps$getCustomIndexBufferId();
+                if (allowChunkVao && customEbo > 0 && !fvb.purefps$isTriangleBuffer() && (vCount & 3) == 0) {
+                    TranslucentState ts = TRANSLUCENT_STATES.get(vb);
+                    if (ts != null && !ts.vaoFailed && (ts.vaoId <= 0 || ts.vaoVboId != glBuf || ts.vaoEboId != customEbo)) {
+                        if (chunkVaoBound) {
+                            GL30.glBindVertexArray(0);
+                            chunkVaoBound = false;
+                        }
+                        if (onLightmapUnit) {
+                            OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+                            onLightmapUnit = false;
+                        }
+                        rebuildTranslucentVao(ts, glBuf, customEbo);
+                    }
+                    if (ts != null && ts.vaoId > 0) {
+                        GL30.glBindVertexArray(ts.vaoId);
+                        chunkVaoBound = true;
+                        GL11.glDrawElements(
+                                GL11.GL_TRIANGLES,
+                                QuadIndexBuffer.quadVertexCountToIndexCount(vCount),
+                                GL11.GL_UNSIGNED_SHORT,
+                                0L
+                        );
+                        fallbackDrawn++;
+                        continue;
+                    }
+                }
+
+                if (chunkVaoBound) {
+                    GL30.glBindVertexArray(0);
+                    chunkVaoBound = false;
+                    boundEbo = -1;
+                }
+
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, glBuf);
                 fallbackVboBound = true;
                 GL11.glVertexPointer(3, GL11.GL_FLOAT, 28, 0L);
@@ -1728,7 +2577,6 @@ public final class ChunkRegionManager {
                 if (fvb.purefps$isTriangleBuffer()) {
                     GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, vCount);
                 } else {
-                    int customEbo = fvb.purefps$getCustomIndexBufferId();
                     if (customEbo > 0 && (vCount & 3) == 0) {
                         if (customEbo != boundEbo) {
                             boundEbo = customEbo;
@@ -1773,6 +2621,10 @@ public final class ChunkRegionManager {
                 fallbackDrawn++;
             }
         } finally {
+            // Délier le VAO AVANT de toucher GL_ELEMENT_ARRAY_BUFFER pour ne jamais corrompre son EBO
+            if (chunkVaoBound) {
+                GL30.glBindVertexArray(0);
+            }
             if (boundEbo > 0) {
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
             }
@@ -1808,10 +2660,61 @@ public final class ChunkRegionManager {
 
     public static void clearAll() {
         clearPendingPrebakedUpload();
+        pendingStaticTranslucentVbo = false;
         PENDING_EMPTY_LAYER_CHUNKS.clear();
         WORKER_BAKED_BUFFERS.clear();
         DEFERRED_FREES.clear();
         ACTIVE_BATCH_ARENAS.clear();
+        for (int a = 0; a < PENDING_UPLOAD_ARENAS.size(); a++) {
+            RegionLayerArena arena = PENDING_UPLOAD_ARENAS.get(a);
+            if (arena != null) {
+                arena.clearPendingCopies();
+            }
+        }
+        PENDING_UPLOAD_ARENAS.clear();
+        ARENA_COPY_BOXES.clear();
+        pendingArenaCopyCount = 0;
+        stagingTrackedOffset = 0;
+        pendingStagingBufId = -1;
+        pendingStagingGen = -1;
+        synchronized (PENDING_TRANSLUCENT_INDICES) {
+            PENDING_TRANSLUCENT_INDICES.clear();
+        }
+        while (TRANSLUCENT_INDEX_POOL.poll() != null) {
+            decrementNonNegative(TRANSLUCENT_INDEX_POOL_COUNT);
+        }
+        if (!TRANSLUCENT_STATES.isEmpty()) {
+            for (Map.Entry<VertexBuffer, TranslucentState> e : TRANSLUCENT_STATES.entrySet()) {
+                VertexBuffer vb = e.getKey();
+                if (vb instanceof MixinBridges.FastVertexBuffer) {
+                    ((MixinBridges.FastVertexBuffer) vb).purefps$uploadCustomIndexBuffer(null, 0);
+                }
+                TranslucentState st = e.getValue();
+                if (st != null) {
+                    if (st.vaoId > 0) {
+                        GlStateCache.deleteVaoSafe(st.vaoId);
+                        st.vaoId = -1;
+                    }
+                    st.eboId = -1;
+                    st.vboId = -1;
+                    st.vaoVboId = -1;
+                    st.vaoEboId = -1;
+                }
+            }
+            TRANSLUCENT_STATES.clear();
+        }
+        while (!DEFERRED_BUFFER_DELETES.isEmpty()) {
+            DeferredGlDelete d = DEFERRED_BUFFER_DELETES.pollFirst();
+            if (d != null) {
+                GlStateCache.deleteBufferSafe(d.id);
+            }
+        }
+        while (!DEFERRED_VAO_DELETES.isEmpty()) {
+            DeferredGlDelete d = DEFERRED_VAO_DELETES.pollFirst();
+            if (d != null) {
+                GlStateCache.deleteVaoSafe(d.id);
+            }
+        }
         currentFrameIndex = 0L;
         lastArenaPruneMs = 0L;
         for (int i = 0; i < POOLS.length; i++) {
@@ -1827,10 +2730,37 @@ public final class ChunkRegionManager {
             }
             ARENAS.clear();
         }
-        uploadStagingVboId = GlStateCache.deleteBufferSafe(uploadStagingVboId);
-        indirectRingVboId = GlStateCache.deleteBufferSafe(indirectRingVboId);
-        indirectMappedScratch = null;
-        indirectRingWriteCmd = 0;
+        if (!RECYCLED_ARENAS.isEmpty()) {
+            for (int i = 0; i < RECYCLED_ARENAS.size(); i++) {
+                RecycledArenaBuffer rec = RECYCLED_ARENAS.get(i);
+                if (rec != null) {
+                    GlStateCache.deleteVaoSafe(rec.vaoId);
+                    GlStateCache.deleteBufferSafe(rec.vboId);
+                }
+            }
+            RECYCLED_ARENAS.clear();
+        }
+        if (stagingBuffer.capacity() > INITIAL_STAGING_BUFFER_BYTES) {
+            stagingBuffer = ByteBuffer.allocateDirect(INITIAL_STAGING_BUFFER_BYTES).order(ByteOrder.nativeOrder());
+        } else {
+            stagingBuffer.clear();
+        }
+        if (indirectCmdScratch.capacity() > INITIAL_INDIRECT_SCRATCH_BYTES) {
+            indirectCmdScratch = ByteBuffer.allocateDirect(INITIAL_INDIRECT_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
+        } else {
+            indirectCmdScratch.clear();
+        }
+        if (multiFirstBuf.capacity() > INITIAL_MULTIDRAW_SCRATCH_INTS) {
+            multiFirstBuf = BufferUtils.createIntBuffer(INITIAL_MULTIDRAW_SCRATCH_INTS);
+            multiCountBuf = BufferUtils.createIntBuffer(INITIAL_MULTIDRAW_SCRATCH_INTS);
+        } else {
+            multiFirstBuf.clear();
+            multiCountBuf.clear();
+        }
+        STAGING_RING.destroy();
+        stagingRingFailed = false;
+        INDIRECT_RING.destroy();
+        indirectRingFailed = false;
         QuadIndexBuffer.releaseLargeIndexBuffer();
     }
 }

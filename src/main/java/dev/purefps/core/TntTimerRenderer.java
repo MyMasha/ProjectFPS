@@ -5,10 +5,7 @@ import dev.purefps.module.MashFlags;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.renderer.GlStateManager;
-import net.minecraft.client.renderer.Tessellator;
-import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.entity.RenderManager;
-import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.entity.item.EntityTNTPrimed;
 import net.minecraft.scoreboard.ScoreObjective;
 import net.minecraft.scoreboard.Scoreboard;
@@ -18,6 +15,8 @@ import org.lwjgl.opengl.GL11;
  * Rendu 3D flottant du compte à rebours TNT (style Lunar Client) :
  * - Compatible Hypixel BedWars (52 ticks = 2.60s) et Vanilla / SkyWars (80 ticks = 4.00s).
  * - Interpolation fluide via partialTicks et dégradé vert -> jaune -> orange -> rouge.
+ * - Réutilise le batcher VBO/VAO de fonds et la projection billboard de FastNametagRenderer + FastFontBatcher
+ *   (supporte le mode différé beginBatch()/flushBatch() et le mode direct sans Tessellator client-array).
  */
 public final class TntTimerRenderer {
 
@@ -34,10 +33,74 @@ public final class TntTimerRenderer {
         }
     }
 
+    private static final StringBuilder STRIP_SB = new StringBuilder(64);
     private static long lastScoreboardCheckMs = 0L;
     private static boolean cachedBedWarsServer = false;
 
+    // File d'attente différée zéro-allocation des timers TNT
+    private static final class TntEntry {
+        String label;
+        float ox;
+        float oy;
+        float oz;
+        float viewY;
+        float viewX;
+        int halfW;
+        int color;
+        FontRenderer font;
+    }
+
+    private static final int INITIAL_QUEUE_CAPACITY = 32;
+    private static TntEntry[] tntQueue = allocatePool(INITIAL_QUEUE_CAPACITY);
+    private static int tntQueueCount = 0;
+    private static boolean batchActive = false;
+    private static final FastNametagRenderer.BillboardBasis BASIS = new FastNametagRenderer.BillboardBasis();
+
     private TntTimerRenderer() {
+    }
+
+    private static TntEntry[] allocatePool(int cap) {
+        TntEntry[] arr = new TntEntry[cap];
+        for (int i = 0; i < cap; i++) {
+            arr[i] = new TntEntry();
+        }
+        return arr;
+    }
+
+    private static TntEntry acquireEntry() {
+        if (tntQueueCount >= tntQueue.length) {
+            int oldLen = tntQueue.length;
+            TntEntry[] grown = new TntEntry[oldLen << 1];
+            System.arraycopy(tntQueue, 0, grown, 0, oldLen);
+            for (int i = oldLen; i < grown.length; i++) {
+                grown[i] = new TntEntry();
+            }
+            tntQueue = grown;
+        }
+        return tntQueue[tntQueueCount++];
+    }
+
+    public static void beginBatch() {
+        batchActive = true;
+        clearQueued();
+    }
+
+    public static boolean isBatchActive() {
+        return batchActive;
+    }
+
+    public static void clearBatch() {
+        batchActive = false;
+        clearQueued();
+    }
+
+    private static void clearQueued() {
+        for (int i = 0; i < tntQueueCount; i++) {
+            TntEntry e = tntQueue[i];
+            e.label = null;
+            e.font = null;
+        }
+        tntQueueCount = 0;
     }
 
     private static boolean isBedWars52(int fuseTicks, int ticksExisted, int fuseMode, boolean detectedBedWars) {
@@ -124,13 +187,92 @@ public final class TntTimerRenderer {
         RenderManager rm = mc.getRenderManager();
         FontRenderer fr = mc.fontRendererObj;
         float viewSign = (mc.gameSettings != null && mc.gameSettings.thirdPersonView == 2) ? -1.0F : 1.0F;
+        float ox = (float) x;
+        float oy = (float) y + entity.height + 0.52F;
+        float oz = (float) z;
+        float viewY = rm.playerViewY;
+        float viewX = rm.playerViewX * viewSign;
+        int halfW = fr.getStringWidth(label) >> 1;
+
+        if (batchActive) {
+            TntEntry entry = acquireEntry();
+            entry.label = label;
+            entry.ox = ox;
+            entry.oy = oy;
+            entry.oz = oz;
+            entry.viewY = viewY;
+            entry.viewX = viewX;
+            entry.halfW = halfW;
+            entry.color = color;
+            entry.font = fr;
+            return;
+        }
+
+        TntEntry entry = tntQueue[0];
+        entry.label = label;
+        entry.ox = ox;
+        entry.oy = oy;
+        entry.oz = oz;
+        entry.viewY = viewY;
+        entry.viewX = viewX;
+        entry.halfW = halfW;
+        entry.color = color;
+        entry.font = fr;
+        try {
+            flushRange(0, 1);
+        } finally {
+            entry.label = null;
+            entry.font = null;
+        }
+    }
+
+    public static void flushBatch() {
+        int count = tntQueueCount;
+        batchActive = false;
+        if (count <= 0) {
+            tntQueueCount = 0;
+            return;
+        }
+        try {
+            int start = 0;
+            while (start < count) {
+                TntEntry first = tntQueue[start];
+                int end = start + 1;
+                while (end < count) {
+                    TntEntry next = tntQueue[end];
+                    if (next.font != first.font || next.viewY != first.viewY || next.viewX != first.viewX) {
+                        break;
+                    }
+                    end++;
+                }
+                flushRange(start, end);
+                start = end;
+            }
+        } finally {
+            clearQueued();
+        }
+    }
+
+    private static void flushRange(int start, int end) {
+        if (start >= end) {
+            return;
+        }
+        TntEntry first = tntQueue[start];
+        FontRenderer fr = first.font;
+        if (fr == null) {
+            return;
+        }
+        float viewY = Float.isFinite(first.viewY) ? first.viewY : 0.0F;
+        float viewX = Float.isFinite(first.viewX) ? first.viewX : 0.0F;
+        boolean useCpuTransform = PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer;
+
+        BASIS.update(viewY, viewX, LABEL_SCALE);
 
         GlStateManager.pushMatrix();
         try {
-            GlStateManager.translate((float) x, (float) y + entity.height + 0.52F, (float) z);
             GL11.glNormal3f(0.0F, 1.0F, 0.0F);
-            GlStateManager.rotate(-rm.playerViewY, 0.0F, 1.0F, 0.0F);
-            GlStateManager.rotate(rm.playerViewX * viewSign, 1.0F, 0.0F, 0.0F);
+            GlStateManager.rotate(-viewY, 0.0F, 1.0F, 0.0F);
+            GlStateManager.rotate(viewX, 1.0F, 0.0F, 0.0F);
             GlStateManager.scale(-LABEL_SCALE, -LABEL_SCALE, LABEL_SCALE);
 
             GlStateManager.disableLighting();
@@ -144,25 +286,35 @@ public final class TntTimerRenderer {
                     GL11.GL_ONE_MINUS_SRC_ALPHA
             );
 
-            int halfW = fr.getStringWidth(label) / 2;
+            // Passe 1 : tous les fonds sombres en 1 seul draw VBO/VAO
             GlStateManager.disableTexture2D();
             try {
-                Tessellator tess = Tessellator.getInstance();
-                WorldRenderer wr = tess.getWorldRenderer();
-                wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
-                wr.pos(-halfW - 3, -2, 0.0D).color(8, 10, 16, 140).endVertex();
-                wr.pos(-halfW - 3, 9, 0.0D).color(8, 10, 16, 140).endVertex();
-                wr.pos(halfW + 3, 9, 0.0D).color(8, 10, 16, 140).endVertex();
-                wr.pos(halfW + 3, -2, 0.0D).color(8, 10, 16, 140).endVertex();
-                tess.draw();
+                for (int i = start; i < end; i++) {
+                    TntEntry e = tntQueue[i];
+                    float lx = BASIS.projectX(e.ox, e.oy, e.oz);
+                    float ly = BASIS.projectY(e.ox, e.oy, e.oz);
+                    float lz = BASIS.projectZ(e.ox, e.oy, e.oz);
+                    FastNametagRenderer.appendBgQuad(
+                            lx - e.halfW - 3.0F,
+                            ly - 2.0F,
+                            lx + e.halfW + 3.0F,
+                            ly + 9.0F,
+                            lz,
+                            8, 10, 16, 140
+                    );
+                }
+                FastNametagRenderer.flushBgBatch();
             } finally {
                 GlStateManager.enableTexture2D();
             }
 
-            fr.drawString(label, -halfW, 0, (color & 0x00FFFFFF) | 0x66000000);
+            // Passe 2 : halo visible à travers les blocs (depth off, 1 seul batch texte)
+            drawTextPass(fr, start, end, false, useCpuTransform);
+
+            // Passe 3 : texte net avec ombre et test de profondeur actif (1 seul batch texte)
             GlStateManager.enableDepth();
             GlStateManager.depthMask(true);
-            fr.drawStringWithShadow(label, -halfW, 0, color);
+            drawTextPass(fr, start, end, true, useCpuTransform);
         } finally {
             GlStateManager.enableTexture2D();
             GlStateManager.enableDepth();
@@ -171,6 +323,53 @@ public final class TntTimerRenderer {
             GlStateManager.disableBlend();
             GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
             GlStateManager.popMatrix();
+        }
+    }
+
+    private static void drawTextPass(
+            FontRenderer fr,
+            int start,
+            int end,
+            boolean withShadow,
+            boolean useCpuTransform
+    ) {
+        if (useCpuTransform) {
+            FastFontBatcher.beginOuterBatch();
+            try {
+                for (int i = start; i < end; i++) {
+                    TntEntry e = tntQueue[i];
+                    float lx = BASIS.projectX(e.ox, e.oy, e.oz);
+                    float ly = BASIS.projectY(e.ox, e.oy, e.oz);
+                    float lz = BASIS.projectZ(e.ox, e.oy, e.oz);
+                    FastFontBatcher.setCpuTransform(lx, ly, lz, 1.0F);
+                    if (withShadow) {
+                        fr.drawStringWithShadow(e.label, -e.halfW, 0.0F, e.color);
+                    } else {
+                        fr.drawString(e.label, -e.halfW, 0, (e.color & 0x00FFFFFF) | 0x66000000);
+                    }
+                }
+            } finally {
+                FastFontBatcher.clearCpuTransform();
+                FastFontBatcher.endOuterBatch();
+            }
+        } else {
+            for (int i = start; i < end; i++) {
+                TntEntry e = tntQueue[i];
+                float lx = BASIS.projectX(e.ox, e.oy, e.oz);
+                float ly = BASIS.projectY(e.ox, e.oy, e.oz);
+                float lz = BASIS.projectZ(e.ox, e.oy, e.oz);
+                GlStateManager.pushMatrix();
+                try {
+                    GlStateManager.translate(lx, ly, lz);
+                    if (withShadow) {
+                        fr.drawStringWithShadow(e.label, -e.halfW, 0.0F, e.color);
+                    } else {
+                        fr.drawString(e.label, -e.halfW, 0, (e.color & 0x00FFFFFF) | 0x66000000);
+                    }
+                } finally {
+                    GlStateManager.popMatrix();
+                }
+            }
         }
     }
 
@@ -198,19 +397,19 @@ public final class TntTimerRenderer {
     }
 
     private static String stripFormattingFast(String raw) {
-        if (raw == null) {
+        if (raw == null || raw.isEmpty()) {
             return "";
         }
         int len = raw.length();
-        StringBuilder out = new StringBuilder(len);
+        STRIP_SB.setLength(0);
         for (int i = 0; i < len; i++) {
             char c = raw.charAt(i);
             if (c == '\u00a7' && i + 1 < len) {
                 i++;
                 continue;
             }
-            out.append(Character.toUpperCase(c));
+            STRIP_SB.append(Character.toUpperCase(c));
         }
-        return out.toString();
+        return STRIP_SB.toString();
     }
 }

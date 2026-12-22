@@ -80,3 +80,5 @@ Thumbs.db
 Desktop.ini
 .agent-locks/
 work/
+qa_benchmarks_locked/
+run/qa_gamedir/

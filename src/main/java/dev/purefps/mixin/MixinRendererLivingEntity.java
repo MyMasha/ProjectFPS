@@ -165,15 +165,47 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> {
         if (PureFPSConfig.enabled
                 && dev.purefps.core.EntityModelBatcher.isBatchableLivingModel(model)
                 && dev.purefps.core.EntityModelBatcher.isSupported()) {
+            int prevDepth = dev.purefps.core.EntityModelBatcher.getBatchDepth();
             dev.purefps.core.EntityModelBatcher.beginBatch();
             try {
                 model.render(entity, limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale);
             } finally {
-                dev.purefps.core.EntityModelBatcher.endBatch();
+                while (dev.purefps.core.EntityModelBatcher.getBatchDepth() > prevDepth) {
+                    dev.purefps.core.EntityModelBatcher.endBatch();
+                }
+            }
+            return;
+        }
+        // Sécurité si un modèle non-batchable (moddé ou ModelDragon) est imbriqué dans un batch actif
+        if (dev.purefps.core.EntityModelBatcher.isBatching()) {
+            dev.purefps.core.EntityModelBatcher.flush();
+            boolean prevCapturing = dev.purefps.core.EntityModelBatcher.capturing;
+            dev.purefps.core.EntityModelBatcher.capturing = false;
+            try {
+                model.render(entity, limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale);
+            } finally {
+                dev.purefps.core.EntityModelBatcher.capturing = prevCapturing;
             }
             return;
         }
         model.render(entity, limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale);
+    }
+
+    @Inject(method = "renderModel", at = @At("RETURN"))
+    private void purefps$flushGuardAfterRenderModel(
+            T entitylivingbaseIn,
+            float limbSwing,
+            float limbSwingAmount,
+            float ageInTicks,
+            float netHeadYaw,
+            float headPitch,
+            float scaleFactor,
+            CallbackInfo ci
+    ) {
+        if (!dev.purefps.core.EntityModelBatcher.isBatching()
+                && dev.purefps.core.EntityModelBatcher.hasPendingVerts()) {
+            dev.purefps.core.EntityModelBatcher.flush();
+        }
     }
 
     @Inject(method = "canRenderName(Lnet/minecraft/entity/EntityLivingBase;)Z", at = @At("HEAD"), cancellable = true)

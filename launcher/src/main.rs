@@ -2206,6 +2206,26 @@ fn main() -> wry::Result<()> {
     // Active immédiatement la compatibilité DPI Per-Monitor V2 Windows 10/11 avant toute création de fenêtre
     platform::enable_process_dpi_awareness();
 
+    // Mode headless QA (`--qa-launch`) : contourne SingleInstanceGuard et WebView2
+    match runner::parse_qa_launch_args(std::env::args().skip(1)) {
+        Ok(Some(opts)) => match runner::run_qa_headless_launch(opts) {
+            Ok(code) => std::process::exit(code),
+            Err(err) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "QA launch error: {err}");
+                let _ = std::io::stderr().flush();
+                std::process::exit(1);
+            }
+        },
+        Ok(None) => {}
+        Err(err) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "QA CLI error: {err}");
+            let _ = std::io::stderr().flush();
+            std::process::exit(1);
+        }
+    }
+
     let after_update = std::env::args().any(|arg| arg == "--after-update");
     let Some(mut single_instance) = SingleInstanceGuard::acquire(after_update) else {
         // Une instance de MashClient est déjà ouverte en arrière-plan : elle a été réveillée et ramenée au premier plan.
@@ -2315,18 +2335,50 @@ fn main() -> wry::Result<()> {
     window.set_visible(true);
     window.set_focus();
 
-    let tick_stop = Arc::new(AtomicBool::new(false));
+    #[derive(Clone, Copy)]
+    struct UiTickState {
+        stop: bool,
+        idle: bool,
+    }
+    let tick_state = Arc::new((
+        std::sync::Mutex::new(UiTickState {
+            stop: false,
+            idle: false,
+        }),
+        std::sync::Condvar::new(),
+    ));
     {
         let p_tick = proxy.clone();
-        let stop_tick = Arc::clone(&tick_stop);
+        let st_tick = Arc::clone(&tick_state);
         std::thread::spawn(move || {
-            while !stop_tick.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(250));
-                if stop_tick.load(Ordering::Acquire)
-                    || p_tick.send_event(AppEvent::UiTick).is_err()
-                {
+            let (lock, cvar) = &*st_tick;
+            let Ok(mut state) = lock.lock() else {
+                return;
+            };
+            while !state.stop {
+                // Réduit drastiquement les réveils en arrière-plan (jeu actif / tray : 2500 ms vs 250 ms)
+                // tout en conservant un battement < UI_HANG_THRESHOLD_MS (6000 ms) pour UiHangWatchdog.
+                let interval = if state.idle {
+                    Duration::from_millis(2500)
+                } else {
+                    Duration::from_millis(250)
+                };
+                let (next_state, _) = match cvar.wait_timeout(state, interval) {
+                    Ok(res) => res,
+                    Err(_) => break,
+                };
+                state = next_state;
+                if state.stop {
                     break;
                 }
+                drop(state);
+                if p_tick.send_event(AppEvent::UiTick).is_err() {
+                    break;
+                }
+                state = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
             }
         });
     }
@@ -2336,8 +2388,28 @@ fn main() -> wry::Result<()> {
         ui_watchdog.heartbeat();
         *control_flow = ControlFlow::Wait;
 
+        let set_tick_idle = |idle: bool| {
+            let (lock, cvar) = &*tick_state;
+            if let Ok(mut state) = lock.lock() {
+                if state.idle != idle {
+                    state.idle = idle;
+                    if !idle {
+                        cvar.notify_all();
+                    }
+                }
+            }
+        };
+
+        let stop_tick_thread = || {
+            let (lock, cvar) = &*tick_state;
+            if let Ok(mut state) = lock.lock() {
+                state.stop = true;
+                cvar.notify_all();
+            }
+        };
+
         let request_exit = |ctrl: &Controller, cf: &mut ControlFlow| {
-            tick_stop.store(true, Ordering::Release);
+            stop_tick_thread();
             ui_watchdog.stop();
             ctrl.auth_cancel.store(true, Ordering::Release);
             *cf = ControlFlow::Exit;
@@ -2345,7 +2417,7 @@ fn main() -> wry::Result<()> {
 
         match event {
             Event::LoopDestroyed => {
-                tick_stop.store(true, Ordering::Release);
+                stop_tick_thread();
                 ui_watchdog.stop();
                 ctrl.auth_cancel.store(true, Ordering::Release);
                 tray.shutdown();
@@ -2365,7 +2437,9 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(app_evt) => match app_evt {
                 AppEvent::UiTick => {
-                    ctrl.flush_deferred_logs(&webview);
+                    if !ctrl.hidden_in_tray {
+                        ctrl.flush_deferred_logs(&webview);
+                    }
                 }
                 AppEvent::IpcRaw(raw) => match IpcCommand::parse_and_validate(&raw) {
                     Ok(cmd) => {
@@ -2788,6 +2862,9 @@ fn main() -> wry::Result<()> {
                 }
             },
             _ => {}
+        }
+        if *control_flow != ControlFlow::Exit {
+            set_tick_idle(ctrl.hidden_in_tray || ctrl.game_running);
         }
     });
 }

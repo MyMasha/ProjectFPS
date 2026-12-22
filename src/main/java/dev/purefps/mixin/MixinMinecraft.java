@@ -291,8 +291,20 @@ public abstract class MixinMinecraft {
     private void purefps$flushDirtyConfigOnShutdown(CallbackInfo ci) {
         dev.purefps.core.ClientHangWatchdog.shutdown();
         if (Display.isCreated()) {
-            GpuFramePacer.release();
-            dev.purefps.core.FastFontBatcher.deleteGlResources();
+            try { GpuFramePacer.release(); } catch (Throwable ignored) {}
+            try { BlackHoleEmergenceRenderer.cleanup(); } catch (Throwable ignored) {}
+            try { MenuCursorRenderer.cleanup(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.FboBlitHelper.cleanup(); } catch (Throwable ignored) {}
+            try { dev.purefps.client.ui.NanoUiRenderer.cleanup(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.FastNametagRenderer.deleteBgResources(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.FastFontBatcher.deleteGlResources(); } catch (Throwable ignored) {}
+            try { dev.purefps.client.ui.SmoothFontRenderer.disposeAll(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.EntityModelBatcher.cleanup(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.FastItemModelCache.clear(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.ImmediateVboUploader.cleanup(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.ChunkRegionManager.clearAll(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.TerrainShaderProgram.cleanup(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.QuadIndexBuffer.cleanup(); } catch (Throwable ignored) {}
         }
         dev.purefps.module.MashModules.saveNow();
         PureFPSConfig.save();

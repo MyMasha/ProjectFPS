@@ -75,6 +75,9 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
     private int purefps$customEboId = -1;
 
     @Unique
+    private int purefps$customEboCapacityBytes = 0;
+
+    @Unique
     private int[] purefps$faceStarts = null;
 
     @Unique
@@ -183,10 +186,14 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
 
     @Unique
     private void purefps$deleteCustomEbo() {
-        if (this.purefps$customEboId >= 0) {
-            OpenGlHelper.glDeleteBuffers(this.purefps$customEboId);
+        if (this.purefps$customEboId > 0) {
+            // Destruction différée 3 frames pour éviter tout stall GPU sur un EBO encore en vol
+            ChunkRegionManager.scheduleBufferDelete(this.purefps$customEboId);
+            this.purefps$customEboId = -1;
+        } else if (this.purefps$customEboId == 0) {
             this.purefps$customEboId = -1;
         }
+        this.purefps$customEboCapacityBytes = 0;
     }
 
     @Override
@@ -195,13 +202,28 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
             this.purefps$deleteCustomEbo();
             return;
         }
-        if (this.purefps$customEboId < 0) {
+        int neededBytes = sortedUshortIndices.remaining();
+        if (neededBytes <= 0) {
+            this.purefps$deleteCustomEbo();
+            return;
+        }
+        if (this.purefps$customEboId <= 0) {
             this.purefps$customEboId = OpenGlHelper.glGenBuffers();
+            this.purefps$customEboCapacityBytes = 0;
         }
         if (this.purefps$customEboId > 0) {
+            // Délier tout VAO actif avant de lier GL_ELEMENT_ARRAY_BUFFER pour ne jamais corrompre son binding EBO
+            ChunkRegionManager.unbindVaoIfSupported();
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, this.purefps$customEboId);
             try {
-                GL15.glBufferData(GL15.GL_ELEMENT_ARRAY_BUFFER, sortedUshortIndices, GL15.GL_STREAM_DRAW);
+                if (neededBytes <= this.purefps$customEboCapacityBytes) {
+                    GL15.glBufferSubData(GL15.GL_ELEMENT_ARRAY_BUFFER, 0L, sortedUshortIndices);
+                } else {
+                    // Réallocation sur le même ID EBO (zéro glGenBuffers, zéro churn state.vaoEboId)
+                    this.purefps$customEboCapacityBytes = 0;
+                    GL15.glBufferData(GL15.GL_ELEMENT_ARRAY_BUFFER, sortedUshortIndices, GL15.GL_DYNAMIC_DRAW);
+                    this.purefps$customEboCapacityBytes = neededBytes;
+                }
             } finally {
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
             }
@@ -226,7 +248,14 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
 
     @Inject(method = "bufferData", at = @At("HEAD"), cancellable = true)
     private void purefps$fastOrphanedChunkUpload(ByteBuffer byteBuffer, CallbackInfo ci) {
-        this.purefps$deleteCustomEbo();
+        boolean staticTranslucent = ChunkRegionManager.consumePendingStaticTranslucentVbo();
+        boolean keepTranslucentState = staticTranslucent
+                && PureFPSConfig.enabled
+                && this.vertexFormat == DefaultVertexFormats.BLOCK;
+        if (!keepTranslucentState) {
+            this.purefps$deleteCustomEbo();
+            ChunkRegionManager.invalidateTranslucentState((VertexBuffer) (Object) this);
+        }
         if (!PureFPSConfig.enabled || this.vertexFormat != DefaultVertexFormats.BLOCK) {
             this.purefps$releaseArenaSlot();
             this.purefps$antiSeamReady = false;
@@ -304,7 +333,7 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
 
         this.bindBuffer();
         try {
-            if (this.purefps$allocatedBytes > 0) {
+            if (!staticTranslucent && this.purefps$allocatedBytes > 0) {
                 OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, uploadBuf, GL15.GL_DYNAMIC_DRAW);
             } else {
                 OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, uploadBuf, GL15.GL_STATIC_DRAW);
@@ -320,6 +349,7 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
     private void purefps$resetAllocationTracking(CallbackInfo ci) {
         this.purefps$releaseArenaSlot();
         this.purefps$deleteCustomEbo();
+        ChunkRegionManager.invalidateTranslucentState((VertexBuffer) (Object) this);
         this.purefps$allocatedBytes = 0;
         this.purefps$antiSeamReady = false;
         this.purefps$indexedArenaChunk = false;

@@ -9,9 +9,12 @@ import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.input.Mouse;
+import org.lwjgl.opengl.ContextCapabilities;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL15;
+import org.lwjgl.opengl.GL30;
+import org.lwjgl.opengl.GLContext;
 
 import java.awt.Color;
 import java.nio.ByteBuffer;
@@ -38,7 +41,9 @@ public final class MenuCursorRenderer {
     private static int builtOutlineArgb = 0;
     private static boolean builtShadow = true;
 
+    private static int quadVaoId = -1;
     private static int quadVboId = -1;
+    private static int geomState = 0; // 0 = non init, 1 = VAO+VBO statique, 2 = VBO statique, 3 = client array
     private static ByteBuffer quadBuf = null;
 
     private static final float[] CURSOR_POS_XY = new float[2];
@@ -170,11 +175,99 @@ public final class MenuCursorRenderer {
         return 0xFF000000 | rgb;
     }
 
+    private static int ensureQuadGeometry() {
+        if (geomState != 0) {
+            return geomState;
+        }
+        // Quad unitaire statique [0..1]x[0..1] : 6 sommets * 16 octets (XY + UV) = 96 octets (0 glBufferData par frame)
+        ByteBuffer buf = ByteBuffer.allocateDirect(6 * 16).order(ByteOrder.nativeOrder());
+        putV(buf, 0.0F, 0.0F, 0.0F, 0.0F);
+        putV(buf, 0.0F, 1.0F, 0.0F, 1.0F);
+        putV(buf, 1.0F, 1.0F, 1.0F, 1.0F);
+        putV(buf, 1.0F, 1.0F, 1.0F, 1.0F);
+        putV(buf, 1.0F, 0.0F, 1.0F, 0.0F);
+        putV(buf, 0.0F, 0.0F, 0.0F, 0.0F);
+        buf.flip();
+        quadBuf = buf;
+
+        int vbo = -1;
+        int vao = -1;
+        boolean boundVao = false;
+        boolean boundVbo = false;
+        try {
+            ContextCapabilities caps = GLContext.getCapabilities();
+            if (OpenGlHelper.vboSupported && caps != null && caps.OpenGL15) {
+                vbo = OpenGlHelper.glGenBuffers();
+                if (vbo > 0) {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
+                    boundVbo = true;
+                    GL15.glBufferData(GL15.GL_ARRAY_BUFFER, buf, GL15.GL_STATIC_DRAW);
+                    if (caps.OpenGL30) {
+                        vao = GL30.glGenVertexArrays();
+                        if (vao > 0) {
+                            GL30.glBindVertexArray(vao);
+                            boundVao = true;
+                            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
+                            OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+                            GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                            GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                            GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, 0L);
+                            GL11.glTexCoordPointer(2, GL11.GL_FLOAT, 16, 8L);
+                            GL30.glBindVertexArray(0);
+                            boundVao = false;
+                        } else {
+                            vao = -1;
+                        }
+                    }
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                    boundVbo = false;
+                    quadVboId = vbo;
+                    quadVaoId = vao;
+                    geomState = (vao > 0) ? 1 : 2;
+                    return geomState;
+                }
+            }
+        } catch (Exception | LinkageError ignored) {
+            if (boundVao) {
+                try {
+                    GL30.glBindVertexArray(0);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
+            if (boundVbo) {
+                try {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
+            GlStateCache.deleteVaoSafe(vao);
+            GlStateCache.deleteBufferSafe(vbo);
+        }
+        geomState = 3;
+        return geomState;
+    }
+
+    public static void cleanup() {
+        quadVaoId = GlStateCache.deleteVaoSafe(quadVaoId);
+        quadVboId = GlStateCache.deleteBufferSafe(quadVboId);
+        baseTexId = GlStateCache.deleteTextureSafe(baseTexId);
+        fillTexId = GlStateCache.deleteTextureSafe(fillTexId);
+        quadBuf = null;
+        uploadBuffer = null;
+        geomState = 0;
+        builtStyle = -1;
+        builtOutlineArgb = 0;
+        builtShadow = true;
+        clickPulseAnim = 0.0F;
+        lastFrameNs = 0L;
+    }
+
     private static void drawCursorQuadFast(
             int dispW, int dispH, float x0, float y0, float x1, float y1, int fillArgb
     ) {
         boolean pushedProj = false;
         boolean pushedMv = false;
+        boolean boundVao = false;
         boolean enabledClientArrays = false;
         boolean useVbo = false;
         try {
@@ -189,6 +282,8 @@ public final class MenuCursorRenderer {
             GlStateManager.pushMatrix();
             pushedMv = true;
             GlStateManager.loadIdentity();
+            GlStateManager.translate(x0, y0, 0.0F);
+            GlStateManager.scale(x1 - x0, y1 - y0, 1.0F);
 
             GlStateManager.disableDepth();
             GlStateManager.depthMask(false);
@@ -202,37 +297,19 @@ public final class MenuCursorRenderer {
             GlStateManager.enableTexture2D();
             OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
 
-            if (quadBuf == null) {
-                // 6 sommets * 16 octets (XY + UV) = 96 octets
-                quadBuf = ByteBuffer.allocateDirect(6 * 16).order(ByteOrder.nativeOrder());
-            }
-            quadBuf.clear();
-            putV(quadBuf, x0, y0, 0.0F, 0.0F);
-            putV(quadBuf, x0, y1, 0.0F, 1.0F);
-            putV(quadBuf, x1, y1, 1.0F, 1.0F);
-            putV(quadBuf, x1, y1, 1.0F, 1.0F);
-            putV(quadBuf, x1, y0, 1.0F, 0.0F);
-            putV(quadBuf, x0, y0, 0.0F, 0.0F);
-            quadBuf.flip();
-
-            useVbo = OpenGlHelper.vboSupported;
-            if (useVbo) {
-                if (quadVboId <= 0) {
-                    quadVboId = OpenGlHelper.glGenBuffers();
-                }
-                if (quadVboId > 0) {
-                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, quadVboId);
-                    GL15.glBufferData(GL15.GL_ARRAY_BUFFER, quadBuf, GL15.GL_STREAM_DRAW);
-                    GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-                    GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                    enabledClientArrays = true;
-                    GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, 0L);
-                    GL11.glTexCoordPointer(2, GL11.GL_FLOAT, 16, 8L);
-                } else {
-                    useVbo = false;
-                }
-            }
-            if (!useVbo) {
+            int mode = ensureQuadGeometry();
+            if (mode == 1 && quadVaoId > 0) {
+                GL30.glBindVertexArray(quadVaoId);
+                boundVao = true;
+            } else if (mode == 2 && quadVboId > 0) {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, quadVboId);
+                useVbo = true;
+                GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                enabledClientArrays = true;
+                GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, 0L);
+                GL11.glTexCoordPointer(2, GL11.GL_FLOAT, 16, 8L);
+            } else if (quadBuf != null) {
                 if (OpenGlHelper.vboSupported) {
                     OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
                 }
@@ -243,6 +320,8 @@ public final class MenuCursorRenderer {
                 GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, quadBuf);
                 quadBuf.position(8);
                 GL11.glTexCoordPointer(2, GL11.GL_FLOAT, 16, quadBuf);
+            } else {
+                return;
             }
 
             // Couche 1 : Ombre + Contour (alpha prémultiplié -> GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
@@ -261,6 +340,12 @@ public final class MenuCursorRenderer {
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
         } catch (Exception | LinkageError ignored) {
         } finally {
+            if (boundVao) {
+                try {
+                    GL30.glBindVertexArray(0);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
             if (enabledClientArrays) {
                 try {
                     GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
@@ -273,6 +358,9 @@ public final class MenuCursorRenderer {
                     OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
                 } catch (Exception | LinkageError ignored) {
                 }
+            }
+            if (quadBuf != null) {
+                quadBuf.position(0);
             }
             if (pushedProj || pushedMv) {
                 try {

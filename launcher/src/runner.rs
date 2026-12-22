@@ -37,7 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use tao::event_loop::EventLoopProxy;
 
-const FALLBACK_PURECLIENT_JAR_NAME: &str = "purefps-1.0.4.jar";
+const FALLBACK_PURECLIENT_JAR_NAME: &str = "purefps-1.0.5.jar";
 const MAX_LIBRARY_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_NATIVE_DLL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_NATIVE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
@@ -1862,6 +1862,638 @@ fn zeroize_string(secret: String) {
     std::hint::black_box(&bytes);
 }
 
+/// Options CLI pour le mode de lancement headless QA (`--qa-launch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QaLaunchOptions {
+    pub game_dir: PathBuf,
+    pub renderer: String, // "vulkan" | "opengl"
+    pub ram_mb: u32,
+    pub width: u32,
+    pub height: u32,
+    pub username: String,
+    pub log_file: Option<PathBuf>,
+    pub extra_jvm_args: Vec<String>,
+}
+
+/// Analyse les arguments CLI (sans `argv[0]`). Retourne `Ok(None)` si `--qa-launch` est absent.
+pub fn parse_qa_launch_args<I, S>(args: I) -> Result<Option<QaLaunchOptions>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let raw: Vec<String> = args.into_iter().map(Into::into).collect();
+    if !raw.iter().any(|a| a == "--qa-launch") {
+        return Ok(None);
+    }
+
+    let mut game_dir: Option<PathBuf> = None;
+    let mut renderer = "opengl".to_owned();
+    let mut ram_mb: u32 = 3072;
+    let mut width: u32 = 1280;
+    let mut height: u32 = 720;
+    let mut username = "QaPlayer".to_owned();
+    let mut log_file: Option<PathBuf> = None;
+    let mut extra_jvm_args: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < raw.len() {
+        let token = raw[i].as_str();
+        if token == "--qa-launch" {
+            i += 1;
+            continue;
+        }
+        let (flag, inline_val) = match token.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (token, None),
+        };
+        let next_val = |idx: &mut usize| -> Result<String, String> {
+            if let Some(v) = inline_val {
+                return Ok(v.to_owned());
+            }
+            *idx += 1;
+            raw.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("Valeur manquante pour l'option {flag}."))
+        };
+        match flag {
+            "--game-dir" => {
+                let val = next_val(&mut i)?;
+                if val.trim().is_empty() {
+                    return Err("Le chemin --game-dir ne peut pas être vide.".to_owned());
+                }
+                game_dir = Some(PathBuf::from(val));
+            }
+            "--renderer" => {
+                let val = next_val(&mut i)?.trim().to_ascii_lowercase();
+                if val != "vulkan" && val != "opengl" {
+                    return Err(format!(
+                        "Rendu --renderer invalide ('{val}') : attendu 'vulkan' ou 'opengl'."
+                    ));
+                }
+                renderer = val;
+            }
+            "--ram-mb" => {
+                let val = next_val(&mut i)?;
+                let parsed = val
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("Valeur --ram-mb invalide : '{val}'."))?;
+                if parsed == 0 {
+                    return Err("Valeur --ram-mb doit être supérieure à 0.".to_owned());
+                }
+                ram_mb = parsed;
+            }
+            "--width" => {
+                let val = next_val(&mut i)?;
+                let parsed = val
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("Valeur --width invalide : '{val}'."))?;
+                if parsed == 0 {
+                    return Err("Valeur --width doit être supérieure à 0.".to_owned());
+                }
+                width = parsed;
+            }
+            "--height" => {
+                let val = next_val(&mut i)?;
+                let parsed = val
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("Valeur --height invalide : '{val}'."))?;
+                if parsed == 0 {
+                    return Err("Valeur --height doit être supérieure à 0.".to_owned());
+                }
+                height = parsed;
+            }
+            "--username" => {
+                let val = next_val(&mut i)?.trim().to_owned();
+                if val.is_empty() {
+                    return Err("Le pseudo --username ne peut pas être vide.".to_owned());
+                }
+                username = val;
+            }
+            "--log-file" => {
+                let val = next_val(&mut i)?;
+                if val.trim().is_empty() {
+                    return Err("Le chemin --log-file ne peut pas être vide.".to_owned());
+                }
+                log_file = Some(PathBuf::from(val));
+            }
+            "--jvm-arg" => {
+                let val = next_val(&mut i)?;
+                if val.is_empty() || val.chars().any(char::is_control) {
+                    return Err("Argument --jvm-arg invalide ou vide.".to_owned());
+                }
+                extra_jvm_args.push(val);
+            }
+            other => {
+                return Err(format!("Option QA inconnue : '{other}'."));
+            }
+        }
+        i += 1;
+    }
+
+    let game_dir = game_dir.ok_or_else(|| "Option requise manquante : --game-dir <dir>.".to_owned())?;
+    Ok(Some(QaLaunchOptions {
+        game_dir,
+        renderer,
+        ram_mb,
+        width,
+        height,
+        username,
+        log_file,
+        extra_jvm_args,
+    }))
+}
+
+struct MinecraftCommandConfig<'a> {
+    java_exe: &'a Path,
+    game_dir: &'a Path,
+    assets_dir: &'a str,
+    natives_dir: &'a Path,
+    classpath: &'a str,
+    username: &'a str,
+    clean_uuid: &'a str,
+    access_token: &'a str,
+    user_type: &'a str,
+    ram_mb: u32,
+    win_w: u32,
+    win_h: u32,
+    is_vulkan: bool,
+    vulkan_dll_in_natives: Option<&'a Path>,
+    zink_shader_cache_dir: Option<&'a Path>,
+    alsoft_ini: Option<&'a Path>,
+    seamless_launch: bool,
+    is_qa_mode: bool,
+    extra_jvm_args: &'a [String],
+    session_token_file: Option<&'a Path>,
+    server_override: Option<(&'a str, u16)>,
+}
+
+fn build_minecraft_command(cfg: &MinecraftCommandConfig<'_>) -> Command {
+    let min_mem_mb = cfg.ram_mb.min(6144);
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let conc_gc_threads = (cpu_threads / 4).clamp(1, 4);
+    let parallel_gc_threads = (cpu_threads / 2).clamp(2, 8);
+    let region_size_mb = if cfg.ram_mb > 4096 { 16 } else { 8 };
+
+    let mut cmd = Command::new(cfg.java_exe);
+    cmd.current_dir(cfg.game_dir)
+        .env_remove("SHIM_MCCOMPAT")
+        .env("__GL_THREADED_OPTIMIZATIONS", "1")
+        .env("ALSOFT_DRIVERS", "mmdevapi,dsound");
+    if let Some(pref_dev) = read_configured_audio_output_device(cfg.game_dir) {
+        cmd.env("ALSOFT_DEFAULT_DEVICE", pref_dev);
+    }
+    if cfg.is_qa_mode {
+        cmd.envs([
+            ("DISABLE_VK_LAYER_reshade_1", "1"),
+            ("DISABLE_VK_LAYER_feed_vk", "1"),
+            ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+        ]);
+    }
+    if cfg.is_vulkan {
+        let mut path_entries: Vec<PathBuf> = vec![cfg.natives_dir.to_path_buf()];
+        if let Some(vk_bin_dir) = cfg.java_exe.parent() {
+            path_entries.push(vk_bin_dir.to_path_buf());
+        }
+        if let Some(orig_path) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&orig_path));
+        }
+        if let Ok(joined_path) = std::env::join_paths(&path_entries) {
+            cmd.env("PATH", joined_path);
+        }
+        if let Some(zink_shader_cache) = cfg.zink_shader_cache_dir {
+            let _ = std::fs::create_dir_all(zink_shader_cache);
+            cmd.env("MESA_SHADER_CACHE_DIR", zink_shader_cache);
+        }
+        // Sur Windows, les variables d'environnement sont insensibles à la casse :
+        // - WGL_SWAP_INTERVAL / wgl_swap_interval : supprimer impérativement (Mesa 26.3 refuse "0" car plage [1..4],
+        //   et wglSwapIntervalEXT ignore l'appel tant que getenv("WGL_SWAP_INTERVAL") != NULL).
+        // - GALLIUM_THREAD / mesa_glthread_driver : éviter le conflit de double file GL multithread.
+        // - MESA_NO_ERROR=1 écraserait mesa_no_error=true (booléen requis par Mesa 26.3).
+        cmd.env_remove("WGL_SWAP_INTERVAL")
+            .env_remove("wgl_swap_interval")
+            .env_remove("GALLIUM_THREAD")
+            .env_remove("mesa_glthread_driver")
+            .envs([
+                ("GALLIUM_DRIVER", "zink"),
+                ("MESA_LOADER_DRIVER_OVERRIDE", "zink"),
+                ("LIBGL_ALWAYS_SOFTWARE", "0"),
+                ("zink_shader_object_enable", "true"),
+                ("mesa_no_error", "true"),
+                ("mesa_glthread", "true"),
+                ("MESA_VK_WSI_PRESENT_MODE", "immediate"),
+                ("MESA_SHADER_CACHE_DISABLE", "false"),
+                ("MESA_SHADER_CACHE_MAX_SIZE", "2G"),
+                ("wgl_frame_latency", "2"),
+                ("vblank_mode", "0"),
+            ]);
+    }
+    if let Some(ini_path) = cfg.alsoft_ini {
+        cmd.env("ALSOFT_CONF", ini_path);
+    }
+    cmd.args([
+        format!("-Xms{min_mem_mb}M"),
+        format!("-Xmx{}M", cfg.ram_mb),
+    ])
+    .args([
+        "-XX:+IgnoreUnrecognizedVMOptions",
+        "-XX:+UnlockExperimentalVMOptions",
+        "-XX:+UseG1GC",
+    ])
+    .args([
+        format!("-XX:ParallelGCThreads={parallel_gc_threads}"),
+        format!("-XX:ConcGCThreads={conc_gc_threads}"),
+        format!("-XX:G1HeapRegionSize={region_size_mb}M"),
+    ])
+    .args([
+        "-XX:G1NewSizePercent=25",
+        "-XX:G1MaxNewSizePercent=40",
+        "-XX:MaxGCPauseMillis=10",
+        "-XX:InitiatingHeapOccupancyPercent=35",
+        "-XX:G1MixedGCCountTarget=8",
+        "-XX:G1MixedGCLiveThresholdPercent=85",
+        "-XX:G1HeapWastePercent=5",
+        "-XX:G1ReservePercent=15",
+        "-XX:SoftRefLRUPolicyMSPerMB=50",
+        "-XX:+AlwaysPreTouch",
+        "-XX:+DisableExplicitGC",
+        "-XX:+ParallelRefProcEnabled",
+        "-XX:+PerfDisableSharedMem",
+        "-XX:ReservedCodeCacheSize=256M",
+        "-XX:InitialCodeCacheSize=64M",
+        "-XX:MaxInlineLevel=15",
+        "-XX:FreqInlineSize=500",
+        "-XX:InlineSmallCode=2000",
+        "-XX:BiasedLockingStartupDelay=0",
+        "-Dsun.java2d.dpiaware=true",
+        "-Djava.net.preferIPv4Stack=true",
+        "-Dlog4j2.formatMsgNoLookups=true",
+        "-Dfml.ignoreInvalidMinecraftCertificates=true",
+        "-Dfml.ignorePatchDiscrepancies=true",
+        "-Dorg.lwjgl.opengl.Display.allowSoftwareOpenGL=false",
+        if cfg.seamless_launch && !cfg.is_qa_mode {
+            "-Dpurefps.seamlessLaunch=true"
+        } else {
+            "-Dpurefps.seamlessLaunch=false"
+        },
+    ]);
+    if !cfg.is_qa_mode {
+        cmd.arg("-Dorg.lwjgl.opengl.Window.undecorated=true");
+    }
+    if cfg.is_vulkan {
+        cmd.arg("-Dpurefps.rendererBackend=vulkan");
+        if let Some(vk_dll) = cfg.vulkan_dll_in_natives {
+            let vk_dll_str = vk_dll.to_string_lossy();
+            if !is_unc_or_control_path(&vk_dll_str) {
+                cmd.arg(format!("-Dpurefps.vulkanDllPath={vk_dll_str}"));
+            }
+        }
+    }
+    for extra in cfg.extra_jvm_args {
+        cmd.arg(extra);
+    }
+    if let Some(token_path) = cfg.session_token_file {
+        cmd.env("MASHCLIENT_SESSION_TOKEN_FILE", token_path);
+    }
+
+    let win_w_str = cfg.win_w.to_string();
+    let win_h_str = cfg.win_h.to_string();
+    let game_dir_str = cfg.game_dir.to_string_lossy();
+    cmd.arg(format!("-Djava.library.path={}", cfg.natives_dir.display()))
+        .arg(format!("-Dorg.lwjgl.librarypath={}", cfg.natives_dir.display()))
+        .args([
+            "-cp",
+            cfg.classpath,
+            "net.minecraft.launchwrapper.Launch",
+            "--username",
+            cfg.username,
+            "--version",
+            "1.8.9",
+            "--gameDir",
+            game_dir_str.as_ref(),
+            "--assetsDir",
+            cfg.assets_dir,
+            "--assetIndex",
+            "1.8",
+            "--uuid",
+            cfg.clean_uuid,
+            "--accessToken",
+            cfg.access_token,
+            "--userType",
+            cfg.user_type,
+            "--width",
+            &win_w_str,
+            "--height",
+            &win_h_str,
+            "--tweakClass",
+            "net.minecraftforge.fml.common.launcher.FMLTweaker",
+        ]);
+
+    if let Some((host, port)) = cfg.server_override {
+        cmd.arg("--server").arg(host).arg("--port").arg(port.to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(
+            crate::platform::CREATE_NO_WINDOW | crate::platform::ABOVE_NORMAL_PRIORITY_CLASS,
+        );
+    }
+
+    cmd
+}
+
+fn select_java_binary(preferred: &Path, prefer_console_java: bool) -> Option<PathBuf> {
+    let fname = preferred.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let (primary, fallback) = if prefer_console_java {
+        match fname.as_str() {
+            "javaw.exe" => (preferred.with_file_name("java.exe"), preferred.to_path_buf()),
+            "javaw" => (preferred.with_file_name("java"), preferred.to_path_buf()),
+            _ => (preferred.to_path_buf(), preferred.to_path_buf()),
+        }
+    } else {
+        match fname.as_str() {
+            "java.exe" => (preferred.with_file_name("javaw.exe"), preferred.to_path_buf()),
+            "java" => (preferred.with_file_name("javaw"), preferred.to_path_buf()),
+            _ => (preferred.to_path_buf(), preferred.to_path_buf()),
+        }
+    };
+    if is_regular_file(&primary) {
+        Some(primary)
+    } else if is_regular_file(&fallback) {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+fn read_java_path_readonly(storage_dir: &Path) -> Option<PathBuf> {
+    let raw = read_regular_file_head_lossy(&storage_dir.join("launcher.json"), 256 * 1024)?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let java_str = parsed.get("java_path")?.as_str()?.trim();
+    if java_str.is_empty() || is_unc_or_control_path(java_str) {
+        return None;
+    }
+    let path = PathBuf::from(java_str);
+    is_regular_file(&path).then_some(path)
+}
+
+fn resolve_qa_java_and_natives(
+    storage_dir: &Path,
+    is_vulkan: bool,
+    prefer_console_java: bool,
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+    let has_dll = |dir: &Path, fname: &str, min_bytes: u64| {
+        std::fs::symlink_metadata(dir.join(fname))
+            .is_ok_and(|m| m.file_type().is_file() && m.len() > min_bytes)
+    };
+
+    if is_vulkan {
+        let vk_jre_root = storage_dir.join("runtimes").join("vulkan-jre8");
+        let vk_bin = vk_jre_root.join("bin");
+        let vk_rt_jar = vk_jre_root.join("lib").join("rt.jar");
+        if !vk_bin.is_dir() || !is_regular_file(&vk_rt_jar) {
+            return Err(format!(
+                "Runtime Vulkan JRE8 introuvable dans {} (installez-le d'abord via le launcher).",
+                vk_jre_root.display()
+            ));
+        }
+        let target_name = if prefer_console_java {
+            "java.exe"
+        } else {
+            "javaw.exe"
+        };
+        let java_exe = select_java_binary(&vk_bin.join(target_name), prefer_console_java)
+            .ok_or_else(|| {
+                format!(
+                    "Exécutable Java Vulkan introuvable dans {}.",
+                    vk_bin.display()
+                )
+            })?;
+        let dotlocal_name = format!(
+            "{}.local",
+            java_exe
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| target_name.to_owned())
+        );
+        if !is_regular_file(&vk_bin.join(&dotlocal_name)) {
+            return Err(format!(
+                "Redirection DotLocal manquante pour Vulkan : {}.",
+                vk_bin.join(&dotlocal_name).display()
+            ));
+        }
+        let natives_dir = storage_dir.join("natives-1.8.9-vulkan");
+        if !natives_dir.is_dir()
+            || !has_dll(&natives_dir, "lwjgl64.dll", 1024)
+            || !has_dll(&natives_dir, "OpenAL64.dll", 1024)
+        {
+            return Err(format!(
+                "Natives Vulkan 64-bit absentes ou incomplètes dans {}.",
+                natives_dir.display()
+            ));
+        }
+        let vulkan_dll = ["opengl32.dll", "zinkgl32.dll"]
+            .into_iter()
+            .map(|n| natives_dir.join(n))
+            .find(|p| is_regular_file(p) && std::fs::metadata(p).is_ok_and(|m| m.len() > 65_536))
+            .ok_or_else(|| {
+                format!(
+                    "DLL Mesa3D Zink (opengl32.dll / zinkgl32.dll) introuvable dans {}.",
+                    natives_dir.display()
+                )
+            })?;
+        Ok((java_exe, natives_dir, Some(vulkan_dll)))
+    } else {
+        let natives_dir = storage_dir.join("natives-1.8.9");
+        if !natives_dir.is_dir()
+            || !has_dll(&natives_dir, "lwjgl64.dll", 1024)
+            || !has_dll(&natives_dir, "OpenAL64.dll", 1024)
+        {
+            return Err(format!(
+                "Natives OpenGL 64-bit absentes ou incomplètes dans {}.",
+                natives_dir.display()
+            ));
+        }
+        let base_java = read_java_path_readonly(storage_dir).or_else(|| {
+            let appdata = resolve_user_appdata();
+            let local_appdata = crate::config::resolve_user_local_appdata();
+            let detected = crate::config::detect_java8_path(&appdata, &local_appdata);
+            (!detected.is_empty()).then(|| PathBuf::from(detected))
+        });
+        let base_java = base_java.ok_or_else(|| {
+            "Runtime Java 8 64-bit introuvable (ni dans launcher.json ni sur le système)."
+                .to_owned()
+        })?;
+        let java_exe = select_java_binary(&base_java, prefer_console_java).ok_or_else(|| {
+            format!(
+                "Exécutable Java 8 introuvable depuis {}.",
+                base_java.display()
+            )
+        })?;
+        Ok((java_exe, natives_dir, None))
+    }
+}
+
+/// Lance Minecraft 1.8.9 en mode headless QA sans WebView2 et sans modifier `%APPDATA%\.PureFPS` ni `launcher.json`.
+pub fn run_qa_headless_launch(opts: QaLaunchOptions) -> Result<i32, String> {
+    let renderer = opts.renderer.trim().to_ascii_lowercase();
+    let is_vulkan = match renderer.as_str() {
+        "vulkan" => true,
+        "opengl" => false,
+        other => {
+            return Err(format!(
+                "Rendu QA invalide ('{other}') : attendu 'vulkan' ou 'opengl'."
+            ));
+        }
+    };
+
+    let game_dir = if opts.game_dir.is_absolute() {
+        opts.game_dir
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Dossier courant inaccessible : {e}"))?
+            .join(opts.game_dir)
+    };
+    let game_dir_str = game_dir.to_string_lossy().into_owned();
+    if game_dir_str.trim().is_empty()
+        || is_unc_or_control_path(&game_dir_str)
+        || game_dir.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("Chemin --game-dir invalide ou non sécurisé.".to_owned());
+    }
+    std::fs::create_dir_all(&game_dir)
+        .map_err(|e| format!("Impossible de créer le dossier de jeu QA : {e}"))?;
+
+    let storage_dir = app_storage_dir();
+    let libs_dir = storage_dir.join("libraries");
+    let assets_dir = storage_dir.join("assets");
+    if !libs_dir.is_dir() {
+        return Err(format!(
+            "Bibliothèques partagées introuvables dans {}.",
+            libs_dir.display()
+        ));
+    }
+    if !assets_dir.is_dir() || !is_regular_file(&assets_dir.join("indexes").join("1.8.json")) {
+        return Err(format!(
+            "Assets Minecraft 1.8 partagés introuvables dans {}.",
+            assets_dir.display()
+        ));
+    }
+
+    let prefer_console_java = opts.log_file.is_some();
+    let (java_exe, natives_dir, vulkan_dll_in_natives) =
+        resolve_qa_java_and_natives(&storage_dir, is_vulkan, prefer_console_java)?;
+
+    let libs_dir_str = libs_dir.to_string_lossy().into_owned();
+    let assets_dir_str = assets_dir.to_string_lossy().into_owned();
+    let classpath = build_classpath(&libs_dir_str)?;
+    let username = opts.username.trim().to_owned();
+    let clean_uuid = offline_uuid_hex(&username);
+    validate_jvm_launch_inputs(
+        &username,
+        &clean_uuid,
+        "0",
+        "legacy",
+        &game_dir_str,
+        &assets_dir_str,
+        &libs_dir_str,
+        &java_exe,
+        &natives_dir,
+    )?;
+
+    let alsoft_ini = {
+        let mut content = build_low_latency_alsoft_ini().to_owned();
+        if let Some(dev) = read_configured_audio_output_device(&game_dir) {
+            content.push_str(&format!("device = {dev}\n"));
+        }
+        let cfg_dir = game_dir.join("config");
+        let _ = std::fs::create_dir_all(&cfg_dir);
+        let game_ini = cfg_dir.join("mashclient_alsoft.ini");
+        write_text_atomic(&game_ini, &content, false).ok().map(|()| game_ini)
+    };
+    let (win_w, win_h) = compute_launch_window_dimensions(&game_dir, opts.width, opts.height);
+    let ram_mb = opts.ram_mb.clamp(1024, 65536);
+    let zink_shader_cache = is_vulkan.then(|| game_dir.join("cache").join("zink-shaders"));
+
+    let mut cmd = build_minecraft_command(&MinecraftCommandConfig {
+        java_exe: &java_exe,
+        game_dir: &game_dir,
+        assets_dir: &assets_dir_str,
+        natives_dir: &natives_dir,
+        classpath: &classpath,
+        username: &username,
+        clean_uuid: &clean_uuid,
+        access_token: "0",
+        user_type: "legacy",
+        ram_mb,
+        win_w,
+        win_h,
+        is_vulkan,
+        vulkan_dll_in_natives: vulkan_dll_in_natives.as_deref(),
+        zink_shader_cache_dir: zink_shader_cache.as_deref(),
+        alsoft_ini: alsoft_ini.as_deref(),
+        seamless_launch: false,
+        is_qa_mode: true,
+        extra_jvm_args: &opts.extra_jvm_args,
+        session_token_file: None,
+        server_override: None,
+    });
+
+    let mut log_header_handle: Option<File> = None;
+    if let Some(ref log_path) = opts.log_file {
+        let log_str = log_path.to_string_lossy();
+        if log_str.trim().is_empty() || is_unc_or_control_path(&log_str) {
+            return Err("Chemin --log-file invalide ou non sécurisé.".to_owned());
+        }
+        if let Some(parent) = log_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Création dossier parent --log-file impossible : {e}"))?;
+            }
+        }
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(log_path)
+            .map_err(|e| format!("Ouverture --log-file impossible : {e}"))?;
+        let out_f = f
+            .try_clone()
+            .map_err(|e| format!("Clonage handle stdout --log-file impossible : {e}"))?;
+        let err_f = f
+            .try_clone()
+            .map_err(|e| format!("Clonage handle stderr --log-file impossible : {e}"))?;
+        cmd.stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
+        log_header_handle = Some(f);
+    } else {
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Impossible de lancer la JVM QA ({}) : {e}", java_exe.display()))?;
+    let child_pid = child.id();
+
+    let pid_line = format!("QA_CHILD_PID={child_pid}\n");
+    if let Some(mut f) = log_header_handle.take() {
+        let _ = f.write_all(pid_line.as_bytes());
+        let _ = f.flush();
+    }
+    let _ = std::io::stderr().write_all(pid_line.as_bytes());
+    let _ = std::io::stderr().flush();
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Attente du processus JVM QA impossible : {e}"))?;
+    Ok(status.code().unwrap_or(if status.success() { 0 } else { 1 }))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_direct_jvm_blocking(
     mut prefs: LauncherPrefs,
@@ -2138,110 +2770,7 @@ fn run_direct_jvm_inner(
         "[MashClient] Starting Minecraft 1.8.9 [{flavor_tag}] ({ram_mb} MB, {win_w}x{win_h}, {username})..."
     )));
 
-    let min_mem_mb = ram_mb.min(4096);
-    let cpu_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let conc_gc_threads = (cpu_threads / 4).clamp(1, 4);
-    let parallel_gc_threads = (cpu_threads / 2).clamp(2, 8);
-    let region_size_mb = if ram_mb > 4096 { 16 } else { 8 };
-
-    let mut cmd = Command::new(&effective_java);
-    cmd.current_dir(&active_game_dir)
-        .env_remove("SHIM_MCCOMPAT")
-        .env("__GL_THREADED_OPTIMIZATIONS", "1")
-        .env("ALSOFT_DRIVERS", "mmdevapi,dsound");
-    if let Some(pref_dev) = read_configured_audio_output_device(game_dir_path) {
-        cmd.env("ALSOFT_DEFAULT_DEVICE", pref_dev);
-    }
-    if is_vulkan {
-        let mut path_entries: Vec<PathBuf> = vec![natives_dir.clone()];
-        if let Some(vk_bin_dir) = effective_java.parent() {
-            path_entries.push(vk_bin_dir.to_path_buf());
-        }
-        if let Some(orig_path) = std::env::var_os("PATH") {
-            path_entries.extend(std::env::split_paths(&orig_path));
-        }
-        let zink_shader_cache = app_storage_dir().join("cache").join("zink-shaders");
-        let _ = std::fs::create_dir_all(&zink_shader_cache);
-        if let Ok(joined_path) = std::env::join_paths(&path_entries) {
-            cmd.env("PATH", joined_path);
-        }
-        cmd.env("MESA_SHADER_CACHE_DIR", &zink_shader_cache)
-            .envs([
-                ("GALLIUM_DRIVER", "zink"),
-                ("MESA_LOADER_DRIVER_OVERRIDE", "zink"),
-                ("LIBGL_ALWAYS_SOFTWARE", "0"),
-                ("zink_shader_object_enable", "true"),
-                ("mesa_no_error", "true"),
-                ("MESA_NO_ERROR", "1"),
-                ("GALLIUM_THREAD", "1"),
-                ("mesa_glthread", "true"),
-                ("mesa_glthread_driver", "true"),
-                ("MESA_VK_WSI_PRESENT_MODE", "immediate"),
-                ("MESA_SHADER_CACHE_DISABLE", "false"),
-                ("MESA_SHADER_CACHE_MAX_SIZE", "2G"),
-                ("WGL_SWAP_INTERVAL", "0"),
-                ("wgl_swap_interval", "0"),
-                ("wgl_frame_latency", "2"),
-                ("vblank_mode", "0"),
-            ]);
-    }
-    if let Some(ref ini_path) = alsoft_ini {
-        cmd.env("ALSOFT_CONF", ini_path);
-    }
-    cmd.args([
-        format!("-Xms{min_mem_mb}M"),
-        format!("-Xmx{ram_mb}M"),
-    ])
-    .args([
-        "-XX:+IgnoreUnrecognizedVMOptions",
-        "-XX:+UnlockExperimentalVMOptions",
-        "-XX:+UseG1GC",
-    ])
-    .args([
-        format!("-XX:ParallelGCThreads={parallel_gc_threads}"),
-        format!("-XX:ConcGCThreads={conc_gc_threads}"),
-        format!("-XX:G1HeapRegionSize={region_size_mb}M"),
-    ])
-    .args([
-        "-XX:G1NewSizePercent=20",
-        "-XX:G1MaxNewSizePercent=40",
-        "-XX:MaxGCPauseMillis=15",
-        "-XX:InitiatingHeapOccupancyPercent=45",
-        "-XX:G1MixedGCCountTarget=8",
-        "-XX:G1MixedGCLiveThresholdPercent=65",
-        "-XX:G1HeapWastePercent=5",
-        "-XX:G1ReservePercent=20",
-        "-XX:SoftRefLRUPolicyMSPerMB=50",
-        "-XX:+AlwaysPreTouch",
-        "-XX:+DisableExplicitGC",
-        "-XX:+ParallelRefProcEnabled",
-        "-XX:+PerfDisableSharedMem",
-        "-XX:ReservedCodeCacheSize=256M",
-        "-XX:InitialCodeCacheSize=64M",
-        "-XX:MaxInlineLevel=15",
-        "-XX:FreqInlineSize=500",
-        "-XX:InlineSmallCode=2000",
-        "-XX:BiasedLockingStartupDelay=0",
-        "-Dsun.java2d.dpiaware=true",
-        "-Djava.net.preferIPv4Stack=true",
-        "-Dlog4j2.formatMsgNoLookups=true",
-        "-Dfml.ignoreInvalidMinecraftCertificates=true",
-        "-Dfml.ignorePatchDiscrepancies=true",
-        "-Dorg.lwjgl.opengl.Display.allowSoftwareOpenGL=false",
-        "-Dorg.lwjgl.opengl.Window.undecorated=true",
-        "-Dpurefps.seamlessLaunch=true",
-    ]);
-    if is_vulkan {
-        cmd.arg("-Dpurefps.rendererBackend=vulkan");
-        if let Some(ref vk_dll) = vulkan_dll_in_natives {
-            let vk_dll_str = vk_dll.to_string_lossy();
-            if !is_unc_or_control_path(&vk_dll_str) {
-                cmd.arg(format!("-Dpurefps.vulkanDllPath={vk_dll_str}"));
-            }
-        }
-    }
+    let zink_shader_cache = is_vulkan.then(|| app_storage_dir().join("cache").join("zink-shaders"));
     fn wipe_and_remove_token_file(path: &Path) {
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_file() {
@@ -2291,6 +2820,7 @@ fn run_direct_jvm_inner(
             });
 
     let mut _ephemeral_token_guard = EphemeralTokenGuard(None);
+    let mut session_token_file: Option<PathBuf> = None;
     let cli_access_token = if supports_ephemeral_token {
         let storage_dir = app_storage_dir();
         std::fs::create_dir_all(&storage_dir)
@@ -2359,7 +2889,7 @@ fn run_direct_jvm_inner(
         write_res.map_err(|e| {
             format!("Impossible d'écrire le jeton de session éphémère : {e}")
         })?;
-        cmd.env("MASHCLIENT_SESSION_TOKEN_FILE", &token_path);
+        session_token_file = Some(token_path);
         "__MASHCLIENT_EPHEMERAL__".to_owned()
     } else if access_token == "0" {
         zeroize_string(access_token);
@@ -2372,56 +2902,39 @@ fn run_direct_jvm_inner(
         );
     };
 
-    let win_w_str = win_w.to_string();
-    let win_h_str = win_h.to_string();
-    cmd.arg(format!("-Djava.library.path={}", natives_dir.display()))
-        .arg(format!("-Dorg.lwjgl.librarypath={}", natives_dir.display()))
-        .args([
-            "-cp",
-            &classpath,
-            "net.minecraft.launchwrapper.Launch",
-            "--username",
-            &username,
-            "--version",
-            "1.8.9",
-            "--gameDir",
-            &active_game_dir,
-            "--assetsDir",
-            &prefs.assets_dir,
-            "--assetIndex",
-            "1.8",
-            "--uuid",
-            &clean_uuid,
-            "--accessToken",
-            &cli_access_token,
-            "--userType",
-            &user_type,
-            "--width",
-            &win_w_str,
-            "--height",
-            &win_h_str,
-            "--tweakClass",
-            "net.minecraftforge.fml.common.launcher.FMLTweaker",
-        ]);
+    let server_override = if !use_quick_bridge_file {
+        prefs.selected_server.as_ref().and_then(|srv| {
+            let clean_addr = crate::config::sanitize_server_address(&srv.address)?;
+            let (host, port) = split_server_host_port(&clean_addr);
+            (!host.is_empty()).then_some((host, port))
+        })
+    } else {
+        None
+    };
 
-    if !use_quick_bridge_file {
-        if let Some(ref srv) = prefs.selected_server {
-            if let Some(clean_addr) = crate::config::sanitize_server_address(&srv.address) {
-                let (host, port) = split_server_host_port(&clean_addr);
-                if !host.is_empty() {
-                    cmd.arg("--server").arg(host).arg("--port").arg(port.to_string());
-                }
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(
-            crate::platform::CREATE_NO_WINDOW | crate::platform::ABOVE_NORMAL_PRIORITY_CLASS,
-        );
-    }
+    let mut cmd = build_minecraft_command(&MinecraftCommandConfig {
+        java_exe: &effective_java,
+        game_dir: game_dir_path,
+        assets_dir: &prefs.assets_dir,
+        natives_dir: &natives_dir,
+        classpath: &classpath,
+        username: &username,
+        clean_uuid: &clean_uuid,
+        access_token: &cli_access_token,
+        user_type: &user_type,
+        ram_mb,
+        win_w,
+        win_h,
+        is_vulkan,
+        vulkan_dll_in_natives: vulkan_dll_in_natives.as_deref(),
+        zink_shader_cache_dir: zink_shader_cache.as_deref(),
+        alsoft_ini: alsoft_ini.as_deref(),
+        seamless_launch: true,
+        is_qa_mode: false,
+        extra_jvm_args: &[],
+        session_token_file: session_token_file.as_deref(),
+        server_override: server_override.as_ref().map(|(h, p)| (h.as_str(), *p)),
+    });
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -2990,6 +3503,216 @@ mod tests {
         assert!(!tmp.join("escape.dll").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_parse_qa_launch_args_valid_and_errors() {
+        assert!(parse_qa_launch_args(["--after-update"]).unwrap().is_none());
+
+        let parsed = parse_qa_launch_args([
+            "--qa-launch",
+            "--game-dir",
+            r"C:\qa\inst1",
+            "--renderer",
+            "Vulkan",
+            "--ram-mb",
+            "4096",
+            "--width",
+            "1280",
+            "--height",
+            "720",
+            "--username",
+            "QaBot",
+            "--log-file",
+            r"C:\qa\run.log",
+            "--jvm-arg",
+            "-Dpurefps.qa=true",
+            "--jvm-arg=-Dfoo=bar",
+        ])
+        .unwrap()
+        .expect("should parse QaLaunchOptions");
+
+        assert_eq!(parsed.game_dir, PathBuf::from(r"C:\qa\inst1"));
+        assert_eq!(parsed.renderer, "vulkan");
+        assert_eq!(parsed.ram_mb, 4096);
+        assert_eq!(parsed.width, 1280);
+        assert_eq!(parsed.height, 720);
+        assert_eq!(parsed.username, "QaBot");
+        assert_eq!(parsed.log_file, Some(PathBuf::from(r"C:\qa\run.log")));
+        assert_eq!(
+            parsed.extra_jvm_args,
+            vec!["-Dpurefps.qa=true".to_owned(), "-Dfoo=bar".to_owned()]
+        );
+
+        assert!(parse_qa_launch_args(["--qa-launch"]).is_err());
+        assert!(parse_qa_launch_args([
+            "--qa-launch",
+            "--game-dir",
+            r"C:\qa\inst",
+            "--renderer",
+            "dx12"
+        ])
+        .is_err());
+        assert!(parse_qa_launch_args([
+            "--qa-launch",
+            "--game-dir",
+            r"C:\qa\inst",
+            "--ram-mb",
+            "0"
+        ])
+        .is_err());
+        assert!(parse_qa_launch_args([
+            "--qa-launch",
+            "--game-dir",
+            r"C:\qa\inst",
+            "--unknown-flag"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn test_build_minecraft_command_shared_vulkan_and_opengl_flags() {
+        let game_dir = std::env::temp_dir().join("mashclient_cmd_builder_test");
+        let natives_dir = std::env::temp_dir().join("mashclient_cmd_natives_test");
+        let vk_dll = natives_dir.join("opengl32.dll");
+        let zink_cache = game_dir.join("cache").join("zink-shaders");
+        let extra = vec!["-Dpurefps.qaMode=true".to_owned()];
+
+        let vk_cmd = build_minecraft_command(&MinecraftCommandConfig {
+            java_exe: Path::new(r"C:\jre\bin\java.exe"),
+            game_dir: &game_dir,
+            assets_dir: r"C:\assets",
+            natives_dir: &natives_dir,
+            classpath: "a.jar;b.jar",
+            username: "QaBot",
+            clean_uuid: "00000000000030008000000000000000",
+            access_token: "0",
+            user_type: "legacy",
+            ram_mb: 4096,
+            win_w: 1280,
+            win_h: 720,
+            is_vulkan: true,
+            vulkan_dll_in_natives: Some(&vk_dll),
+            zink_shader_cache_dir: Some(&zink_cache),
+            alsoft_ini: None,
+            seamless_launch: false,
+            is_qa_mode: true,
+            extra_jvm_args: &extra,
+            session_token_file: None,
+            server_override: None,
+        });
+        let vk_args: Vec<String> = vk_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(vk_args.contains(&"-Dpurefps.seamlessLaunch=false".to_owned()));
+        assert!(!vk_args.contains(&"-Dorg.lwjgl.opengl.Window.undecorated=true".to_owned()));
+        assert!(vk_args.contains(&"-Dpurefps.rendererBackend=vulkan".to_owned()));
+        assert!(vk_args.contains(&"-Dpurefps.qaMode=true".to_owned()));
+        let qa_pos = vk_args.iter().position(|a| a == "-Dpurefps.qaMode=true").unwrap();
+        let cp_pos = vk_args.iter().position(|a| a == "-cp").unwrap();
+        assert!(qa_pos < cp_pos, "extra JVM args must precede -cp");
+        assert!(vk_args.contains(&"net.minecraftforge.fml.common.launcher.FMLTweaker".to_owned()));
+        assert!(vk_args.contains(&"-Xms4096M".to_owned()));
+        assert!(vk_args.contains(&"-Xmx4096M".to_owned()));
+        for flag in [
+            "-XX:G1NewSizePercent=25",
+            "-XX:G1MaxNewSizePercent=40",
+            "-XX:MaxGCPauseMillis=10",
+            "-XX:InitiatingHeapOccupancyPercent=35",
+            "-XX:G1MixedGCLiveThresholdPercent=85",
+            "-XX:G1ReservePercent=15",
+            "-XX:+ParallelRefProcEnabled",
+            "-XX:+DisableExplicitGC",
+        ] {
+            assert!(
+                vk_args.contains(&flag.to_owned()),
+                "vulkan command must contain {flag}"
+            );
+        }
+        let has_zink_env = vk_cmd.get_envs().any(|(k, v)| {
+            k == "GALLIUM_DRIVER" && v.is_some_and(|val| val == "zink")
+        });
+        assert!(has_zink_env, "vulkan command must set GALLIUM_DRIVER=zink");
+        let has_cache_env = vk_cmd.get_envs().any(|(k, v)| {
+            k == "MESA_SHADER_CACHE_DIR" && v.is_some_and(|val| val == zink_cache.as_os_str())
+        });
+        assert!(has_cache_env, "vulkan command must set MESA_SHADER_CACHE_DIR");
+        for (env_k, env_v) in [
+            ("mesa_no_error", "true"),
+            ("mesa_glthread", "true"),
+            ("vblank_mode", "0"),
+            ("wgl_frame_latency", "2"),
+        ] {
+            let found = vk_cmd
+                .get_envs()
+                .any(|(k, v)| k == env_k && v.is_some_and(|val| val == env_v));
+            assert!(found, "vulkan command must set {env_k}={env_v}");
+        }
+        for forbidden_k in [
+            "WGL_SWAP_INTERVAL",
+            "wgl_swap_interval",
+            "MESA_NO_ERROR",
+            "GALLIUM_THREAD",
+            "mesa_glthread_driver",
+        ] {
+            let has_value = vk_cmd
+                .get_envs()
+                .any(|(k, v)| k == forbidden_k && v.is_some());
+            assert!(
+                !has_value,
+                "vulkan command must not set {forbidden_k} to a value"
+            );
+        }
+        for (env_k, env_v) in [
+            ("DISABLE_VK_LAYER_reshade_1", "1"),
+            ("DISABLE_VK_LAYER_feed_vk", "1"),
+            ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+        ] {
+            let found = vk_cmd
+                .get_envs()
+                .any(|(k, v)| k == env_k && v.is_some_and(|val| val == env_v));
+            assert!(found, "qa command must set {env_k}={env_v}");
+        }
+
+        let gl_cmd = build_minecraft_command(&MinecraftCommandConfig {
+            java_exe: Path::new(r"C:\jre\bin\javaw.exe"),
+            game_dir: &game_dir,
+            assets_dir: r"C:\assets",
+            natives_dir: &natives_dir,
+            classpath: "a.jar;b.jar",
+            username: "QaBot",
+            clean_uuid: "00000000000030008000000000000000",
+            access_token: "0",
+            user_type: "legacy",
+            ram_mb: 3072,
+            win_w: 1280,
+            win_h: 720,
+            is_vulkan: false,
+            vulkan_dll_in_natives: None,
+            zink_shader_cache_dir: None,
+            alsoft_ini: None,
+            seamless_launch: true,
+            is_qa_mode: false,
+            extra_jvm_args: &[],
+            session_token_file: None,
+            server_override: Some(("mc.hypixel.net", 25565)),
+        });
+        let gl_args: Vec<String> = gl_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(gl_args.contains(&"-Dpurefps.seamlessLaunch=true".to_owned()));
+        assert!(gl_args.contains(&"-Dorg.lwjgl.opengl.Window.undecorated=true".to_owned()));
+        assert!(!gl_args.contains(&"-Dpurefps.rendererBackend=vulkan".to_owned()));
+        assert!(gl_args.contains(&"--server".to_owned()));
+        assert!(gl_args.contains(&"mc.hypixel.net".to_owned()));
+        let has_layers_disable = gl_cmd
+            .get_envs()
+            .any(|(k, _)| k == "VK_LOADER_LAYERS_DISABLE");
+        assert!(!has_layers_disable, "non-qa command must not set VK_LOADER_LAYERS_DISABLE");
+
+        let _ = std::fs::remove_dir_all(&game_dir);
     }
 }
 

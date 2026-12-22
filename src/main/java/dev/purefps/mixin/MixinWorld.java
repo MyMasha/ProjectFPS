@@ -1,6 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.ClientLightQueue;
 import dev.purefps.core.SmartChunkUpdateScheduler;
 import dev.purefps.module.MashFlags;
 import net.minecraft.block.Block;
@@ -35,12 +36,17 @@ public class MixinWorld {
     protected WorldInfo worldInfo;
 
     @Inject(method = "checkLightFor", at = @At("HEAD"), cancellable = true)
-    private void purefps$skipClientSkylight(EnumSkyBlock lightType, BlockPos pos, CallbackInfoReturnable<Boolean> cir) {
-        if (this.isRemote
-                && PureFPSConfig.enabled
-                && PureFPSConfig.skipClientSkylightUpdates
-                && lightType == EnumSkyBlock.SKY) {
+    private void purefps$handleClientLightFor(EnumSkyBlock lightType, BlockPos pos, CallbackInfoReturnable<Boolean> cir) {
+        if (!this.isRemote || !PureFPSConfig.enabled || lightType == null || pos == null) {
+            return;
+        }
+        if (PureFPSConfig.skipClientSkylightUpdates && lightType == EnumSkyBlock.SKY) {
             cir.setReturnValue(false);
+            return;
+        }
+        if (!ClientLightQueue.isDraining()) {
+            ClientLightQueue.enqueue((World) (Object) this, lightType, pos);
+            cir.setReturnValue(true);
         }
     }
 

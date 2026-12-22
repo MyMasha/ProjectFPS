@@ -141,6 +141,303 @@ public final class MashHudRenderer {
     private static String cachedSpeedText = "0.00 m/s";
 
     // Caches zéro-allocation pour les widgets les plus fréquents (FPS, CPS, Ping, Coords)
+    private static final String[] SMALL_INT_LUT = buildSmallIntLut();
+    private static String[] buildSmallIntLut() {
+        String[] lut = new String[257];
+        for (int i = 0; i < lut.length; i++) {
+            lut[i] = Integer.toString(i);
+        }
+        return lut;
+    }
+
+    private static String formatSmallInt(int v) {
+        return (v >= 0 && v < SMALL_INT_LUT.length) ? SMALL_INT_LUT[v] : Integer.toString(v);
+    }
+
+    // Throttle de formatage dynamique HUD à 20 Hz (50 ms)
+    private static final long FAST_FORMAT_INTERVAL_MS = 50L;
+    private static long lastFastFormatMs = 0L;
+    private static boolean activeFastFormatTick = true;
+
+    // Cache typé pour wld_discord_status_fmt (évite 2 lookups HashMap par frame dans hud_server_ip)
+    private static long lastDiscordRefCheckMs = 0L;
+    private static MashModule cachedDiscordFmtMod = null;
+    private static MashSetting.BooleanSetting cachedDiscordHideIp = null;
+
+    // Caches zéro-allocation par widget dynamique
+    private static int cachedWmStyle = -1;
+    private static boolean cachedWmInline = false;
+    private static int cachedWmFps = Integer.MIN_VALUE;
+    private static String cachedWmText = "MashClient";
+
+    private static int cachedComboVal = Integer.MIN_VALUE;
+    private static boolean cachedComboEn = false;
+    private static String cachedComboText = "Aucun combo";
+
+    private static String cachedServerRawIp = null;
+    private static boolean cachedServerHideIp = false;
+    private static boolean cachedServerEn = false;
+    private static String cachedServerResolvedIp = "Mode Solo";
+
+    private static String cachedHeldRawName = null;
+    private static String cachedHeldCleanName = "";
+
+    private static int cachedBwIron = -1, cachedBwGold = -1, cachedBwDiamond = -1, cachedBwEmerald = -1;
+    private static boolean cachedBwHideZero = false, cachedBwEn = false, cachedBwPreview = false;
+    private static String cachedBwText = "";
+
+    private static long cachedSwTenths = -1L;
+    private static boolean cachedSwEn = false;
+    private static String cachedSwText = "Chrono: 00:00.0";
+
+    private static int cachedYawInt = Integer.MIN_VALUE;
+    private static int cachedPitchInt = Integer.MIN_VALUE;
+    private static String cachedAnglesText = "0\u00b0 / 0\u00b0";
+
+    private static int cachedSatTenths = Integer.MIN_VALUE;
+    private static String cachedSatText = "20.0";
+
+    private static int cachedAbsTenths = Integer.MIN_VALUE;
+    private static String cachedAbsText = "+0.0";
+
+    private static int cachedXpLvl = Integer.MIN_VALUE;
+    private static int cachedXpPct = Integer.MIN_VALUE;
+    private static boolean cachedXpEn = false;
+    private static String cachedXpText = "XP Niv.0 (0%)";
+
+    private static long cachedDayVal = -1L;
+    private static String cachedDayText = "0";
+
+    private static int cachedChunkBx = Integer.MIN_VALUE;
+    private static int cachedChunkBz = Integer.MIN_VALUE;
+    private static String cachedChunkText = "[0, 0] (0,0)";
+
+    private static int cachedEntTotal = -1;
+    private static int cachedEntCulled = -1;
+    private static boolean cachedEntEn = false;
+    private static String cachedEntText = "Entités: 0 (-0)";
+
+    private static int cachedVboChunks = -1;
+    private static int cachedVboDraws = -1;
+    private static boolean cachedVboEn = false;
+    private static String cachedVboText = "0c -> 0 lots";
+
+    private static int cachedRatioL = Integer.MIN_VALUE;
+    private static int cachedRatioR = Integer.MIN_VALUE;
+    private static String cachedRatioText = "0:0";
+
+    private static int cachedDmgTenths = Integer.MIN_VALUE;
+    private static boolean cachedDmgEn = false;
+    private static String cachedDmgText = "-0.0 cœurs";
+
+    private static int cachedFlyTenths = Integer.MIN_VALUE;
+    private static String cachedFlyText = "1.0x";
+
+    private static int cachedDirStyle = -1;
+    private static int cachedDirIdx = -1;
+    private static int cachedDirDeg = -1;
+    private static boolean cachedDirShowDeg = true;
+    private static boolean cachedDirEn = false;
+    private static String cachedDirText = "N";
+
+    private static final int[] ARMOR_DURA_REM = new int[5];
+    private static final int[] ARMOR_DURA_MAX = new int[5];
+    private static final int[] ARMOR_DURA_MODE = new int[5];
+    private static final String[] ARMOR_DURA_TEXT = new String[5];
+    static {
+        for (int i = 0; i < 5; i++) {
+            ARMOR_DURA_REM[i] = Integer.MIN_VALUE;
+            ARMOR_DURA_MAX[i] = Integer.MIN_VALUE;
+            ARMOR_DURA_MODE[i] = -1;
+        }
+    }
+
+    private static int cachedPotionCount = -1;
+    private static boolean cachedPotionBlink = false;
+    private static float cachedPotionMaxW = 92.0F;
+    private static final StringBuilder STRIP_SB = new StringBuilder(64);
+
+    private static String cachedTargetNameRaw = null;
+    private static String cachedTargetNameClean = "";
+    private static int cachedTargetHpTenths = Integer.MIN_VALUE;
+    private static int cachedTargetDistTenths = Integer.MIN_VALUE;
+    private static boolean cachedTargetShowDist = true;
+    private static boolean cachedTargetEn = false;
+    private static String cachedTargetSubText = "";
+
+    private static int cachedPearlCdTenths = Integer.MIN_VALUE;
+    private static boolean cachedPearlCdEn = false;
+    private static String cachedPearlCdText = "";
+    private static int cachedGappleCdTenths = Integer.MIN_VALUE;
+    private static boolean cachedGappleCdEn = false;
+    private static String cachedGappleCdText = "";
+
+    /**
+     * Références MashSetting typées et cache de chaîne formatée attachés à chaque MashModule HUD
+     * (élimine les lookups HashMap<String, MashSetting> et les allocations String à 600+ FPS).
+     */
+    static final class WidgetSettings {
+        int settingsRev = -1;
+        MashSetting.BooleanSetting showPrefix;
+        MashSetting.BooleanSetting brackets;
+        MashSetting.BooleanSetting dotIndicator;
+        MashSetting.BooleanSetting flag1;
+        MashSetting.BooleanSetting flag2;
+        MashSetting.BooleanSetting flag3;
+        MashSetting.NumberSetting num1;
+        MashSetting.ModeSetting mode1;
+        MashSetting.ModeSetting mode2;
+        MashSetting.ColorSetting color1;
+
+        String lastBadgePrefix;
+        String lastBadgeVal;
+        boolean lastBadgeShowPrefix;
+        boolean lastBadgeBrackets;
+        boolean lastBadgeSuffix;
+        String cachedBadgeText;
+
+        int lastIntVal = Integer.MIN_VALUE;
+        String cachedIntText;
+    }
+
+    private static WidgetSettings getWidgetSettings(MashModule mod) {
+        WidgetSettings ws = mod.hudSettingsCache;
+        int rev = mod.getSettingsRevision();
+        if (ws != null && ws.settingsRev == rev) {
+            return ws;
+        }
+        ws = new WidgetSettings();
+        ws.settingsRev = rev;
+        ws.showPrefix = mod.getSetting("show_prefix", MashSetting.BooleanSetting.class);
+        ws.brackets = mod.getSetting("brackets", MashSetting.BooleanSetting.class);
+        ws.dotIndicator = mod.getSetting("dot_indicator", MashSetting.BooleanSetting.class);
+
+        switch (mod.getId()) {
+            case "hud_watermark":
+                ws.mode1 = mod.getSetting("style", MashSetting.ModeSetting.class);
+                ws.flag1 = mod.getSetting("show_fps_inline", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_fps":
+                ws.flag1 = mod.getSetting("fast_color", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_cps":
+                ws.flag1 = mod.getSetting("right_cps", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_ping":
+                ws.num1 = mod.getSetting("warn_ms", MashSetting.NumberSetting.class);
+                break;
+            case "hud_sprint":
+                ws.flag1 = mod.getSetting("hide_idle", MashSetting.BooleanSetting.class);
+                ws.mode1 = mod.getSetting("format", MashSetting.ModeSetting.class);
+                break;
+            case "hud_keystrokes":
+                ws.flag1 = mod.getSetting("show_mouse", MashSetting.BooleanSetting.class);
+                ws.flag2 = mod.getSetting("show_cps_on_mouse", MashSetting.BooleanSetting.class);
+                ws.flag3 = mod.getSetting("show_space", MashSetting.BooleanSetting.class);
+                ws.color1 = mod.getSetting("pressed_col", MashSetting.ColorSetting.class);
+                break;
+            case "hud_armor":
+                ws.mode1 = mod.getSetting("layout", MashSetting.ModeSetting.class);
+                ws.mode2 = mod.getSetting("dura_mode", MashSetting.ModeSetting.class);
+                ws.flag1 = mod.getSetting("include_hand", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_potions":
+                ws.flag1 = mod.getSetting("compact", MashSetting.BooleanSetting.class);
+                ws.flag2 = mod.getSetting("blink_low", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_coords":
+                ws.num1 = mod.getSetting("decimals", MashSetting.NumberSetting.class);
+                ws.flag1 = mod.getSetting("show_y", MashSetting.BooleanSetting.class);
+                ws.mode1 = mod.getSetting("layout", MashSetting.ModeSetting.class);
+                break;
+            case "hud_direction":
+                ws.flag1 = mod.getSetting("show_deg", MashSetting.BooleanSetting.class);
+                ws.mode1 = mod.getSetting("style", MashSetting.ModeSetting.class);
+                break;
+            case "hud_reach":
+                ws.num1 = mod.getSetting("decay_sec", MashSetting.NumberSetting.class);
+                break;
+            case "hud_speed":
+                ws.mode1 = mod.getSetting("unit", MashSetting.ModeSetting.class);
+                ws.flag1 = mod.getSetting("include_y", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_clock":
+                ws.flag1 = mod.getSetting("format_24h", MashSetting.BooleanSetting.class);
+                ws.flag2 = mod.getSetting("show_sec", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_memory":
+                ws.mode1 = mod.getSetting("display", MashSetting.ModeSetting.class);
+                break;
+            case "hud_fps_graph":
+                ws.num1 = mod.getSetting("target_fps", MashSetting.NumberSetting.class);
+                break;
+            case "hud_cps_graph":
+                ws.num1 = mod.getSetting("max_cps", MashSetting.NumberSetting.class);
+                break;
+            case "hud_ping_graph":
+                ws.num1 = mod.getSetting("ceil_ms", MashSetting.NumberSetting.class);
+                break;
+            case "hud_held_item":
+                ws.flag1 = mod.getSetting("show_name", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_bw_resources":
+                ws.flag1 = mod.getSetting("hide_zero", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_mouse_stroker":
+                ws.num1 = mod.getSetting("sens_vis", MashSetting.NumberSetting.class);
+                break;
+            case "hud_hotbar_mirror":
+                ws.flag1 = mod.getSetting("highlight_slot", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_inventory_grid":
+                ws.flag1 = mod.getSetting("show_counts", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_pearl_cooldown":
+            case "hud_gapple_cooldown":
+                ws.num1 = mod.getSetting("duration", MashSetting.NumberSetting.class);
+                break;
+            case "hud_target_hud":
+                ws.flag1 = mod.getSetting("show_dist", MashSetting.BooleanSetting.class);
+                ws.flag2 = mod.getSetting("show_hearts", MashSetting.BooleanSetting.class);
+                break;
+            case "hud_custom_label":
+                ws.mode1 = mod.getSetting("preset_label", MashSetting.ModeSetting.class);
+                break;
+            default:
+                break;
+        }
+        mod.hudSettingsCache = ws;
+        return ws;
+    }
+
+    private static boolean wsBool(MashSetting.BooleanSetting s, boolean fallback) {
+        return s != null ? s.get() : fallback;
+    }
+
+    private static float wsNum(MashSetting.NumberSetting s, float fallback) {
+        return s != null ? s.get() : fallback;
+    }
+
+    private static int wsMode(MashSetting.ModeSetting s, int fallback) {
+        return s != null ? s.getIndex() : fallback;
+    }
+
+    private static int wsColor(MashSetting.ColorSetting s, long nowMs, int fallback) {
+        return s != null ? s.resolveArgb(nowMs, 0) : fallback;
+    }
+
+    private static boolean isDiscordHideIpEnabled(long nowMs) {
+        if (cachedDiscordFmtMod == null || nowMs < lastDiscordRefCheckMs || nowMs - lastDiscordRefCheckMs >= 1000L) {
+            lastDiscordRefCheckMs = nowMs;
+            MashModule mod = MashModules.getById("wld_discord_status_fmt");
+            if (mod != cachedDiscordFmtMod) {
+                cachedDiscordFmtMod = mod;
+                cachedDiscordHideIp = mod != null ? mod.getSetting("hide_ip", MashSetting.BooleanSetting.class) : null;
+            }
+        }
+        return cachedDiscordFmtMod != null && cachedDiscordFmtMod.isEnabled() && wsBool(cachedDiscordHideIp, true);
+    }
+
     private static int cachedFpsVal = Integer.MIN_VALUE;
     private static boolean cachedFpsPrefix = true;
     private static boolean cachedFpsBrackets = false;
@@ -273,6 +570,20 @@ public final class MashHudRenderer {
         lastPearlThrowMs = 0L;
         lastGappleEatMs = 0L;
         lastWorldTimeSample = -1L;
+        lastFastFormatMs = 0L;
+        lastDiscordRefCheckMs = 0L;
+        cachedDiscordFmtMod = null;
+        cachedDiscordHideIp = null;
+        cachedTargetNameRaw = null;
+        cachedTargetNameClean = "";
+        cachedTargetHpTenths = Integer.MIN_VALUE;
+        cachedHeldRawName = null;
+        cachedHeldCleanName = "";
+        cachedServerRawIp = null;
+        cachedPotionCount = -1;
+        for (int i = 0; i < POTION_LINES.length; i++) {
+            POTION_LINES[i] = null;
+        }
         clearQueuedTexts(TEXT_QUEUE.size());
         clearQueuedItems(ITEM_QUEUE.size());
     }
@@ -634,6 +945,10 @@ public final class MashHudRenderer {
         }
 
         long nowMs = System.currentTimeMillis();
+        activeFastFormatTick = (lastFastFormatMs == 0L || nowMs < lastFastFormatMs || nowMs - lastFastFormatMs >= FAST_FORMAT_INTERVAL_MS);
+        if (activeFastFormatTick) {
+            lastFastFormatMs = nowMs;
+        }
         int fps = Minecraft.getDebugFPS();
         int lCps = CpsTracker.getLeftCps(nowMs);
         int rCps = CpsTracker.getRightCps(nowMs);
@@ -803,38 +1118,50 @@ public final class MashHudRenderer {
         int accentCol = NanoUiRenderer.mulAlpha(mod.hudAccentColor.resolveArgb(nowMs, 180), alphaMul);
         boolean shadow = mod.hudTextShadow.get();
         boolean en = PureFPSConfig.isEnglish();
+        WidgetSettings ws = getWidgetSettings(mod);
 
         switch (id) {
             case "hud_watermark": {
-                int style = mod.getModeIndex("style", 0);
-                String base = style == 1 ? "MASH \u2022 FPS" : (style == 2 ? "MASH" : "MashClient");
-                if (mod.getBoolSetting("show_fps_inline", false)) {
-                    HUD_FMT_SB.setLength(0);
-                    HUD_FMT_SB.append(base).append("  \u2022  ").append(fps).append(" FPS");
-                    base = HUD_FMT_SB.toString();
+                int style = wsMode(ws.mode1, 0);
+                boolean inlineFps = wsBool(ws.flag1, false);
+                if (!inlineFps) {
+                    String base = style == 1 ? "MASH \u2022 FPS" : (style == 2 ? "MASH" : "MashClient");
+                    drawStandardBadge(mc, mod, x, y, s, base, accentCol, textCol, shadow, true, alphaMul);
+                } else {
+                    if (style != cachedWmStyle || !cachedWmInline
+                            || (activeFastFormatTick && fps != cachedWmFps) || cachedWmFps == Integer.MIN_VALUE) {
+                        String base = style == 1 ? "MASH \u2022 FPS" : (style == 2 ? "MASH" : "MashClient");
+                        HUD_FMT_SB.setLength(0);
+                        HUD_FMT_SB.append(base).append("  \u2022  ").append(fps).append(" FPS");
+                        cachedWmText = HUD_FMT_SB.toString();
+                        cachedWmStyle = style;
+                        cachedWmInline = true;
+                        cachedWmFps = fps;
+                    }
+                    drawStandardBadge(mc, mod, x, y, s, cachedWmText, accentCol, textCol, shadow, true, alphaMul);
                 }
-                drawStandardBadge(mc, mod, x, y, s, base, accentCol, textCol, shadow, true, alphaMul);
                 return;
             }
             case "hud_fps": {
-                int col = mod.getBoolSetting("fast_color", false)
+                int col = wsBool(ws.flag1, false)
                         ? NanoUiRenderer.mulAlpha(fps >= 144 ? 0xFF34D399 : (fps >= 60 ? 0xFFF5B85C : 0xFFF87171), alphaMul)
                         : textCol;
-                boolean showPrefix = mod.getBoolSetting("show_prefix", true);
-                boolean brackets = mod.getBoolSetting("brackets", false);
-                if (fps != cachedFpsVal || showPrefix != cachedFpsPrefix || brackets != cachedFpsBrackets) {
-                    cachedFpsLabel = formatBadgeTextDirect("FPS", Integer.toString(fps), true, showPrefix, brackets);
+                boolean showPrefix = wsBool(ws.showPrefix, true);
+                boolean brackets = wsBool(ws.brackets, false);
+                if ((activeFastFormatTick && fps != cachedFpsVal) || cachedFpsVal == Integer.MIN_VALUE
+                        || showPrefix != cachedFpsPrefix || brackets != cachedFpsBrackets) {
+                    cachedFpsLabel = formatBadgeTextDirect("FPS", formatSmallInt(fps), true, showPrefix, brackets);
                     cachedFpsVal = fps;
                     cachedFpsPrefix = showPrefix;
                     cachedFpsBrackets = brackets;
                 }
-                drawStandardBadge(mc, mod, x, y, s, cachedFpsLabel, accentCol, col, shadow, mod.getBoolSetting("dot_indicator", true), alphaMul);
+                drawStandardBadge(mc, mod, x, y, s, cachedFpsLabel, accentCol, col, shadow, wsBool(ws.dotIndicator, true), alphaMul);
                 return;
             }
             case "hud_cps": {
-                boolean right = mod.getBoolSetting("right_cps", true);
-                boolean showPrefix = mod.getBoolSetting("show_prefix", true);
-                boolean brackets = mod.getBoolSetting("brackets", false);
+                boolean right = wsBool(ws.flag1, true);
+                boolean showPrefix = wsBool(ws.showPrefix, true);
+                boolean brackets = wsBool(ws.brackets, false);
                 if (lCps != cachedCpsL || rCps != cachedCpsR || right != cachedCpsRight
                         || showPrefix != cachedCpsPrefix || brackets != cachedCpsBrackets) {
                     HUD_FMT_SB.setLength(0);
@@ -849,15 +1176,15 @@ public final class MashHudRenderer {
                     cachedCpsPrefix = showPrefix;
                     cachedCpsBrackets = brackets;
                 }
-                drawStandardBadge(mc, mod, x, y, s, cachedCpsLabel, accentCol, textCol, shadow, mod.getBoolSetting("dot_indicator", true), alphaMul);
+                drawStandardBadge(mc, mod, x, y, s, cachedCpsLabel, accentCol, textCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
                 return;
             }
             case "hud_ping": {
                 int p = cachedPingMs;
-                float warn = mod.getNumberSetting("warn_ms", 120.0F);
+                float warn = wsNum(ws.num1, 120.0F);
                 int dot = NanoUiRenderer.mulAlpha(p < 0 ? 0xFF60A5FA : (p >= warn ? 0xFFFBBF24 : 0xFF34D399), alphaMul);
-                boolean showPrefix = mod.getBoolSetting("show_prefix", true);
-                boolean brackets = mod.getBoolSetting("brackets", false);
+                boolean showPrefix = wsBool(ws.showPrefix, true);
+                boolean brackets = wsBool(ws.brackets, false);
                 if (p != cachedPingLabelVal || showPrefix != cachedPingPrefix || brackets != cachedPingBrackets) {
                     String val = p >= 0 ? (p + " ms") : "Solo";
                     cachedPingLabel = formatBadgeTextDirect("Ping", val, false, showPrefix, brackets);
@@ -865,16 +1192,16 @@ public final class MashHudRenderer {
                     cachedPingPrefix = showPrefix;
                     cachedPingBrackets = brackets;
                 }
-                drawStandardBadge(mc, mod, x, y, s, cachedPingLabel, dot, textCol, shadow, mod.getBoolSetting("dot_indicator", true), alphaMul);
+                drawStandardBadge(mc, mod, x, y, s, cachedPingLabel, dot, textCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
                 return;
             }
             case "hud_sprint": {
                 boolean sneaking = MashFlags.toggleSneakEnabled && MashFlags.sneakerActive;
                 boolean sprinting = PureFPSConfig.sprintToggledActive;
-                if (!preview && mod.getBoolSetting("hide_idle", false) && !sprinting && !sneaking) {
+                if (!preview && wsBool(ws.flag1, false) && !sprinting && !sneaking) {
                     return;
                 }
-                int fmt = mod.getModeIndex("format", 0);
+                int fmt = wsMode(ws.mode1, 0);
                 String txt;
                 if (sneaking) {
                     txt = fmt == 1 ? "[Sneaking (Toggled)]" : (en ? "Sneak \u2022 Active" : "Accroupi \u2022 Actif");
@@ -888,25 +1215,26 @@ public final class MashHudRenderer {
                 return;
             }
             case "hud_keystrokes":
-                renderKeystrokesWidget(mc, mod, x, y, s, nowMs, lCps, rCps, textCol, shadow, alphaMul);
+                renderKeystrokesWidget(mc, mod, ws, x, y, s, nowMs, lCps, rCps, textCol, shadow, alphaMul);
                 return;
             case "hud_armor":
-                renderArmorWidget(mc, mod, x, y, s, textCol, shadow, preview, alphaMul);
+                renderArmorWidget(mc, mod, ws, x, y, s, textCol, shadow, preview, alphaMul);
                 return;
             case "hud_potions":
-                renderPotionsWidget(mc, mod, x, y, s, nowMs, accentCol, textCol, shadow, preview, alphaMul);
+                renderPotionsWidget(mc, mod, ws, x, y, s, nowMs, accentCol, textCol, shadow, preview, alphaMul);
                 return;
             case "hud_coords":
-                renderCoordsWidget(mc, mod, x, y, s, accentCol, textCol, shadow, alphaMul);
+                renderCoordsWidget(mc, mod, ws, x, y, s, accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_direction":
-                renderDirectionWidget(mc, mod, x, y, s, accentCol, textCol, shadow, alphaMul);
+                renderDirectionWidget(mc, mod, ws, x, y, s, accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_reach": {
-                float decayMs = mod.getNumberSetting("decay_sec", 3.5F) * 1000.0F;
+                float decayMs = wsNum(ws.num1, 3.5F) * 1000.0F;
                 float r = (nowMs - lastHitTimeMs <= (long) decayMs) ? lastReachBlocks : 0.0F;
                 int hundredths = Math.round(r * 100.0F);
-                if (hundredths != cachedReachHundredths || en != cachedReachLangEn) {
+                if (en != cachedReachLangEn || cachedReachHundredths == Integer.MIN_VALUE
+                        || (activeFastFormatTick && hundredths != cachedReachHundredths)) {
                     HUD_FMT_SB.setLength(0);
                     appendFixed2(HUD_FMT_SB, r);
                     HUD_FMT_SB.append(en ? " blocks" : " blocs");
@@ -914,25 +1242,29 @@ public final class MashHudRenderer {
                     cachedReachHundredths = hundredths;
                     cachedReachLangEn = en;
                 }
-                drawPrefixedBadge(mc, mod, x, y, s, "Reach", cachedReachText, accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Reach", cachedReachText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_combo": {
-                String val;
-                if (currentCombo > 0) {
-                    HUD_FMT_SB.setLength(0);
-                    val = HUD_FMT_SB.append(currentCombo).append(" Combo").toString();
-                } else {
-                    val = en ? "No combo" : "Aucun combo";
+                if (currentCombo != cachedComboVal || en != cachedComboEn) {
+                    cachedComboVal = currentCombo;
+                    cachedComboEn = en;
+                    if (currentCombo > 0) {
+                        HUD_FMT_SB.setLength(0);
+                        cachedComboText = HUD_FMT_SB.append(currentCombo).append(" Combo").toString();
+                    } else {
+                        cachedComboText = en ? "No combo" : "Aucun combo";
+                    }
                 }
-                drawPrefixedBadge(mc, mod, x, y, s, "Combo", val, accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Combo", cachedComboText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_speed": {
-                int unit = mod.getModeIndex("unit", 0);
-                float bps = mod.getBoolSetting("include_y", false) ? currentSpeed3DBps : currentSpeedBps;
+                int unit = wsMode(ws.mode1, 0);
+                float bps = wsBool(ws.flag1, false) ? currentSpeed3DBps : currentSpeedBps;
                 int scaled = (unit == 1) ? Math.round(bps * 36.0F) : ((unit == 2) ? Math.round(bps * 5.0F) : Math.round(bps * 100.0F));
-                if (scaled != cachedSpeedScaled || unit != cachedSpeedUnit) {
+                if (unit != cachedSpeedUnit || cachedSpeedScaled == Integer.MIN_VALUE
+                        || (activeFastFormatTick && scaled != cachedSpeedScaled)) {
                     HUD_FMT_SB.setLength(0);
                     if (unit == 1) {
                         appendFixed1(HUD_FMT_SB, bps * 3.6F);
@@ -952,8 +1284,8 @@ public final class MashHudRenderer {
                 return;
             }
             case "hud_clock": {
-                String val = mod.getBoolSetting("format_24h", true)
-                        ? (mod.getBoolSetting("show_sec", false) ? cachedClock24Sec : cachedClock24)
+                String val = wsBool(ws.flag1, true)
+                        ? (wsBool(ws.flag2, false) ? cachedClock24Sec : cachedClock24)
                         : cachedClock12;
                 drawStandardBadge(mc, mod, x, y, s, val, accentCol, textCol, shadow, true, alphaMul);
                 return;
@@ -969,28 +1301,28 @@ public final class MashHudRenderer {
                     cachedGameTimeText = HUD_FMT_SB.toString();
                     cachedGameTimeMin = totalMin;
                 }
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "World" : "Monde", cachedGameTimeText, accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "World" : "Monde", cachedGameTimeText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_memory":
-                drawStandardBadge(mc, mod, x, y, s, mod.getModeIndex("display", 0) == 0 ? cachedRamPctText : cachedRamMbText, accentCol, textCol, shadow, true, alphaMul);
+                drawStandardBadge(mc, mod, x, y, s, wsMode(ws.mode1, 0) == 0 ? cachedRamPctText : cachedRamMbText, accentCol, textCol, shadow, true, alphaMul);
                 return;
             case "hud_frametime": {
                 int tenths = Math.round(smoothedFrameMs * 10.0F);
-                if (tenths != cachedFrameMsTenths) {
+                if (cachedFrameMsTenths == Integer.MIN_VALUE || (activeFastFormatTick && tenths != cachedFrameMsTenths)) {
                     cachedFrameMsText = formatFixed1(smoothedFrameMs, null, " ms");
                     cachedFrameMsTenths = tenths;
                 }
-                drawPrefixedBadge(mc, mod, x, y, s, "Frame", cachedFrameMsText, accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Frame", cachedFrameMsText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_fps_graph": {
-                if (fps != cachedGraphFps) {
+                if (cachedGraphFps == Integer.MIN_VALUE || (activeFastFormatTick && fps != cachedGraphFps)) {
                     cachedGraphFps = fps;
                     HUD_FMT_SB.setLength(0);
                     cachedGraphFpsText = HUD_FMT_SB.append(fps).append(" FPS").toString();
                 }
-                renderGraphWidget(mc, mod, x, y, s, "FPS", cachedGraphFpsText, FPS_HISTORY, mod.getNumberSetting("target_fps", 360.0F), accentCol, textCol, shadow, alphaMul);
+                renderGraphWidget(mc, mod, x, y, s, "FPS", cachedGraphFpsText, FPS_HISTORY, wsNum(ws.num1, 360.0F), accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_cps_graph": {
@@ -1000,7 +1332,7 @@ public final class MashHudRenderer {
                     HUD_FMT_SB.setLength(0);
                     cachedGraphCpsText = HUD_FMT_SB.append(tot).append(" CPS").toString();
                 }
-                renderGraphWidget(mc, mod, x, y, s, "CPS", cachedGraphCpsText, CPS_HISTORY, mod.getNumberSetting("max_cps", 20.0F), accentCol, textCol, shadow, alphaMul);
+                renderGraphWidget(mc, mod, x, y, s, "CPS", cachedGraphCpsText, CPS_HISTORY, wsNum(ws.num1, 20.0F), accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_ping_graph": {
@@ -1008,34 +1340,44 @@ public final class MashHudRenderer {
                     cachedGraphPing = cachedPingMs;
                     cachedGraphPingText = cachedPingMs >= 0 ? (cachedPingMs + " ms") : "Solo";
                 }
-                renderGraphWidget(mc, mod, x, y, s, "Ping", cachedGraphPingText, PING_HISTORY, mod.getNumberSetting("ceil_ms", 200.0F), accentCol, textCol, shadow, alphaMul);
+                renderGraphWidget(mc, mod, x, y, s, "Ping", cachedGraphPingText, PING_HISTORY, wsNum(ws.num1, 200.0F), accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_server_ip": {
-                String ip = (mc.getCurrentServerData() != null && mc.getCurrentServerData().serverIP != null)
+                String rawIp = (mc.getCurrentServerData() != null && mc.getCurrentServerData().serverIP != null)
                         ? mc.getCurrentServerData().serverIP
-                        : (en ? "Singleplayer" : "Mode Solo");
-                if (MashModules.isOn("wld_discord_status_fmt") && MashModules.bool("wld_discord_status_fmt", "hide_ip", true)
-                        && isNumericOrPrivateIp(ip)) {
-                    ip = en ? "Private Server" : "Serveur Privé";
+                        : null;
+                boolean hideIp = isDiscordHideIpEnabled(nowMs);
+                if (hideIp != cachedServerHideIp || en != cachedServerEn
+                        || (rawIp == null ? cachedServerRawIp != null : !rawIp.equals(cachedServerRawIp))) {
+                    cachedServerRawIp = rawIp;
+                    cachedServerHideIp = hideIp;
+                    cachedServerEn = en;
+                    if (rawIp == null) {
+                        cachedServerResolvedIp = en ? "Singleplayer" : "Mode Solo";
+                    } else if (hideIp && isNumericOrPrivateIp(rawIp)) {
+                        cachedServerResolvedIp = en ? "Private Server" : "Serveur Privé";
+                    } else {
+                        cachedServerResolvedIp = rawIp;
+                    }
                 }
-                drawPrefixedBadge(mc, mod, x, y, s, "IP", ip, accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "IP", cachedServerResolvedIp, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_tps": {
                 int tenths = Math.round(estimatedServerTps * 10.0F);
-                if (tenths != cachedTpsTenths) {
+                if (cachedTpsTenths == Integer.MIN_VALUE || (activeFastFormatTick && tenths != cachedTpsTenths)) {
                     cachedTpsText = formatFixed1(estimatedServerTps, null, " TPS");
                     cachedTpsTenths = tenths;
                 }
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Server" : "Serveur", cachedTpsText, accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Server" : "Serveur", cachedTpsText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_pack_display":
-                drawPrefixedBadge(mc, mod, x, y, s, "Pack", cachedPackName, accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Pack", cachedPackName, accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_biome":
-                drawPrefixedBadge(mc, mod, x, y, s, "Biome", cachedBiomeName, accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Biome", cachedBiomeName, accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_held_item": {
                 ItemStack held = mc.thePlayer != null ? mc.thePlayer.getHeldItem() : null;
@@ -1046,8 +1388,16 @@ public final class MashHudRenderer {
                     mod.setBaseHudSize(96.0F, 22.0F);
                     return;
                 }
-                boolean showName = mod.getBoolSetting("show_name", true);
-                String nm = showName ? stripFormatting(held.getDisplayName()) : "";
+                boolean showName = wsBool(ws.flag1, true);
+                String nm = "";
+                if (showName) {
+                    String rawName = held.getDisplayName();
+                    if (rawName == null ? cachedHeldRawName != null : !rawName.equals(cachedHeldRawName)) {
+                        cachedHeldRawName = rawName;
+                        cachedHeldCleanName = stripFormatting(rawName);
+                    }
+                    nm = cachedHeldCleanName;
+                }
                 float txtW = showName ? measureText(mc, nm) + 8.0F : 0.0F;
                 float bw = 24.0F + txtW;
                 float bh = 22.0F;
@@ -1063,135 +1413,214 @@ public final class MashHudRenderer {
                 return;
             }
             case "hud_arrow_count":
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Arrows" : "Flèches", Integer.toString(invArrows), accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Arrows" : "Flèches", formatSmallInt(invArrows), accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_pot_count":
-                drawPrefixedBadge(mc, mod, x, y, s, "Pots", Integer.toString(invHealPots), accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Pots", formatSmallInt(invHealPots), accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_gapple_count":
-                drawPrefixedBadge(mc, mod, x, y, s, "Gapples", Integer.toString(invGapples), accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Gapples", formatSmallInt(invGapples), accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_pearl_count":
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Pearls" : "Perles", Integer.toString(invPearls), accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Pearls" : "Perles", formatSmallInt(invPearls), accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_soup_count":
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Soups" : "Soupes", Integer.toString(invSoups), accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Soups" : "Soupes", formatSmallInt(invSoups), accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_totem_block":
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Blocks" : "Blocs", Integer.toString(invBlocks), accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Blocks" : "Blocs", formatSmallInt(invBlocks), accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_fireball_count":
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Explosives" : "Explosifs", Integer.toString(invFireballs), accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Explosives" : "Explosifs", formatSmallInt(invFireballs), accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_bw_resources": {
-                boolean hideZero = mod.getBoolSetting("hide_zero", false);
-                HUD_FMT_SB.setLength(0);
-                appendBwRes(HUD_FMT_SB, "Fe ", invIron, hideZero);
-                appendBwRes(HUD_FMT_SB, en ? "Au " : "Or ", invGold, hideZero);
-                appendBwRes(HUD_FMT_SB, "Di ", invDiamond, hideZero);
-                appendBwRes(HUD_FMT_SB, "Em ", invEmerald, hideZero);
-                if (HUD_FMT_SB.length() == 0) {
-                    if (!preview) {
-                        return;
+                boolean hideZero = wsBool(ws.flag1, false);
+                if (invIron != cachedBwIron || invGold != cachedBwGold || invDiamond != cachedBwDiamond
+                        || invEmerald != cachedBwEmerald || hideZero != cachedBwHideZero
+                        || en != cachedBwEn || preview != cachedBwPreview) {
+                    cachedBwIron = invIron;
+                    cachedBwGold = invGold;
+                    cachedBwDiamond = invDiamond;
+                    cachedBwEmerald = invEmerald;
+                    cachedBwHideZero = hideZero;
+                    cachedBwEn = en;
+                    cachedBwPreview = preview;
+                    HUD_FMT_SB.setLength(0);
+                    appendBwRes(HUD_FMT_SB, "Fe ", invIron, hideZero);
+                    appendBwRes(HUD_FMT_SB, en ? "Au " : "Or ", invGold, hideZero);
+                    appendBwRes(HUD_FMT_SB, "Di ", invDiamond, hideZero);
+                    appendBwRes(HUD_FMT_SB, "Em ", invEmerald, hideZero);
+                    if (HUD_FMT_SB.length() == 0) {
+                        if (!preview) {
+                            cachedBwText = "";
+                        } else {
+                            HUD_FMT_SB.append("Fe 0  \u2022  ").append(en ? "Au 0" : "Or 0").append("  \u2022  Di 0  \u2022  Em 0");
+                            cachedBwText = HUD_FMT_SB.toString();
+                        }
+                    } else {
+                        cachedBwText = HUD_FMT_SB.toString();
                     }
-                    HUD_FMT_SB.append("Fe 0  \u2022  ").append(en ? "Au 0" : "Or 0").append("  \u2022  Di 0  \u2022  Em 0");
                 }
-                drawStandardBadge(mc, mod, x, y, s, HUD_FMT_SB.toString(), accentCol, textCol, shadow, true, alphaMul);
+                if (cachedBwText.isEmpty()) {
+                    return;
+                }
+                drawStandardBadge(mc, mod, x, y, s, cachedBwText, accentCol, textCol, shadow, true, alphaMul);
                 return;
             }
             case "hud_session_timer": {
                 long sec = Math.max(0L, (nowMs - SESSION_START_MS) / 1000L);
-                drawPrefixedBadge(mc, mod, x, y, s, "Session", formatDurationSec(sec), accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Session", formatDurationSec(sec), accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_stopwatch": {
                 long totalMs = Math.max(0L, stopwatchAccumulatedMs + (stopwatchRunning ? Math.max(0L, nowMs - stopwatchLastStartMs) : 0L));
-                long sec = totalMs / 1000L;
-                int tenth = (int) ((totalMs % 1000L) / 100L);
-                HUD_FMT_SB.setLength(0);
-                HUD_FMT_SB.append(en ? "Timer: " : "Chrono: ");
-                appendTwoDigits(HUD_FMT_SB, sec / 60L);
-                HUD_FMT_SB.append(':');
-                appendTwoDigits(HUD_FMT_SB, sec % 60L);
-                HUD_FMT_SB.append('.').append(tenth);
-                drawStandardBadge(mc, mod, x, y, s, HUD_FMT_SB.toString(), stopwatchRunning ? accentCol : NanoUiRenderer.mulAlpha(0xFF64748B, alphaMul), textCol, shadow, true, alphaMul);
+                long tenthsTotal = totalMs / 100L;
+                if (en != cachedSwEn || cachedSwTenths < 0L || (activeFastFormatTick && tenthsTotal != cachedSwTenths)) {
+                    cachedSwTenths = tenthsTotal;
+                    cachedSwEn = en;
+                    long sec = tenthsTotal / 10L;
+                    int tenth = (int) (tenthsTotal % 10L);
+                    HUD_FMT_SB.setLength(0);
+                    HUD_FMT_SB.append(en ? "Timer: " : "Chrono: ");
+                    appendTwoDigits(HUD_FMT_SB, sec / 60L);
+                    HUD_FMT_SB.append(':');
+                    appendTwoDigits(HUD_FMT_SB, sec % 60L);
+                    HUD_FMT_SB.append('.').append(tenth);
+                    cachedSwText = HUD_FMT_SB.toString();
+                }
+                drawStandardBadge(mc, mod, x, y, s, cachedSwText, stopwatchRunning ? accentCol : NanoUiRenderer.mulAlpha(0xFF64748B, alphaMul), textCol, shadow, true, alphaMul);
                 return;
             }
             case "hud_pitch_yaw": {
-                float yaw = mc.thePlayer != null ? MathHelper.wrapAngleTo180_float(mc.thePlayer.rotationYaw) : 0.0F;
-                float pitch = mc.thePlayer != null ? mc.thePlayer.rotationPitch : 0.0F;
-                HUD_FMT_SB.setLength(0);
-                HUD_FMT_SB.append(Math.round(yaw)).append("\u00b0 / ").append(Math.round(pitch)).append('\u00b0');
-                drawPrefixedBadge(mc, mod, x, y, s, "Angles", HUD_FMT_SB.toString(), accentCol, textCol, shadow, alphaMul);
+                int yawI = Math.round(mc.thePlayer != null ? MathHelper.wrapAngleTo180_float(mc.thePlayer.rotationYaw) : 0.0F);
+                int pitchI = Math.round(mc.thePlayer != null ? mc.thePlayer.rotationPitch : 0.0F);
+                if (cachedYawInt == Integer.MIN_VALUE || (activeFastFormatTick && (yawI != cachedYawInt || pitchI != cachedPitchInt))) {
+                    cachedYawInt = yawI;
+                    cachedPitchInt = pitchI;
+                    HUD_FMT_SB.setLength(0);
+                    HUD_FMT_SB.append(yawI).append("\u00b0 / ").append(pitchI).append('\u00b0');
+                    cachedAnglesText = HUD_FMT_SB.toString();
+                }
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Angles", cachedAnglesText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_light_level":
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Light" : "Lumière", Integer.toString(cachedLightLevel), accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Light" : "Lumière", formatSmallInt(cachedLightLevel), accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_saturation": {
                 float sat = (mc.thePlayer != null && mc.thePlayer.getFoodStats() != null)
                         ? mc.thePlayer.getFoodStats().getSaturationLevel() : 20.0F;
-                drawPrefixedBadge(mc, mod, x, y, s, "Saturation", formatFixed1(sat, null, null), accentCol, textCol, shadow, alphaMul);
+                int tenths = Math.round(sat * 10.0F);
+                if (tenths != cachedSatTenths) {
+                    cachedSatTenths = tenths;
+                    cachedSatText = formatFixed1(sat, null, null);
+                }
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Saturation", cachedSatText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_absorption": {
                 float abs = mc.thePlayer != null ? mc.thePlayer.getAbsorptionAmount() * 0.5F : 0.0F;
-                drawPrefixedBadge(mc, mod, x, y, s, "Absorption", formatFixed1(abs, "+", null), accentCol, textCol, shadow, alphaMul);
+                int tenths = Math.round(abs * 10.0F);
+                if (tenths != cachedAbsTenths) {
+                    cachedAbsTenths = tenths;
+                    cachedAbsText = formatFixed1(abs, "+", null);
+                }
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Absorption", cachedAbsText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_xp_info": {
                 int lvl = mc.thePlayer != null ? mc.thePlayer.experienceLevel : 0;
                 int pct = mc.thePlayer != null ? Math.round(mc.thePlayer.experience * 100.0F) : 0;
-                HUD_FMT_SB.setLength(0);
-                HUD_FMT_SB.append(en ? "XP Lv." : "XP Niv.").append(lvl).append(" (").append(pct).append("%)");
-                drawStandardBadge(mc, mod, x, y, s, HUD_FMT_SB.toString(), accentCol, textCol, shadow, mod.getBoolSetting("dot_indicator", true), alphaMul);
+                if (lvl != cachedXpLvl || pct != cachedXpPct || en != cachedXpEn) {
+                    cachedXpLvl = lvl;
+                    cachedXpPct = pct;
+                    cachedXpEn = en;
+                    HUD_FMT_SB.setLength(0);
+                    HUD_FMT_SB.append(en ? "XP Lv." : "XP Niv.").append(lvl).append(" (").append(pct).append("%)");
+                    cachedXpText = HUD_FMT_SB.toString();
+                }
+                drawStandardBadge(mc, mod, x, y, s, cachedXpText, accentCol, textCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
                 return;
             }
             case "hud_day_counter": {
                 long day = mc.theWorld != null ? Math.max(0L, mc.theWorld.getWorldTime() / 24000L) : 0L;
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Day" : "Jour", Long.toString(day), accentCol, textCol, shadow, alphaMul);
+                if (day != cachedDayVal) {
+                    cachedDayVal = day;
+                    cachedDayText = day < SMALL_INT_LUT.length ? SMALL_INT_LUT[(int) day] : Long.toString(day);
+                }
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Day" : "Jour", cachedDayText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_chunk_coords": {
                 int bx = mc.thePlayer != null ? MathHelper.floor_double(mc.thePlayer.posX) : 0;
                 int bz = mc.thePlayer != null ? MathHelper.floor_double(mc.thePlayer.posZ) : 0;
-                HUD_FMT_SB.setLength(0);
-                HUD_FMT_SB.append('[').append(bx >> 4).append(", ").append(bz >> 4).append("] (").append(bx & 15).append(',').append(bz & 15).append(')');
-                drawPrefixedBadge(mc, mod, x, y, s, "Chunk", HUD_FMT_SB.toString(), accentCol, textCol, shadow, alphaMul);
+                if (bx != cachedChunkBx || bz != cachedChunkBz) {
+                    cachedChunkBx = bx;
+                    cachedChunkBz = bz;
+                    HUD_FMT_SB.setLength(0);
+                    HUD_FMT_SB.append('[').append(bx >> 4).append(", ").append(bz >> 4).append("] (").append(bx & 15).append(',').append(bz & 15).append(')');
+                    cachedChunkText = HUD_FMT_SB.toString();
+                }
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Chunk", cachedChunkText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_entity_count": {
                 int total = (mc.theWorld != null && mc.theWorld.loadedEntityList != null) ? mc.theWorld.loadedEntityList.size() : 0;
-                HUD_FMT_SB.setLength(0);
-                HUD_FMT_SB.append(en ? "Entities: " : "Entités: ").append(total).append(" (-").append(PureFPSConfig.culledEntitiesLastFrame).append(')');
-                drawStandardBadge(mc, mod, x, y, s, HUD_FMT_SB.toString(), accentCol, textCol, shadow, mod.getBoolSetting("dot_indicator", true), alphaMul);
+                int culled = PureFPSConfig.culledEntitiesLastFrame;
+                if (en != cachedEntEn || cachedEntTotal < 0 || (activeFastFormatTick && (total != cachedEntTotal || culled != cachedEntCulled))) {
+                    cachedEntTotal = total;
+                    cachedEntCulled = culled;
+                    cachedEntEn = en;
+                    HUD_FMT_SB.setLength(0);
+                    HUD_FMT_SB.append(en ? "Entities: " : "Entités: ").append(total).append(" (-").append(culled).append(')');
+                    cachedEntText = HUD_FMT_SB.toString();
+                }
+                drawStandardBadge(mc, mod, x, y, s, cachedEntText, accentCol, textCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
                 return;
             }
             case "hud_vbo_stats": {
-                HUD_FMT_SB.setLength(0);
-                HUD_FMT_SB.append(PureFPSConfig.chunksBatchedLastFrame).append("c -> ").append(PureFPSConfig.multiDrawsLastFrame).append(en ? " batches" : " lots");
-                drawPrefixedBadge(mc, mod, x, y, s, "GPU", HUD_FMT_SB.toString(), accentCol, textCol, shadow, alphaMul);
+                int chunks = PureFPSConfig.chunksBatchedLastFrame;
+                int draws = PureFPSConfig.multiDrawsLastFrame;
+                if (en != cachedVboEn || cachedVboChunks < 0 || (activeFastFormatTick && (chunks != cachedVboChunks || draws != cachedVboDraws))) {
+                    cachedVboChunks = chunks;
+                    cachedVboDraws = draws;
+                    cachedVboEn = en;
+                    HUD_FMT_SB.setLength(0);
+                    HUD_FMT_SB.append(chunks).append("c -> ").append(draws).append(en ? " batches" : " lots");
+                    cachedVboText = HUD_FMT_SB.toString();
+                }
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "GPU", cachedVboText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_cps_ratio": {
-                String val;
-                if (rCps <= 0) {
-                    HUD_FMT_SB.setLength(0);
-                    val = HUD_FMT_SB.append(lCps).append(":0").toString();
-                } else {
-                    val = formatFixed1((double) lCps / (double) rCps, null, ":1");
+                if (lCps != cachedRatioL || rCps != cachedRatioR) {
+                    cachedRatioL = lCps;
+                    cachedRatioR = rCps;
+                    if (rCps <= 0) {
+                        HUD_FMT_SB.setLength(0);
+                        cachedRatioText = HUD_FMT_SB.append(lCps).append(":0").toString();
+                    } else {
+                        cachedRatioText = formatFixed1((double) lCps / (double) rCps, null, ":1");
+                    }
                 }
-                drawPrefixedBadge(mc, mod, x, y, s, "Ratio", val, accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Ratio", cachedRatioText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_hit_counter":
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Hits" : "Coups", Integer.toString(sessionHitCount), accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Hits" : "Coups", formatSmallInt(sessionHitCount), accentCol, textCol, shadow, alphaMul);
                 return;
-            case "hud_damage_taken":
-                drawPrefixedBadge(mc, mod, x, y, s, "Impact", formatFixed1(lastDamageHearts, "-", en ? " hearts" : " cœurs"), accentCol, textCol, shadow, alphaMul);
+            case "hud_damage_taken": {
+                int tenths = Math.round(lastDamageHearts * 10.0F);
+                if (tenths != cachedDmgTenths || en != cachedDmgEn) {
+                    cachedDmgTenths = tenths;
+                    cachedDmgEn = en;
+                    cachedDmgText = formatFixed1(lastDamageHearts, "-", en ? " hearts" : " cœurs");
+                }
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Impact", cachedDmgText, accentCol, textCol, shadow, alphaMul);
                 return;
+            }
             case "hud_target_hud":
-                renderTargetHudWidget(mc, mod, x, y, s, nowMs, accentCol, textCol, shadow, preview, alphaMul);
+                renderTargetHudWidget(mc, mod, ws, x, y, s, nowMs, accentCol, textCol, shadow, preview, alphaMul);
                 return;
             case "hud_mouse_stroker": {
                 float bw = 50.0F;
@@ -1206,7 +1635,7 @@ public final class MashHudRenderer {
                 int cross = NanoUiRenderer.mulAlpha(0x28FFFFFF, alphaMul);
                 NanoUiRenderer.drawLine(x + 6.0F * s, cy, x + (bw - 6.0F) * s, cy, 0.7F * s, cross);
                 NanoUiRenderer.drawLine(cx, y + 6.0F * s, cx, y + (bh - 6.0F) * s, 0.7F * s, cross);
-                float amp = mod.getNumberSetting("sens_vis", 1.0F);
+                float amp = wsNum(ws.num1, 1.0F);
                 float dx = NanoUiRenderer.clamp(mouseRadarX * amp, -18.0F, 18.0F) * s;
                 float dy = NanoUiRenderer.clamp(mouseRadarY * amp, -18.0F, 18.0F) * s;
                 NanoUiRenderer.drawCircle(cx + dx, cy + dy, 3.2F * s, accentCol);
@@ -1236,11 +1665,16 @@ public final class MashHudRenderer {
             case "hud_fly_speed": {
                 float fs = (mc.thePlayer != null && mc.thePlayer.capabilities != null)
                         ? mc.thePlayer.capabilities.getFlySpeed() * 20.0F : 1.0F;
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Fly" : "Vol", formatFixed1(fs, null, "x"), accentCol, textCol, shadow, alphaMul);
+                int tenths = Math.round(fs * 10.0F);
+                if (tenths != cachedFlyTenths) {
+                    cachedFlyTenths = tenths;
+                    cachedFlyText = formatFixed1(fs, null, "x");
+                }
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Fly" : "Vol", cachedFlyText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_packet_rate":
-                drawPrefixedBadge(mc, mod, x, y, s, "Client", "20.0 TPS", accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Client", "20.0 TPS", accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_weather_badge": {
                 String w = en ? "Clear" : "Clair";
@@ -1250,31 +1684,35 @@ public final class MashHudRenderer {
                     if (mc.theWorld.isThundering()) w = en ? "Storm" : "Orage";
                     else if (mc.theWorld.isRaining()) w = en ? "Rain" : "Pluie";
                 }
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Weather" : "Météo", w, accentCol, textCol, shadow, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Weather" : "Météo", w, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_moon_phase": {
                 int phase = mc.theWorld != null ? mc.theWorld.getMoonPhase() : 0;
-                drawStandardBadge(mc, mod, x, y, s, (en ? MOON_PHASES_EN : MOON_PHASES_FR)[phase & 7], accentCol, textCol, shadow, mod.getBoolSetting("dot_indicator", true), alphaMul);
+                drawStandardBadge(mc, mod, x, y, s, (en ? MOON_PHASES_EN : MOON_PHASES_FR)[phase & 7], accentCol, textCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
                 return;
             }
             case "hud_durability_helmet":
-                drawArmorSlotDuraBadge(mc, mod, 3, en ? "Helmet" : "Casque", x, y, s, accentCol, textCol, shadow, alphaMul);
+                drawArmorSlotDuraBadge(mc, mod, ws, 3, en ? "Helmet" : "Casque", x, y, s, accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_durability_chest":
-                drawArmorSlotDuraBadge(mc, mod, 2, en ? "Chestplate" : "Plastron", x, y, s, accentCol, textCol, shadow, alphaMul);
+                drawArmorSlotDuraBadge(mc, mod, ws, 2, en ? "Chestplate" : "Plastron", x, y, s, accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_durability_legs":
-                drawArmorSlotDuraBadge(mc, mod, 1, en ? "Leggings" : "Jambières", x, y, s, accentCol, textCol, shadow, alphaMul);
+                drawArmorSlotDuraBadge(mc, mod, ws, 1, en ? "Leggings" : "Jambières", x, y, s, accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_durability_boots":
-                drawArmorSlotDuraBadge(mc, mod, 0, en ? "Boots" : "Bottes", x, y, s, accentCol, textCol, shadow, alphaMul);
+                drawArmorSlotDuraBadge(mc, mod, ws, 0, en ? "Boots" : "Bottes", x, y, s, accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_weapon_dura": {
                 ItemStack held = mc.thePlayer != null ? mc.thePlayer.getHeldItem() : null;
-                String val = (held != null && held.isItemStackDamageable())
-                        ? Integer.toString(held.getMaxDamage() - held.getItemDamage()) : "--";
-                drawPrefixedBadge(mc, mod, x, y, s, en ? "Weapon" : "Arme", val, accentCol, textCol, shadow, alphaMul);
+                int rem = (held != null && held.isItemStackDamageable())
+                        ? (held.getMaxDamage() - held.getItemDamage()) : -1;
+                if (rem != ws.lastIntVal || ws.cachedIntText == null) {
+                    ws.lastIntVal = rem;
+                    ws.cachedIntText = rem >= 0 ? formatSmallInt(rem) : "--";
+                }
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Weapon" : "Arme", ws.cachedIntText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_hotbar_mirror": {
@@ -1285,7 +1723,7 @@ public final class MashHudRenderer {
                 drawHudCard(mod, x, y, 184.0F, 22.0F, s, alphaMul);
                 int sel = (mc.thePlayer != null && mc.thePlayer.inventory != null)
                         ? NanoUiRenderer.clamp(mc.thePlayer.inventory.currentItem, 0, 8) : 0;
-                if (mod.getBoolSetting("highlight_slot", true)) {
+                if (wsBool(ws.flag1, true)) {
                     NanoUiRenderer.drawRoundedRect(x + (3.0F + sel * 20.0F) * s, y + 2.0F * s, 18.0F * s, 18.0F * s, 4.0F * s, NanoUiRenderer.mulAlpha(0x28F5B85C, alphaMul), accentCol, 1.2F);
                 }
                 if (mc.thePlayer != null && mc.thePlayer.inventory != null && mc.thePlayer.inventory.mainInventory != null) {
@@ -1306,7 +1744,7 @@ public final class MashHudRenderer {
                 y = clampHudY(y, 58.0F * s);
                 syncPreviewPosIfNeeded(mod, x, y);
                 drawHudCard(mod, x, y, 166.0F, 58.0F, s, alphaMul);
-                boolean counts = mod.getBoolSetting("show_counts", true);
+                boolean counts = wsBool(ws.flag1, true);
                 if (mc.thePlayer != null && mc.thePlayer.inventory != null && mc.thePlayer.inventory.mainInventory != null) {
                     ItemStack[] main = mc.thePlayer.inventory.mainInventory;
                     for (int row = 0; row < 3; row++) {
@@ -1321,14 +1759,14 @@ public final class MashHudRenderer {
                 return;
             }
             case "hud_pearl_cooldown":
-                drawCooldownBadge(mc, mod, x, y, s, nowMs, lastPearlThrowMs, 15.0F, en ? "Pearl: " : "Perle: ", en ? "Pearl: Ready" : "Perle: Prête", accentCol, textCol, shadow, preview, alphaMul);
+                drawCooldownBadge(mc, mod, ws, true, x, y, s, nowMs, lastPearlThrowMs, 15.0F, en ? "Pearl: " : "Perle: ", en ? "Pearl: Ready" : "Perle: Prête", accentCol, textCol, shadow, preview, en, alphaMul);
                 return;
             case "hud_gapple_cooldown":
-                drawCooldownBadge(mc, mod, x, y, s, nowMs, lastGappleEatMs, 5.0F, en ? "Regen: " : "Régén: ", en ? "Regen: Ready" : "Régén: Prête", accentCol, textCol, shadow, preview, alphaMul);
+                drawCooldownBadge(mc, mod, ws, false, x, y, s, nowMs, lastGappleEatMs, 5.0F, en ? "Regen: " : "Régén: ", en ? "Regen: Ready" : "Régén: Prête", accentCol, textCol, shadow, preview, en, alphaMul);
                 return;
             case "hud_custom_label":
             default: {
-                int idx = mod.getModeIndex("preset_label", 0);
+                int idx = wsMode(ws.mode1, 0);
                 String val = CUSTOM_LABEL_PRESETS[NanoUiRenderer.clamp(idx, 0, CUSTOM_LABEL_PRESETS.length - 1)];
                 drawStandardBadge(mc, mod, x, y, s, val, accentCol, textCol, shadow, true, alphaMul);
             }
@@ -1345,23 +1783,45 @@ public final class MashHudRenderer {
     }
 
     private static void drawPrefixedBadge(
-            Minecraft mc, MashModule mod, float x, float y, float s,
+            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s,
             String prefix, String val, int accentCol, int textCol, boolean shadow, float alphaMul
     ) {
-        drawStandardBadge(mc, mod, x, y, s, formatBadgeText(mod, prefix, val, false), accentCol, textCol, shadow, mod.getBoolSetting("dot_indicator", true), alphaMul);
+        drawStandardBadge(mc, mod, x, y, s, formatBadgeTextCached(ws, prefix, val, false), accentCol, textCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
     }
 
     private static void drawCooldownBadge(
-            Minecraft mc, MashModule mod, float x, float y, float s, long nowMs, long lastTriggerMs,
+            Minecraft mc, MashModule mod, WidgetSettings ws, boolean isPearl, float x, float y, float s, long nowMs, long lastTriggerMs,
             float defDur, String activePrefix, String readyText,
-            int accentCol, int textCol, boolean shadow, boolean preview, float alphaMul
+            int accentCol, int textCol, boolean shadow, boolean preview, boolean en, float alphaMul
     ) {
-        float dur = mod.getNumberSetting("duration", defDur);
+        float dur = wsNum(ws.num1, defDur);
         float rem = (lastTriggerMs > 0L) ? Math.max(0.0F, dur - Math.max(0L, nowMs - lastTriggerMs) * 0.001F) : 0.0F;
         if (!preview && rem <= 0.05F) {
             return;
         }
-        String val = rem > 0.05F ? formatFixed1(rem, activePrefix, "s") : readyText;
+        String val;
+        if (rem > 0.05F) {
+            int tenths = Math.round(rem * 10.0F);
+            if (isPearl) {
+                if (cachedPearlCdTenths == Integer.MIN_VALUE || en != cachedPearlCdEn
+                        || (activeFastFormatTick && tenths != cachedPearlCdTenths)) {
+                    cachedPearlCdTenths = tenths;
+                    cachedPearlCdEn = en;
+                    cachedPearlCdText = formatFixed1(rem, activePrefix, "s");
+                }
+                val = cachedPearlCdText;
+            } else {
+                if (cachedGappleCdTenths == Integer.MIN_VALUE || en != cachedGappleCdEn
+                        || (activeFastFormatTick && tenths != cachedGappleCdTenths)) {
+                    cachedGappleCdTenths = tenths;
+                    cachedGappleCdEn = en;
+                    cachedGappleCdText = formatFixed1(rem, activePrefix, "s");
+                }
+                val = cachedGappleCdText;
+            }
+        } else {
+            val = readyText;
+        }
         drawStandardBadge(mc, mod, x, y, s, val, accentCol, textCol, shadow, true, alphaMul);
     }
 
@@ -1390,25 +1850,29 @@ public final class MashHudRenderer {
     }
 
     private static void drawArmorSlotDuraBadge(
-            Minecraft mc, MashModule mod, int slot, String label,
+            Minecraft mc, MashModule mod, WidgetSettings ws, int slot, String label,
             float x, float y, float s, int accentCol, int textCol, boolean shadow, float alphaMul
     ) {
         ItemStack st = (mc.thePlayer != null && mc.thePlayer.inventory != null
                 && mc.thePlayer.inventory.armorInventory != null
                 && slot >= 0 && slot < mc.thePlayer.inventory.armorInventory.length)
                 ? mc.thePlayer.inventory.armorInventory[slot] : null;
-        String val = (st != null && st.isItemStackDamageable())
-                ? Integer.toString(st.getMaxDamage() - st.getItemDamage()) : "--";
-        drawPrefixedBadge(mc, mod, x, y, s, label, val, accentCol, textCol, shadow, alphaMul);
+        int rem = (st != null && st.isItemStackDamageable())
+                ? (st.getMaxDamage() - st.getItemDamage()) : -1;
+        if (rem != ws.lastIntVal || ws.cachedIntText == null) {
+            ws.lastIntVal = rem;
+            ws.cachedIntText = rem >= 0 ? formatSmallInt(rem) : "--";
+        }
+        drawPrefixedBadge(mc, mod, ws, x, y, s, label, ws.cachedIntText, accentCol, textCol, shadow, alphaMul);
     }
 
     private static void renderKeystrokesWidget(
-            Minecraft mc, MashModule mod, float x, float y, float s, long nowMs,
+            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s, long nowMs,
             int lCps, int rCps, int textCol, boolean shadow, float alphaMul
     ) {
-        boolean showMouse = mod.getBoolSetting("show_mouse", true);
-        boolean cpsOnMouse = mod.getBoolSetting("show_cps_on_mouse", true);
-        boolean showSpace = mod.getBoolSetting("show_space", true);
+        boolean showMouse = wsBool(ws.flag1, true);
+        boolean cpsOnMouse = wsBool(ws.flag2, true);
+        boolean showSpace = wsBool(ws.flag3, true);
 
         float bw = 78.0F;
         float bh = 46.0F + (showMouse ? 20.0F : 0.0F) + (showSpace ? 17.0F : 0.0F);
@@ -1430,7 +1894,7 @@ public final class MashHudRenderer {
         boolean ml = btnCount > 0 && mc.currentScreen == null && Mouse.isButtonDown(0);
         boolean mr = btnCount > 1 && mc.currentScreen == null && Mouse.isButtonDown(1);
 
-        int pressedArgb = NanoUiRenderer.mulAlpha(mod.getColorSetting("pressed_col", nowMs, 0xE6F5B85C), alphaMul);
+        int pressedArgb = NanoUiRenderer.mulAlpha(wsColor(ws.color1, nowMs, 0xE6F5B85C), alphaMul);
         String nw = cachedKeyLabel(0, gs.keyBindForward.getKeyCode(), "W");
         String na = cachedKeyLabel(1, gs.keyBindLeft.getKeyCode(), "A");
         String ns = cachedKeyLabel(2, gs.keyBindBack.getKeyCode(), "S");
@@ -1494,12 +1958,12 @@ public final class MashHudRenderer {
     }
 
     private static void renderArmorWidget(
-            Minecraft mc, MashModule mod, float x, float y, float s,
+            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s,
             int textCol, boolean shadow, boolean preview, float alphaMul
     ) {
-        boolean vertical = mod.getModeIndex("layout", 0) == 1;
-        int duraMode = mod.getModeIndex("dura_mode", 0);
-        boolean incHand = mod.getBoolSetting("include_hand", false);
+        boolean vertical = wsMode(ws.mode1, 0) == 1;
+        int duraMode = wsMode(ws.mode2, 0);
+        boolean incHand = wsBool(ws.flag1, false);
 
         ItemStack[] armor = (mc.thePlayer != null && mc.thePlayer.inventory != null)
                 ? mc.thePlayer.inventory.armorInventory : null;
@@ -1541,36 +2005,52 @@ public final class MashHudRenderer {
                 float ix = x + (4.0F + idx * 20.0F) * s;
                 queueItem(st, ix, y + 3.0F * s, s, duraMode == 0);
                 if (duraMode > 0 && st.isItemStackDamageable()) {
-                    queueText(formatItemDura(st, duraMode), ix + 8.0F * s, y + 20.5F * s, s * 0.85F, textCol, shadow, true);
+                    queueText(formatItemDura(idx, st, duraMode), ix + 8.0F * s, y + 20.5F * s, s * 0.85F, textCol, shadow, true);
                 }
             } else {
                 float iy = y + (3.0F + idx * 19.0F) * s;
                 queueItem(st, x + 4.0F * s, iy, s, duraMode == 0);
                 if (duraMode > 0 && st.isItemStackDamageable()) {
-                    queueText(formatItemDura(st, duraMode), x + 23.0F * s, iy + 5.0F * s, s, textCol, shadow, false);
+                    queueText(formatItemDura(idx, st, duraMode), x + 23.0F * s, iy + 5.0F * s, s, textCol, shadow, false);
                 }
             }
         }
     }
 
-    private static String formatItemDura(ItemStack st, int mode) {
-        int rem = Math.max(0, st.getMaxDamage() - st.getItemDamage());
-        if (mode == 2 && st.getMaxDamage() > 0) {
-            HUD_FMT_SB.setLength(0);
-            return HUD_FMT_SB.append(rem * 100 / st.getMaxDamage()).append('%').toString();
+    private static String formatItemDura(int slot, ItemStack st, int mode) {
+        int max = st.getMaxDamage();
+        int rem = Math.max(0, max - st.getItemDamage());
+        if (slot >= 0 && slot < ARMOR_DURA_TEXT.length
+                && ARMOR_DURA_REM[slot] == rem && ARMOR_DURA_MAX[slot] == max && ARMOR_DURA_MODE[slot] == mode
+                && ARMOR_DURA_TEXT[slot] != null) {
+            return ARMOR_DURA_TEXT[slot];
         }
-        return Integer.toString(rem);
+        String text;
+        if (mode == 2 && max > 0) {
+            HUD_FMT_SB.setLength(0);
+            text = HUD_FMT_SB.append(rem * 100 / max).append('%').toString();
+        } else {
+            text = formatSmallInt(rem);
+        }
+        if (slot >= 0 && slot < ARMOR_DURA_TEXT.length) {
+            ARMOR_DURA_REM[slot] = rem;
+            ARMOR_DURA_MAX[slot] = max;
+            ARMOR_DURA_MODE[slot] = mode;
+            ARMOR_DURA_TEXT[slot] = text;
+        }
+        return text;
     }
 
     private static void renderPotionsWidget(
-            Minecraft mc, MashModule mod, float x, float y, float s, long nowMs,
+            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s, long nowMs,
             int accentCol, int textCol, boolean shadow, boolean preview, float alphaMul
     ) {
         Collection<PotionEffect> effects = (mc.thePlayer != null) ? mc.thePlayer.getActivePotionEffects() : null;
-        boolean compact = mod.getBoolSetting("compact", false);
+        boolean compact = wsBool(ws.flag1, false);
         float rowH = compact ? 12.0F : 14.5F;
 
         if (effects == null || effects.isEmpty()) {
+            cachedPotionCount = 0;
             if (!preview) {
                 mod.setBaseHudSize(112.0F, 34.0F);
                 return;
@@ -1588,34 +2068,44 @@ public final class MashHudRenderer {
         }
 
         int count = Math.min(POTION_LINES.length, effects.size());
-        float maxW = 92.0F;
-        int idx = 0;
-        boolean blink = mod.getBoolSetting("blink_low", true);
+        boolean blink = wsBool(ws.flag2, true);
         boolean blinkOn = blink && ((nowMs / 250L) & 1L) == 0L;
-        for (PotionEffect pe : effects) {
-            if (idx >= count) break;
-            if (pe == null) continue;
-            int pid = pe.getPotionID();
-            if (pid < 0 || pid >= Potion.potionTypes.length) continue;
-            Potion pot = Potion.potionTypes[pid];
-            if (pot == null) continue;
-            HUD_FMT_SB.setLength(0);
-            if (blinkOn && pe.getDuration() < 160) {
-                HUD_FMT_SB.append("\u00a7c");
+        if (activeFastFormatTick || count != cachedPotionCount || blinkOn != cachedPotionBlink || cachedPotionCount <= 0) {
+            float maxW = 92.0F;
+            int idx = 0;
+            for (PotionEffect pe : effects) {
+                if (idx >= count) break;
+                if (pe == null) continue;
+                int pid = pe.getPotionID();
+                if (pid < 0 || pid >= Potion.potionTypes.length) continue;
+                Potion pot = Potion.potionTypes[pid];
+                if (pot == null) continue;
+                HUD_FMT_SB.setLength(0);
+                if (blinkOn && pe.getDuration() < 160) {
+                    HUD_FMT_SB.append("\u00a7c");
+                }
+                HUD_FMT_SB.append(I18n.format(pot.getName()));
+                int amp = pe.getAmplifier();
+                if (amp == 1) HUD_FMT_SB.append(" II");
+                else if (amp == 2) HUD_FMT_SB.append(" III");
+                else if (amp >= 3) HUD_FMT_SB.append(' ').append(amp + 1);
+                HUD_FMT_SB.append("  \u2022  ").append(Potion.getDurationString(pe));
+                String line = HUD_FMT_SB.toString();
+                POTION_LINES[idx++] = line;
+                maxW = Math.max(maxW, measureText(mc, line) + 14.0F);
             }
-            HUD_FMT_SB.append(I18n.format(pot.getName()));
-            int amp = pe.getAmplifier();
-            if (amp == 1) HUD_FMT_SB.append(" II");
-            else if (amp == 2) HUD_FMT_SB.append(" III");
-            else if (amp >= 3) HUD_FMT_SB.append(' ').append(amp + 1);
-            HUD_FMT_SB.append("  \u2022  ").append(Potion.getDurationString(pe));
-            String line = HUD_FMT_SB.toString();
-            POTION_LINES[idx++] = line;
-            maxW = Math.max(maxW, measureText(mc, line) + 14.0F);
+            for (int i = idx; i < POTION_LINES.length; i++) {
+                POTION_LINES[i] = null;
+            }
+            cachedPotionCount = idx;
+            cachedPotionMaxW = maxW;
+            cachedPotionBlink = blinkOn;
         }
-        if (idx == 0) {
+        int idx = cachedPotionCount;
+        if (idx <= 0) {
             return;
         }
+        float maxW = cachedPotionMaxW;
         float bh = idx * rowH + 7.0F;
         mod.setBaseHudSize(maxW, bh);
         x = clampHudX(x, maxW * s);
@@ -1624,27 +2114,27 @@ public final class MashHudRenderer {
         drawHudCard(mod, x, y, maxW, bh, s, alphaMul);
         for (int i = 0; i < idx; i++) {
             queueText(POTION_LINES[i], x + 7.0F * s, y + (4.5F + i * rowH) * s, s, textCol, shadow, false);
-            POTION_LINES[i] = null;
         }
     }
 
     private static void renderCoordsWidget(
-            Minecraft mc, MashModule mod, float x, float y, float s,
+            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s,
             int accentCol, int textCol, boolean shadow, float alphaMul
     ) {
         double px = mc.thePlayer != null ? mc.thePlayer.posX : 0.0D;
         double py = mc.thePlayer != null ? mc.thePlayer.posY : 64.0D;
         double pz = mc.thePlayer != null ? mc.thePlayer.posZ : 0.0D;
-        int dec = Math.round(mod.getNumberSetting("decimals", 0.0F));
-        boolean showY = mod.getBoolSetting("show_y", true);
-        int layout = mod.getModeIndex("layout", 0);
+        int dec = Math.round(wsNum(ws.num1, 0.0F));
+        boolean showY = wsBool(ws.flag1, true);
+        int layout = wsMode(ws.mode1, 0);
         double qScale = dec <= 0 ? 1.0D : (dec == 1 ? 10.0D : 100.0D);
         long qx = Math.round(px * qScale);
         long qy = Math.round(py * qScale);
         long qz = Math.round(pz * qScale);
 
-        if (qx != cachedCoordQx || qy != cachedCoordQy || qz != cachedCoordQz
-                || dec != cachedCoordDec || showY != cachedCoordShowY || layout != cachedCoordLayout) {
+        boolean cfgChanged = (dec != cachedCoordDec || showY != cachedCoordShowY || layout != cachedCoordLayout || cachedCoordQx == Long.MIN_VALUE);
+        boolean posChanged = (qx != cachedCoordQx || qy != cachedCoordQy || qz != cachedCoordQz);
+        if (cfgChanged || (activeFastFormatTick && posChanged)) {
             cachedCoordQx = qx;
             cachedCoordQy = qy;
             cachedCoordQz = qz;
@@ -1706,22 +2196,36 @@ public final class MashHudRenderer {
     }
 
     private static void renderDirectionWidget(
-            Minecraft mc, MashModule mod, float x, float y, float s,
+            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s,
             int accentCol, int textCol, boolean shadow, float alphaMul
     ) {
         float yaw = mc.thePlayer != null ? MathHelper.wrapAngleTo180_float(mc.thePlayer.rotationYaw) : 0.0F;
         float deg360 = (yaw + 180.0F + 360.0F) % 360.0F;
-        String[] dirs = PureFPSConfig.isEnglish() ? DIRECTIONS_EN : DIRECTIONS_FR;
+        boolean en = PureFPSConfig.isEnglish();
+        String[] dirs = en ? DIRECTIONS_EN : DIRECTIONS_FR;
         int idx = Math.round(deg360 / 45.0F) & 7;
-        boolean showDeg = mod.getBoolSetting("show_deg", true);
+        int degInt = Math.round(deg360);
+        boolean showDeg = wsBool(ws.flag1, true);
+        int style = wsMode(ws.mode1, 0);
 
-        if (mod.getModeIndex("style", 0) == 1) {
-            String txt = dirs[idx];
-            if (showDeg) {
+        if (style != cachedDirStyle || showDeg != cachedDirShowDeg || en != cachedDirEn || cachedDirIdx < 0
+                || (activeFastFormatTick && (idx != cachedDirIdx || (showDeg && degInt != cachedDirDeg)))) {
+            cachedDirStyle = style;
+            cachedDirIdx = idx;
+            cachedDirDeg = degInt;
+            cachedDirShowDeg = showDeg;
+            cachedDirEn = en;
+            if (!showDeg) {
+                cachedDirText = dirs[idx];
+            } else {
                 HUD_FMT_SB.setLength(0);
-                txt = HUD_FMT_SB.append(txt).append("  \u2022  ").append(Math.round(deg360)).append('\u00b0').toString();
+                HUD_FMT_SB.append(dirs[idx]).append(style == 1 ? "  \u2022  " : " ").append(degInt).append('\u00b0');
+                cachedDirText = HUD_FMT_SB.toString();
             }
-            drawStandardBadge(mc, mod, x, y, s, txt, accentCol, textCol, shadow, true, alphaMul);
+        }
+
+        if (style == 1) {
+            drawStandardBadge(mc, mod, x, y, s, cachedDirText, accentCol, textCol, shadow, true, alphaMul);
             return;
         }
 
@@ -1732,14 +2236,9 @@ public final class MashHudRenderer {
         y = clampHudY(y, bh * s);
         syncPreviewPosIfNeeded(mod, x, y);
         drawHudCard(mod, x, y, bw, bh, s, alphaMul);
-        String mid = dirs[idx];
-        if (showDeg) {
-            HUD_FMT_SB.setLength(0);
-            mid = HUD_FMT_SB.append(mid).append(' ').append(Math.round(deg360)).append('\u00b0').toString();
-        }
         int sideCol = NanoUiRenderer.mulAlpha(0xFF7D8599, alphaMul);
         queueText(dirs[(idx + 7) & 7], x + 16.0F * s, y + 6.0F * s, s, sideCol, shadow, true);
-        queueText(mid, x + bw * 0.5F * s, y + 6.0F * s, s, accentCol, shadow, true);
+        queueText(cachedDirText, x + bw * 0.5F * s, y + 6.0F * s, s, accentCol, shadow, true);
         queueText(dirs[(idx + 1) & 7], x + (bw - 16.0F) * s, y + 6.0F * s, s, sideCol, shadow, true);
         NanoUiRenderer.drawCircle(x + bw * 0.5F * s, y + 2.5F * s, 1.5F * s, accentCol);
     }
@@ -1779,7 +2278,7 @@ public final class MashHudRenderer {
     }
 
     private static void renderTargetHudWidget(
-            Minecraft mc, MashModule mod, float x, float y, float s, long nowMs,
+            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s, long nowMs,
             int accentCol, int textCol, boolean shadow, boolean preview, float alphaMul
     ) {
         EntityLivingBase target = (lastTargetEntity != null && !lastTargetEntity.isDead && (nowMs - lastTargetSeenMs <= 3500L))
@@ -1790,18 +2289,24 @@ public final class MashHudRenderer {
         }
 
         boolean en = PureFPSConfig.isEnglish();
-        String name;
+        String rawName;
         if (target != null) {
-            name = target.getDisplayName() != null
-                    ? stripFormatting(target.getDisplayName().getFormattedText())
-                    : stripFormatting(target.getName());
+            rawName = target.getDisplayName() != null
+                    ? target.getDisplayName().getFormattedText()
+                    : target.getName();
         } else {
-            name = en ? "PvP Opponent" : "Adversaire PvP";
+            rawName = en ? "PvP Opponent" : "Adversaire PvP";
         }
-        String playerName = mc.thePlayer != null ? mc.thePlayer.getName() : null;
-        if (MashFlags.nickHiderEnabled && playerName != null && !playerName.isEmpty() && name.contains(playerName)) {
-            name = name.replace(playerName, MashFlags.nickReplacement);
+        if (rawName == null ? cachedTargetNameRaw != null : !rawName.equals(cachedTargetNameRaw)) {
+            cachedTargetNameRaw = rawName;
+            String clean = stripFormatting(rawName);
+            String playerName = mc.thePlayer != null ? mc.thePlayer.getName() : null;
+            if (MashFlags.nickHiderEnabled && playerName != null && !playerName.isEmpty() && clean.contains(playerName)) {
+                clean = clean.replace(playerName, MashFlags.nickReplacement);
+            }
+            cachedTargetNameClean = clean;
         }
+        String name = cachedTargetNameClean;
         float hp = target != null ? target.getHealth() : 15.4F;
         float maxHp = target != null ? Math.max(1.0F, target.getMaxHealth()) : 20.0F;
         float dist = (target != null && mc.thePlayer != null) ? mc.thePlayer.getDistanceToEntity(target) : 2.84F;
@@ -1815,17 +2320,28 @@ public final class MashHudRenderer {
         drawHudCard(mod, x, y, bw, bh, s, alphaMul);
 
         queueText(name, x + 8.0F * s, y + 5.0F * s, s, textCol, shadow, false);
-        HUD_FMT_SB.setLength(0);
-        appendFixed1(HUD_FMT_SB, hp);
-        HUD_FMT_SB.append(en ? " HP" : " PV");
-        if (mod.getBoolSetting("show_dist", true)) {
-            HUD_FMT_SB.append("  \u2022  ");
-            appendFixed1(HUD_FMT_SB, dist);
-            HUD_FMT_SB.append('m');
+        boolean showDist = wsBool(ws.flag1, true);
+        int hpTenths = Math.round(hp * 10.0F);
+        int distTenths = Math.round(dist * 10.0F);
+        if (showDist != cachedTargetShowDist || en != cachedTargetEn || cachedTargetHpTenths == Integer.MIN_VALUE
+                || (activeFastFormatTick && (hpTenths != cachedTargetHpTenths || (showDist && distTenths != cachedTargetDistTenths)))) {
+            cachedTargetShowDist = showDist;
+            cachedTargetEn = en;
+            cachedTargetHpTenths = hpTenths;
+            cachedTargetDistTenths = distTenths;
+            HUD_FMT_SB.setLength(0);
+            appendFixed1(HUD_FMT_SB, hp);
+            HUD_FMT_SB.append(en ? " HP" : " PV");
+            if (showDist) {
+                HUD_FMT_SB.append("  \u2022  ");
+                appendFixed1(HUD_FMT_SB, dist);
+                HUD_FMT_SB.append('m');
+            }
+            cachedTargetSubText = HUD_FMT_SB.toString();
         }
-        queueText(HUD_FMT_SB.toString(), x + 8.0F * s, y + 15.0F * s, s, NanoUiRenderer.mulAlpha(0xFF949CB0, alphaMul), shadow, false);
+        queueText(cachedTargetSubText, x + 8.0F * s, y + 15.0F * s, s, NanoUiRenderer.mulAlpha(0xFF949CB0, alphaMul), shadow, false);
 
-        if (mod.getBoolSetting("show_hearts", true)) {
+        if (wsBool(ws.flag2, true)) {
             float barW = (bw - 16.0F) * s;
             float frac = NanoUiRenderer.clamp01(hp / maxHp);
             NanoUiRenderer.drawRoundedRect(x + 8.0F * s, y + 26.0F * s, barW, 4.0F * s, 2.0F * s, NanoUiRenderer.mulAlpha(0x88141822, alphaMul), 0, 0.0F);
@@ -1989,8 +2505,25 @@ public final class MashHudRenderer {
         NanoUiRenderer.drawRoundedGradient(0.0F, h - 18.0F, w, 18.0F, 0.0F, 0x00DC2626, col, 0, 0.0F);
     }
 
-    private static String formatBadgeText(MashModule mod, String prefix, String val, boolean suffixMode) {
-        return formatBadgeTextDirect(prefix, val, suffixMode, mod.getBoolSetting("show_prefix", true), mod.getBoolSetting("brackets", false));
+    private static String formatBadgeTextCached(WidgetSettings ws, String prefix, String val, boolean suffixMode) {
+        boolean showPrefix = wsBool(ws.showPrefix, true);
+        boolean brackets = wsBool(ws.brackets, false);
+        if (ws.cachedBadgeText != null
+                && ws.lastBadgeShowPrefix == showPrefix
+                && ws.lastBadgeBrackets == brackets
+                && ws.lastBadgeSuffix == suffixMode
+                && (ws.lastBadgePrefix == prefix || (ws.lastBadgePrefix != null && ws.lastBadgePrefix.equals(prefix)))
+                && (ws.lastBadgeVal == val || (ws.lastBadgeVal != null && ws.lastBadgeVal.equals(val)))) {
+            return ws.cachedBadgeText;
+        }
+        String formatted = formatBadgeTextDirect(prefix, val, suffixMode, showPrefix, brackets);
+        ws.lastBadgePrefix = prefix;
+        ws.lastBadgeVal = val;
+        ws.lastBadgeShowPrefix = showPrefix;
+        ws.lastBadgeBrackets = brackets;
+        ws.lastBadgeSuffix = suffixMode;
+        ws.cachedBadgeText = formatted;
+        return formatted;
     }
 
     private static String formatBadgeTextDirect(
@@ -2190,17 +2723,17 @@ public final class MashHudRenderer {
             return s;
         }
         int len = s.length();
-        StringBuilder sb = new StringBuilder(len);
-        sb.append(s, 0, idx);
+        STRIP_SB.setLength(0);
+        STRIP_SB.append(s, 0, idx);
         for (int i = idx; i < len; i++) {
             char c = s.charAt(i);
             if (c == '\u00a7' && i + 1 < len) {
                 i++;
                 continue;
             }
-            sb.append(c);
+            STRIP_SB.append(c);
         }
-        return sb.toString();
+        return STRIP_SB.toString();
     }
 
     private static int resolvePing(Minecraft mc) {

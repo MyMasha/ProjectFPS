@@ -4,6 +4,7 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListenableFutureTask;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.ChunkRegionManager;
 import dev.purefps.core.ChunkUploadTask;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.OpenGlHelper;
@@ -132,46 +133,69 @@ public abstract class MixinChunkRenderDispatcher {
      */
     @Overwrite
     public boolean runChunkUploads(long finishTimeNano) {
+        long startNs = System.nanoTime();
         dev.purefps.core.ChunkRegionManager.drainPendingEmptyLayerChecks();
         if (this.queueChunkUploads == null) {
             return false;
         }
         boolean uploadedAny = false;
         int uploadsCount = 0;
+        boolean initialBake = false;
+        boolean hasDeadline = (finishTimeNano != 0L);
         long effectiveDeadline = finishTimeNano;
         int maxUploads = 28;
         if (PureFPSConfig.enabled) {
-            boolean initialBake = dev.purefps.core.SmartChunkUpdateScheduler.hasPendingInitialBake();
+            initialBake = dev.purefps.core.SmartChunkUpdateScheduler.hasPendingInitialBake();
             long budgetNs = initialBake ? 1_200_000L : 750_000L;
-            long autonomousDeadline = System.nanoTime() + budgetNs;
-            if (effectiveDeadline == 0L || (autonomousDeadline - effectiveDeadline) < 0L) {
+            long autonomousDeadline = startNs + budgetNs;
+            if (!hasDeadline || (autonomousDeadline - effectiveDeadline) < 0L) {
                 effectiveDeadline = autonomousDeadline;
+                hasDeadline = true;
             }
             maxUploads = initialBake ? 20 : 12;
         }
 
-        while (true) {
-            ListenableFutureTask<?> task;
-            synchronized (this.queueChunkUploads) {
-                task = this.queueChunkUploads.poll();
-            }
-            if (task == null) {
-                break;
-            }
+        try {
+            long maxTaskNs = 0L;
+            while (true) {
+                // Garantit au moins 1 upload si la file est non vide (zéro starvation),
+                // puis coupe strictement dès que le budget restant est épuisé ou insuffisant.
+                if (uploadsCount > 0) {
+                    if (!hasDeadline) {
+                        break;
+                    }
+                    if (PureFPSConfig.enabled && uploadsCount >= maxUploads) {
+                        break;
+                    }
+                    long remaining = effectiveDeadline - System.nanoTime();
+                    if (remaining <= 0L) {
+                        break;
+                    }
+                    if (PureFPSConfig.enabled && !initialBake && remaining < maxTaskNs) {
+                        break;
+                    }
+                }
 
-            task.run();
-            uploadedAny = true;
-            uploadsCount++;
+                ListenableFutureTask<?> task;
+                synchronized (this.queueChunkUploads) {
+                    task = this.queueChunkUploads.poll();
+                }
+                if (task == null) {
+                    break;
+                }
 
-            if (effectiveDeadline == 0L) {
-                break;
+                long taskStartNs = System.nanoTime();
+                task.run();
+                long taskElapsedNs = System.nanoTime() - taskStartNs;
+                if (taskElapsedNs > maxTaskNs) {
+                    maxTaskNs = taskElapsedNs;
+                }
+                uploadedAny = true;
+                uploadsCount++;
             }
-            if (PureFPSConfig.enabled && uploadsCount >= maxUploads) {
-                break;
-            }
-            if (effectiveDeadline - System.nanoTime() < 0L) {
-                break;
-            }
+        } finally {
+            // Un seul flush groupé de toutes les copies staging -> arènes par frame
+            ChunkRegionManager.flushPendingArenaUploads();
         }
         return uploadedAny;
     }
@@ -195,6 +219,13 @@ public abstract class MixinChunkRenderDispatcher {
             if (OpenGlHelper.useVbo()) {
                 VertexBuffer vb = chunkRenderer.getVertexBufferByLayer(player.ordinal());
                 if (vb != null) {
+                    if (player == EnumWorldBlockLayer.TRANSLUCENT
+                            && PureFPSConfig.enabled
+                            && PureFPSConfig.regionMultiDraw
+                            && ChunkRegionManager.uploadTranslucentChunk(worldRendererIn, vb, compiledChunkIn)) {
+                        worldRendererIn.setTranslation(0.0D, 0.0D, 0.0D);
+                        return Futures.immediateFuture(null);
+                    }
                     this.uploadVertexBuffer(worldRendererIn, vb);
                 }
             } else if (chunkRenderer instanceof ListedRenderChunk) {

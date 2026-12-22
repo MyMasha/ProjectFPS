@@ -281,4 +281,111 @@ public abstract class MixinModelRenderer {
             }
         }
     }
+
+    /**
+     * @author PureClient
+     * @reason Batching VBO GL_TRIANGLES + VAO GL30 pour renderWithRotation (ex. ModelWolf) avec ordre exact Y->X->Z
+     */
+    @Overwrite
+    public void renderWithRotation(float scale) {
+        if (this.isHidden || !this.showModel) {
+            return;
+        }
+
+        boolean hasCubes = this.cubeList != null && !this.cubeList.isEmpty();
+        if (PureFPSConfig.enabled && !hasCubes) {
+            return;
+        }
+
+        if (EntityModelBatcher.isBatching()) {
+            if (!hasCubes || EntityModelBatcher.areAllStandardModelBoxes(this.cubeList)) {
+                EntityModelBatcher.onPushMatrix();
+                try {
+                    if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
+                        EntityModelBatcher.onTranslate(
+                                this.rotationPointX * scale,
+                                this.rotationPointY * scale,
+                                this.rotationPointZ * scale
+                        );
+                    }
+                    if (this.rotateAngleY != 0.0F) {
+                        EntityModelBatcher.rotateRadiansY(this.rotateAngleY);
+                    }
+                    if (this.rotateAngleX != 0.0F) {
+                        EntityModelBatcher.rotateRadiansX(this.rotateAngleX);
+                    }
+                    if (this.rotateAngleZ != 0.0F) {
+                        EntityModelBatcher.rotateRadiansZ(this.rotateAngleZ);
+                    }
+                    if (hasCubes) {
+                        EntityModelBatcher.emitCubesTransformed(this.cubeList, scale);
+                    }
+                } finally {
+                    EntityModelBatcher.onPopMatrix();
+                }
+                return;
+            }
+            EntityModelBatcher.flush();
+            boolean prevCapturing = EntityModelBatcher.capturing;
+            EntityModelBatcher.capturing = false;
+            try {
+                if (!this.compiled) {
+                    this.compileDisplayList(scale);
+                }
+                GlStateManager.pushMatrix();
+                try {
+                    if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
+                        GlStateManager.translate(this.rotationPointX * scale, this.rotationPointY * scale, this.rotationPointZ * scale);
+                    }
+                    if (this.rotateAngleY != 0.0F) {
+                        GlStateManager.rotate(this.rotateAngleY * 57.295776F, 0.0F, 1.0F, 0.0F);
+                    }
+                    if (this.rotateAngleX != 0.0F) {
+                        GlStateManager.rotate(this.rotateAngleX * 57.295776F, 1.0F, 0.0F, 0.0F);
+                    }
+                    if (this.rotateAngleZ != 0.0F) {
+                        GlStateManager.rotate(this.rotateAngleZ * 57.295776F, 0.0F, 0.0F, 1.0F);
+                    }
+                    GlStateManager.callList(this.displayList);
+                } finally {
+                    GlStateManager.popMatrix();
+                }
+            } finally {
+                EntityModelBatcher.capturing = prevCapturing;
+            }
+            return;
+        }
+
+        boolean useImmediateVbo = PureFPSConfig.enabled
+                && hasCubes
+                && EntityModelBatcher.isSupported()
+                && EntityModelBatcher.areAllStandardModelBoxes(this.cubeList);
+
+        if (!useImmediateVbo && (hasCubes || !PureFPSConfig.enabled) && !this.compiled) {
+            this.compileDisplayList(scale);
+        }
+
+        GlStateManager.pushMatrix();
+        try {
+            if (this.rotationPointX != 0.0F || this.rotationPointY != 0.0F || this.rotationPointZ != 0.0F) {
+                GlStateManager.translate(this.rotationPointX * scale, this.rotationPointY * scale, this.rotationPointZ * scale);
+            }
+            if (this.rotateAngleY != 0.0F) {
+                GlStateManager.rotate(this.rotateAngleY * 57.295776F, 0.0F, 1.0F, 0.0F);
+            }
+            if (this.rotateAngleX != 0.0F) {
+                GlStateManager.rotate(this.rotateAngleX * 57.295776F, 1.0F, 0.0F, 0.0F);
+            }
+            if (this.rotateAngleZ != 0.0F) {
+                GlStateManager.rotate(this.rotateAngleZ * 57.295776F, 0.0F, 0.0F, 1.0F);
+            }
+            if (useImmediateVbo) {
+                EntityModelBatcher.drawCubesImmediate(this.cubeList, scale);
+            } else if (hasCubes || !PureFPSConfig.enabled) {
+                GlStateManager.callList(this.displayList);
+            }
+        } finally {
+            GlStateManager.popMatrix();
+        }
+    }
 }

@@ -20,8 +20,9 @@ import java.util.Arrays;
 public final class RegionLayerArena {
 
     public static final int VERTEX_STRIDE_BYTES = 28;
-    private static final int INITIAL_SOLID_VERTICES = 262144;     // ~7 Mo (évite 5-6 resizes au chargement)
-    private static final int INITIAL_ALPHA_VERTICES = 32768;      // ~896 Ko
+    private static final int INITIAL_SOLID_VERTICES = 65536;         // ~1.75 Mo (Zink BAR heap=3 friendly)
+    private static final int INITIAL_CUTOUT_MIPPED_VERTICES = 16384; // ~448 Ko (Zink BAR heap=3 friendly)
+    private static final int INITIAL_ALPHA_VERTICES = 8192;          // ~224 Ko (Zink BAR heap=3 friendly)
 
     public final long regionLayerKey;
     public final int layerOrdinal;
@@ -40,6 +41,13 @@ public final class RegionLayerArena {
     public int[] batchFirst = new int[256];
     public int[] batchCount = new int[256];
     public int batchSize = 0;
+
+    // File de copies staging -> arène batchées par frame (1 glBindBuffer(GL_COPY_WRITE_BUFFER) par arène)
+    public long[] pendingCopySrc = new long[32];
+    public long[] pendingCopyDst = new long[32];
+    public int[] pendingCopyLen = new int[32];
+    public int pendingCopyCount = 0;
+    public boolean pendingUploadQueued = false;
 
     public RegionLayerArena(long regionLayerKey, int layerOrdinal, int originX, int originZ) {
         this(regionLayerKey, layerOrdinal, originX, originZ, false);
@@ -71,63 +79,57 @@ public final class RegionLayerArena {
         return cap;
     }
 
-    public void ensureCapacity(int requiredVertices, int previousHighWaterMark, boolean hasGL31, boolean hasGL30Vao) {
-        if (requiredVertices <= 0 || requiredVertices > MAX_CAPACITY_VERTICES) {
-            return;
+    private static int alignTightCapacity(int requiredVertices) {
+        int aligned = (requiredVertices + 4095) & ~4095;
+        if (aligned < requiredVertices || aligned <= 0) {
+            return requiredVertices;
         }
-        emptySinceMs = 0L;
-        if (vboId <= 0) {
-            int initCap = (layerOrdinal <= 1) ? INITIAL_SOLID_VERTICES : INITIAL_ALPHA_VERTICES;
-            int cap = nextSafeCapacity(initCap, requiredVertices);
-            int genVbo = OpenGlHelper.glGenBuffers();
-            if (genVbo <= 0) {
-                return;
-            }
-            boolean allocated = false;
-            try {
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, genVbo);
-                GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, (long) cap * VERTEX_STRIDE_BYTES, GL15.GL_STATIC_DRAW);
-                allocated = true;
-            } catch (RuntimeException | Error t) {
-                GlStateCache.deleteBufferSafe(genVbo);
-                if (t instanceof VirtualMachineError) {
-                    throw (VirtualMachineError) t;
-                }
-                return;
-            } finally {
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-            }
-            if (!allocated) {
-                GlStateCache.deleteBufferSafe(genVbo);
-                return;
-            }
-            vboId = genVbo;
-            capacityVertices = cap;
-            if (hasGL30Vao && !vaoFailed) {
-                rebuildHardwareVao();
-            }
-            return;
-        }
+        return Math.min(aligned, MAX_CAPACITY_VERTICES);
+    }
 
-        if (requiredVertices <= capacityVertices || capacityVertices >= MAX_CAPACITY_VERTICES) {
-            if (hasGL30Vao && vaoId <= 0 && !vaoFailed) {
-                rebuildHardwareVao();
-            }
-            return;
+    private boolean allocateInitialVbo(int cap) {
+        int genVbo = OpenGlHelper.glGenBuffers();
+        if (genVbo <= 0) {
+            return false;
         }
+        boolean allocated = false;
+        try {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, genVbo);
+            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, (long) cap * VERTEX_STRIDE_BYTES, GL15.GL_STATIC_DRAW);
+            allocated = true;
+        } catch (RuntimeException | Error t) {
+            GlStateCache.deleteBufferSafe(genVbo);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        } finally {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+        }
+        if (!allocated) {
+            GlStateCache.deleteBufferSafe(genVbo);
+            return false;
+        }
+        vboId = genVbo;
+        capacityVertices = cap;
+        return true;
+    }
 
-        int newCap = nextSafeCapacity(capacityVertices, requiredVertices);
+    private boolean tryResizeVbo(int newCap, int previousHighWaterMark, boolean hasGL31) {
         int newVbo = OpenGlHelper.glGenBuffers();
         if (newVbo <= 0) {
-            return;
+            return false;
         }
 
         boolean copyBound = false;
+        boolean arrayBufferBound = false;
         boolean succeeded = false;
         try {
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, newVbo);
+            arrayBufferBound = true;
             GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, (long) newCap * VERTEX_STRIDE_BYTES, GL15.GL_STATIC_DRAW);
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            arrayBufferBound = false;
 
             int validVertices = Math.max(0, Math.min(previousHighWaterMark, capacityVertices));
             long copyBytes = (long) validVertices * VERTEX_STRIDE_BYTES;
@@ -146,6 +148,7 @@ public final class RegionLayerArena {
                         tmp.position(0);
                         tmp.limit(step);
                         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
+                        arrayBufferBound = true;
                         GL15.glGetBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, offset, tmp);
                         tmp.position(0);
                         tmp.limit(step);
@@ -161,7 +164,7 @@ public final class RegionLayerArena {
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
             }
-            return;
+            return false;
         } finally {
             if (copyBound) {
                 try {
@@ -170,21 +173,79 @@ public final class RegionLayerArena {
                 } catch (Exception | LinkageError ignored) {
                 }
             }
-            try {
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-            } catch (Exception | LinkageError ignored) {
+            if (arrayBufferBound) {
+                try {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                } catch (Exception | LinkageError ignored) {
+                }
             }
         }
 
         if (!succeeded) {
             GlStateCache.deleteBufferSafe(newVbo);
-            return;
+            return false;
         }
 
         int oldVbo = vboId;
         vboId = newVbo;
         capacityVertices = newCap;
-        GlStateCache.deleteBufferSafe(oldVbo);
+        // Destruction différée 3 frames : zéro stall synchrone sur un VBO encore lu par le GPU
+        ChunkRegionManager.scheduleBufferDelete(oldVbo);
+        return true;
+    }
+
+    public void adoptRecycledBuffer(int recycledVboId, int recycledVaoId, int recycledCapVertices) {
+        this.vboId = recycledVboId;
+        this.vaoId = recycledVaoId;
+        this.vaoFailed = false;
+        this.capacityVertices = recycledCapVertices;
+        this.emptySinceMs = 0L;
+        this.batchSize = 0;
+        clearPendingCopies();
+        allocator.reset();
+    }
+
+    public void ensureCapacity(int requiredVertices, int previousHighWaterMark, boolean hasGL31, boolean hasGL30Vao) {
+        if (requiredVertices <= 0 || requiredVertices > MAX_CAPACITY_VERTICES) {
+            return;
+        }
+        emptySinceMs = 0L;
+        if (vboId <= 0) {
+            int initCap;
+            if (layerOrdinal == 0) {
+                initCap = INITIAL_SOLID_VERTICES;
+            } else if (layerOrdinal == 1) {
+                initCap = INITIAL_CUTOUT_MIPPED_VERTICES;
+            } else {
+                initCap = INITIAL_ALPHA_VERTICES;
+            }
+            int cap = nextSafeCapacity(initCap, requiredVertices);
+            if (!allocateInitialVbo(cap)) {
+                int tightCap = alignTightCapacity(requiredVertices);
+                if (tightCap >= cap || !allocateInitialVbo(tightCap)) {
+                    return;
+                }
+            }
+            if (hasGL30Vao && !vaoFailed) {
+                rebuildHardwareVao();
+            }
+            return;
+        }
+
+        if (requiredVertices <= capacityVertices || capacityVertices >= MAX_CAPACITY_VERTICES) {
+            if (hasGL30Vao && vaoId <= 0 && !vaoFailed) {
+                rebuildHardwareVao();
+            }
+            return;
+        }
+
+        int newCap = nextSafeCapacity(capacityVertices, requiredVertices);
+        if (!tryResizeVbo(newCap, previousHighWaterMark, hasGL31)) {
+            int tightCap = alignTightCapacity(requiredVertices);
+            if (tightCap >= newCap || tightCap <= capacityVertices || !tryResizeVbo(tightCap, previousHighWaterMark, hasGL31)) {
+                return;
+            }
+        }
         if (hasGL30Vao && !vaoFailed) {
             rebuildHardwareVao();
         }
@@ -282,7 +343,33 @@ public final class RegionLayerArena {
         }
     }
 
+    public void queuePendingCopy(long srcOffset, long dstOffset, int byteLen) {
+        if (srcOffset < 0L || dstOffset < 0L || byteLen <= 0) {
+            return;
+        }
+        if (pendingCopyCount == pendingCopySrc.length) {
+            int oldLen = pendingCopySrc.length;
+            if (oldLen >= MAX_BATCH_ARRAY_SIZE) {
+                return;
+            }
+            int newLen = (oldLen >= (MAX_BATCH_ARRAY_SIZE >> 1)) ? MAX_BATCH_ARRAY_SIZE : (oldLen << 1);
+            pendingCopySrc = Arrays.copyOf(pendingCopySrc, newLen);
+            pendingCopyDst = Arrays.copyOf(pendingCopyDst, newLen);
+            pendingCopyLen = Arrays.copyOf(pendingCopyLen, newLen);
+        }
+        pendingCopySrc[pendingCopyCount] = srcOffset;
+        pendingCopyDst[pendingCopyCount] = dstOffset;
+        pendingCopyLen[pendingCopyCount] = byteLen;
+        pendingCopyCount++;
+    }
+
+    public void clearPendingCopies() {
+        pendingCopyCount = 0;
+        pendingUploadQueued = false;
+    }
+
     public void destroy() {
+        clearPendingCopies();
         vaoId = GlStateCache.deleteVaoSafe(vaoId);
         vaoFailed = false;
         vboId = GlStateCache.deleteBufferSafe(vboId);

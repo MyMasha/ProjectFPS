@@ -1,6 +1,8 @@
 package dev.purefps.client.ui;
 
 import dev.purefps.core.FastFontCaches;
+import dev.purefps.core.GlStateCache;
+import dev.purefps.core.PersistentRingBuffer;
 import dev.purefps.core.QuadIndexBuffer;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
@@ -54,9 +56,8 @@ public final class SmoothFontRenderer {
     private static final int VERT_STRIDE = 24;
     private static final int MAX_BATCH_QUADS = 2048;
     private static final int MAX_BATCH_VERTS = MAX_BATCH_QUADS * 4;
-    private static final int RING_CAPACITY_VERTS = 16384; // 384 Ko
+    private static final int RING_CAPACITY_VERTS = 16384; // 384 Ko par région (triple-bufférisé persistant = 1.125 Mo)
     private static final int RING_CAPACITY_BYTES = RING_CAPACITY_VERTS * VERT_STRIDE;
-    private static final int MAP_FLAGS = GL30.GL_MAP_WRITE_BIT | GL30.GL_MAP_UNSYNCHRONIZED_BIT;
     private static final boolean IS_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 
     private static final ByteBuffer CPU_VERTS = ByteBuffer.allocateDirect(MAX_BATCH_VERTS * VERT_STRIDE)
@@ -68,10 +69,10 @@ public final class SmoothFontRenderer {
     private static boolean vboReady = false;
     private static boolean gl30Ready = false;
     private static boolean gl32Ready = false;
-    private static int ringVboId = -1;
+    private static final PersistentRingBuffer RING =
+            new PersistentRingBuffer(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, VERT_STRIDE);
     private static int ringVaoId = -1;
-    private static int ringWriteVert = 0;
-    private static ByteBuffer mappedScratch = null;
+    private static int vaoRingGeneration = -1;
 
     private static SmoothFontRenderer activeBatchFont = null;
 
@@ -352,26 +353,9 @@ public final class SmoothFontRenderer {
                 f.dispose();
             }
         }
-        if (ringVaoId > 0) {
-            int vao = ringVaoId;
-            ringVaoId = -1;
-            try {
-                GL30.glBindVertexArray(0);
-                GL30.glDeleteVertexArrays(vao);
-            } catch (Exception | LinkageError ignored) {
-            }
-        }
-        if (ringVboId > 0) {
-            int vbo = ringVboId;
-            ringVboId = -1;
-            try {
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-                OpenGlHelper.glDeleteBuffers(vbo);
-            } catch (Exception | LinkageError ignored) {
-            }
-        }
-        mappedScratch = null;
-        ringWriteVert = 0;
+        ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
+        vaoRingGeneration = -1;
+        RING.destroy();
         queuedQuads = 0;
         cpuWriteOff = 0;
         CPU_VERTS.clear();
@@ -443,14 +427,14 @@ public final class SmoothFontRenderer {
         return text.substring(0, cut) + "...";
     }
 
-    private static void enableClientPointers() {
+    private static void enableClientPointers(long baseByteOffset) {
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
         GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
         GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
         GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERT_STRIDE, 0L);
-        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERT_STRIDE, 12L);
-        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERT_STRIDE, 20L);
+        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERT_STRIDE, baseByteOffset);
+        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERT_STRIDE, baseByteOffset + 12L);
+        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERT_STRIDE, baseByteOffset + 20L);
     }
 
     private static void drawIndexedTriangles(boolean useBaseVertex, int idxCount, int baseVert) {
@@ -473,43 +457,41 @@ public final class SmoothFontRenderer {
                 vboReady = false;
             }
         }
-        if (!vboReady) {
+        if (!vboReady || RING.isFailed()) {
             return false;
-        }
-        if (ringVboId > 0) {
-            return true;
         }
         int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_BATCH_VERTS);
         if (eboId <= 0) {
             vboReady = false;
             return false;
         }
-        int newVbo = OpenGlHelper.glGenBuffers();
-        if (newVbo <= 0) {
-            vboReady = false;
+        return true;
+    }
+
+    private static boolean syncRingVao(int vboId, int generation, int eboId) {
+        if (!gl30Ready || !gl32Ready || vboId <= 0 || eboId <= 0) {
             return false;
         }
-        int newVao = -1;
+        if (ringVaoId > 0 && vaoRingGeneration == generation) {
+            return true;
+        }
         boolean vaoBound = false;
         try {
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, newVbo);
-            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-            ringWriteVert = 0;
-
-            if (gl30Ready) {
-                newVao = GL30.glGenVertexArrays();
-                if (newVao > 0) {
-                    GL30.glBindVertexArray(newVao);
-                    vaoBound = true;
-                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, newVbo);
-                    GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-                    enableClientPointers();
-                    GL30.glBindVertexArray(0);
-                    vaoBound = false;
+            if (ringVaoId <= 0) {
+                ringVaoId = GL30.glGenVertexArrays();
+                if (ringVaoId <= 0) {
+                    return false;
                 }
             }
-            ringVboId = newVbo;
-            ringVaoId = newVao;
+            GL30.glBindVertexArray(ringVaoId);
+            vaoBound = true;
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
+            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+            enableClientPointers(0L);
+            GL30.glBindVertexArray(0);
+            vaoBound = false;
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            vaoRingGeneration = generation;
             return true;
         } catch (RuntimeException | Error e) {
             if (vaoBound) {
@@ -518,42 +500,24 @@ public final class SmoothFontRenderer {
                 } catch (Exception | LinkageError ignored) {
                 }
             }
-            if (newVao > 0) {
-                try {
-                    GL30.glDeleteVertexArrays(newVao);
-                } catch (Exception | LinkageError ignored) {
-                }
-            }
             try {
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-                OpenGlHelper.glDeleteBuffers(newVbo);
             } catch (Exception | LinkageError ignored) {
             }
-            vboReady = false;
+            ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
+            vaoRingGeneration = -1;
             return false;
-        } finally {
-            if (vaoBound) {
-                try {
-                    GL30.glBindVertexArray(0);
-                } catch (Exception | LinkageError ignored) {
-                }
-            }
-            try {
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-            } catch (Exception | LinkageError ignored) {
-            }
         }
     }
 
     private static void flushVboQuads() {
         int quads = queuedQuads;
-        if (quads <= 0 || ringVboId <= 0) {
+        if (quads <= 0) {
             queuedQuads = 0;
             cpuWriteOff = 0;
             CPU_VERTS.clear();
             return;
         }
-        int vertCount = quads << 2;
         int byteLen = cpuWriteOff;
         queuedQuads = 0;
         cpuWriteOff = 0;
@@ -561,63 +525,40 @@ public final class SmoothFontRenderer {
         CPU_VERTS.position(0);
         CPU_VERTS.limit(byteLen);
 
+        boolean useBaseVertex = gl32Ready;
+        boolean wantVao = gl30Ready && useBaseVertex;
+        boolean vboBound = false;
         boolean vaoBound = false;
         boolean eboBound = false;
         boolean clientStatesEnabled = false;
         try {
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-            boolean useBaseVertex = gl32Ready;
-            int baseVert;
-            if (useBaseVertex) {
-                if (ringWriteVert + vertCount > RING_CAPACITY_VERTS) {
-                    GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-                    ringWriteVert = 0;
+            long byteOff = RING.upload(CPU_VERTS, byteLen, !wantVao);
+            if (byteOff < 0L) {
+                if (RING.isFailed()) {
+                    vboReady = false;
                 }
-                baseVert = ringWriteVert;
-                ringWriteVert += vertCount;
-            } else {
-                GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-                baseVert = 0;
-                ringWriteVert = vertCount;
+                return;
             }
-            long byteOff = (long) baseVert * VERT_STRIDE;
-
-            boolean uploaded = false;
-            if (gl30Ready) {
-                ByteBuffer mapped = GL30.glMapBufferRange(
-                        OpenGlHelper.GL_ARRAY_BUFFER, byteOff, byteLen, MAP_FLAGS, mappedScratch
-                );
-                if (mapped != null) {
-                    mappedScratch = mapped;
-                    boolean unmappedOk = false;
-                    try {
-                        mapped.clear();
-                        mapped.put(CPU_VERTS);
-                    } finally {
-                        unmappedOk = GL15.glUnmapBuffer(OpenGlHelper.GL_ARRAY_BUFFER);
-                    }
-                    uploaded = unmappedOk;
-                }
-            }
-            if (!uploaded) {
-                CPU_VERTS.position(0);
-                CPU_VERTS.limit(byteLen);
-                GL15.glBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, byteOff, CPU_VERTS);
+            vboBound = !wantVao;
+            int baseVert = (int) (byteOff / VERT_STRIDE);
+            int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_BATCH_VERTS);
+            if (eboId <= 0) {
+                return;
             }
 
             int idxCount = quads * 6;
-            if (ringVaoId > 0) {
+            if (wantVao && syncRingVao(RING.getBufferId(), RING.getGeneration(), eboId)) {
                 GL30.glBindVertexArray(ringVaoId);
                 vaoBound = true;
-                drawIndexedTriangles(useBaseVertex, idxCount, baseVert);
+                drawIndexedTriangles(true, idxCount, baseVert);
             } else {
-                int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_BATCH_VERTS);
-                if (eboId <= 0) {
-                    return;
+                if (!vboBound) {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, RING.getBufferId());
+                    vboBound = true;
                 }
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
                 eboBound = true;
-                enableClientPointers();
+                enableClientPointers(useBaseVertex ? 0L : byteOff);
                 clientStatesEnabled = true;
                 drawIndexedTriangles(useBaseVertex, idxCount, baseVert);
             }
@@ -633,7 +574,9 @@ public final class SmoothFontRenderer {
             if (vaoBound) {
                 GL30.glBindVertexArray(0);
             }
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            if (vboBound) {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            }
             CPU_VERTS.clear();
         }
     }

@@ -1,6 +1,7 @@
 package dev.purefps.client.ui;
 
 import dev.purefps.core.GlStateCache;
+import dev.purefps.core.PersistentRingBuffer;
 import dev.purefps.core.QuadIndexBuffer;
 import dev.purefps.module.MashCategory;
 import net.minecraft.client.Minecraft;
@@ -24,8 +25,8 @@ import java.nio.ByteBuffer;
 
 /**
  * Moteur UI vectoriel SDF (Signed Distance Field) haute-fréquence MashClient 4.5.15 :
- * - Ring VBO GPU fixe (4 sommets/quad + VAO GL30 + QuadIndexBuffer GL_TRIANGLES + glMapBufferRange UNSYNC) :
- *   -33 % bande passante CPU/GPU et 0 réallocation glBufferData par flush.
+ * - Ring VBO GPU persistant cohérent triple-bufférisé (4 sommets/quad + VAO GL30 + QuadIndexBuffer GL_TRIANGLES) :
+ *   -33 % bande passante CPU/GPU, 0 glMapBufferRange/glUnmapBuffer et 0 réallocation glBufferData par flush.
  * - Lignes diagonales tracées en 1 seul quad orienté (4 sommets au lieu de 25 cercles = 150 sommets).
  * - Fournit un viewport Bureau indépendant du GuiScale Minecraft (~1280x720 logiques).
  */
@@ -45,9 +46,8 @@ public final class NanoUiRenderer {
     private static final int MAX_QUADS_PER_FLUSH = 2048;
     private static final int MAX_VERTS_PER_FLUSH = MAX_QUADS_PER_FLUSH * 4;
     private static final int BUFFER_CAPACITY_BYTES = MAX_VERTS_PER_FLUSH * VERTEX_STRIDE_BYTES;
-    private static final int RING_CAPACITY_VERTS = 16384; // 768 Ko Ring VBO GPU fixe
+    private static final int RING_CAPACITY_VERTS = 16384; // 768 Ko par région (triple-bufférisé persistant = 2.25 Mo)
     private static final int RING_CAPACITY_BYTES = RING_CAPACITY_VERTS * VERTEX_STRIDE_BYTES;
-    private static final int MAP_FLAGS_UNSYNC = GL30.GL_MAP_WRITE_BIT | GL30.GL_MAP_UNSYNCHRONIZED_BIT;
 
     private static final String VERTEX_SHADER_SRC =
             "#version 120\n"
@@ -122,10 +122,10 @@ public final class NanoUiRenderer {
     private static int attrBorderCol = -1;
 
     private static ByteBuffer batchBuffer = null;
-    private static int streamingVboId = -1;
+    private static final PersistentRingBuffer RING =
+            new PersistentRingBuffer(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, VERTEX_STRIDE_BYTES);
     private static int ringVaoId = -1;
-    private static int ringWriteVert = 0;
-    private static ByteBuffer ringMappedScratch = null;
+    private static int vaoRingGeneration = -1;
     private static boolean hasGL30 = false;
     private static boolean hasGL32 = false;
     private static boolean vboFailed = false;
@@ -410,94 +410,40 @@ public final class NanoUiRenderer {
             boolean drewIndexedVbo = false;
             if (!vboFailed && OpenGlHelper.vboSupported && QuadIndexBuffer.isSupported()) {
                 try {
-                    // Préparer l'EBO lorsque VAO == 0 afin de ne jamais polluer un VAO actif
                     int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_VERTS_PER_FLUSH);
                     boolean ringMode = hasGL30 && hasGL32;
 
-                    if (eboId > 0 && streamingVboId <= 0) {
-                        streamingVboId = OpenGlHelper.glGenBuffers();
-                        if (streamingVboId > 0 && ringMode) {
-                            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
-                            try {
-                                GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-                                ringWriteVert = 0;
-                            } finally {
-                                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                    if (eboId > 0) {
+                        boolean keepTargetBound = !ringMode;
+                        long byteOffset = RING.upload(buf, uploadBytes, keepTargetBound);
+                        if (byteOffset < 0L) {
+                            if (RING.isFailed()) {
+                                vboFailed = true;
                             }
-                        }
-                    }
-
-                    if (eboId > 0 && streamingVboId > 0) {
-                        if (hasGL30 && ringVaoId < 0) {
-                            ringVaoId = GL30.glGenVertexArrays();
-                            if (ringVaoId > 0) {
-                                GL30.glBindVertexArray(ringVaoId);
-                                try {
-                                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
-                                    GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-                                    enableAndBindVboAttribs();
-                                } finally {
-                                    GL30.glBindVertexArray(0);
-                                }
-                            }
-                        }
-
-                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, streamingVboId);
-                        try {
-                            int baseVert = 0;
-                            if (ringMode && vertCount <= RING_CAPACITY_VERTS) {
-                                if (ringWriteVert + vertCount > RING_CAPACITY_VERTS) {
-                                    // Orphaning du ring fixe : zéro stall GPU
-                                    GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-                                    ringWriteVert = 0;
-                                }
-                                baseVert = ringWriteVert;
-                                long byteOffset = (long) baseVert * VERTEX_STRIDE_BYTES;
-                                ByteBuffer mapped = GL30.glMapBufferRange(
-                                        GL15.GL_ARRAY_BUFFER,
-                                        byteOffset,
-                                        uploadBytes,
-                                        MAP_FLAGS_UNSYNC,
-                                        ringMappedScratch
-                                );
-                                boolean uploadedViaMap = false;
-                                if (mapped != null) {
-                                    ringMappedScratch = mapped;
-                                    boolean unmappedOk = false;
-                                    try {
-                                        if (mapped.capacity() >= uploadBytes) {
-                                            mapped.clear();
-                                            mapped.put(buf);
-                                            uploadedViaMap = true;
-                                        }
-                                    } finally {
-                                        unmappedOk = GL15.glUnmapBuffer(GL15.GL_ARRAY_BUFFER);
-                                    }
-                                    uploadedViaMap = uploadedViaMap && unmappedOk;
-                                }
-                                if (!uploadedViaMap) {
-                                    buf.position(0);
-                                    buf.limit(uploadBytes);
-                                    GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, byteOffset, buf);
-                                }
-                                ringWriteVert = baseVert + vertCount;
-                            } else {
-                                OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, buf, GL15.GL_STREAM_DRAW);
+                        } else {
+                            int baseVert = (int) (byteOffset / VERTEX_STRIDE_BYTES);
+                            boolean useVao = false;
+                            if (ringMode) {
+                                useVao = syncRingVao(RING.getBufferId(), RING.getGeneration(), eboId);
                             }
 
                             GL20.glUseProgram(programId);
                             try {
-                                if (hasGL30 && ringVaoId > 0) {
+                                if (useVao) {
                                     GL30.glBindVertexArray(ringVaoId);
                                     try {
-                                        drawIndexedTriangles(ringMode, baseVert, indexCount);
+                                        drawIndexedTriangles(true, baseVert, indexCount);
                                     } finally {
                                         GL30.glBindVertexArray(0);
                                     }
                                 } else {
+                                    if (!keepTargetBound) {
+                                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, RING.getBufferId());
+                                        keepTargetBound = true;
+                                    }
                                     GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
                                     try {
-                                        enableAndBindVboAttribs();
+                                        enableAndBindVboAttribs(ringMode ? 0L : byteOffset);
                                         drawIndexedTriangles(ringMode, baseVert, indexCount);
                                     } finally {
                                         disableAttribs();
@@ -506,10 +452,11 @@ public final class NanoUiRenderer {
                                 }
                             } finally {
                                 GL20.glUseProgram(0);
+                                if (keepTargetBound) {
+                                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                                }
                             }
                             drewIndexedVbo = true;
-                        } finally {
-                            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
                         }
                     }
                 } catch (Exception | LinkageError ignored) {
@@ -579,14 +526,53 @@ public final class NanoUiRenderer {
         GL20.glEnableVertexAttribArray(attrBorderCol);
     }
 
-    private static void enableAndBindVboAttribs() {
+    private static boolean syncRingVao(int vboId, int generation, int eboId) {
+        if (!hasGL30 || vboId <= 0 || eboId <= 0) {
+            return false;
+        }
+        if (ringVaoId > 0 && vaoRingGeneration == generation) {
+            return true;
+        }
+        if (ringVaoId <= 0) {
+            ringVaoId = GL30.glGenVertexArrays();
+            if (ringVaoId <= 0) {
+                return false;
+            }
+        }
+        GL30.glBindVertexArray(ringVaoId);
+        try {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
+            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+            enableAndBindVboAttribs(0L);
+        } finally {
+            GL30.glBindVertexArray(0);
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+        }
+        vaoRingGeneration = generation;
+        return true;
+    }
+
+    public static void cleanup() {
+        ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
+        vaoRingGeneration = -1;
+        RING.destroy();
+        if (programId > 0) {
+            programId = GlStateCache.deleteProgramSafe(programId);
+        }
+        shaderState = 0;
+        vboFailed = false;
+        batchActive = false;
+        batchedVertices = 0;
+    }
+
+    private static void enableAndBindVboAttribs(long baseOffset) {
         enableAttribs();
-        GL20.glVertexAttribPointer(attrPos, 2, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, 0L);
-        GL20.glVertexAttribPointer(attrLocalHalf, 4, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, 8L);
-        GL20.glVertexAttribPointer(attrParams, 3, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, 24L);
-        GL20.glVertexAttribPointer(attrFillTop, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, 36L);
-        GL20.glVertexAttribPointer(attrFillBot, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, 40L);
-        GL20.glVertexAttribPointer(attrBorderCol, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, 44L);
+        GL20.glVertexAttribPointer(attrPos, 2, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, baseOffset);
+        GL20.glVertexAttribPointer(attrLocalHalf, 4, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, baseOffset + 8L);
+        GL20.glVertexAttribPointer(attrParams, 3, GL11.GL_FLOAT, false, VERTEX_STRIDE_BYTES, baseOffset + 24L);
+        GL20.glVertexAttribPointer(attrFillTop, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, baseOffset + 36L);
+        GL20.glVertexAttribPointer(attrFillBot, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, baseOffset + 40L);
+        GL20.glVertexAttribPointer(attrBorderCol, 4, GL11.GL_UNSIGNED_BYTE, true, VERTEX_STRIDE_BYTES, baseOffset + 44L);
     }
 
     private static void disableAttribs() {

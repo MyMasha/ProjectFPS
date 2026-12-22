@@ -1,9 +1,13 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.ChunkRegionManager;
 import dev.purefps.core.PrimitiveQuadSorter;
+import dev.purefps.core.QuadIndexBuffer;
 import net.minecraft.client.renderer.WorldRenderer;
+import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.renderer.vertex.VertexFormat;
+import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
@@ -66,6 +70,26 @@ public class MixinWorldRenderer {
             float camX = (float) ((double) x + this.xOffset);
             float camY = (float) ((double) y + this.yOffset);
             float camZ = (float) ((double) z + this.zOffset);
+            if (this.vertexFormat == DefaultVertexFormats.BLOCK
+                    && this.drawMode == GL11.GL_QUADS
+                    && PureFPSConfig.regionMultiDraw
+                    && ChunkRegionManager.isTranslucentIndexSortReadyForWorkers()
+                    && this.vertexCount >= 4
+                    && (this.vertexCount & 3) == 0
+                    && (this.vertexCount >>> 2) <= QuadIndexBuffer.MAX_USHORT_QUADS
+                    && ChunkRegionManager.sortTranslucentToPendingIndices(
+                            (WorldRenderer) (Object) this,
+                            this.rawFloatBuffer,
+                            this.vertexCount,
+                            intSize,
+                            camX,
+                            camY,
+                            camZ
+                    )) {
+                ci.cancel();
+                return;
+            }
+            ChunkRegionManager.clearPendingTranslucentIndices((WorldRenderer) (Object) this);
             PrimitiveQuadSorter.sortQuads(
                     this.rawIntBuffer,
                     this.rawFloatBuffer,

@@ -15,8 +15,9 @@ import java.nio.ByteOrder;
 /**
  * Batcher OpenGL haute-fréquence zéro-stall (100 % identique pixel pour pixel) pour FontRenderer Vanilla :
  * - Stocke 4 sommets par glyphe (96 octets au lieu de 144 = -33 % bande passante) avec EBO 16-bit partagé (QuadIndexBuffer).
- * - Utilise un Ring Buffer VBO de taille fixe (512 Ko) + VAO GL30 + GL32.glDrawElementsBaseVertex + glMapBufferRange(UNSYNCHRONIZED),
- *   éliminant les 50-200 glBufferData(GL_STREAM_DRAW) de taille variable par frame (catastrophiques sur Mesa3D Zink & NVIDIA).
+ * - Utilise un Ring Buffer VBO persistant cohérent triple-bufférisé (512 Ko x 3, GL44/ARB_buffer_storage)
+ *   + VAO GL30 + GL32.glDrawElementsBaseVertex (fallback glBufferSubData si absent),
+ *   éliminant glMapBufferRange/glUnmapBuffer et les 50-200 glBufferData(GL_STREAM_DRAW) par frame.
  * - Supporte les glyphes ASCII, les pages Unicode (flush uniquement au changement de texture de page),
  *   les décorations §m/§n (batchées en un seul draw sans texture) et la transformation CPU optionnelle (scale/offset).
  */
@@ -38,18 +39,18 @@ public final class FastFontBatcher {
     public static final int RING_CAPACITY_BYTES = RING_CAPACITY_VERTS * VERTEX_STRIDE_BYTES;
 
     private static final boolean IS_LITTLE_ENDIAN = (ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN);
-    private static final int MAP_FLAGS_UNSYNC = GL30.GL_MAP_WRITE_BIT | GL30.GL_MAP_UNSYNCHRONIZED_BIT;
 
     private static ByteBuffer vertexBuffer = null;
     private static ByteBuffer decorBuffer = null;
 
-    private static int ringVboId = -1;
+    private static final PersistentRingBuffer RING =
+            new PersistentRingBuffer(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, VERTEX_STRIDE_BYTES);
     private static int glyphVaoId = -1;
     private static int decorVaoId = -1;
+    private static int vaoRingGeneration = -1;
     private static int ringWriteVert = 0;
     private static int capsState = 0; // 0=inconnu, 1=GL32+VAO+Ring, 2=VBO+EBO legacy, -1=client arrays
     private static boolean vboFailed = false;
-    private static ByteBuffer mappedScratch = null;
 
     private static int outerBatchDepth = 0;
     private static int activeTexId = -1;
@@ -344,11 +345,13 @@ public final class FastFontBatcher {
         return capsState;
     }
 
-    private static int createFontVao(int eboId, boolean textured) {
-        int vao = GL30.glGenVertexArrays();
+    private static int configureFontVao(int vao, int vboId, int eboId, boolean textured) {
+        if (vao <= 0) {
+            vao = GL30.glGenVertexArrays();
+        }
         if (vao > 0) {
             GL30.glBindVertexArray(vao);
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
             setFontClientStates(true, textured);
             GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, 0L);
@@ -360,97 +363,63 @@ public final class FastFontBatcher {
         return vao;
     }
 
-    private static boolean ensureRingVboAndVaos(int mode) {
-        if (vboFailed) {
+    private static boolean ensureRingVaos(int vboId, int generation) {
+        if (vboFailed || vboId <= 0) {
             return false;
         }
-        if (ringVboId <= 0) {
-            ringVboId = OpenGlHelper.glGenBuffers();
-            if (ringVboId <= 0) {
-                vboFailed = true;
-                return false;
-            }
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-            GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
+        if (glyphVaoId > 0 && decorVaoId > 0 && vaoRingGeneration == generation) {
+            return true;
+        }
+        int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_VERTS_PER_FLUSH);
+        if (eboId <= 0) {
+            return false;
+        }
+        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+        try {
+            glyphVaoId = configureFontVao(glyphVaoId, vboId, eboId, true);
+            decorVaoId = configureFontVao(decorVaoId, vboId, eboId, false);
+        } finally {
+            GL30.glBindVertexArray(0);
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-            ringWriteVert = 0;
         }
-        if (mode == 1 && (glyphVaoId <= 0 || decorVaoId <= 0)) {
-            int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_VERTS_PER_FLUSH);
-            if (eboId <= 0) {
-                return false;
-            }
-            OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-            try {
-                if (glyphVaoId <= 0) {
-                    glyphVaoId = createFontVao(eboId, true);
-                }
-                if (decorVaoId <= 0) {
-                    decorVaoId = createFontVao(eboId, false);
-                }
-            } finally {
-                GL30.glBindVertexArray(0);
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-            }
-            return glyphVaoId > 0 && decorVaoId > 0;
+        if (glyphVaoId > 0 && decorVaoId > 0) {
+            vaoRingGeneration = generation;
+            return true;
         }
-        return true;
+        return false;
     }
 
-    private static int uploadSliceToRing(ByteBuffer src, int verts, boolean allowMapRange) {
+    private static int uploadSliceToRing(ByteBuffer src, int verts, boolean keepTargetBound) {
         int byteLen = verts * VERTEX_STRIDE_BYTES;
-        if (ringWriteVert + verts > RING_CAPACITY_VERTS) {
-            // Orphaning complet uniquement lors du wrap-around (1x toutes les ~5 400 glyphes)
-            GL15.glBufferData(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-            ringWriteVert = 0;
-        }
-        int baseVert = ringWriteVert;
-        long byteOffset = (long) baseVert * VERTEX_STRIDE_BYTES;
-        ringWriteVert += verts;
-
         src.position(0);
         src.limit(byteLen);
-
-        if (allowMapRange) {
-            ByteBuffer mapped = GL30.glMapBufferRange(
-                    GL15.GL_ARRAY_BUFFER, byteOffset, byteLen, MAP_FLAGS_UNSYNC, mappedScratch);
-            if (mapped != null) {
-                mappedScratch = mapped;
-                boolean copied = false;
-                try {
-                    if (mapped.capacity() >= byteLen) {
-                        mapped.clear();
-                        mapped.put(src);
-                        copied = true;
-                    }
-                } finally {
-                    GL15.glUnmapBuffer(GL15.GL_ARRAY_BUFFER);
-                }
-                if (copied) {
-                    return baseVert;
-                }
-                src.position(0);
-                src.limit(byteLen);
+        long byteOffset = RING.upload(src, byteLen, keepTargetBound);
+        if (byteOffset < 0L) {
+            if (RING.isFailed()) {
+                vboFailed = true;
             }
+            return -1;
         }
-        GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, byteOffset, src);
-        return baseVert;
+        return (int) (byteOffset / VERTEX_STRIDE_BYTES);
     }
 
     private static void drawBatchBuffer(ByteBuffer buf, int verts, boolean textured, boolean useRingVao, boolean useLegacyVbo) {
         if (useRingVao) {
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-            try {
-                int baseVert = uploadSliceToRing(buf, verts, true);
+            int baseVert = uploadSliceToRing(buf, verts, false);
+            if (baseVert >= 0 && ensureRingVaos(RING.getBufferId(), RING.getGeneration())) {
                 GL30.glBindVertexArray(textured ? glyphVaoId : decorVaoId);
                 try {
                     GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, (verts >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
                 } finally {
                     GL30.glBindVertexArray(0);
                 }
-            } finally {
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                return;
             }
+            if (!vboFailed) {
+                drawLegacyVbo(buf, verts, textured);
+                return;
+            }
+            drawClientArrays(buf, verts, textured);
         } else if (useLegacyVbo) {
             drawLegacyVbo(buf, verts, textured);
         } else {
@@ -470,8 +439,8 @@ public final class FastFontBatcher {
         int texId = activeTexId;
 
         int mode = resolveCaps();
-        boolean useRingVao = (mode == 1) && ensureRingVboAndVaos(1);
-        boolean useLegacyVbo = !useRingVao && (mode == 2) && ensureRingVboAndVaos(2);
+        boolean useRingVao = (mode == 1) && !vboFailed;
+        boolean useLegacyVbo = !useRingVao && (mode == 2) && !vboFailed;
 
         try {
             if (verts > 0 && texId > 0) {
@@ -512,10 +481,14 @@ public final class FastFontBatcher {
             drawClientArrays(buf, verts, textured);
             return;
         }
+        int baseVert = uploadSliceToRing(buf, verts, true);
+        if (baseVert < 0) {
+            drawClientArrays(buf, verts, textured);
+            return;
+        }
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
         try {
-            long byteOff = (long) uploadSliceToRing(buf, verts, false) * VERTEX_STRIDE_BYTES;
+            long byteOff = (long) baseVert * VERTEX_STRIDE_BYTES;
 
             setFontClientStates(true, textured);
             try {
@@ -574,11 +547,12 @@ public final class FastFontBatcher {
         clearCpuTransform();
         glyphVaoId = GlStateCache.deleteVaoSafe(glyphVaoId);
         decorVaoId = GlStateCache.deleteVaoSafe(decorVaoId);
-        ringVboId = GlStateCache.deleteBufferSafe(ringVboId);
+        vaoRingGeneration = -1;
+        RING.destroy();
         vertexBuffer = null;
         decorBuffer = null;
-        mappedScratch = null;
         ringWriteVert = 0;
         capsState = 0;
+        vboFailed = false;
     }
 }

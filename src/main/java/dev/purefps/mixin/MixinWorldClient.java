@@ -1,7 +1,9 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.ClientLightQueue;
 import dev.purefps.core.SmartChunkUpdateScheduler;
+import net.minecraft.world.World;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.entity.Entity;
@@ -33,6 +35,20 @@ public class MixinWorldClient {
     @Shadow
     @Final
     private Minecraft mc;
+
+    @Inject(method = "tick", at = @At("RETURN"))
+    private void purefps$drainClientLightQueue(CallbackInfo ci) {
+        if (PureFPSConfig.enabled) {
+            ClientLightQueue.drainBudget((World) (Object) this, ClientLightQueue.DEFAULT_TICK_BUDGET_NS);
+        } else if (ClientLightQueue.size() > 0) {
+            ClientLightQueue.clear();
+        }
+    }
+
+    @Inject(method = "sendQuittingDisconnectingPacket", at = @At("HEAD"))
+    private void purefps$clearClientLightQueueOnQuit(CallbackInfo ci) {
+        ClientLightQueue.clear();
+    }
 
     @Inject(method = "doVoidFogParticles", at = @At("HEAD"), cancellable = true)
     private void purefps$skipUselessVoidBarrierLoop(int posX, int posY, int posZ, CallbackInfo ci) {

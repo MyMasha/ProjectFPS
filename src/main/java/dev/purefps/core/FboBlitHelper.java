@@ -277,6 +277,11 @@ public final class FboBlitHelper {
         cachedUScale = -1.0F;
         cachedVScale = -1.0F;
         opaqueShaderState = 0;
+        gl30State = 0;
+    }
+
+    public static void cleanup() {
+        release();
     }
 
     /**

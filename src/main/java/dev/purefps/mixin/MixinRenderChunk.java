@@ -109,6 +109,10 @@ public abstract class MixinRenderChunk {
     protected abstract RegionRenderCache createRegionRenderCache(World worldIn, BlockPos from, BlockPos to, int subtract);
 
     @Unique
+    private static final ThreadLocal<BlockPos.MutableBlockPos> PUREFPS$SCRATCH_MPOS =
+            new ThreadLocal<BlockPos.MutableBlockPos>();
+
+    @Unique
     private static void purefps$releaseVbSlot(VertexBuffer vb) {
         if (vb != null) {
             MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
@@ -230,7 +234,6 @@ public abstract class MixinRenderChunk {
             FastBiomeColors.onChunkRebuildStart(bx0, bz0);
         }
 
-        BlockPos endPos = basePos.add(15, 15, 15);
         RegionRenderCache regionCache = null;
         boolean pooledActive = PureFPSConfig.enabled;
         if (pooledActive) {
@@ -242,7 +245,7 @@ public abstract class MixinRenderChunk {
                 if (generator.getStatus() != ChunkCompileTaskGenerator.Status.COMPILING) {
                     return;
                 }
-                regionCache = this.createRegionRenderCache(this.world, basePos.add(-1, -1, -1), endPos.add(1, 1, 1), 1);
+                regionCache = this.createRegionRenderCache(this.world, basePos.add(-1, -1, -1), basePos.add(16, 16, 16), 1);
                 MinecraftForgeClient.onRebuildChunk(this.world, this.position, regionCache);
                 generator.setCompiledChunk(compiledchunk);
             } finally {
@@ -282,7 +285,13 @@ public abstract class MixinRenderChunk {
                     WorldRenderer wr3 = builder.getWorldRendererByLayerId(3);
                     EnumWorldBlockLayer lastForgeLayer = null;
 
-                    BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+                    BlockPos.MutableBlockPos mpos = PUREFPS$SCRATCH_MPOS.get();
+                    if (mpos == null) {
+                        mpos = new BlockPos.MutableBlockPos();
+                        PUREFPS$SCRATCH_MPOS.set(mpos);
+                    }
+                    boolean directRegionTeLookup = (regionCache.getClass() == RegionRenderCache.class);
+                    TileEntityRendererDispatcher teDispatcher = TileEntityRendererDispatcher.instance;
 
                     boolean trackAnims = PureFPSConfig.enabled && PureFPSConfig.smartAnimations;
                     if (trackAnims) {
@@ -325,10 +334,12 @@ public abstract class MixinRenderChunk {
                                     }
 
                                     if (block.hasTileEntity(state)) {
-                                        TileEntity te = regionCache.getTileEntity(new BlockPos(mpos));
-                                        if (te != null && TileEntityRendererDispatcher.instance != null) {
+                                        // RegionRenderCache.getTileEntity utilise EnumCreateEntityType.QUEUED et appelle
+                                        // pos.getImmutable() en interne uniquement si la position est mise en file.
+                                        TileEntity te = regionCache.getTileEntity(directRegionTeLookup ? mpos : new BlockPos(mpos));
+                                        if (te != null && teDispatcher != null) {
                                             TileEntitySpecialRenderer<TileEntity> tesr =
-                                                    TileEntityRendererDispatcher.instance.getSpecialRenderer(te);
+                                                    teDispatcher.getSpecialRenderer(te);
                                             if (tesr != null) {
                                                 compiledchunk.addTileEntity(te);
                                                 if (tesr.forceTileEntityRender()) {
@@ -412,15 +423,21 @@ public abstract class MixinRenderChunk {
     private void purefps$syncGlobalTileEntities(HashSet<TileEntity> globalTileEntities) {
         this.lockCompileTask.lock();
         try {
-            if ((globalTileEntities != null && !globalTileEntities.isEmpty()) || !this.setTileEntities.isEmpty()) {
-                Set<TileEntity> added = (globalTileEntities != null)
+            boolean hasIncoming = globalTileEntities != null && !globalTileEntities.isEmpty();
+            boolean hasExisting = !this.setTileEntities.isEmpty();
+            if (hasIncoming || hasExisting) {
+                Set<TileEntity> added = hasIncoming
                         ? Sets.newHashSet(globalTileEntities)
-                        : Sets.<TileEntity>newHashSet();
-                Set<TileEntity> removed = Sets.newHashSet(this.setTileEntities);
-                added.removeAll(this.setTileEntities);
-                removed.removeAll(globalTileEntities != null ? globalTileEntities : Collections.<TileEntity>emptySet());
+                        : Collections.<TileEntity>emptySet();
+                Set<TileEntity> removed = hasExisting
+                        ? Sets.newHashSet(this.setTileEntities)
+                        : Collections.<TileEntity>emptySet();
+                if (hasIncoming && hasExisting) {
+                    added.removeAll(this.setTileEntities);
+                    removed.removeAll(globalTileEntities);
+                }
                 this.setTileEntities.clear();
-                if (globalTileEntities != null) {
+                if (hasIncoming) {
                     this.setTileEntities.addAll(globalTileEntities);
                 }
                 if (this.renderGlobal != null) {

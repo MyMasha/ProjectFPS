@@ -79,6 +79,8 @@ public final class MashModule {
     private final List<MashSetting> settings = new ArrayList<>();
     private final List<MashSetting> unmodifiableSettings = Collections.unmodifiableList(settings);
     private final java.util.HashMap<String, MashSetting> settingsById = new java.util.HashMap<>(16);
+    private int settingsRevision = 0;
+    MashHudRenderer.WidgetSettings hudSettingsCache = null;
 
     public MashModule(
             String id,
@@ -177,7 +179,13 @@ public final class MashModule {
         if (setting.getId() != null) {
             this.settingsById.put(setting.getId(), setting);
         }
+        this.settingsRevision++;
+        this.hudSettingsCache = null;
         return setting;
+    }
+
+    int getSettingsRevision() {
+        return this.settingsRevision;
     }
 
     public String getId() {

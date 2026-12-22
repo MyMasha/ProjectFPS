@@ -4,11 +4,14 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.ChunkRegionManager;
 import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.core.FastArrayQueueList;
+import dev.purefps.core.FastNametagRenderer;
 import dev.purefps.core.FastVisGraphBFS;
 import dev.purefps.core.MenuUnloadManager;
 import dev.purefps.core.OcclusionCuller;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.SmartChunkUpdateScheduler;
+import dev.purefps.core.TntTimerRenderer;
+import dev.purefps.module.MashFlags;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.renderer.ChunkRenderContainer;
@@ -120,6 +123,11 @@ public class MixinRenderGlobal {
 
     @Shadow
     private boolean displayListEntitiesDirty;
+
+    @Shadow
+    private boolean isPositionInRenderChunk(BlockPos pos, RenderChunk renderChunk) {
+        return false;
+    }
 
     @Unique
     private float purefps$settledYaw = Float.NaN;
@@ -499,8 +507,70 @@ public class MixinRenderGlobal {
                 : EnumFacing.values();
     }
 
+    @Redirect(
+            method = "setupTerrain",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/RenderGlobal;isPositionInRenderChunk(Lnet/minecraft/util/BlockPos;Lnet/minecraft/client/renderer/chunk/RenderChunk;)Z"
+            )
+    )
+    private boolean purefps$preferAsyncChunkRebuild(RenderGlobal self, BlockPos pos, RenderChunk renderChunk) {
+        // Évite le rebuild/upload synchrone "build near" (updateChunkNow + setNeedsUpdate(false))
+        // sur le Client thread : bascule sur la branche async vanilla (chunksToUpdate.add).
+        if (PureFPSConfig.enabled && PureFPSConfig.multiThreadedChunkBuild) {
+            return false;
+        }
+        return this.isPositionInRenderChunk(pos, renderChunk);
+    }
+
     @Inject(method = "renderEntities", at = @At("HEAD"))
     private void purefps$captureCameraOnEntities(Entity renderViewEntity, ICamera camera, float partialTicks, CallbackInfo ci) {
         OcclusionCuller.setActiveCamera(camera);
+        if (PureFPSConfig.enabled && (PureFPSConfig.fastNametags || PureFPSConfig.transparentNametags)) {
+            FastNametagRenderer.beginBatch();
+        } else if (FastNametagRenderer.isBatchActive()) {
+            FastNametagRenderer.clearBatch();
+        }
+        if (PureFPSConfig.enabled && MashFlags.tntTimerEnabled) {
+            TntTimerRenderer.beginBatch();
+        } else if (TntTimerRenderer.isBatchActive()) {
+            TntTimerRenderer.clearBatch();
+        }
+    }
+
+    @Inject(method = "renderEntities", at = @At("RETURN"))
+    private void purefps$flushEntityTextBatches(Entity renderViewEntity, ICamera camera, float partialTicks, CallbackInfo ci) {
+        try {
+            if (FastNametagRenderer.isBatchActive()) {
+                try {
+                    FastNametagRenderer.flushBatch();
+                } catch (Throwable t) {
+                    FastNametagRenderer.clearBatch();
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                }
+            }
+        } finally {
+            if (FastNametagRenderer.isBatchActive()) {
+                FastNametagRenderer.clearBatch();
+            }
+        }
+        try {
+            if (TntTimerRenderer.isBatchActive()) {
+                try {
+                    TntTimerRenderer.flushBatch();
+                } catch (Throwable t) {
+                    TntTimerRenderer.clearBatch();
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                }
+            }
+        } finally {
+            if (TntTimerRenderer.isBatchActive()) {
+                TntTimerRenderer.clearBatch();
+            }
+        }
     }
 }

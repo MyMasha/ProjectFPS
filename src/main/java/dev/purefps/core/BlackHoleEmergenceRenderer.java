@@ -11,10 +11,14 @@ import org.lwjgl.opengl.ContextCapabilities;
 import org.lwjgl.opengl.Display;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
+import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
+import org.lwjgl.opengl.GL30;
 import org.lwjgl.opengl.GLContext;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 
 /**
  * Rendu 3D Géodésique de Schwarzschild Haute-Fréquence (MashClient 4.1) :
@@ -219,6 +223,10 @@ public final class BlackHoleEmergenceRenderer {
     private static final class ShaderBundle {
         int prog;
         int noiseTex;
+        int triVaoId = -1;
+        int triVboId = -1;
+        int geomState = 0; // 0 = non init, 1 = VAO+VBO, 2 = VBO, 3 = client array
+        FloatBuffer triBuf = null;
         int uRes = -1;
         int uTime = -1;
         int uEmergence = -1;
@@ -259,7 +267,77 @@ public final class BlackHoleEmergenceRenderer {
             }
         }
 
+        private int ensureTriGeometry() {
+            if (this.geomState != 0) {
+                return this.geomState;
+            }
+            FloatBuffer buf = BufferUtils.createFloatBuffer(6);
+            buf.put(-1.0F).put(-1.0F);
+            buf.put(3.0F).put(-1.0F);
+            buf.put(-1.0F).put(3.0F);
+            buf.flip();
+            this.triBuf = buf;
+
+            int vbo = -1;
+            int vao = -1;
+            boolean boundVao = false;
+            boolean boundVbo = false;
+            try {
+                ContextCapabilities caps = GLContext.getCapabilities();
+                if (caps != null && caps.OpenGL15) {
+                    vbo = GL15.glGenBuffers();
+                    if (vbo > 0) {
+                        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vbo);
+                        boundVbo = true;
+                        GL15.glBufferData(GL15.GL_ARRAY_BUFFER, buf, GL15.GL_STATIC_DRAW);
+                        if (caps.OpenGL30) {
+                            vao = GL30.glGenVertexArrays();
+                            if (vao > 0) {
+                                GL30.glBindVertexArray(vao);
+                                boundVao = true;
+                                GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vbo);
+                                GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                                GL11.glVertexPointer(2, GL11.GL_FLOAT, 0, 0L);
+                                GL30.glBindVertexArray(0);
+                                boundVao = false;
+                            } else {
+                                vao = -1;
+                            }
+                        }
+                        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
+                        boundVbo = false;
+                        this.triVboId = vbo;
+                        this.triVaoId = vao;
+                        this.geomState = (vao > 0) ? 1 : 2;
+                        return this.geomState;
+                    }
+                }
+            } catch (Exception | LinkageError ignored) {
+                if (boundVao) {
+                    try {
+                        GL30.glBindVertexArray(0);
+                    } catch (Exception | LinkageError ignored2) {
+                    }
+                }
+                if (boundVbo) {
+                    try {
+                        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
+                    } catch (Exception | LinkageError ignored2) {
+                    }
+                }
+                vao = GlStateCache.deleteVaoSafe(vao);
+                vbo = deleteGl15BufferSafe(vbo);
+            } finally {
+                GlStateCache.invalidateArrayBuffer();
+            }
+            this.geomState = 3;
+            return this.geomState;
+        }
+
         void draw(int w, int h, float timeSec, float emergence, float mx, float my, float offsetX) {
+            if (this.prog <= 0) {
+                return;
+            }
             int safeW = Math.max(1, w);
             int safeH = Math.max(1, h);
             float safeTime = Float.isFinite(timeSec) ? timeSec : 0.0F;
@@ -267,6 +345,8 @@ public final class BlackHoleEmergenceRenderer {
             float safeMx = Float.isFinite(mx) ? mx : 0.0F;
             float safeMy = Float.isFinite(my) ? my : 0.0F;
             float safeOffX = Float.isFinite(offsetX) ? offsetX : 0.0F;
+
+            int geomMode = ensureTriGeometry();
 
             GL11.glMatrixMode(GL11.GL_PROJECTION);
             GL11.glPushMatrix();
@@ -288,11 +368,42 @@ public final class BlackHoleEmergenceRenderer {
                     GL20.glUniform1f(this.uOffsetX, safeOffX);
                     GL20.glUniform1i(this.uNoise, 0);
 
-                    GL11.glBegin(GL11.GL_TRIANGLES);
-                    GL11.glVertex2f(-1.0F, -1.0F);
-                    GL11.glVertex2f(3.0F, -1.0F);
-                    GL11.glVertex2f(-1.0F, 3.0F);
-                    GL11.glEnd();
+                    if (geomMode == 1 && this.triVaoId > 0) {
+                        GL30.glBindVertexArray(this.triVaoId);
+                        try {
+                            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+                        } finally {
+                            GL30.glBindVertexArray(0);
+                        }
+                    } else if (geomMode == 2 && this.triVboId > 0) {
+                        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, this.triVboId);
+                        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                        try {
+                            GL11.glVertexPointer(2, GL11.GL_FLOAT, 0, 0L);
+                            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+                        } finally {
+                            GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
+                            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
+                            GlStateCache.invalidateArrayBuffer();
+                        }
+                    } else if (this.triBuf != null) {
+                        try {
+                            ContextCapabilities caps = GLContext.getCapabilities();
+                            if (caps != null && caps.OpenGL15) {
+                                GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
+                                GlStateCache.invalidateArrayBuffer();
+                            }
+                        } catch (Exception | LinkageError ignored) {
+                        }
+                        this.triBuf.position(0);
+                        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                        try {
+                            GL11.glVertexPointer(2, 0, this.triBuf);
+                            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+                        } finally {
+                            GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
+                        }
+                    }
                 } finally {
                     GL20.glUseProgram(0);
                     GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
@@ -309,6 +420,32 @@ public final class BlackHoleEmergenceRenderer {
         void deleteNoiseTex() {
             this.noiseTex = GlStateCache.deleteTextureSafe(this.noiseTex);
         }
+
+        void destroy() {
+            this.triVaoId = GlStateCache.deleteVaoSafe(this.triVaoId);
+            this.triVboId = deleteGl15BufferSafe(this.triVboId);
+            this.triBuf = null;
+            this.geomState = 0;
+            this.prog = GlStateCache.deleteProgramSafe(this.prog);
+            deleteNoiseTex();
+            this.uRes = -1;
+            this.uTime = -1;
+            this.uEmergence = -1;
+            this.uMouse = -1;
+            this.uOffsetX = -1;
+            this.uNoise = -1;
+        }
+    }
+
+    private static int deleteGl15BufferSafe(int bufferId) {
+        if (bufferId > 0) {
+            GlStateCache.onBufferDeleted(bufferId);
+            try {
+                GL15.glDeleteBuffers(bufferId);
+            } catch (Exception | LinkageError ignored) {
+            }
+        }
+        return -1;
     }
 
     // Ressources thread SplashProgress$3 (isolées puis détruites proprement dans clearGL)
@@ -318,6 +455,10 @@ public final class BlackHoleEmergenceRenderer {
     private static int mainShaderState = 0; // 0 = non init, 1 = prêt, -1 = indisponible
     private static final ShaderBundle MAIN_SHADER = new ShaderBundle();
     private static Framebuffer menuFbo = null;
+    private static int blitVaoId = -1;
+    private static int blitVboId = -1;
+    private static int blitGeomState = 0; // 0 = non init, 1 = VAO+VBO, 2 = VBO, 3 = client array
+    private static ByteBuffer blitQuadBuf = null;
 
     // Continuité temporelle entre le rideau #000000 du Launcher et GuiPureMainMenu
     private static volatile long bootOriginNs = 0L;
@@ -427,8 +568,7 @@ public final class BlackHoleEmergenceRenderer {
     public static void onSplashThreadFinishing() {
         try {
             GL20.glUseProgram(0);
-            SPLASH_SHADER.prog = GlStateCache.deleteProgramSafe(SPLASH_SHADER.prog);
-            SPLASH_SHADER.deleteNoiseTex();
+            SPLASH_SHADER.destroy();
             GL11.glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
         } catch (Exception | LinkageError ignored) {
         }
@@ -546,12 +686,7 @@ public final class BlackHoleEmergenceRenderer {
                 GL11.glPushMatrix();
                 GL11.glLoadIdentity();
                 try {
-                    GL11.glBegin(GL11.GL_QUADS);
-                    GL11.glTexCoord2f(0.0F, 0.0F); GL11.glVertex2f(0.0F, 1.0F);
-                    GL11.glTexCoord2f(1.0F, 0.0F); GL11.glVertex2f(1.0F, 1.0F);
-                    GL11.glTexCoord2f(1.0F, 1.0F); GL11.glVertex2f(1.0F, 0.0F);
-                    GL11.glTexCoord2f(0.0F, 1.0F); GL11.glVertex2f(0.0F, 0.0F);
-                    GL11.glEnd();
+                    drawMenuBlitQuad();
                 } finally {
                     GL11.glMatrixMode(GL11.GL_MODELVIEW);
                     GL11.glPopMatrix();
@@ -569,6 +704,126 @@ public final class BlackHoleEmergenceRenderer {
         return computeCameraUiAlpha(emergence);
     }
 
+    private static int ensureBlitGeometry() {
+        if (blitGeomState != 0) {
+            return blitGeomState;
+        }
+        // 6 sommets * 16 octets (XY + UV) = 96 octets, statique GL_STATIC_DRAW
+        ByteBuffer buf = ByteBuffer.allocateDirect(6 * 16).order(ByteOrder.nativeOrder());
+        buf.putFloat(0.0F).putFloat(1.0F).putFloat(0.0F).putFloat(0.0F);
+        buf.putFloat(1.0F).putFloat(1.0F).putFloat(1.0F).putFloat(0.0F);
+        buf.putFloat(1.0F).putFloat(0.0F).putFloat(1.0F).putFloat(1.0F);
+        buf.putFloat(1.0F).putFloat(0.0F).putFloat(1.0F).putFloat(1.0F);
+        buf.putFloat(0.0F).putFloat(0.0F).putFloat(0.0F).putFloat(1.0F);
+        buf.putFloat(0.0F).putFloat(1.0F).putFloat(0.0F).putFloat(0.0F);
+        buf.flip();
+        blitQuadBuf = buf;
+
+        int vbo = -1;
+        int vao = -1;
+        boolean boundVao = false;
+        boolean boundVbo = false;
+        try {
+            ContextCapabilities caps = GLContext.getCapabilities();
+            if (OpenGlHelper.vboSupported && caps != null && caps.OpenGL15) {
+                vbo = OpenGlHelper.glGenBuffers();
+                if (vbo > 0) {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
+                    boundVbo = true;
+                    GL15.glBufferData(GL15.GL_ARRAY_BUFFER, buf, GL15.GL_STATIC_DRAW);
+                    if (caps.OpenGL30) {
+                        vao = GL30.glGenVertexArrays();
+                        if (vao > 0) {
+                            GL30.glBindVertexArray(vao);
+                            boundVao = true;
+                            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
+                            OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+                            GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                            GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                            GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, 0L);
+                            GL11.glTexCoordPointer(2, GL11.GL_FLOAT, 16, 8L);
+                            GL30.glBindVertexArray(0);
+                            boundVao = false;
+                        } else {
+                            vao = -1;
+                        }
+                    }
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                    boundVbo = false;
+                    blitVboId = vbo;
+                    blitVaoId = vao;
+                    blitGeomState = (vao > 0) ? 1 : 2;
+                    return blitGeomState;
+                }
+            }
+        } catch (Exception | LinkageError ignored) {
+            if (boundVao) {
+                try {
+                    GL30.glBindVertexArray(0);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
+            if (boundVbo) {
+                try {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
+            GlStateCache.deleteVaoSafe(vao);
+            GlStateCache.deleteBufferSafe(vbo);
+        }
+        blitGeomState = 3;
+        return blitGeomState;
+    }
+
+    private static void drawMenuBlitQuad() {
+        int mode = ensureBlitGeometry();
+        if (mode == 1 && blitVaoId > 0) {
+            GL30.glBindVertexArray(blitVaoId);
+            try {
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
+            } finally {
+                GL30.glBindVertexArray(0);
+            }
+            return;
+        }
+        if (mode == 2 && blitVboId > 0) {
+            OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, blitVboId);
+            GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+            GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+            try {
+                GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, 0L);
+                GL11.glTexCoordPointer(2, GL11.GL_FLOAT, 16, 8L);
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
+            } finally {
+                GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            }
+            return;
+        }
+        if (blitQuadBuf != null) {
+            if (OpenGlHelper.vboSupported) {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            }
+            OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+            GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+            GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+            try {
+                blitQuadBuf.position(0);
+                GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, blitQuadBuf);
+                blitQuadBuf.position(8);
+                GL11.glTexCoordPointer(2, GL11.GL_FLOAT, 16, blitQuadBuf);
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
+            } finally {
+                blitQuadBuf.position(0);
+                GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
+            }
+        }
+    }
+
     public static void releaseMenuFramebuffer() {
         lastMenuFboRenderNs = 0L;
         if (menuFbo != null) {
@@ -583,6 +838,24 @@ public final class BlackHoleEmergenceRenderer {
     public static void releaseMenuResources() {
         releaseMenuFramebuffer();
         MAIN_SHADER.deleteNoiseTex();
+        synchronized (BlackHoleEmergenceRenderer.class) {
+            cachedNoisePixels = null;
+        }
+    }
+
+    public static void cleanup() {
+        try {
+            GL20.glUseProgram(0);
+        } catch (Exception | LinkageError ignored) {
+        }
+        releaseMenuFramebuffer();
+        MAIN_SHADER.destroy();
+        SPLASH_SHADER.destroy();
+        blitVaoId = GlStateCache.deleteVaoSafe(blitVaoId);
+        blitVboId = GlStateCache.deleteBufferSafe(blitVboId);
+        blitQuadBuf = null;
+        blitGeomState = 0;
+        mainShaderState = 0;
         synchronized (BlackHoleEmergenceRenderer.class) {
             cachedNoisePixels = null;
         }
@@ -607,14 +880,18 @@ public final class BlackHoleEmergenceRenderer {
 
     private static boolean ensureMainShader() {
         if (mainShaderState == 1) {
-            if (MAIN_SHADER.noiseTex == 0) {
-                try {
-                    MAIN_SHADER.noiseTex = createNoiseGlTexture();
-                } catch (Exception | LinkageError t) {
-                    return false;
+            if (MAIN_SHADER.prog <= 0) {
+                mainShaderState = 0;
+            } else {
+                if (MAIN_SHADER.noiseTex == 0) {
+                    try {
+                        MAIN_SHADER.noiseTex = createNoiseGlTexture();
+                    } catch (Exception | LinkageError t) {
+                        return false;
+                    }
                 }
+                return MAIN_SHADER.noiseTex != 0;
             }
-            return MAIN_SHADER.noiseTex != 0;
         }
         if (mainShaderState != 0) {
             return false;

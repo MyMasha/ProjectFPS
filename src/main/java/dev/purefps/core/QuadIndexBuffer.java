@@ -216,5 +216,10 @@ public final class QuadIndexBuffer {
     public static void destroy() {
         ushortEboId = GlStateCache.deleteBufferSafe(ushortEboId);
         releaseLargeIndexBuffer();
+        gl15State = 0;
+    }
+
+    public static void cleanup() {
+        destroy();
     }
 }

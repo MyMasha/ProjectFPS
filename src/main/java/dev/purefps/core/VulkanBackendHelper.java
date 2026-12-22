@@ -54,6 +54,7 @@ public final class VulkanBackendHelper {
     private static final byte[] REPLACEMENT_ZINK = "zinkgl32.dll\0".getBytes(StandardCharsets.US_ASCII);
 
     private static final AtomicBoolean PRELOAD_ATTEMPTED = new AtomicBoolean(false);
+    private static final AtomicBoolean ZINK_VSYNC_SYNCED = new AtomicBoolean(false);
     private static volatile int cachedZinkState = 0; // 0 = inconnu, 1 = Zink actif, -1 = OpenGL natif
     private static volatile String cachedRendererString = "";
 
@@ -203,23 +204,27 @@ public final class VulkanBackendHelper {
     }
 
     private static void applyNativeZinkEnvVars(Win32KernelDll kernel32) {
+        // Sur Windows, les variables d'environnement sont insensibles à la casse :
+        // - WGL_SWAP_INTERVAL / wgl_swap_interval : supprimer impérativement (Mesa 26.3 refuse "0" car plage [1..4],
+        //   et wglSwapIntervalEXT ignore l'appel tant que getenv("WGL_SWAP_INTERVAL") != NULL !).
+        // - GALLIUM_THREAD / mesa_glthread_driver : éviter le conflit de double file multithread.
+        String[] envUnset = new String[]{
+                "WGL_SWAP_INTERVAL",
+                "GALLIUM_THREAD",
+                "mesa_glthread_driver"
+        };
         String[][] envPairs = new String[][]{
                 {"GALLIUM_DRIVER", "zink"},
                 {"MESA_LOADER_DRIVER_OVERRIDE", "zink"},
                 {"LIBGL_ALWAYS_SOFTWARE", "0"},
-                {"WGL_SWAP_INTERVAL", "0"},
-                {"wgl_swap_interval", "0"},
                 {"vblank_mode", "0"},
                 {"wgl_frame_latency", "2"},
-                {"GALLIUM_THREAD", "1"},
                 {"mesa_glthread", "true"},
-                {"mesa_glthread_driver", "true"},
                 {"zink_shader_object_enable", "true"},
                 {"MESA_VK_WSI_PRESENT_MODE", "immediate"},
                 {"MESA_SHADER_CACHE_DISABLE", "false"},
                 {"MESA_SHADER_CACHE_MAX_SIZE", "2G"},
-                {"mesa_no_error", "true"},
-                {"MESA_NO_ERROR", "1"}
+                {"mesa_no_error", "true"}
         };
         CrtEnvLibrary ucrt = null;
         CrtEnvLibrary msvcrt = null;
@@ -230,6 +235,25 @@ public final class VulkanBackendHelper {
         try {
             msvcrt = (CrtEnvLibrary) Native.loadLibrary("msvcrt", CrtEnvLibrary.class);
         } catch (Exception | LinkageError ignored) {
+        }
+        for (String unsetKey : envUnset) {
+            try {
+                kernel32.SetEnvironmentVariableW(new WString(unsetKey), null);
+            } catch (Exception | LinkageError ignored) {
+            }
+            String expr = unsetKey + "=";
+            if (ucrt != null) {
+                try {
+                    ucrt._putenv(expr);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            if (msvcrt != null) {
+                try {
+                    msvcrt._putenv(expr);
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
         }
         for (int i = 0; i < envPairs.length; i++) {
             String k = envPairs[i][0];
@@ -592,6 +616,15 @@ public final class VulkanBackendHelper {
                                 || lowerR.contains("vulkan")
                                 || lowerV.contains("zink")) ? 1 : -1;
                         cachedRightLabel = null;
+                        if (cachedZinkState == 1 && ZINK_VSYNC_SYNCED.compareAndSet(false, true)) {
+                            try {
+                                net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
+                                if (mc != null && mc.gameSettings != null && !mc.gameSettings.enableVsync) {
+                                    Display.setVSyncEnabled(false);
+                                }
+                            } catch (Exception | LinkageError ignored) {
+                            }
+                        }
                     }
                 }
             } catch (Exception | LinkageError ignored) {

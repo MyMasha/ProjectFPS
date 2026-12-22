@@ -4,11 +4,8 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.mixin.MixinModelBoxAccessor;
 import dev.purefps.mixin.MixinTexturedQuadAccessor;
 import net.minecraft.client.model.ModelBase;
-import net.minecraft.client.model.ModelBiped;
 import net.minecraft.client.model.ModelBox;
-import net.minecraft.client.model.ModelPlayer;
-import net.minecraft.client.model.ModelSkeleton;
-import net.minecraft.client.model.ModelZombie;
+import net.minecraft.client.model.ModelDragon;
 import net.minecraft.client.model.PositionTextureVertex;
 import net.minecraft.client.model.TexturedQuad;
 import net.minecraft.client.renderer.OpenGlHelper;
@@ -17,6 +14,7 @@ import org.lwjgl.opengl.ContextCapabilities;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL30;
+import org.lwjgl.opengl.GL32;
 import org.lwjgl.opengl.GLContext;
 
 import java.nio.ByteBuffer;
@@ -25,29 +23,43 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Batcher VBO streaming GL_TRIANGLES + VAO GL30 pour les modèles d'entités (joueurs, armures, coffres, mobs) :
- * - Remplace 100 % des Display Lists GL_QUADS de ModelRenderer par un Ring VBO GL_TRIANGLES (zéro émulation
- *   logicielle GL_QUADS sous Vulkan/Zink, zéro glCallList).
- * - Fusionne tous les membres d'un joueur (12 ModelRenderer), d'une armure ou d'un coffre (3 ModelRenderer)
- *   en UN SEUL glDrawArrays(GL_TRIANGLES) grâce à une pile matricielle CPU 4x4 sans allocation.
+ * Batcher VBO streaming persistant GL_TRIANGLES + VAO GL30 + QuadIndexBuffer (4 sommets/quad) :
+ * - Remplace les Display Lists GL_QUADS de ModelRenderer par un PersistentRingBuffer triple-bufférisé.
+ * - Fusionne tous les membres d'une entité (tous les ModelBase vanilla hors ModelDragon), des slots
+ *   d'armure layer_1 et des coffres en UN SEUL glDrawElementsBaseVertex(GL_TRIANGLES).
+ * - Mode indexé 4 sommets/quad (128 octets/quad vs 192 octets/quad, -33 % bande passante upload/mémoire)
+ *   avec découpe automatique si vertexCount > QuadIndexBuffer.MAX_USHORT_VERTICES et fallback arrays.
+ * - Cache O(1) de normales locales pré-normalisées par ModelBox (évite Math.sqrt par face chaque frame).
  */
 public final class EntityModelBatcher {
 
     // Format sommet (32 octets alignés) : XYZ (12B) + UV (8B) + Normal 3F (12B)
     public static final int VERTEX_STRIDE = 32;
-    private static final int MAX_BATCH_VERTS = 16384; // 512 Ko CPU scratch
-    private static final int RING_CAPACITY_VERTS = 65536; // 2 Mo Ring VBO GPU
+    private static final int INDEXED_QUAD_BYTES = VERTEX_STRIDE * 4; // 128B (4 sommets/quad)
+    private static final int ARRAY_QUAD_BYTES = VERTEX_STRIDE * 6;   // 192B (6 sommets/quad fallback)
+    private static final int MAX_BATCH_VERTS = 16384; // 512 Ko CPU scratch (4096 quads indexés)
+    private static final int RING_CAPACITY_VERTS = 65536; // 2 Mo par région (triple-bufférisé persistant = 6 Mo)
     private static final int RING_CAPACITY_BYTES = RING_CAPACITY_VERTS * VERTEX_STRIDE;
-    private static final int MAP_FLAGS = GL30.GL_MAP_WRITE_BIT | GL30.GL_MAP_UNSYNCHRONIZED_BIT;
 
     private static final int MAX_STACK_DEPTH = 32;
     private static final float DEG_TO_RAD = 0.017453292519943295F;
+    private static final String VANILLA_MODEL_PREFIX = "net.minecraft.client.model.";
+
+    // Cache direct-mapped O(1) borné des normales locales normalisées par ModelBox
+    private static final int NORMAL_CACHE_SIZE = 512;
+    private static final int NORMAL_CACHE_MASK = NORMAL_CACHE_SIZE - 1;
+    private static final int MAX_CACHED_QUADS_PER_BOX = 32;
+    private static final ModelBox[] NORMAL_CACHE_KEYS = new ModelBox[NORMAL_CACHE_SIZE];
+    private static final TexturedQuad[][] NORMAL_CACHE_QUADS = new TexturedQuad[NORMAL_CACHE_SIZE][];
+    private static final float[][] NORMAL_CACHE_VALS = new float[NORMAL_CACHE_SIZE][];
+    private static final int[] NORMAL_CACHE_INVERT_MASK = new int[NORMAL_CACHE_SIZE];
 
     /**
      * Vrai uniquement pendant qu'un batch ModelBase/ModelChest capture les transformations GlStateManager.
      */
     public static boolean capturing = false;
     private static int batchDepth = 0;
+    private static boolean batchIndexed = false;
 
     // Pile matricielle 4x4 colonne-majeure (même convention qu'OpenGL)
     private static final float[] STACK = new float[MAX_STACK_DEPTH * 16];
@@ -63,12 +75,16 @@ public final class EntityModelBatcher {
     private static boolean capsChecked = false;
     private static boolean vboSupported = false;
     private static boolean vaoSupported = false;
+    private static boolean gl32Supported = false;
+    private static boolean indexedSupported = false;
     private static boolean glFailed = false;
 
-    private static int ringVboId = -1;
+    private static final PersistentRingBuffer RING =
+            new PersistentRingBuffer(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, VERTEX_STRIDE);
     private static int ringVaoId = -1;
-    private static int ringWriteVert = 0;
-    private static ByteBuffer mappedScratch = null;
+    private static int vaoRingGeneration = -1;
+    private static int vaoEboId = -1;
+    private static boolean vaoIndexed = false;
 
     static {
         setIdentity(0);
@@ -77,15 +93,16 @@ public final class EntityModelBatcher {
     private EntityModelBatcher() {
     }
 
+    /**
+     * Autorise tous les ModelBase vanilla (joueurs, bipèdes, cochons, vaches, moutons, creepers,
+     * loups, chevaux, porte-armures, etc.) sauf ModelDragon qui modifie enableCull/cullFace en cours de render().
+     * Les modèles moddés hors package vanilla sont exclus par sécurité (texture/blend/cull/Tessellator directs).
+     */
     public static boolean isBatchableLivingModel(ModelBase model) {
-        if (model == null) {
+        if (model == null || model instanceof ModelDragon) {
             return false;
         }
-        Class<?> cls = model.getClass();
-        return cls == ModelPlayer.class
-                || cls == ModelBiped.class
-                || cls == ModelZombie.class
-                || cls == ModelSkeleton.class;
+        return model.getClass().getName().startsWith(VANILLA_MODEL_PREFIX);
     }
 
     public static boolean isSupported() {
@@ -98,16 +115,41 @@ public final class EntityModelBatcher {
                 ContextCapabilities caps = GLContext.getCapabilities();
                 vboSupported = caps != null && caps.OpenGL15;
                 vaoSupported = caps != null && caps.OpenGL30;
+                gl32Supported = caps != null && caps.OpenGL32;
+                indexedSupported = vboSupported && QuadIndexBuffer.isSupported();
             } catch (Exception | LinkageError ignored) {
                 vboSupported = false;
                 vaoSupported = false;
+                gl32Supported = false;
+                indexedSupported = false;
             }
         }
         return vboSupported;
     }
 
+    private static boolean ensureIndexedReady() {
+        if (!indexedSupported) {
+            return false;
+        }
+        int eboCap = Math.min(MAX_BATCH_VERTS, QuadIndexBuffer.MAX_USHORT_VERTICES);
+        int eboId = QuadIndexBuffer.ensureIndexBufferReady(eboCap);
+        if (eboId <= 0) {
+            indexedSupported = false;
+            return false;
+        }
+        return true;
+    }
+
     public static boolean isBatching() {
         return batchDepth > 0;
+    }
+
+    public static int getBatchDepth() {
+        return batchDepth;
+    }
+
+    public static boolean hasPendingVerts() {
+        return queuedVerts > 0;
     }
 
     private static void resetStack() {
@@ -125,6 +167,7 @@ public final class EntityModelBatcher {
             queuedVerts = 0;
             writeByteOffset = 0;
             CPU_BUF.clear();
+            batchIndexed = ensureIndexedReady();
             capturing = true;
         }
         batchDepth++;
@@ -148,6 +191,7 @@ public final class EntityModelBatcher {
     public static void abortBatch() {
         capturing = false;
         batchDepth = 0;
+        batchIndexed = false;
         queuedVerts = 0;
         writeByteOffset = 0;
         CPU_BUF.clear();
@@ -306,7 +350,103 @@ public final class EntityModelBatcher {
         STACK[baseOffset + 15] = 1.0F;
     }
 
-    // ---- Émission de géométrie ModelBox (GL_TRIANGLES) ----
+    // ---- Cache de normales locales par ModelBox ----
+
+    private static void clearNormalCache() {
+        Arrays.fill(NORMAL_CACHE_KEYS, null);
+        Arrays.fill(NORMAL_CACHE_QUADS, null);
+        Arrays.fill(NORMAL_CACHE_VALS, null);
+        Arrays.fill(NORMAL_CACHE_INVERT_MASK, 0);
+    }
+
+    private static int getNormalCacheSlot(ModelBox box) {
+        int h = System.identityHashCode(box);
+        return (h ^ (h >>> 9)) & NORMAL_CACHE_MASK;
+    }
+
+    private static float[] getOrBuildBoxNormals(ModelBox box, TexturedQuad[] quads, int slot) {
+        int qLen = quads.length;
+        if (qLen <= 0 || qLen > MAX_CACHED_QUADS_PER_BOX) {
+            return null;
+        }
+        float[] cached = NORMAL_CACHE_VALS[slot];
+        if (NORMAL_CACHE_KEYS[slot] == box
+                && NORMAL_CACHE_QUADS[slot] == quads
+                && cached != null
+                && cached.length == qLen * 3) {
+            return cached;
+        }
+        float[] normals = new float[qLen * 3];
+        int invertMask = 0;
+        for (int q = 0; q < qLen; q++) {
+            TexturedQuad quad = quads[q];
+            if (quad == null || quad.vertexPositions == null || quad.vertexPositions.length < 4) {
+                continue;
+            }
+            PositionTextureVertex pv0 = quad.vertexPositions[0];
+            PositionTextureVertex pv1 = quad.vertexPositions[1];
+            PositionTextureVertex pv2 = quad.vertexPositions[2];
+            if (pv0 == null || pv1 == null || pv2 == null) {
+                continue;
+            }
+            Vec3 v0 = pv0.vector3D;
+            Vec3 v1 = pv1.vector3D;
+            Vec3 v2 = pv2.vector3D;
+            if (v0 == null || v1 == null || v2 == null) {
+                continue;
+            }
+            boolean inv = ((MixinTexturedQuadAccessor) quad).purefps$isInvertNormal();
+            if (inv) {
+                invertMask |= (1 << q);
+            }
+            computeNormalizedQuadNormal(v0, v1, v2, inv, normals, q * 3);
+        }
+        NORMAL_CACHE_KEYS[slot] = box;
+        NORMAL_CACHE_QUADS[slot] = quads;
+        NORMAL_CACHE_VALS[slot] = normals;
+        NORMAL_CACHE_INVERT_MASK[slot] = invertMask;
+        return normals;
+    }
+
+    private static void computeNormalizedQuadNormal(
+            Vec3 v0, Vec3 v1, Vec3 v2, boolean invert, float[] out, int outOff
+    ) {
+        // Normale locale exacte de Vanilla TexturedQuad.draw : (v2 - v1) x (v0 - v1)
+        float e1x = (float) (v2.xCoord - v1.xCoord);
+        float e1y = (float) (v2.yCoord - v1.yCoord);
+        float e1z = (float) (v2.zCoord - v1.zCoord);
+        float e2x = (float) (v0.xCoord - v1.xCoord);
+        float e2y = (float) (v0.yCoord - v1.yCoord);
+        float e2z = (float) (v0.zCoord - v1.zCoord);
+        float nx = e1y * e2z - e1z * e2y;
+        float ny = e1z * e2x - e1x * e2z;
+        float nz = e1x * e2y - e1y * e2x;
+        if (invert) {
+            nx = -nx;
+            ny = -ny;
+            nz = -nz;
+        }
+        double nLenSq = (double) nx * (double) nx + (double) ny * (double) ny + (double) nz * (double) nz;
+        if (Double.isFinite(nLenSq) && nLenSq > 1e-12D) {
+            float invN = (float) (1.0D / Math.sqrt(nLenSq));
+            nx *= invN;
+            ny *= invN;
+            nz *= invN;
+        } else if (!Double.isFinite(nLenSq)) {
+            nx = 0.0F;
+            ny = 1.0F;
+            nz = 0.0F;
+        } else {
+            nx = 0.0F;
+            ny = 0.0F;
+            nz = 0.0F;
+        }
+        out[outOff] = nx;
+        out[outOff + 1] = ny;
+        out[outOff + 2] = nz;
+    }
+
+    // ---- Émission de géométrie ModelBox (GL_TRIANGLES indexés ou arrays fallback) ----
 
     public static boolean areAllStandardModelBoxes(List<ModelBox> cubes) {
         if (cubes == null || cubes.isEmpty()) {
@@ -338,6 +478,7 @@ public final class EntityModelBatcher {
         queuedVerts = 0;
         writeByteOffset = 0;
         CPU_BUF.clear();
+        batchIndexed = ensureIndexedReady();
         emitCubesInternal(cubes, scale, false);
         flush();
         return true;
@@ -347,16 +488,31 @@ public final class EntityModelBatcher {
         if (cubes == null || cubes.isEmpty() || !Float.isFinite(scale)) {
             return;
         }
+        final boolean useIndexed = batchIndexed;
+        final int vertsPerQuad = useIndexed ? 4 : 6;
+
         float m00 = 1.0F, m10 = 0.0F, m20 = 0.0F;
         float m01 = 0.0F, m11 = 1.0F, m21 = 0.0F;
         float m02 = 0.0F, m12 = 0.0F, m22 = 1.0F;
         float m03 = 0.0F, m13 = 0.0F, m23 = 0.0F;
+        boolean hasUniformScale = false;
+        float uniformInvScale = 1.0F;
         if (applyMatrix) {
             int o = stackTop * 16;
             m00 = STACK[o];      m10 = STACK[o + 1];  m20 = STACK[o + 2];
             m01 = STACK[o + 4];  m11 = STACK[o + 5];  m21 = STACK[o + 6];
             m02 = STACK[o + 8];  m12 = STACK[o + 9];  m22 = STACK[o + 10];
             m03 = STACK[o + 12]; m13 = STACK[o + 13]; m23 = STACK[o + 14];
+
+            double c0 = (double) m00 * m00 + (double) m10 * m10 + (double) m20 * m20;
+            double c1 = (double) m01 * m01 + (double) m11 * m11 + (double) m21 * m21;
+            double c2 = (double) m02 * m02 + (double) m12 * m12 + (double) m22 * m22;
+            if (Double.isFinite(c0) && c0 > 1e-12D
+                    && Math.abs(c0 - c1) <= c0 * 1e-3D
+                    && Math.abs(c0 - c2) <= c0 * 1e-3D) {
+                hasUniformScale = true;
+                uniformInvScale = Math.abs(c0 - 1.0D) <= 1e-3D ? 1.0F : (float) (1.0D / Math.sqrt(c0));
+            }
         }
 
         for (int c = 0, cCount = cubes.size(); c < cCount; c++) {
@@ -365,15 +521,19 @@ public final class EntityModelBatcher {
                 continue;
             }
             TexturedQuad[] quads = ((MixinModelBoxAccessor) box).purefps$getQuadList();
-            if (quads == null) {
+            if (quads == null || quads.length == 0) {
                 continue;
             }
+            int slot = getNormalCacheSlot(box);
+            float[] boxNormals = getOrBuildBoxNormals(box, quads, slot);
+            int invertMask = boxNormals != null ? NORMAL_CACHE_INVERT_MASK[slot] : 0;
+
             for (int q = 0; q < quads.length; q++) {
                 TexturedQuad quad = quads[q];
                 if (quad == null || quad.vertexPositions == null || quad.vertexPositions.length < 4) {
                     continue;
                 }
-                if (queuedVerts + 6 > MAX_BATCH_VERTS) {
+                if (queuedVerts + vertsPerQuad > MAX_BATCH_VERTS) {
                     flush();
                 }
 
@@ -393,39 +553,90 @@ public final class EntityModelBatcher {
                     continue;
                 }
 
-                // Normale locale exacte de Vanilla TexturedQuad.draw : (v2 - v1) x (v0 - v1)
-                float e1x = (float) (v2.xCoord - v1.xCoord);
-                float e1y = (float) (v2.yCoord - v1.yCoord);
-                float e1z = (float) (v2.zCoord - v1.zCoord);
-                float e2x = (float) (v0.xCoord - v1.xCoord);
-                float e2y = (float) (v0.yCoord - v1.yCoord);
-                float e2z = (float) (v0.zCoord - v1.zCoord);
-                float nx = e1y * e2z - e1z * e2y;
-                float ny = e1z * e2x - e1x * e2z;
-                float nz = e1x * e2y - e1y * e2x;
-                if (((MixinTexturedQuadAccessor) quad).purefps$isInvertNormal()) {
-                    nx = -nx;
-                    ny = -ny;
-                    nz = -nz;
+                float nx, ny, nz;
+                if (boxNormals != null) {
+                    int nOff = q * 3;
+                    boolean invNow = ((MixinTexturedQuadAccessor) quad).purefps$isInvertNormal();
+                    boolean invCached = ((invertMask >>> q) & 1) != 0;
+                    if (invNow != invCached) {
+                        computeNormalizedQuadNormal(v0, v1, v2, invNow, boxNormals, nOff);
+                        if (invNow) {
+                            invertMask |= (1 << q);
+                        } else {
+                            invertMask &= ~(1 << q);
+                        }
+                        NORMAL_CACHE_INVERT_MASK[slot] = invertMask;
+                    }
+                    nx = boxNormals[nOff];
+                    ny = boxNormals[nOff + 1];
+                    nz = boxNormals[nOff + 2];
+                } else {
+                    float e1x = (float) (v2.xCoord - v1.xCoord);
+                    float e1y = (float) (v2.yCoord - v1.yCoord);
+                    float e1z = (float) (v2.zCoord - v1.zCoord);
+                    float e2x = (float) (v0.xCoord - v1.xCoord);
+                    float e2y = (float) (v0.yCoord - v1.yCoord);
+                    float e2z = (float) (v0.zCoord - v1.zCoord);
+                    nx = e1y * e2z - e1z * e2y;
+                    ny = e1z * e2x - e1x * e2z;
+                    nz = e1x * e2y - e1y * e2x;
+                    if (((MixinTexturedQuadAccessor) quad).purefps$isInvertNormal()) {
+                        nx = -nx;
+                        ny = -ny;
+                        nz = -nz;
+                    }
                 }
+
                 if (applyMatrix) {
                     float tnx = m00 * nx + m01 * ny + m02 * nz;
                     float tny = m10 * nx + m11 * ny + m12 * nz;
                     float tnz = m20 * nx + m21 * ny + m22 * nz;
-                    nx = tnx;
-                    ny = tny;
-                    nz = tnz;
-                }
-                double nLenSq = (double) nx * (double) nx + (double) ny * (double) ny + (double) nz * (double) nz;
-                if (Double.isFinite(nLenSq) && nLenSq > 1e-12D) {
-                    float invN = (float) (1.0D / Math.sqrt(nLenSq));
-                    nx *= invN;
-                    ny *= invN;
-                    nz *= invN;
-                } else if (!Double.isFinite(nLenSq)) {
-                    nx = 0.0F;
-                    ny = 1.0F;
-                    nz = 0.0F;
+                    if (hasUniformScale) {
+                        nx = tnx * uniformInvScale;
+                        ny = tny * uniformInvScale;
+                        nz = tnz * uniformInvScale;
+                        double nLenSq = (double) nx * nx + (double) ny * ny + (double) nz * nz;
+                        // Garde contre un cisaillement éventuel malgré des colonnes de même longueur
+                        if (Math.abs(nLenSq - 1.0D) > 2e-3D) {
+                            if (Double.isFinite(nLenSq) && nLenSq > 1e-12D) {
+                                float invN = (float) (1.0D / Math.sqrt(nLenSq));
+                                nx *= invN;
+                                ny *= invN;
+                                nz *= invN;
+                            } else if (!Double.isFinite(nLenSq)) {
+                                nx = 0.0F;
+                                ny = 1.0F;
+                                nz = 0.0F;
+                            }
+                        }
+                    } else {
+                        nx = tnx;
+                        ny = tny;
+                        nz = tnz;
+                        double nLenSq = (double) nx * nx + (double) ny * ny + (double) nz * nz;
+                        if (Double.isFinite(nLenSq) && nLenSq > 1e-12D) {
+                            float invN = (float) (1.0D / Math.sqrt(nLenSq));
+                            nx *= invN;
+                            ny *= invN;
+                            nz *= invN;
+                        } else if (!Double.isFinite(nLenSq)) {
+                            nx = 0.0F;
+                            ny = 1.0F;
+                            nz = 0.0F;
+                        }
+                    }
+                } else if (boxNormals == null) {
+                    double nLenSq = (double) nx * nx + (double) ny * ny + (double) nz * nz;
+                    if (Double.isFinite(nLenSq) && nLenSq > 1e-12D) {
+                        float invN = (float) (1.0D / Math.sqrt(nLenSq));
+                        nx *= invN;
+                        ny *= invN;
+                        nz *= invN;
+                    } else if (!Double.isFinite(nLenSq)) {
+                        nx = 0.0F;
+                        ny = 1.0F;
+                        nz = 0.0F;
+                    }
                 }
 
                 float lx0 = (float) v0.xCoord * scale, ly0 = (float) v0.yCoord * scale, lz0 = (float) v0.zCoord * scale;
@@ -434,24 +645,81 @@ public final class EntityModelBatcher {
                 float lx3 = (float) v3.xCoord * scale, ly3 = (float) v3.yCoord * scale, lz3 = (float) v3.zCoord * scale;
 
                 if (applyMatrix) {
-                    putTriQuad(
-                            m00 * lx0 + m01 * ly0 + m02 * lz0 + m03, m10 * lx0 + m11 * ly0 + m12 * lz0 + m13, m20 * lx0 + m21 * ly0 + m22 * lz0 + m23, pv0.texturePositionX, pv0.texturePositionY,
-                            m00 * lx1 + m01 * ly1 + m02 * lz1 + m03, m10 * lx1 + m11 * ly1 + m12 * lz1 + m13, m20 * lx1 + m21 * ly1 + m22 * lz1 + m23, pv1.texturePositionX, pv1.texturePositionY,
-                            m00 * lx2 + m01 * ly2 + m02 * lz2 + m03, m10 * lx2 + m11 * ly2 + m12 * lz2 + m13, m20 * lx2 + m21 * ly2 + m22 * lz2 + m23, pv2.texturePositionX, pv2.texturePositionY,
-                            m00 * lx3 + m01 * ly3 + m02 * lz3 + m03, m10 * lx3 + m11 * ly3 + m12 * lz3 + m13, m20 * lx3 + m21 * ly3 + m22 * lz3 + m23, pv3.texturePositionX, pv3.texturePositionY,
-                            nx, ny, nz
-                    );
+                    float wx0 = m00 * lx0 + m01 * ly0 + m02 * lz0 + m03;
+                    float wy0 = m10 * lx0 + m11 * ly0 + m12 * lz0 + m13;
+                    float wz0 = m20 * lx0 + m21 * ly0 + m22 * lz0 + m23;
+                    float wx1 = m00 * lx1 + m01 * ly1 + m02 * lz1 + m03;
+                    float wy1 = m10 * lx1 + m11 * ly1 + m12 * lz1 + m13;
+                    float wz1 = m20 * lx1 + m21 * ly1 + m22 * lz1 + m23;
+                    float wx2 = m00 * lx2 + m01 * ly2 + m02 * lz2 + m03;
+                    float wy2 = m10 * lx2 + m11 * ly2 + m12 * lz2 + m13;
+                    float wz2 = m20 * lx2 + m21 * ly2 + m22 * lz2 + m23;
+                    float wx3 = m00 * lx3 + m01 * ly3 + m02 * lz3 + m03;
+                    float wy3 = m10 * lx3 + m11 * ly3 + m12 * lz3 + m13;
+                    float wz3 = m20 * lx3 + m21 * ly3 + m22 * lz3 + m23;
+                    if (useIndexed) {
+                        putIndexedQuad(
+                                wx0, wy0, wz0, pv0.texturePositionX, pv0.texturePositionY,
+                                wx1, wy1, wz1, pv1.texturePositionX, pv1.texturePositionY,
+                                wx2, wy2, wz2, pv2.texturePositionX, pv2.texturePositionY,
+                                wx3, wy3, wz3, pv3.texturePositionX, pv3.texturePositionY,
+                                nx, ny, nz
+                        );
+                    } else {
+                        putTriQuad(
+                                wx0, wy0, wz0, pv0.texturePositionX, pv0.texturePositionY,
+                                wx1, wy1, wz1, pv1.texturePositionX, pv1.texturePositionY,
+                                wx2, wy2, wz2, pv2.texturePositionX, pv2.texturePositionY,
+                                wx3, wy3, wz3, pv3.texturePositionX, pv3.texturePositionY,
+                                nx, ny, nz
+                        );
+                    }
                 } else {
-                    putTriQuad(
-                            lx0, ly0, lz0, pv0.texturePositionX, pv0.texturePositionY,
-                            lx1, ly1, lz1, pv1.texturePositionX, pv1.texturePositionY,
-                            lx2, ly2, lz2, pv2.texturePositionX, pv2.texturePositionY,
-                            lx3, ly3, lz3, pv3.texturePositionX, pv3.texturePositionY,
-                            nx, ny, nz
-                    );
+                    if (useIndexed) {
+                        putIndexedQuad(
+                                lx0, ly0, lz0, pv0.texturePositionX, pv0.texturePositionY,
+                                lx1, ly1, lz1, pv1.texturePositionX, pv1.texturePositionY,
+                                lx2, ly2, lz2, pv2.texturePositionX, pv2.texturePositionY,
+                                lx3, ly3, lz3, pv3.texturePositionX, pv3.texturePositionY,
+                                nx, ny, nz
+                        );
+                    } else {
+                        putTriQuad(
+                                lx0, ly0, lz0, pv0.texturePositionX, pv0.texturePositionY,
+                                lx1, ly1, lz1, pv1.texturePositionX, pv1.texturePositionY,
+                                lx2, ly2, lz2, pv2.texturePositionX, pv2.texturePositionY,
+                                lx3, ly3, lz3, pv3.texturePositionX, pv3.texturePositionY,
+                                nx, ny, nz
+                        );
+                    }
                 }
             }
         }
+    }
+
+    private static void putIndexedQuad(
+            float x0, float y0, float z0, float u0, float v0,
+            float x1, float y1, float z1, float u1, float v1,
+            float x2, float y2, float z2, float u2, float v2,
+            float x3, float y3, float z3, float u3, float v3,
+            float nx, float ny, float nz
+    ) {
+        int off = writeByteOffset;
+        ByteBuffer b = CPU_BUF;
+        if (off < 0 || off + INDEXED_QUAD_BYTES > b.capacity()) {
+            return;
+        }
+        if (off + INDEXED_QUAD_BYTES > b.limit()) {
+            b.clear();
+        }
+        // Ordre {0, 1, 2, 2, 3, 0} identique à QuadIndexBuffer
+        putVert(b, off,      x0, y0, z0, u0, v0, nx, ny, nz);
+        putVert(b, off + 32, x1, y1, z1, u1, v1, nx, ny, nz);
+        putVert(b, off + 64, x2, y2, z2, u2, v2, nx, ny, nz);
+        putVert(b, off + 96, x3, y3, z3, u3, v3, nx, ny, nz);
+
+        writeByteOffset = off + INDEXED_QUAD_BYTES;
+        queuedVerts += 4;
     }
 
     private static void putTriQuad(
@@ -463,10 +731,10 @@ public final class EntityModelBatcher {
     ) {
         int off = writeByteOffset;
         ByteBuffer b = CPU_BUF;
-        if (off < 0 || off + 192 > b.capacity()) {
+        if (off < 0 || off + ARRAY_QUAD_BYTES > b.capacity()) {
             return;
         }
-        if (off + 192 > b.limit()) {
+        if (off + ARRAY_QUAD_BYTES > b.limit()) {
             b.clear();
         }
         // Triangle 1 : 0, 1, 2
@@ -478,13 +746,14 @@ public final class EntityModelBatcher {
         putVert(b, off + 128, x3, y3, z3, u3, v3, nx, ny, nz);
         putVert(b, off + 160, x0, y0, z0, u0, v0, nx, ny, nz);
 
-        writeByteOffset = off + 192;
+        writeByteOffset = off + ARRAY_QUAD_BYTES;
         queuedVerts += 6;
     }
 
     /**
-     * Utilitaire de test unitaire sans contexte OpenGL : émet N quads sur CPU_BUF puis
+     * Utilitaire de test unitaire sans contexte OpenGL : émet N quads indexés sur CPU_BUF puis
      * simule le découpage limit(byteLen) d'un flush afin de vérifier la réinitialisation du tampon.
+     * Retourne le nombre d'indices triangles rendus (quadCount * 6) pour compatibilité contractuelle.
      */
     public static int emitQuadsAndSimulateFlushForTest(int quadCount, boolean leaveShrunkLimitBeforeEmit) {
         queuedVerts = 0;
@@ -493,7 +762,7 @@ public final class EntityModelBatcher {
             CPU_BUF.clear();
         }
         for (int i = 0; i < quadCount; i++) {
-            putTriQuad(
+            putIndexedQuad(
                     0.0F, 0.0F, 0.0F, 0.0F, 0.0F,
                     1.0F, 0.0F, 0.0F, 1.0F, 0.0F,
                     1.0F, 1.0F, 0.0F, 1.0F, 1.0F,
@@ -510,7 +779,7 @@ public final class EntityModelBatcher {
         if (!leaveShrunkLimitBeforeEmit) {
             CPU_BUF.clear();
         }
-        return verts;
+        return QuadIndexBuffer.quadVertexCountToIndexCount(verts);
     }
 
     private static void putVert(
@@ -529,44 +798,156 @@ public final class EntityModelBatcher {
         b.putFloat(off + 28, nz);
     }
 
-    private static boolean ensureRingReady() {
-        if (ringVboId > 0) {
-            return true;
-        }
-        ringVboId = OpenGlHelper.glGenBuffers();
-        if (ringVboId <= 0) {
-            glFailed = true;
+    private static void enableClientPointers(long baseOffsetBytes) {
+        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+        GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
+        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, baseOffsetBytes);
+        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, baseOffsetBytes + 12L);
+        GL11.glNormalPointer(GL11.GL_FLOAT, VERTEX_STRIDE, baseOffsetBytes + 20L);
+    }
+
+    private static void disableClientPointers() {
+        GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
+        GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+        GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
+    }
+
+    private static boolean syncRingVao(int vboId, int generation, int eboId, boolean indexed) {
+        if (!vaoSupported || vboId <= 0) {
             return false;
         }
+        if (indexed && (!gl32Supported || eboId <= 0)) {
+            return false;
+        }
+        if (ringVaoId > 0
+                && vaoRingGeneration == generation
+                && vaoIndexed == indexed
+                && (!indexed || vaoEboId == eboId)) {
+            return true;
+        }
+        boolean vaoBound = false;
         try {
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-            GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-            ringWriteVert = 0;
-
-            if (vaoSupported) {
+            if (ringVaoId <= 0) {
                 ringVaoId = GL30.glGenVertexArrays();
-                if (ringVaoId > 0) {
-                    GL30.glBindVertexArray(ringVaoId);
-                    try {
-                        OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-                        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-                        GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-                        GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                        GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
-                        GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
-                        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 12L);
-                        GL11.glNormalPointer(GL11.GL_FLOAT, VERTEX_STRIDE, 20L);
-                    } finally {
-                        GL30.glBindVertexArray(0);
-                    }
+                if (ringVaoId <= 0) {
+                    return false;
                 }
             }
+            GL30.glBindVertexArray(ringVaoId);
+            vaoBound = true;
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
+            if (indexed) {
+                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+            } else {
+                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+            }
+            enableClientPointers(0L);
+            GL30.glBindVertexArray(0);
+            vaoBound = false;
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            vaoRingGeneration = generation;
+            vaoEboId = indexed ? eboId : -1;
+            vaoIndexed = indexed;
             return true;
-        } catch (Exception | LinkageError ignored) {
+        } catch (RuntimeException | Error ignored) {
+            if (vaoBound) {
+                try {
+                    GL30.glBindVertexArray(0);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
+            try {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            } catch (Exception | LinkageError ignored2) {
+            }
             ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
-            ringVboId = GlStateCache.deleteBufferSafe(ringVboId);
-            glFailed = true;
+            vaoRingGeneration = -1;
+            vaoEboId = -1;
+            vaoIndexed = false;
+            if (ignored instanceof VirtualMachineError) {
+                throw (VirtualMachineError) ignored;
+            }
             return false;
+        }
+    }
+
+    private static void drawIndexedBaseVertexSlices(int firstVert, int vertexCount) {
+        int remaining = vertexCount;
+        int baseVert = firstVert;
+        while (remaining > 0) {
+            int sliceVerts = remaining > QuadIndexBuffer.MAX_USHORT_VERTICES
+                    ? QuadIndexBuffer.MAX_USHORT_VERTICES
+                    : remaining;
+            int idxCount = QuadIndexBuffer.quadVertexCountToIndexCount(sliceVerts);
+            if (idxCount > 0) {
+                GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
+            }
+            baseVert += sliceVerts;
+            remaining -= sliceVerts;
+        }
+    }
+
+    private static void drawIndexedNonVao(int vboId, int eboId, int firstVert, int vertexCount, boolean alreadyBound) {
+        if (!alreadyBound) {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
+        }
+        boolean eboBound = false;
+        boolean clientEnabled = false;
+        try {
+            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+            eboBound = true;
+            if (gl32Supported) {
+                enableClientPointers(0L);
+                clientEnabled = true;
+                drawIndexedBaseVertexSlices(firstVert, vertexCount);
+            } else {
+                OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+                GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
+                GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+                GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
+                clientEnabled = true;
+                int remaining = vertexCount;
+                int curVert = firstVert;
+                while (remaining > 0) {
+                    int sliceVerts = remaining > QuadIndexBuffer.MAX_USHORT_VERTICES
+                            ? QuadIndexBuffer.MAX_USHORT_VERTICES
+                            : remaining;
+                    long baseByteOff = (long) curVert * VERTEX_STRIDE;
+                    GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, baseByteOff);
+                    GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, baseByteOff + 12L);
+                    GL11.glNormalPointer(GL11.GL_FLOAT, VERTEX_STRIDE, baseByteOff + 20L);
+                    int idxCount = QuadIndexBuffer.quadVertexCountToIndexCount(sliceVerts);
+                    if (idxCount > 0) {
+                        GL11.glDrawElements(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L);
+                    }
+                    curVert += sliceVerts;
+                    remaining -= sliceVerts;
+                }
+            }
+        } finally {
+            if (clientEnabled) {
+                disableClientPointers();
+            }
+            if (eboBound) {
+                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
+            }
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+        }
+    }
+
+    private static void drawNonVao(int vboId, int firstVert, int count, boolean alreadyBound) {
+        if (!alreadyBound) {
+            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
+        }
+        try {
+            enableClientPointers(0L);
+            try {
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, count);
+            } finally {
+                disableClientPointers();
+            }
         } finally {
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
@@ -582,71 +963,63 @@ public final class EntityModelBatcher {
         queuedVerts = 0;
         writeByteOffset = 0;
 
-        if (!ensureRingReady()) {
+        if (!isSupported()) {
             CPU_BUF.clear();
             return;
+        }
+
+        final boolean useIndexed = batchIndexed;
+        if (useIndexed) {
+            count &= ~3;
+            if (count <= 0) {
+                CPU_BUF.clear();
+                return;
+            }
         }
 
         CPU_BUF.position(0);
         CPU_BUF.limit(byteLen);
 
         try {
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
-            if (ringWriteVert + count > RING_CAPACITY_VERTS) {
-                GL15.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, GL15.GL_STREAM_DRAW);
-                ringWriteVert = 0;
-            }
-            int firstVert = ringWriteVert;
-            long byteOff = (long) firstVert * VERTEX_STRIDE;
-            ringWriteVert += count;
-
-            boolean uploaded = false;
-            if (vaoSupported) {
-                ByteBuffer mapped = GL30.glMapBufferRange(
-                        OpenGlHelper.GL_ARRAY_BUFFER, byteOff, byteLen, MAP_FLAGS, mappedScratch
-                );
-                if (mapped != null) {
-                    mappedScratch = mapped;
-                    try {
-                        if (mapped.capacity() >= byteLen) {
-                            mapped.clear();
-                            mapped.put(CPU_BUF);
-                            uploaded = true;
-                        }
-                    } finally {
-                        GL15.glUnmapBuffer(OpenGlHelper.GL_ARRAY_BUFFER);
-                    }
+            int eboId = -1;
+            if (useIndexed) {
+                // Prépare l'EBO hors VAO pour éviter toute pollution d'un VAO actif
+                int eboCap = Math.min(Math.max(count, MAX_BATCH_VERTS), QuadIndexBuffer.MAX_USHORT_VERTICES);
+                eboId = QuadIndexBuffer.ensureIndexBufferReady(eboCap);
+                if (eboId <= 0) {
+                    indexedSupported = false;
+                    return;
                 }
             }
-            if (!uploaded) {
-                GL15.glBufferSubData(OpenGlHelper.GL_ARRAY_BUFFER, byteOff, CPU_BUF);
-            }
 
-            if (ringVaoId > 0) {
+            boolean wantVao = vaoSupported && (!useIndexed || gl32Supported);
+            boolean keepBound = !wantVao;
+            long byteOff = RING.upload(CPU_BUF, byteLen, keepBound);
+            if (byteOff < 0L) {
+                if (RING.isFailed()) {
+                    glFailed = true;
+                }
+                return;
+            }
+            int firstVert = (int) (byteOff / VERTEX_STRIDE);
+
+            if (wantVao && syncRingVao(RING.getBufferId(), RING.getGeneration(), eboId, useIndexed)) {
                 GL30.glBindVertexArray(ringVaoId);
                 try {
-                    GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, count);
+                    if (useIndexed) {
+                        drawIndexedBaseVertexSlices(firstVert, count);
+                    } else {
+                        GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, count);
+                    }
                 } finally {
                     GL30.glBindVertexArray(0);
                 }
+            } else if (useIndexed) {
+                drawIndexedNonVao(RING.getBufferId(), eboId, firstVert, count, keepBound);
             } else {
-                OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-                GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
-                GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                GL11.glEnableClientState(GL11.GL_NORMAL_ARRAY);
-                try {
-                    GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE, 0L);
-                    GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE, 12L);
-                    GL11.glNormalPointer(GL11.GL_FLOAT, VERTEX_STRIDE, 20L);
-                    GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, count);
-                } finally {
-                    GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
-                    GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
-                    GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);
-                }
+                drawNonVao(RING.getBufferId(), firstVert, count, keepBound);
             }
         } finally {
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             CPU_BUF.clear();
         }
     }
@@ -654,8 +1027,16 @@ public final class EntityModelBatcher {
     public static void cleanup() {
         abortBatch();
         ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
-        ringVboId = GlStateCache.deleteBufferSafe(ringVboId);
-        ringWriteVert = 0;
-        mappedScratch = null;
+        vaoRingGeneration = -1;
+        vaoEboId = -1;
+        vaoIndexed = false;
+        RING.destroy();
+        clearNormalCache();
+        capsChecked = false;
+        vboSupported = false;
+        vaoSupported = false;
+        gl32Supported = false;
+        indexedSupported = false;
+        glFailed = false;
     }
 }
