@@ -61,3 +61,31 @@ jobs:
       - name: Build Launcher (release without secrets)
         working-directory: launcher
         run: cargo build --release
+
+      - name: Compile Windows Installer (Inno Setup 6 validation)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (Select-String -Path "gradle.properties" -Pattern '^version=(.+)$').Matches.Groups[1].Value.Trim()
+          $iscc = @(
+            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress | Out-Host
+            $iscc = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "CRITICAL: Inno Setup 6 (ISCC.exe) introuvable."
+          }
+          New-Item -ItemType Directory -Force -Path "build/installer-ci" | Out-Null
+          $stageAbs = (Resolve-Path "build/installer-ci").Path
+          & $iscc "/DMyAppVersion=$ver" "/O$stageAbs" "launcher/installer/mashclient.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "CRITICAL: Inno Setup compilation failed (exit code $LASTEXITCODE)."
+          }
+          Test-Path "build/installer-ci/MashClient-Windows-Setup.exe" | Out-Null
