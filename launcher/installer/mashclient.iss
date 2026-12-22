@@ -1,4 +1,4 @@
-; Script Inno Setup 6 — Installateur, Mise à jour & Désinstalleur Windows MashClient (PureFPS)
+; Script Inno Setup 6 — Installateur, Mise à jour, Réinstallation & Désinstalleur Windows MashClient (PureFPS)
 ; Installe MashClient par utilisateur (%LOCALAPPDATA%\Programs\MashClient) sans droits administrateur
 ; afin que l'Auto-Updater intégré puisse mettre à jour MashClient.exe en place sans élévation UAC.
 
@@ -54,26 +54,32 @@ english.UninstallShortcutName=Uninstall MashClient
 french.MaintTitle=Maintenance de MashClient
 english.MaintTitle=MashClient Maintenance
 
-french.MaintSubtitle=Une installation existante de MashClient a été détectée sur cet ordinateur.
-english.MaintSubtitle=An existing MashClient installation was detected on this computer.
+french.MaintSubtitle=MashClient est déjà installé sur cet ordinateur. Choisissez une action.
+english.MaintSubtitle=MashClient is already installed on this computer. Choose an action.
 
-french.MaintInstalledInfo=Version installée : v%1  ->  Version du Setup : v%2%nDossier : %3
-english.MaintInstalledInfo=Installed version: v%1  ->  Setup version: v%2%nLocation: %3
+french.MaintInstalledInfo=Installé : v%1  ->  Setup : v%2%nDossier : %3
+english.MaintInstalledInfo=Installed: v%1  ->  Setup: v%2%nLocation: %3
 
-french.MaintUpdateOption=Mettre à jour / Réinstaller MashClient
-english.MaintUpdateOption=Update / Reinstall MashClient
+french.MaintUpdateOption=Mettre à jour MashClient (v%1)
+english.MaintUpdateOption=Update MashClient (v%1)
 
-french.MaintUpdateDesc=Remplace l'exécutable par la version v%1 en conservant vos mondes solo, mods, comptes et paramètres.
-english.MaintUpdateDesc=Replaces the executable with version v%1 while keeping your solo worlds, mods, accounts, and settings.
+french.MaintUpdateDesc=Mise à jour rapide en place (conserve mondes, mods, comptes et réglages).
+english.MaintUpdateDesc=Quick in-place update (keeps worlds, mods, accounts, and settings).
+
+french.MaintReinstallOption=Réinstaller / Réparer MashClient
+english.MaintReinstallOption=Reinstall / Repair MashClient
+
+french.MaintReinstallDesc=Repasse par le choix du dossier et des raccourcis pour réparer l'installation.
+english.MaintReinstallDesc=Walks through folder and shortcut options to repair the installation.
 
 french.MaintUninstallOption=Désinstaller MashClient
 english.MaintUninstallOption=Uninstall MashClient
 
-french.MaintUninstallDesc=Supprime l'application, les raccourcis et l'entrée Windows de MashClient.
-english.MaintUninstallDesc=Removes the application, shortcuts, and Windows entry for MashClient.
+french.MaintUninstallDesc=Supprime l'application, les raccourcis et l'entrée Windows.
+english.MaintUninstallDesc=Removes the application, shortcuts, and Windows entry.
 
-french.MaintPurgeDataCheck=Supprimer aussi les données utilisateur (%APPDATA%\.PureFPS : mondes solo, mods, réglages et caches)
-english.MaintPurgeDataCheck=Also remove user data (%APPDATA%\.PureFPS: solo worlds, mods, settings, and caches)
+french.MaintPurgeDataCheck=Supprimer aussi %APPDATA%\.PureFPS (mondes solo, mods, réglages)
+english.MaintPurgeDataCheck=Also delete %APPDATA%\.PureFPS (solo worlds, mods, settings)
 
 french.BtnUninstall=Désinstaller
 english.BtnUninstall=Uninstall
@@ -124,7 +130,9 @@ Type: dirifempty; Name: "{app}"
 
 [Code]
 const
-  UNINSTALL_REG_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E5F7B41-3C2A-4D9E-A86B-74C9F12E5B10}_is1';
+  // AppId={{8E5F7B41-...}} escapes only {{ in Inno Setup, so Windows creates trailing }}_is1.
+  UNINSTALL_REG_KEY_ACTUAL = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E5F7B41-3C2A-4D9E-A86B-74C9F12E5B10}}_is1';
+  UNINSTALL_REG_KEY_SINGLE = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E5F7B41-3C2A-4D9E-A86B-74C9F12E5B10}_is1';
   WM_CLOSE = $0010;
 
 var
@@ -136,6 +144,7 @@ var
   SavedNextCaption: string;
   MaintenancePage: TWizardPage;
   RadioUpdate: TNewRadioButton;
+  RadioReinstall: TNewRadioButton;
   RadioUninstall: TNewRadioButton;
   CheckPurgeData: TNewCheckBox;
 
@@ -168,7 +177,7 @@ begin
   end;
 end;
 
-function QueryUninstallRoot(const RootKey: Integer): Boolean;
+function QueryUninstallKey(const RootKey: Integer; const SubKey: string): Boolean;
 var
   RawUninst: string;
   DispVer: string;
@@ -177,15 +186,15 @@ var
 begin
   Result := False;
   RawUninst := '';
-  if not RegQueryStringValue(RootKey, UNINSTALL_REG_KEY, 'UninstallString', RawUninst) then
+  if not RegQueryStringValue(RootKey, SubKey, 'UninstallString', RawUninst) then
     Exit;
   ExePath := ExtractExePath(RawUninst);
   if (ExePath = '') or (not FileExists(ExePath)) then
     Exit;
   DispVer := '';
   InstLoc := '';
-  RegQueryStringValue(RootKey, UNINSTALL_REG_KEY, 'DisplayVersion', DispVer);
-  RegQueryStringValue(RootKey, UNINSTALL_REG_KEY, 'InstallLocation', InstLoc);
+  RegQueryStringValue(RootKey, SubKey, 'DisplayVersion', DispVer);
+  RegQueryStringValue(RootKey, SubKey, 'InstallLocation', InstLoc);
   InstalledUninstallerExe := ExePath;
   if DispVer <> '' then
     InstalledVersion := DispVer
@@ -199,18 +208,26 @@ begin
 end;
 
 procedure DetectExistingInstallation;
+var
+  FallbackExe: string;
 begin
   IsExistingInstall := False;
   InstalledUninstallerExe := '';
   InstalledVersion := '';
   InstalledDir := '';
-  if QueryUninstallRoot(HKCU) then
+  if QueryUninstallKey(HKCU, UNINSTALL_REG_KEY_ACTUAL) or QueryUninstallKey(HKCU, UNINSTALL_REG_KEY_SINGLE) or QueryUninstallKey(HKLM, UNINSTALL_REG_KEY_ACTUAL) or QueryUninstallKey(HKLM, UNINSTALL_REG_KEY_SINGLE) then
   begin
     IsExistingInstall := True;
     Exit;
   end;
-  if QueryUninstallRoot(HKLM) then
+  FallbackExe := ExpandConstant('{localappdata}\Programs\{#MyAppName}\unins000.exe');
+  if FileExists(FallbackExe) then
+  begin
+    InstalledUninstallerExe := FallbackExe;
+    InstalledVersion := '?';
+    InstalledDir := RemoveBackslashUnlessRoot(ExtractFileDir(FallbackExe));
     IsExistingInstall := True;
+  end;
 end;
 
 procedure UpdateNextButtonForMaintenance;
@@ -243,7 +260,9 @@ procedure InitializeWizard;
 var
   StatusLabel: TNewStaticText;
   UpdateDesc: TNewStaticText;
+  ReinstallDesc: TNewStaticText;
   UninstallDesc: TNewStaticText;
+  SameVersion: Boolean;
   Y: Integer;
 begin
   UninstallCompleted := False;
@@ -252,11 +271,8 @@ begin
 
   if IsExistingInstall and (not WizardSilent) then
   begin
-    MaintenancePage := CreateCustomPage(
-      wpWelcome,
-      CustomMessage('MaintTitle'),
-      CustomMessage('MaintSubtitle')
-    );
+    SameVersion := (InstalledVersion = '{#MyAppVersion}');
+    MaintenancePage := CreateCustomPage(wpWelcome, CustomMessage('MaintTitle'), CustomMessage('MaintSubtitle'));
 
     Y := 0;
     StatusLabel := TNewStaticText.Create(MaintenancePage);
@@ -265,22 +281,22 @@ begin
     StatusLabel.Top := Y;
     StatusLabel.Width := MaintenancePage.SurfaceWidth;
     StatusLabel.AutoSize := False;
-    StatusLabel.Height := ScaleY(36);
+    StatusLabel.Height := ScaleY(30);
     StatusLabel.WordWrap := True;
     StatusLabel.Caption := FmtMessage(CustomMessage('MaintInstalledInfo'), [InstalledVersion, '{#MyAppVersion}', InstalledDir]);
-    Y := Y + StatusLabel.Height + ScaleY(14);
+    Y := Y + StatusLabel.Height + ScaleY(8);
 
     RadioUpdate := TNewRadioButton.Create(MaintenancePage);
     RadioUpdate.Parent := MaintenancePage.Surface;
     RadioUpdate.Left := 0;
     RadioUpdate.Top := Y;
     RadioUpdate.Width := MaintenancePage.SurfaceWidth;
-    RadioUpdate.Height := ScaleY(20);
-    RadioUpdate.Caption := CustomMessage('MaintUpdateOption');
+    RadioUpdate.Height := ScaleY(18);
+    RadioUpdate.Caption := FmtMessage(CustomMessage('MaintUpdateOption'), ['{#MyAppVersion}']);
     RadioUpdate.Font.Style := [fsBold];
-    RadioUpdate.Checked := True;
+    RadioUpdate.Checked := not SameVersion;
     RadioUpdate.OnClick := @OnMaintenanceChoiceChanged;
-    Y := Y + RadioUpdate.Height + ScaleY(2);
+    Y := Y + RadioUpdate.Height + ScaleY(1);
 
     UpdateDesc := TNewStaticText.Create(MaintenancePage);
     UpdateDesc.Parent := MaintenancePage.Surface;
@@ -288,22 +304,45 @@ begin
     UpdateDesc.Top := Y;
     UpdateDesc.Width := MaintenancePage.SurfaceWidth - ScaleX(20);
     UpdateDesc.AutoSize := False;
-    UpdateDesc.Height := ScaleY(30);
+    UpdateDesc.Height := ScaleY(26);
     UpdateDesc.WordWrap := True;
-    UpdateDesc.Caption := FmtMessage(CustomMessage('MaintUpdateDesc'), ['{#MyAppVersion}']);
-    Y := Y + UpdateDesc.Height + ScaleY(14);
+    UpdateDesc.Caption := CustomMessage('MaintUpdateDesc');
+    Y := Y + UpdateDesc.Height + ScaleY(6);
+
+    RadioReinstall := TNewRadioButton.Create(MaintenancePage);
+    RadioReinstall.Parent := MaintenancePage.Surface;
+    RadioReinstall.Left := 0;
+    RadioReinstall.Top := Y;
+    RadioReinstall.Width := MaintenancePage.SurfaceWidth;
+    RadioReinstall.Height := ScaleY(18);
+    RadioReinstall.Caption := CustomMessage('MaintReinstallOption');
+    RadioReinstall.Font.Style := [fsBold];
+    RadioReinstall.Checked := SameVersion;
+    RadioReinstall.OnClick := @OnMaintenanceChoiceChanged;
+    Y := Y + RadioReinstall.Height + ScaleY(1);
+
+    ReinstallDesc := TNewStaticText.Create(MaintenancePage);
+    ReinstallDesc.Parent := MaintenancePage.Surface;
+    ReinstallDesc.Left := ScaleX(20);
+    ReinstallDesc.Top := Y;
+    ReinstallDesc.Width := MaintenancePage.SurfaceWidth - ScaleX(20);
+    ReinstallDesc.AutoSize := False;
+    ReinstallDesc.Height := ScaleY(26);
+    ReinstallDesc.WordWrap := True;
+    ReinstallDesc.Caption := CustomMessage('MaintReinstallDesc');
+    Y := Y + ReinstallDesc.Height + ScaleY(6);
 
     RadioUninstall := TNewRadioButton.Create(MaintenancePage);
     RadioUninstall.Parent := MaintenancePage.Surface;
     RadioUninstall.Left := 0;
     RadioUninstall.Top := Y;
     RadioUninstall.Width := MaintenancePage.SurfaceWidth;
-    RadioUninstall.Height := ScaleY(20);
+    RadioUninstall.Height := ScaleY(18);
     RadioUninstall.Caption := CustomMessage('MaintUninstallOption');
     RadioUninstall.Font.Style := [fsBold];
     RadioUninstall.Checked := False;
     RadioUninstall.OnClick := @OnMaintenanceChoiceChanged;
-    Y := Y + RadioUninstall.Height + ScaleY(2);
+    Y := Y + RadioUninstall.Height + ScaleY(1);
 
     UninstallDesc := TNewStaticText.Create(MaintenancePage);
     UninstallDesc.Parent := MaintenancePage.Surface;
@@ -311,17 +350,17 @@ begin
     UninstallDesc.Top := Y;
     UninstallDesc.Width := MaintenancePage.SurfaceWidth - ScaleX(20);
     UninstallDesc.AutoSize := False;
-    UninstallDesc.Height := ScaleY(24);
+    UninstallDesc.Height := ScaleY(18);
     UninstallDesc.WordWrap := True;
     UninstallDesc.Caption := CustomMessage('MaintUninstallDesc');
-    Y := Y + UninstallDesc.Height + ScaleY(6);
+    Y := Y + UninstallDesc.Height + ScaleY(4);
 
     CheckPurgeData := TNewCheckBox.Create(MaintenancePage);
     CheckPurgeData.Parent := MaintenancePage.Surface;
     CheckPurgeData.Left := ScaleX(20);
     CheckPurgeData.Top := Y;
     CheckPurgeData.Width := MaintenancePage.SurfaceWidth - ScaleX(20);
-    CheckPurgeData.Height := ScaleY(34);
+    CheckPurgeData.Height := ScaleY(26);
     CheckPurgeData.Caption := CustomMessage('MaintPurgeDataCheck');
     CheckPurgeData.Checked := False;
     CheckPurgeData.Enabled := False;
@@ -343,7 +382,7 @@ begin
   begin
     if (PageID <> MaintenancePage.ID) and RadioUpdate.Checked then
     begin
-      if (PageID = wpLicense) or (PageID = wpSelectDir) then
+      if (PageID = wpLicense) or (PageID = wpSelectDir) or (PageID = wpSelectTasks) then
         Result := True;
     end;
   end;
@@ -367,11 +406,7 @@ begin
 
   if not FileExists(InstalledUninstallerExe) then
   begin
-    MsgBox(
-      FmtMessage(CustomMessage('UninstallerMissing'), [InstalledUninstallerExe]),
-      mbError,
-      MB_OK
-    );
+    MsgBox(FmtMessage(CustomMessage('UninstallerMissing'), [InstalledUninstallerExe]), mbError, MB_OK);
     Exit;
   end;
 
@@ -390,39 +425,17 @@ begin
   if MsgBox(ConfirmText, mbConfirmation, ConfirmFlags) <> IDYES then
     Exit;
 
-  Exec(
-    ExpandConstant('{sys}\taskkill.exe'),
-    '/F /IM {#MyAppExeName}',
-    '',
-    SW_HIDE,
-    ewWaitUntilTerminated,
-    ResultCode
-  );
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-  if not Exec(
-    InstalledUninstallerExe,
-    '/SILENT /NORESTART /SUPPRESSMSGBOXES',
-    '',
-    SW_SHOWNORMAL,
-    ewWaitUntilTerminated,
-    ResultCode
-  ) then
+  if not Exec(InstalledUninstallerExe, '/SILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode) then
   begin
-    MsgBox(
-      FmtMessage(CustomMessage('UninstallFailed'), [IntToStr(ResultCode)]),
-      mbError,
-      MB_OK
-    );
+    MsgBox(FmtMessage(CustomMessage('UninstallFailed'), [IntToStr(ResultCode)]), mbError, MB_OK);
     Exit;
   end;
 
   if ResultCode <> 0 then
   begin
-    MsgBox(
-      FmtMessage(CustomMessage('UninstallFailed'), [IntToStr(ResultCode)]),
-      mbError,
-      MB_OK
-    );
+    MsgBox(FmtMessage(CustomMessage('UninstallFailed'), [IntToStr(ResultCode)]), mbError, MB_OK);
     Exit;
   end;
 
@@ -463,11 +476,7 @@ begin
     DataDir := ExpandConstant('{userappdata}\.PureFPS');
     if DirExists(DataDir) then
     begin
-      if MsgBox(
-        FmtMessage(CustomMessage('UninsAskPurgeData'), []),
-        mbConfirmation,
-        MB_YESNO or MB_DEFBUTTON2
-      ) = IDYES then
+      if MsgBox(FmtMessage(CustomMessage('UninsAskPurgeData'), []), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       begin
         DelTree(DataDir, True, True, True);
       end;
