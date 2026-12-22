@@ -37,7 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use tao::event_loop::EventLoopProxy;
 
-const FALLBACK_PURECLIENT_JAR_NAME: &str = "purefps-1.0.5.jar";
+const FALLBACK_PURECLIENT_JAR_NAME: &str = "purefps-1.0.6.jar";
 const MAX_LIBRARY_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_NATIVE_DLL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_NATIVE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
