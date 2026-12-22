@@ -42,6 +42,10 @@ public final class ResourcePackBrowserHelper {
     }
 
     public static File[] collectPackFilesRecursively(File rootDir, FileFilter vanillaPackFilter) {
+        return collectPackFilesRecursively(rootDir, vanillaPackFilter, true);
+    }
+
+    public static File[] collectPackFilesRecursively(File rootDir, FileFilter vanillaPackFilter, boolean includeDefaultFallback) {
         if (rootDir != null && !rootDir.exists()) {
             //noinspection ResultOfMethodCallIgnored
             rootDir.mkdirs();
@@ -53,10 +57,12 @@ public final class ResourcePackBrowserHelper {
         if (canonicalRoot != null) {
             scanDirectory(canonicalRoot, canonicalRoot, vanillaPackFilter, 0, collected, seenNames, visitedDirs);
         }
-        File fallbackRoot = resolveDefaultMinecraftResourcePacksDir();
-        Path canonicalFallback = resolveRealDirectory(fallbackRoot);
-        if (canonicalFallback != null && (canonicalRoot == null || !canonicalRoot.equals(canonicalFallback))) {
-            scanDirectory(canonicalFallback, canonicalFallback, vanillaPackFilter, 0, collected, seenNames, visitedDirs);
+        if (includeDefaultFallback) {
+            File fallbackRoot = resolveDefaultMinecraftResourcePacksDir();
+            Path canonicalFallback = resolveRealDirectory(fallbackRoot);
+            if (canonicalFallback != null && (canonicalRoot == null || !canonicalRoot.equals(canonicalFallback))) {
+                scanDirectory(canonicalFallback, canonicalFallback, vanillaPackFilter, 0, collected, seenNames, visitedDirs);
+            }
         }
         return collected.toArray(new File[0]);
     }

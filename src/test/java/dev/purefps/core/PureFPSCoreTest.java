@@ -1501,8 +1501,21 @@ public class PureFPSCoreTest {
             assertEquals("Only organizational folders without pack.mcmeta are subfolders", 1, subs.size());
             assertEquals("PvP 16x", subs.get(0).getName());
 
+            File[] isolatedPacks = dev.purefps.client.ui.ResourcePackBrowserHelper.collectPackFilesRecursively(root, vanillaFilter, false);
+            assertEquals("Must discover both unzipped pack in root and zip pack in subfolder", 2, isolatedPacks.length);
+
             File[] allPacks = dev.purefps.client.ui.ResourcePackBrowserHelper.collectPackFilesRecursively(root, vanillaFilter);
-            assertEquals("Must discover both unzipped pack in root and zip pack in subfolder", 2, allPacks.length);
+            boolean foundZip = false;
+            boolean foundUnzipped = false;
+            for (File f : allPacks) {
+                if ("BedWarsFault.zip".equals(f.getName())) {
+                    foundZip = true;
+                } else if ("UnzippedPack".equals(f.getName())) {
+                    foundUnzipped = true;
+                }
+            }
+            assertTrue("Default scan must include zip pack in subfolder", foundZip);
+            assertTrue("Default scan must include unzipped pack in root", foundUnzipped);
 
             assertTrue(dev.purefps.client.ui.ResourcePackBrowserHelper.matchesSearch(
                     "\u00a7bBedWars \u00a7f16x", "\u00a77Pack optimisé", zipInSub, "bedwars optimise"
