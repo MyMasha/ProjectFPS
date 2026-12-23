@@ -4,9 +4,11 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastCameraMatrices;
 import dev.purefps.core.GlStateCache;
 import net.minecraft.client.renderer.GlStateManager;
+import net.minecraft.client.renderer.OpenGlHelper;
 import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -21,6 +23,9 @@ import java.nio.FloatBuffer;
  */
 @Mixin(GlStateManager.class)
 public class MixinGlStateManager {
+
+    @Shadow
+    private static int activeTextureUnit;
 
     /**
      * @author MashClient
@@ -208,8 +213,25 @@ public class MixinGlStateManager {
         GL11.glOrtho(left, right, bottom, top, zNear, zFar);
     }
 
+    @Inject(method = "enableTexture2D", at = @At("RETURN"))
+    private static void purefps$trackEnableTexture2D(CallbackInfo ci) {
+        if (OpenGlHelper.lightmapTexUnit != OpenGlHelper.defaultTexUnit
+                && activeTextureUnit == OpenGlHelper.lightmapTexUnit - OpenGlHelper.defaultTexUnit) {
+            GlStateCache.setLightmapEnabled(true);
+        }
+    }
+
+    @Inject(method = "disableTexture2D", at = @At("RETURN"))
+    private static void purefps$trackDisableTexture2D(CallbackInfo ci) {
+        if (OpenGlHelper.lightmapTexUnit != OpenGlHelper.defaultTexUnit
+                && activeTextureUnit == OpenGlHelper.lightmapTexUnit - OpenGlHelper.defaultTexUnit) {
+            GlStateCache.setLightmapEnabled(false);
+        }
+    }
+
     @Inject(method = "popAttrib", at = @At("RETURN"))
     private static void purefps$invalidateOnPopAttrib(CallbackInfo ci) {
         GlStateCache.invalidateViewportAndMatrixMode();
+        GlStateCache.onPopAttrib();
     }
 }

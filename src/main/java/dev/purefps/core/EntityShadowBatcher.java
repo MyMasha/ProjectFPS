@@ -431,14 +431,10 @@ public final class EntityShadowBatcher {
                     if (byteOff >= 0L && syncRingVao(RING.getBufferId(), RING.getGeneration(), eboId)) {
                         int firstVert = (int) (byteOff / VERTEX_STRIDE_BYTES);
                         int indexCount = QuadIndexBuffer.quadVertexCountToIndexCount(verts);
-                        GL30.glBindVertexArray(ringVaoId);
-                        try {
-                            GL32.glDrawElementsBaseVertex(
-                                    GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, firstVert
-                            );
-                        } finally {
-                            GL30.glBindVertexArray(0);
-                        }
+                        GlStateCache.bindVertexArray(ringVaoId);
+                        GL32.glDrawElementsBaseVertex(
+                                GL11.GL_TRIANGLES, indexCount, GL11.GL_UNSIGNED_SHORT, 0L, firstVert
+                        );
                         return;
                     }
                     if (RING.isFailed()) {
@@ -496,7 +492,7 @@ public final class EntityShadowBatcher {
                 }
             }
             OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-            GL30.glBindVertexArray(ringVaoId);
+            GlStateCache.bindVertexArray(ringVaoId);
             vaoBound = true;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
@@ -504,7 +500,6 @@ public final class EntityShadowBatcher {
             GL11.glVertexPointer(3, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, 0L);
             GL11.glTexCoordPointer(2, GL11.GL_FLOAT, VERTEX_STRIDE_BYTES, 12L);
             GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, VERTEX_STRIDE_BYTES, 20L);
-            GL30.glBindVertexArray(0);
             vaoBound = false;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             vaoRingGeneration = generation;
@@ -513,7 +508,7 @@ public final class EntityShadowBatcher {
         } catch (RuntimeException | Error t) {
             if (vaoBound) {
                 try {
-                    GL30.glBindVertexArray(0);
+                    GlStateCache.unbindVertexArray();
                 } catch (Exception | LinkageError ignored) {
                 }
             }
@@ -521,6 +516,7 @@ public final class EntityShadowBatcher {
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             } catch (Exception | LinkageError ignored) {
             }
+            GlStateCache.onVaoDeleted(ringVaoId);
             ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
             vaoRingGeneration = -1;
             vaoEboId = -1;
@@ -532,6 +528,7 @@ public final class EntityShadowBatcher {
     }
 
     private static void drawLegacyVbo(int verts, int byteLen) {
+        GlStateCache.unbindVertexArray();
         int eboId = QuadIndexBuffer.ensureIndexBufferReady(verts);
         if (eboId <= 0) {
             drawClientArrays(verts, byteLen);
@@ -572,6 +569,7 @@ public final class EntityShadowBatcher {
     }
 
     private static void drawClientArrays(int verts, int byteLen) {
+        GlStateCache.unbindVertexArray();
         if (vboSupported) {
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
@@ -602,6 +600,7 @@ public final class EntityShadowBatcher {
 
     public static void cleanup() {
         reset();
+        GlStateCache.onVaoDeleted(ringVaoId);
         ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
         vaoRingGeneration = -1;
         vaoEboId = -1;

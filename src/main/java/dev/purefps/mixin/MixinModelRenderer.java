@@ -2,6 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.EntityModelBatcher;
+import dev.purefps.core.GlStateCache;
 import net.minecraft.client.model.ModelBox;
 import net.minecraft.client.model.ModelRenderer;
 import net.minecraft.client.renderer.GlStateManager;
@@ -124,6 +125,7 @@ public abstract class MixinModelRenderer {
             // Si un cube custom moddé apparaît pendant un batch, vide le batch, suspend la capture CPU
             // le temps d'exécuter les transformations OpenGL réelles de la Display List, puis rend les enfants dans le batch
             EntityModelBatcher.flush();
+            GlStateCache.unbindVertexArray();
             boolean prevCapturing = EntityModelBatcher.capturing;
             EntityModelBatcher.capturing = false;
             try {
@@ -194,8 +196,11 @@ public abstract class MixinModelRenderer {
                 && EntityModelBatcher.isSupported()
                 && EntityModelBatcher.areAllStandardModelBoxes(this.cubeList);
 
-        if (!useImmediateVbo && (hasCubes || !PureFPSConfig.enabled) && !this.compiled) {
-            this.compileDisplayList(scale);
+        if (!useImmediateVbo && (hasCubes || !PureFPSConfig.enabled)) {
+            GlStateCache.unbindVertexArray();
+            if (!this.compiled) {
+                this.compileDisplayList(scale);
+            }
         }
 
         boolean hasOffset = !PureFPSConfig.enabled
@@ -326,6 +331,7 @@ public abstract class MixinModelRenderer {
                 return;
             }
             EntityModelBatcher.flush();
+            GlStateCache.unbindVertexArray();
             boolean prevCapturing = EntityModelBatcher.capturing;
             EntityModelBatcher.capturing = false;
             try {
@@ -361,8 +367,11 @@ public abstract class MixinModelRenderer {
                 && EntityModelBatcher.isSupported()
                 && EntityModelBatcher.areAllStandardModelBoxes(this.cubeList);
 
-        if (!useImmediateVbo && (hasCubes || !PureFPSConfig.enabled) && !this.compiled) {
-            this.compileDisplayList(scale);
+        if (!useImmediateVbo && (hasCubes || !PureFPSConfig.enabled)) {
+            GlStateCache.unbindVertexArray();
+            if (!this.compiled) {
+                this.compileDisplayList(scale);
+            }
         }
 
         GlStateManager.pushMatrix();

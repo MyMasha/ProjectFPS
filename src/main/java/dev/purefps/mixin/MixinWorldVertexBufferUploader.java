@@ -1,6 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.GlStateCache;
 import dev.purefps.core.ImmediateVboUploader;
 import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.WorldVertexBufferUploader;
@@ -20,6 +21,7 @@ public class MixinWorldVertexBufferUploader {
     @Inject(method = "draw", at = @At("HEAD"), cancellable = true)
     private void purefps$drawViaImmediateVbo(WorldRenderer worldRendererIn, CallbackInfo ci) {
         if (!PureFPSConfig.enabled) {
+            GlStateCache.unbindVertexArray();
             return;
         }
         if (worldRendererIn.getVertexCount() <= 0) {
@@ -30,6 +32,8 @@ public class MixinWorldVertexBufferUploader {
         if (ImmediateVboUploader.draw(worldRendererIn)) {
             worldRendererIn.reset();
             ci.cancel();
+            return;
         }
+        GlStateCache.unbindVertexArray();
     }
 }

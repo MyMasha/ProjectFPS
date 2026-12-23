@@ -45,6 +45,7 @@ public final class FastNametagRenderer {
     private static ByteBuffer bgVertexBuffer = null;
     private static int bgVaoId = -1;
     private static int bgVaoRingGeneration = -1;
+    private static int bgVaoEboId = -1;
     private static int bgCapsState = 0; // 0=inconnu, 1=GL32+VAO+Ring, 2=VBO+EBO legacy, -1=client arrays
     private static boolean bgVboFailed = false;
     private static int bgBatchedVerts = 0;
@@ -452,12 +453,8 @@ public final class FastNametagRenderer {
                     }
                 } else if (ensureBgVao(BG_RING.getBufferId(), BG_RING.getGeneration())) {
                     int baseVert = (int) (byteOff / BG_VERTEX_STRIDE_BYTES);
-                    GL30.glBindVertexArray(bgVaoId);
-                    try {
-                        GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, (verts >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
-                    } finally {
-                        GL30.glBindVertexArray(0);
-                    }
+                    GlStateCache.bindVertexArray(bgVaoId);
+                    GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, (verts >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
                     return;
                 }
             }
@@ -491,14 +488,16 @@ public final class FastNametagRenderer {
         if (bgVboFailed || vboId <= 0) {
             return false;
         }
-        if (bgVaoId > 0 && bgVaoRingGeneration == generation) {
-            return true;
-        }
         int eboId = QuadIndexBuffer.ensureIndexBufferReady(BG_MAX_VERTS_PER_FLUSH);
         if (eboId <= 0) {
             return false;
         }
+        if (bgVaoId > 0 && bgVaoRingGeneration == generation && bgVaoEboId == eboId) {
+            return true;
+        }
+        GlStateCache.unbindVertexArray();
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+        boolean ok = false;
         try {
             if (bgVaoId <= 0) {
                 bgVaoId = GL30.glGenVertexArrays();
@@ -506,7 +505,7 @@ public final class FastNametagRenderer {
             if (bgVaoId <= 0) {
                 return false;
             }
-            GL30.glBindVertexArray(bgVaoId);
+            GlStateCache.bindVertexArray(bgVaoId);
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
             GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
@@ -514,14 +513,19 @@ public final class FastNametagRenderer {
             GL11.glVertexPointer(3, GL11.GL_FLOAT, BG_VERTEX_STRIDE_BYTES, 0L);
             GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, BG_VERTEX_STRIDE_BYTES, 12L);
             bgVaoRingGeneration = generation;
+            bgVaoEboId = eboId;
+            ok = true;
             return true;
         } finally {
-            GL30.glBindVertexArray(0);
+            if (!ok) {
+                GlStateCache.unbindVertexArray();
+            }
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
     }
 
     private static boolean drawBgLegacyVbo(ByteBuffer buf, int verts, int byteLen) {
+        GlStateCache.unbindVertexArray();
         int eboId = QuadIndexBuffer.ensureIndexBufferReady(verts);
         if (eboId <= 0) {
             return false;
@@ -559,6 +563,7 @@ public final class FastNametagRenderer {
     }
 
     private static void drawBgClientArrays(ByteBuffer buf, int verts, int byteLen) {
+        GlStateCache.unbindVertexArray();
         if (OpenGlHelper.vboSupported) {
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
@@ -581,8 +586,10 @@ public final class FastNametagRenderer {
     public static void deleteBgResources() {
         clearBatch();
         bgBatchedVerts = 0;
+        GlStateCache.onVaoDeleted(bgVaoId);
         bgVaoId = GlStateCache.deleteVaoSafe(bgVaoId);
         bgVaoRingGeneration = -1;
+        bgVaoEboId = -1;
         BG_RING.destroy();
         bgVertexBuffer = null;
         bgCapsState = 0;

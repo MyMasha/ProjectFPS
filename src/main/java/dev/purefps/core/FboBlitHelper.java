@@ -114,12 +114,12 @@ public final class FboBlitHelper {
             if (caps.OpenGL30) {
                 vao = GL30.glGenVertexArrays();
                 if (vao > 0) {
-                    GL30.glBindVertexArray(vao);
+                    GlStateCache.bindVertexArray(vao);
                     boundVao = true;
                     OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
                     GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
                     GL11.glVertexPointer(2, GL11.GL_FLOAT, 0, 0L);
-                    GL30.glBindVertexArray(0);
+                    GlStateCache.unbindVertexArray();
                     boundVao = false;
                 } else {
                     vao = -1;
@@ -139,7 +139,7 @@ public final class FboBlitHelper {
         } catch (Exception | LinkageError t) {
             if (boundVao) {
                 try {
-                    GL30.glBindVertexArray(0);
+                    GlStateCache.unbindVertexArray();
                 } catch (Exception | LinkageError ignored) {
                 }
             }
@@ -218,7 +218,7 @@ public final class FboBlitHelper {
             }
 
             if (fullscreenTriVao > 0) {
-                GL30.glBindVertexArray(fullscreenTriVao);
+                GlStateCache.bindVertexArray(fullscreenTriVao);
                 vaoBound = true;
                 GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
             } else {
@@ -231,7 +231,7 @@ public final class FboBlitHelper {
             }
         } finally {
             if (vaoBound) {
-                GL30.glBindVertexArray(0);
+                GlStateCache.unbindVertexArray();
             }
             if (clientArrayEnabled) {
                 GL11.glDisableClientState(GL11.GL_VERTEX_ARRAY);

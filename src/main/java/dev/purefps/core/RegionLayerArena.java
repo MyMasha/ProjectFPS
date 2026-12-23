@@ -312,7 +312,7 @@ public final class RegionLayerArena {
                 vaoFailed = true;
                 return;
             }
-            GL30.glBindVertexArray(vaoId);
+            GlStateCache.bindVertexArray(vaoId);
             boundVao = true;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
             if (indexedQuads) {
@@ -321,7 +321,7 @@ public final class RegionLayerArena {
 
             ChunkRegionManager.enableBlockClientStates();
             ChunkRegionManager.setupBlockArrayPointers();
-            GL30.glBindVertexArray(0);
+            GlStateCache.unbindVertexArray();
             boundVao = false;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         } catch (Exception | LinkageError ignored) {
@@ -331,7 +331,7 @@ public final class RegionLayerArena {
             }
             if (boundVao) {
                 try {
-                    GL30.glBindVertexArray(0);
+                    GlStateCache.unbindVertexArray();
                 } catch (Exception | LinkageError ignored2) {
                 }
             }

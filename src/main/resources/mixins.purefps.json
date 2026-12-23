@@ -20,6 +20,7 @@
     "MixinClippingHelperImpl",
     "MixinCompiledChunk",
     "MixinCompiledChunkAccessor",
+    "MixinDataWatcher",
     "MixinEffectRenderer",
     "MixinEntity",
     "MixinEntityArmorStand",

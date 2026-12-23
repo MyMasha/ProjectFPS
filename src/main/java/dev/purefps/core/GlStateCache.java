@@ -1,9 +1,12 @@
 package dev.purefps.core;
 
+import dev.purefps.config.PureFPSConfig;
 import net.minecraft.client.renderer.OpenGlHelper;
+import org.lwjgl.opengl.ContextCapabilities;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
+import org.lwjgl.opengl.GLContext;
 
 /**
  * Cache d'état OpenGL centralisé (zéro allocation) et utilitaires partagés de cycle de vie GL
@@ -15,8 +18,13 @@ public final class GlStateCache {
     public static final int MAX_TEXTURE_UNITS = 32;
 
     public static int boundArrayBuffer = -1;
+    public static int boundVao = -1;
     public static int clientActiveTexture = -1;
     public static int boundFramebuffer = -1;
+
+    private static volatile int gl30VaoState = 0; // 0 = inconnu, 1 = supporté, -1 = non supporté
+    private static int lightmapEnabled = -1;      // tristate : -1 = inconnu, 0 = désactivé, 1 = activé
+    private static boolean lightmapMatrixReady = false;
 
     public static int matrixMode = GL11.GL_MODELVIEW;
     public static boolean matrixModeKnown = false;
@@ -49,6 +57,76 @@ public final class GlStateCache {
         if (bufferId >= 0 && boundArrayBuffer == bufferId) {
             boundArrayBuffer = -1;
         }
+    }
+
+    private static boolean hasGl30Vao() {
+        int s = gl30VaoState;
+        if (s != 0) {
+            return s > 0;
+        }
+        try {
+            ContextCapabilities caps = GLContext.getCapabilities();
+            if (caps == null) {
+                return false;
+            }
+            boolean ok = caps.OpenGL30;
+            gl30VaoState = ok ? 1 : -1;
+            return ok;
+        } catch (Exception | LinkageError ignored) {
+            return false;
+        }
+    }
+
+    public static void bindVertexArray(int vaoId) {
+        if (vaoId < 0) {
+            return;
+        }
+        if (PureFPSConfig.enabled && boundVao == vaoId) {
+            return;
+        }
+        if (!hasGl30Vao()) {
+            return;
+        }
+        GL30.glBindVertexArray(vaoId);
+        boundVao = vaoId;
+    }
+
+    public static void unbindVertexArray() {
+        if (boundVao != 0) {
+            bindVertexArray(0);
+        }
+    }
+
+    public static void onVaoDeleted(int vaoId) {
+        if (vaoId > 0 && boundVao == vaoId) {
+            boundVao = 0;
+        }
+    }
+
+    public static boolean isLightmapEnabled() {
+        return lightmapEnabled == 1;
+    }
+
+    public static boolean isLightmapKnownDisabled() {
+        return lightmapEnabled == 0;
+    }
+
+    public static void setLightmapEnabled(boolean enabled) {
+        lightmapEnabled = enabled ? 1 : 0;
+    }
+
+    public static boolean isLightmapMatrixReady() {
+        return lightmapMatrixReady;
+    }
+
+    public static void setLightmapMatrixReady(boolean ready) {
+        lightmapMatrixReady = ready;
+    }
+
+    public static void onPopAttrib() {
+        boundVao = -1;
+        lightmapEnabled = -1;
+        lightmapMatrixReady = false;
     }
 
     public static void invalidateFramebuffer() {
@@ -96,7 +174,11 @@ public final class GlStateCache {
 
     public static void invalidateAll() {
         boundArrayBuffer = -1;
+        boundVao = -1;
         boundFramebuffer = -1;
+        lightmapEnabled = -1;
+        lightmapMatrixReady = false;
+        gl30VaoState = 0;
         matrixMode = GL11.GL_MODELVIEW;
         invalidateViewportAndMatrixMode();
     }
@@ -215,6 +297,7 @@ public final class GlStateCache {
 
     public static int deleteVaoSafe(int vaoId) {
         if (vaoId > 0) {
+            onVaoDeleted(vaoId);
             try {
                 GL30.glDeleteVertexArrays(vaoId);
             } catch (Exception | LinkageError ignored) {

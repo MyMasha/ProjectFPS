@@ -2,6 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.ChunkRegionManager;
+import dev.purefps.core.GlStateCache;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.RegionLayerArena;
 import net.minecraft.client.renderer.OpenGlHelper;
@@ -99,6 +100,7 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
 
     @Inject(method = "bindBuffer", at = @At("HEAD"))
     private void purefps$ensureGlBufferBeforeBind(CallbackInfo ci) {
+        GlStateCache.unbindVertexArray();
         if (this.glBufferId < 0) {
             this.glBufferId = OpenGlHelper.glGenBuffers();
         }
@@ -216,7 +218,7 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
         }
         if (this.purefps$customEboId > 0) {
             // Délier tout VAO actif avant de lier GL_ELEMENT_ARRAY_BUFFER pour ne jamais corrompre son binding EBO
-            ChunkRegionManager.unbindVaoIfSupported();
+            dev.purefps.core.GlStateCache.unbindVertexArray();
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, this.purefps$customEboId);
             try {
                 if (neededBytes <= this.purefps$customEboCapacityBytes) {
@@ -360,6 +362,7 @@ public abstract class MixinVertexBuffer implements MixinBridges.FastVertexBuffer
 
     @Inject(method = "deleteGlBuffers", at = @At("HEAD"))
     private void purefps$resetAllocationTracking(CallbackInfo ci) {
+        GlStateCache.unbindVertexArray();
         this.purefps$releaseArenaSlot();
         this.purefps$deleteCustomEbo();
         ChunkRegionManager.invalidateTranslucentState((VertexBuffer) (Object) this);

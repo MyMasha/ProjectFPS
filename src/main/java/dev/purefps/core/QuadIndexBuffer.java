@@ -111,6 +111,7 @@ public final class QuadIndexBuffer {
         }
         if (vertexCount <= MAX_USHORT_VERTICES) {
             if (ushortEboId <= 0) {
+                GlStateCache.unbindVertexArray();
                 int id = GL15.glGenBuffers();
                 if (id <= 0) {
                     return -1;
@@ -147,6 +148,7 @@ public final class QuadIndexBuffer {
             return -1;
         }
         if (uintEboId <= 0 || uintQuadCapacity < neededQuads) {
+            GlStateCache.unbindVertexArray();
             int targetId = uintEboId;
             boolean newlyAllocated = false;
             if (targetId <= 0) {

@@ -73,6 +73,7 @@ public final class SmoothFontRenderer {
             new PersistentRingBuffer(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, VERT_STRIDE);
     private static int ringVaoId = -1;
     private static int vaoRingGeneration = -1;
+    private static int vaoEboId = -1;
 
     private static SmoothFontRenderer activeBatchFont = null;
 
@@ -355,6 +356,7 @@ public final class SmoothFontRenderer {
         }
         ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
         vaoRingGeneration = -1;
+        vaoEboId = -1;
         RING.destroy();
         queuedQuads = 0;
         cpuWriteOff = 0;
@@ -472,7 +474,7 @@ public final class SmoothFontRenderer {
         if (!gl30Ready || !gl32Ready || vboId <= 0 || eboId <= 0) {
             return false;
         }
-        if (ringVaoId > 0 && vaoRingGeneration == generation) {
+        if (ringVaoId > 0 && vaoRingGeneration == generation && vaoEboId == eboId) {
             return true;
         }
         boolean vaoBound = false;
@@ -483,20 +485,21 @@ public final class SmoothFontRenderer {
                     return false;
                 }
             }
-            GL30.glBindVertexArray(ringVaoId);
+            GlStateCache.bindVertexArray(ringVaoId);
             vaoBound = true;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
             enableClientPointers(0L);
-            GL30.glBindVertexArray(0);
+            GlStateCache.unbindVertexArray();
             vaoBound = false;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             vaoRingGeneration = generation;
+            vaoEboId = eboId;
             return true;
         } catch (RuntimeException | Error e) {
             if (vaoBound) {
                 try {
-                    GL30.glBindVertexArray(0);
+                    GlStateCache.unbindVertexArray();
                 } catch (Exception | LinkageError ignored) {
                 }
             }
@@ -506,6 +509,7 @@ public final class SmoothFontRenderer {
             }
             ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
             vaoRingGeneration = -1;
+            vaoEboId = -1;
             return false;
         }
     }
@@ -548,10 +552,11 @@ public final class SmoothFontRenderer {
 
             int idxCount = quads * 6;
             if (wantVao && syncRingVao(RING.getBufferId(), RING.getGeneration(), eboId)) {
-                GL30.glBindVertexArray(ringVaoId);
+                GlStateCache.bindVertexArray(ringVaoId);
                 vaoBound = true;
                 drawIndexedTriangles(true, idxCount, baseVert);
             } else {
+                GlStateCache.unbindVertexArray();
                 if (!vboBound) {
                     OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, RING.getBufferId());
                     vboBound = true;
@@ -572,7 +577,7 @@ public final class SmoothFontRenderer {
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
             }
             if (vaoBound) {
-                GL30.glBindVertexArray(0);
+                GlStateCache.unbindVertexArray();
             }
             if (vboBound) {
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);

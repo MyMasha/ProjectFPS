@@ -49,6 +49,8 @@ public abstract class MixinVboRenderList extends MixinChunkRenderContainer {
             if (PureFPSConfig.enabled && PureFPSConfig.regionMultiDraw && ChunkRegionManager.isSupported()) {
                 ChunkRegionManager.renderLayer(layer, chunks, viewX, viewY, viewZ);
             } else {
+                // Délier tout VAO lazy actif avant de lier/délier GL_ELEMENT_ARRAY_BUFFER
+                dev.purefps.core.GlStateCache.unbindVertexArray();
                 int layerOrd = layer.ordinal();
                 boolean indexSupported = dev.purefps.core.QuadIndexBuffer.isSupported();
                 int ushortEbo = indexSupported
@@ -123,6 +125,7 @@ public abstract class MixinVboRenderList extends MixinChunkRenderContainer {
                     }
                 } finally {
                     if (boundEbo > 0) {
+                        dev.purefps.core.GlStateCache.unbindVertexArray();
                         org.lwjgl.opengl.GL15.glBindBuffer(org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
                     }
                 }

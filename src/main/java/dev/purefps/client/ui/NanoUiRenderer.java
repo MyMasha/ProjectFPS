@@ -126,6 +126,7 @@ public final class NanoUiRenderer {
             new PersistentRingBuffer(GL15.GL_ARRAY_BUFFER, RING_CAPACITY_BYTES, VERTEX_STRIDE_BYTES);
     private static int ringVaoId = -1;
     private static int vaoRingGeneration = -1;
+    private static int vaoEboId = -1;
     private static boolean hasGL30 = false;
     private static boolean hasGL32 = false;
     private static boolean vboFailed = false;
@@ -430,13 +431,14 @@ public final class NanoUiRenderer {
                             GL20.glUseProgram(programId);
                             try {
                                 if (useVao) {
-                                    GL30.glBindVertexArray(ringVaoId);
+                                    GlStateCache.bindVertexArray(ringVaoId);
                                     try {
                                         drawIndexedTriangles(true, baseVert, indexCount);
                                     } finally {
-                                        GL30.glBindVertexArray(0);
+                                        GlStateCache.unbindVertexArray();
                                     }
                                 } else {
+                                    GlStateCache.unbindVertexArray();
                                     if (!keepTargetBound) {
                                         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, RING.getBufferId());
                                         keepTargetBound = true;
@@ -508,9 +510,7 @@ public final class NanoUiRenderer {
     }
 
     private static void safeCleanupVboState() {
-        if (hasGL30 && ringVaoId > 0) {
-            try { GL30.glBindVertexArray(0); } catch (Exception | LinkageError ignored) {}
-        }
+        try { GlStateCache.unbindVertexArray(); } catch (Exception | LinkageError ignored) {}
         try { disableAttribs(); } catch (Exception | LinkageError ignored) {}
         try { GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0); } catch (Exception | LinkageError ignored) {}
         try { GL20.glUseProgram(0); } catch (Exception | LinkageError ignored) {}
@@ -530,7 +530,7 @@ public final class NanoUiRenderer {
         if (!hasGL30 || vboId <= 0 || eboId <= 0) {
             return false;
         }
-        if (ringVaoId > 0 && vaoRingGeneration == generation) {
+        if (ringVaoId > 0 && vaoRingGeneration == generation && vaoEboId == eboId) {
             return true;
         }
         if (ringVaoId <= 0) {
@@ -539,22 +539,24 @@ public final class NanoUiRenderer {
                 return false;
             }
         }
-        GL30.glBindVertexArray(ringVaoId);
+        GlStateCache.bindVertexArray(ringVaoId);
         try {
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
             enableAndBindVboAttribs(0L);
         } finally {
-            GL30.glBindVertexArray(0);
+            GlStateCache.unbindVertexArray();
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
         vaoRingGeneration = generation;
+        vaoEboId = eboId;
         return true;
     }
 
     public static void cleanup() {
         ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
         vaoRingGeneration = -1;
+        vaoEboId = -1;
         RING.destroy();
         if (programId > 0) {
             programId = GlStateCache.deleteProgramSafe(programId);

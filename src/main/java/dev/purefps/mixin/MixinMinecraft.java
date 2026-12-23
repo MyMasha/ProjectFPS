@@ -380,6 +380,7 @@ public abstract class MixinMinecraft {
             try { dev.purefps.core.ChunkRegionManager.clearAll(); } catch (Throwable ignored) {}
             try { dev.purefps.core.TerrainShaderProgram.cleanup(); } catch (Throwable ignored) {}
             try { dev.purefps.core.QuadIndexBuffer.cleanup(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.StaticSkullVbo.cleanup(); } catch (Throwable ignored) {}
         }
         try { dev.purefps.core.SkyColorCache.invalidate(); } catch (Throwable ignored) {}
         try { dev.purefps.core.RenderHelperCache.reset(); } catch (Throwable ignored) {}

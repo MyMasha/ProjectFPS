@@ -75,6 +75,7 @@ public final class FastFontBatcher {
     private static int glyphVaoId = -1;
     private static int decorVaoId = -1;
     private static int vaoRingGeneration = -1;
+    private static int vaoEboId = -1;
     private static int ringWriteVert = 0;
     private static int capsState = 0; // 0=inconnu, 1=GL32+VAO+Ring, 2=VBO+EBO legacy, -1=client arrays
     private static boolean vboFailed = false;
@@ -570,7 +571,7 @@ public final class FastFontBatcher {
             vao = GL30.glGenVertexArrays();
         }
         if (vao > 0) {
-            GL30.glBindVertexArray(vao);
+            GlStateCache.bindVertexArray(vao);
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
             setFontClientStates(true, textured);
@@ -587,23 +588,29 @@ public final class FastFontBatcher {
         if (vboFailed || vboId <= 0) {
             return false;
         }
-        if (glyphVaoId > 0 && decorVaoId > 0 && vaoRingGeneration == generation) {
-            return true;
-        }
         int eboId = QuadIndexBuffer.ensureIndexBufferReady(MAX_VERTS_PER_FLUSH);
         if (eboId <= 0) {
             return false;
         }
+        if (glyphVaoId > 0 && decorVaoId > 0 && vaoRingGeneration == generation && vaoEboId == eboId) {
+            return true;
+        }
+        GlStateCache.unbindVertexArray();
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+        boolean ok = false;
         try {
             glyphVaoId = configureFontVao(glyphVaoId, vboId, eboId, true);
             decorVaoId = configureFontVao(decorVaoId, vboId, eboId, false);
+            ok = glyphVaoId > 0 && decorVaoId > 0;
         } finally {
-            GL30.glBindVertexArray(0);
+            if (!ok) {
+                GlStateCache.unbindVertexArray();
+            }
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
-        if (glyphVaoId > 0 && decorVaoId > 0) {
+        if (ok) {
             vaoRingGeneration = generation;
+            vaoEboId = eboId;
             return true;
         }
         return false;
@@ -627,12 +634,8 @@ public final class FastFontBatcher {
         if (useRingVao) {
             int baseVert = uploadSliceToRing(buf, verts, false);
             if (baseVert >= 0 && ensureRingVaos(RING.getBufferId(), RING.getGeneration())) {
-                GL30.glBindVertexArray(textured ? glyphVaoId : decorVaoId);
-                try {
-                    GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, (verts >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
-                } finally {
-                    GL30.glBindVertexArray(0);
-                }
+                GlStateCache.bindVertexArray(textured ? glyphVaoId : decorVaoId);
+                GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, (verts >> 2) * 6, GL11.GL_UNSIGNED_SHORT, 0L, baseVert);
                 return;
             }
             if (!vboFailed) {
@@ -729,6 +732,7 @@ public final class FastFontBatcher {
     }
 
     private static void drawLegacyVbo(ByteBuffer buf, int verts, boolean textured) {
+        GlStateCache.unbindVertexArray();
         int eboId = QuadIndexBuffer.ensureIndexBufferReady(verts);
         if (eboId <= 0) {
             drawClientArrays(buf, verts, textured);
@@ -766,6 +770,7 @@ public final class FastFontBatcher {
     }
 
     private static void drawClientArrays(ByteBuffer buf, int verts, boolean textured) {
+        GlStateCache.unbindVertexArray();
         if (OpenGlHelper.vboSupported) {
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
@@ -798,9 +803,12 @@ public final class FastFontBatcher {
         outerBatchDepth = 0;
         clearCpuTransform();
         clearCpuBasis3D();
+        GlStateCache.onVaoDeleted(glyphVaoId);
         glyphVaoId = GlStateCache.deleteVaoSafe(glyphVaoId);
+        GlStateCache.onVaoDeleted(decorVaoId);
         decorVaoId = GlStateCache.deleteVaoSafe(decorVaoId);
         vaoRingGeneration = -1;
+        vaoEboId = -1;
         RING.destroy();
         for (int i = 0; i < MAX_BUCKETS; i++) {
             shadowBuckets[i].buf = null;

@@ -2999,6 +2999,228 @@ public class PureFPSCoreTest {
             tmpDirB.delete();
         }
     }
+
+    @Test
+    public void testGlStateCacheLazyVaoAndLightmapTristate() {
+        boolean prevEnabled = PureFPSConfig.enabled;
+        try {
+            PureFPSConfig.enabled = true;
+            GlStateCache.invalidateAll();
+
+            // État initial inconnu (tristate = -1)
+            assertEquals(-1, GlStateCache.boundVao);
+            assertFalse(GlStateCache.isLightmapEnabled());
+            assertFalse(GlStateCache.isLightmapKnownDisabled());
+            assertFalse(GlStateCache.isLightmapMatrixReady());
+
+            // Transitions tristate lightmap & flag matrice
+            GlStateCache.setLightmapEnabled(true);
+            assertTrue(GlStateCache.isLightmapEnabled());
+            assertFalse(GlStateCache.isLightmapKnownDisabled());
+
+            GlStateCache.setLightmapEnabled(false);
+            assertFalse(GlStateCache.isLightmapEnabled());
+            assertTrue(GlStateCache.isLightmapKnownDisabled());
+
+            GlStateCache.setLightmapMatrixReady(true);
+            assertTrue(GlStateCache.isLightmapMatrixReady());
+            GlStateCache.setLightmapMatrixReady(false);
+            assertFalse(GlStateCache.isLightmapMatrixReady());
+
+            // onVaoDeleted : ignore ids != boundVao et <= 0, remet à 0 quand id correspond
+            GlStateCache.boundVao = 17;
+            GlStateCache.onVaoDeleted(99);
+            assertEquals(17, GlStateCache.boundVao);
+            GlStateCache.onVaoDeleted(0);
+            assertEquals(17, GlStateCache.boundVao);
+            GlStateCache.onVaoDeleted(-5);
+            assertEquals(17, GlStateCache.boundVao);
+            GlStateCache.onVaoDeleted(17);
+            assertEquals(0, GlStateCache.boundVao);
+
+            // unbindVertexArray quand boundVao == 0 est un no-op (sans contexte GL)
+            GlStateCache.unbindVertexArray();
+            assertEquals(0, GlStateCache.boundVao);
+
+            // bindVertexArray(-1) et bindVertexArray(identique) sont des no-op
+            GlStateCache.boundVao = 7;
+            GlStateCache.bindVertexArray(-1);
+            assertEquals(7, GlStateCache.boundVao);
+            GlStateCache.bindVertexArray(7);
+            assertEquals(7, GlStateCache.boundVao);
+
+            // onPopAttrib invalide VAO, lightmap (retour à inconnu) et matrice lightmap
+            GlStateCache.boundVao = 23;
+            GlStateCache.setLightmapEnabled(true);
+            GlStateCache.setLightmapMatrixReady(true);
+            GlStateCache.onPopAttrib();
+            assertEquals(-1, GlStateCache.boundVao);
+            assertFalse(GlStateCache.isLightmapEnabled());
+            assertFalse(GlStateCache.isLightmapKnownDisabled());
+            assertFalse(GlStateCache.isLightmapMatrixReady());
+
+            // invalidateAll invalide également l'ensemble
+            GlStateCache.boundVao = 29;
+            GlStateCache.setLightmapEnabled(false);
+            GlStateCache.setLightmapMatrixReady(true);
+            GlStateCache.invalidateAll();
+            assertEquals(-1, GlStateCache.boundVao);
+            assertFalse(GlStateCache.isLightmapEnabled());
+            assertFalse(GlStateCache.isLightmapKnownDisabled());
+            assertFalse(GlStateCache.isLightmapMatrixReady());
+        } finally {
+            GlStateCache.invalidateAll();
+            PureFPSConfig.enabled = prevEnabled;
+        }
+    }
+
+    @Test
+    public void testStaticSkullVboGeometryCounts() {
+        assertEquals(24, StaticSkullVbo.getVertexCountForTest(false));
+        assertEquals(48, StaticSkullVbo.getVertexCountForTest(true));
+
+        ByteBuffer geom = StaticSkullVbo.buildGeometryForTest();
+        assertEquals(0, geom.position());
+        assertEquals(72 * StaticSkullVbo.VERTEX_STRIDE, geom.limit());
+        for (int v = 0; v < 72; v++) {
+            int off = v * StaticSkullVbo.VERTEX_STRIDE;
+            float nx = geom.getFloat(off + 20);
+            float ny = geom.getFloat(off + 24);
+            float nz = geom.getFloat(off + 28);
+            float normLen = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+            assertEquals("Unit normal expected at vertex " + v, 1.0F, normLen, 1e-5F);
+        }
+    }
+
+    private static class TestDataWatcherMixin extends dev.purefps.mixin.MixinDataWatcher {
+    }
+
+    private static class CountingReadWriteLock implements java.util.concurrent.locks.ReadWriteLock {
+        final java.util.concurrent.locks.ReentrantReadWriteLock delegate = new java.util.concurrent.locks.ReentrantReadWriteLock();
+        final java.util.concurrent.atomic.AtomicInteger readLockCount = new java.util.concurrent.atomic.AtomicInteger();
+        private final java.util.concurrent.locks.Lock readSpy = new java.util.concurrent.locks.Lock() {
+            @Override public void lock() { readLockCount.incrementAndGet(); delegate.readLock().lock(); }
+            @Override public void lockInterruptibly() throws InterruptedException { readLockCount.incrementAndGet(); delegate.readLock().lockInterruptibly(); }
+            @Override public boolean tryLock() { readLockCount.incrementAndGet(); return delegate.readLock().tryLock(); }
+            @Override public boolean tryLock(long time, java.util.concurrent.TimeUnit unit) throws InterruptedException { readLockCount.incrementAndGet(); return delegate.readLock().tryLock(time, unit); }
+            @Override public void unlock() { delegate.readLock().unlock(); }
+            @Override public java.util.concurrent.locks.Condition newCondition() { return delegate.readLock().newCondition(); }
+        };
+        @Override public java.util.concurrent.locks.Lock readLock() { return readSpy; }
+        @Override public java.util.concurrent.locks.Lock writeLock() { return delegate.writeLock(); }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testDataWatcherLockFreeSlotsAndFallback() throws Exception {
+        Class<?> mixinClass = dev.purefps.mixin.MixinDataWatcher.class;
+        TestDataWatcherMixin dw = new TestDataWatcherMixin();
+        java.util.Map<Integer, net.minecraft.entity.DataWatcher.WatchableObject> backingMap = new java.util.HashMap<>();
+        CountingReadWriteLock lock = new CountingReadWriteLock();
+
+        java.lang.reflect.Field fWatched = mixinClass.getDeclaredField("watchedObjects");
+        java.lang.reflect.Field fLock = mixinClass.getDeclaredField("lock");
+        fWatched.setAccessible(true);
+        fLock.setAccessible(true);
+        fWatched.set(dw, backingMap);
+        fLock.set(dw, lock);
+
+        java.lang.reflect.Method mPut = mixinClass.getDeclaredMethod(
+                "purefps$mirrorWatchablePut", java.util.Map.class, Object.class, Object.class);
+        java.lang.reflect.Method mGetWatched = mixinClass.getDeclaredMethod("getWatchedObject", int.class);
+        java.lang.reflect.Method mRedirectGet = mixinClass.getDeclaredMethod(
+                "purefps$mirrorWatchableGet", java.util.Map.class, Object.class);
+        mPut.setAccessible(true);
+        mGetWatched.setAccessible(true);
+        mRedirectGet.setAccessible(true);
+
+        // Vérifie via bytecode ASM que MixinDataWatcher redirige bien addObject ET addObjectByDataType
+        try (java.io.InputStream in = PureFPSCoreTest.class.getResourceAsStream("/dev/purefps/mixin/MixinDataWatcher.class")) {
+            assertNotNull("MixinDataWatcher.class must be on classpath", in);
+            org.objectweb.asm.ClassReader cr = new org.objectweb.asm.ClassReader(in);
+            org.objectweb.asm.tree.ClassNode cn = new org.objectweb.asm.tree.ClassNode();
+            cr.accept(cn, 0);
+            java.util.Set<String> redirectedMethods = new java.util.HashSet<>();
+            for (org.objectweb.asm.tree.MethodNode mn : cn.methods) {
+                if (!"purefps$mirrorWatchablePut".equals(mn.name) || mn.visibleAnnotations == null) {
+                    continue;
+                }
+                for (org.objectweb.asm.tree.AnnotationNode an : mn.visibleAnnotations) {
+                    if ("Lorg/spongepowered/asm/mixin/injection/Redirect;".equals(an.desc) && an.values != null) {
+                        for (int i = 0; i + 1 < an.values.size(); i += 2) {
+                            if ("method".equals(an.values.get(i)) && an.values.get(i + 1) instanceof java.util.List) {
+                                for (Object m : (java.util.List<?>) an.values.get(i + 1)) {
+                                    redirectedMethods.add(String.valueOf(m));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assertTrue("Expected @Redirect on addObject", redirectedMethods.contains("addObject"));
+            assertTrue("Expected @Redirect on addObjectByDataType", redirectedMethods.contains("addObjectByDataType"));
+        }
+
+        // Insertion sur tous les slots 0..31 -> lecture O(1) SANS readLock()
+        for (int id = 0; id < 32; id++) {
+            net.minecraft.entity.DataWatcher.WatchableObject obj =
+                    new net.minecraft.entity.DataWatcher.WatchableObject(2, id, Integer.valueOf(100 + id));
+            mPut.invoke(dw, backingMap, Integer.valueOf(id), obj);
+        }
+        assertEquals(32, backingMap.size());
+        lock.readLockCount.set(0);
+        for (int id = 0; id < 32; id++) {
+            net.minecraft.entity.DataWatcher.WatchableObject got =
+                    (net.minecraft.entity.DataWatcher.WatchableObject) mGetWatched.invoke(dw, id);
+            assertNotNull("Expected watchable object at slot " + id, got);
+            assertEquals(Integer.valueOf(100 + id), got.getObject());
+            net.minecraft.entity.DataWatcher.WatchableObject viaRedirect =
+                    (net.minecraft.entity.DataWatcher.WatchableObject) mRedirectGet.invoke(dw, backingMap, Integer.valueOf(id));
+            assertSame(got, viaRedirect);
+        }
+        assertEquals("Slots 0..31 must be read lock-free", 0, lock.readLockCount.get());
+
+        // Fallback pour slot > 31 (ex: id=32) : utilise le readLock et retourne l'objet
+        net.minecraft.entity.DataWatcher.WatchableObject obj32 =
+                new net.minecraft.entity.DataWatcher.WatchableObject(2, 32, Integer.valueOf(932));
+        mPut.invoke(dw, backingMap, Integer.valueOf(32), obj32);
+        lock.readLockCount.set(0);
+        assertSame(obj32, mGetWatched.invoke(dw, 32));
+        assertEquals(1, lock.readLockCount.get());
+        assertSame(obj32, mRedirectGet.invoke(dw, backingMap, Integer.valueOf(32)));
+
+        // Fallback pour id négatif et slot non présent -> readLock + retour null sans exception
+        lock.readLockCount.set(0);
+        assertNull(mGetWatched.invoke(dw, -1));
+        assertEquals(1, lock.readLockCount.get());
+
+        mPut.invoke(dw, backingMap, Integer.valueOf(15), null);
+        lock.readLockCount.set(0);
+        assertNull(mGetWatched.invoke(dw, 15));
+        assertEquals(1, lock.readLockCount.get());
+        assertNull(mRedirectGet.invoke(dw, backingMap, Integer.valueOf(15)));
+
+        // Auto-réparation : objet ajouté directement dans backingMap hors mirror -> récupéré sous readLock puis mis en cache
+        net.minecraft.entity.DataWatcher.WatchableObject healed =
+                new net.minecraft.entity.DataWatcher.WatchableObject(2, 15, Integer.valueOf(777));
+        backingMap.put(Integer.valueOf(15), healed);
+        lock.readLockCount.set(0);
+        assertSame(healed, mGetWatched.invoke(dw, 15));
+        assertEquals(1, lock.readLockCount.get());
+        lock.readLockCount.set(0);
+        assertSame(healed, mGetWatched.invoke(dw, 15));
+        assertEquals("Self-healed slot must subsequently read lock-free", 0, lock.readLockCount.get());
+
+        // Auto-réparation via purefps$mirrorWatchableGet également
+        net.minecraft.entity.DataWatcher.WatchableObject healed2 =
+                new net.minecraft.entity.DataWatcher.WatchableObject(2, 16, Integer.valueOf(888));
+        mPut.invoke(dw, backingMap, Integer.valueOf(16), null);
+        backingMap.put(Integer.valueOf(16), healed2);
+        assertSame(healed2, mRedirectGet.invoke(dw, backingMap, Integer.valueOf(16)));
+        lock.readLockCount.set(0);
+        assertSame(healed2, mGetWatched.invoke(dw, 16));
+        assertEquals(0, lock.readLockCount.get());
+    }
 }
 
 

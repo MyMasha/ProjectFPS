@@ -41,7 +41,7 @@ import java.nio.FloatBuffer;
  * Optimisations de RendererLivingEntity (joueurs et entités vivantes) :
  * 1. Élimine le Regex Pattern.matcher(name).replaceAll("") dans rotateCorpse ("Dinnerbone" / "Grumm").
  * 2. Court-circuite les 6 appels redondants à setBrightness() -> entity.getBrightness() (lookup chunk BlockPos !)
- *    dans renderLayers sur chaque joueur indemne (hurtTime <= 0 && deathTime <= 0 && combineTextures == false).
+ *    dans renderLayers sur chaque joueur/entité indemne (hurtTime <= 0 && deathTime <= 0 && colorMultiplier == 0).
  * 3. Calcule la distance spectateur UNE SEULE FOIS par entité dans doRender pour LayerArmorBase/Arrow/Cape/HeldItem.
  * 4. Applique le module Hit Color (pvp_hit_color) et l'affichage du pseudo en F5 (vis_nametags).
  * 5. @Overwrite renderName : garde zéro-alloc Forge Specials.Pre/Post, cache DisplayNameCache, et batching sneaking.
@@ -180,7 +180,6 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> exte
             return false;
         }
         if (PureFPSConfig.enabled
-                && !combineTextures
                 && entity.hurtTime <= 0
                 && entity.deathTime <= 0
                 && this.getColorMultiplier((T) entity, 0.0F, partialTicks) == 0) {

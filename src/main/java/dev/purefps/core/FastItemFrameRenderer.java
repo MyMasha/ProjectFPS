@@ -104,12 +104,12 @@ public final class FastItemFrameRenderer {
                 if (vaoSupported) {
                     vao = GL30.glGenVertexArrays();
                     if (vao > 0) {
-                        GL30.glBindVertexArray(vao);
+                        GlStateCache.bindVertexArray(vao);
                         try {
                             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
                             FastItemModelCache.enableAndBindItemPointers();
                         } finally {
-                            GL30.glBindVertexArray(0);
+                            GlStateCache.unbindVertexArray();
                         }
                     }
                 }
@@ -121,7 +121,7 @@ public final class FastItemFrameRenderer {
                 this.model = null;
                 if (vao > 0) {
                     try {
-                        GL30.glBindVertexArray(0);
+                        GlStateCache.unbindVertexArray();
                     } catch (Exception | LinkageError ignored2) {
                     }
                     GlStateCache.deleteVaoSafe(vao);

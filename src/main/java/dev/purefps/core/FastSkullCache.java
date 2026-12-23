@@ -37,7 +37,12 @@ public final class FastSkullCache {
     private static final Map<MinecraftProfileTexture.Type, MinecraftProfileTexture> SENTINEL_SKIN_MAP =
             Collections.singletonMap(MinecraftProfileTexture.Type.SKIN, SENTINEL_TEXTURE);
     private static final int MAX_CONTENT_KEY_LENGTH = 4096;
+    private static final int RETRY_CHECK_REFRESH_INTERVAL = 256;
     private static volatile ResourceLocation pendingFastSkullTexture;
+    private static volatile long cachedNowMs = 0L;
+    private static volatile long lastWorldTick = Long.MIN_VALUE;
+    private static volatile int lastWorldIdentity = 0;
+    private static int retryChecksSinceRefresh = 0;
 
     private static final class TagEntry {
         final NBTTagCompound key;
@@ -83,6 +88,40 @@ public final class FastSkullCache {
         Arrays.fill(PROFILE_ENTRIES, null);
         Arrays.fill(CONTENT_ENTRIES, null);
         pendingFastSkullTexture = null;
+        cachedNowMs = 0L;
+        lastWorldTick = Long.MIN_VALUE;
+        lastWorldIdentity = 0;
+        retryChecksSinceRefresh = 0;
+    }
+
+    private static long getCachedNowMs() {
+        Minecraft mc = null;
+        try {
+            mc = Minecraft.getMinecraft();
+        } catch (Throwable ignored) {
+        }
+        if (mc != null && mc.theWorld != null) {
+            long tick = mc.theWorld.getTotalWorldTime();
+            int worldId = System.identityHashCode(mc.theWorld);
+            long cached = cachedNowMs;
+            if (tick == lastWorldTick && worldId == lastWorldIdentity && cached != 0L) {
+                return cached;
+            }
+            long now = System.currentTimeMillis();
+            lastWorldTick = tick;
+            lastWorldIdentity = worldId;
+            cachedNowMs = now;
+            retryChecksSinceRefresh = 0;
+            return now;
+        }
+        long cached = cachedNowMs;
+        if (cached != 0L && ++retryChecksSinceRefresh < RETRY_CHECK_REFRESH_INTERVAL) {
+            return cached;
+        }
+        long now = System.currentTimeMillis();
+        cachedNowMs = now;
+        retryChecksSinceRefresh = 0;
+        return now;
     }
 
     public static Map<MinecraftProfileTexture.Type, MinecraftProfileTexture> beginFastSkullLookup(GameProfile profile) {
@@ -135,16 +174,27 @@ public final class FastSkullCache {
 
         int h = System.identityHashCode(profile);
         int slot0 = (h ^ (h >>> 11)) & MASK;
+        long nowMs = -1L;
         ProfileEntry e0 = PROFILE_ENTRIES[slot0];
         if (e0 != null && e0.key == profile && e0.location != null) {
-            if (e0.retryMs == Long.MAX_VALUE || System.currentTimeMillis() < e0.retryMs) {
+            if (e0.retryMs == Long.MAX_VALUE) {
+                return e0.location;
+            }
+            nowMs = getCachedNowMs();
+            if (nowMs < e0.retryMs) {
                 return e0.location;
             }
         }
         int slot1 = (slot0 + 1) & MASK;
         ProfileEntry e1 = PROFILE_ENTRIES[slot1];
         if (e1 != null && e1.key == profile && e1.location != null) {
-            if (e1.retryMs == Long.MAX_VALUE || System.currentTimeMillis() < e1.retryMs) {
+            if (e1.retryMs == Long.MAX_VALUE) {
+                return e1.location;
+            }
+            if (nowMs < 0L) {
+                nowMs = getCachedNowMs();
+            }
+            if (nowMs < e1.retryMs) {
                 return e1.location;
             }
         }
@@ -182,10 +232,10 @@ public final class FastSkullCache {
             } else {
                 UUID uuid = EntityPlayer.getUUID(profile);
                 resolved = DefaultPlayerSkin.getDefaultSkin(uuid);
-                nextRetry = System.currentTimeMillis() + 1000L;
+                nextRetry = (nowMs >= 0L ? nowMs : getCachedNowMs()) + 1000L;
             }
         } catch (Exception | LinkageError ignored) {
-            nextRetry = System.currentTimeMillis() + 1000L;
+            nextRetry = (nowMs >= 0L ? nowMs : getCachedNowMs()) + 1000L;
         }
         if (resolved == null) {
             resolved = fallback;

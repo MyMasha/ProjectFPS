@@ -1917,7 +1917,7 @@ public final class ChunkRegionManager {
 
     public static void unbindVaoIfSupported() {
         if (hasGL30Vao) {
-            GL30.glBindVertexArray(0);
+            GlStateCache.unbindVertexArray();
         }
     }
 
@@ -1973,13 +1973,13 @@ public final class ChunkRegionManager {
                 st.vaoFailed = true;
                 return;
             }
-            GL30.glBindVertexArray(st.vaoId);
+            GlStateCache.bindVertexArray(st.vaoId);
             boundVao = true;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
             enableBlockClientStates();
             setupBlockArrayPointers();
-            GL30.glBindVertexArray(0);
+            GlStateCache.unbindVertexArray();
             boundVao = false;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             st.vaoVboId = vboId;
@@ -1991,7 +1991,7 @@ public final class ChunkRegionManager {
             }
             if (boundVao) {
                 try {
-                    GL30.glBindVertexArray(0);
+                    GlStateCache.unbindVertexArray();
                 } catch (Exception | LinkageError ignored2) {
                 }
             }
@@ -2393,12 +2393,12 @@ public final class ChunkRegionManager {
                         }
 
                         if (allowVao && arena.vaoId > 0) {
-                            GL30.glBindVertexArray(arena.vaoId);
+                            GlStateCache.bindVertexArray(arena.vaoId);
                             vaoCurrentlyBound = true;
                             anyVaoBound = true;
                         } else {
                             if (vaoCurrentlyBound) {
-                                GL30.glBindVertexArray(0);
+                                GlStateCache.unbindVertexArray();
                                 vaoCurrentlyBound = false;
                             }
                             if (callerSkippedVao0 && !vao0StatesEnabledHere) {
@@ -2470,8 +2470,14 @@ public final class ChunkRegionManager {
                                 }
                             }
                         } else if (arena.indexedQuads) {
-                            // Repli sécurisé si VAO indisponible sur une arène indexée
+                            // Repli sécurisé si VAO indisponible ou indirect non disponible sur une arène indexée
+                            if (!vaoCurrentlyBound) {
+                                GlStateCache.unbindVertexArray();
+                            }
                             int eboId = QuadIndexBuffer.ensureIndexBufferReady(QuadIndexBuffer.MAX_USHORT_VERTICES);
+                            if (vaoCurrentlyBound) {
+                                GlStateCache.bindVertexArray(arena.vaoId);
+                            }
                             if (eboId > 0) {
                                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
                                 try {
@@ -2489,6 +2495,7 @@ public final class ChunkRegionManager {
                                     }
                                 } finally {
                                     if (!vaoCurrentlyBound) {
+                                        GlStateCache.unbindVertexArray();
                                         GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
                                     }
                                 }
@@ -2526,7 +2533,7 @@ public final class ChunkRegionManager {
                         GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, 0);
                     }
                     if (anyVaoBound) {
-                        GL30.glBindVertexArray(0);
+                        GlStateCache.unbindVertexArray();
                     }
                     if (arrayBufferBound) {
                         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
@@ -2660,7 +2667,7 @@ public final class ChunkRegionManager {
                     TranslucentState ts = getTranslucentState(vb);
                     if (ts != null && !ts.vaoFailed && (ts.vaoId <= 0 || ts.vaoVboId != glBuf || ts.vaoEboId != chunkEbo)) {
                         if (boundChunkVaoId > 0) {
-                            GL30.glBindVertexArray(0);
+                            GlStateCache.unbindVertexArray();
                             boundChunkVaoId = -1;
                         }
                         if (onLightmapUnit) {
@@ -2675,7 +2682,7 @@ public final class ChunkRegionManager {
                     }
                     if (ts != null && ts.vaoId > 0) {
                         if (boundChunkVaoId != ts.vaoId) {
-                            GL30.glBindVertexArray(ts.vaoId);
+                            GlStateCache.bindVertexArray(ts.vaoId);
                             boundChunkVaoId = ts.vaoId;
                             boundFallbackVboId = -1;
                             boundEbo = -1;
@@ -2691,8 +2698,9 @@ public final class ChunkRegionManager {
                     }
                 }
 
+                // Toujours délier tout VAO (y compris un VAO lazy de l'appelant) avant de toucher GL_ELEMENT_ARRAY_BUFFER non-VAO
+                GlStateCache.unbindVertexArray();
                 if (boundChunkVaoId > 0) {
-                    GL30.glBindVertexArray(0);
                     boundChunkVaoId = -1;
                     boundFallbackVboId = -1;
                     boundEbo = -1;
@@ -2777,10 +2785,8 @@ public final class ChunkRegionManager {
                 fallbackDrawn++;
             }
         } finally {
-            // Délier le VAO AVANT de toucher GL_ELEMENT_ARRAY_BUFFER pour ne jamais corrompre son EBO
-            if (boundChunkVaoId > 0) {
-                GL30.glBindVertexArray(0);
-            }
+            // Délier tout VAO AVANT de toucher GL_ELEMENT_ARRAY_BUFFER pour ne jamais corrompre son EBO
+            GlStateCache.unbindVertexArray();
             if (vao0HasEboBound) {
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
             }

@@ -293,12 +293,12 @@ public final class BlackHoleEmergenceRenderer {
                         if (caps.OpenGL30) {
                             vao = GL30.glGenVertexArrays();
                             if (vao > 0) {
-                                GL30.glBindVertexArray(vao);
+                                GlStateCache.bindVertexArray(vao);
                                 boundVao = true;
                                 GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vbo);
                                 GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);
                                 GL11.glVertexPointer(2, GL11.GL_FLOAT, 0, 0L);
-                                GL30.glBindVertexArray(0);
+                                GlStateCache.unbindVertexArray();
                                 boundVao = false;
                             } else {
                                 vao = -1;
@@ -315,7 +315,7 @@ public final class BlackHoleEmergenceRenderer {
             } catch (Exception | LinkageError ignored) {
                 if (boundVao) {
                     try {
-                        GL30.glBindVertexArray(0);
+                        GlStateCache.unbindVertexArray();
                     } catch (Exception | LinkageError ignored2) {
                     }
                 }
@@ -369,11 +369,11 @@ public final class BlackHoleEmergenceRenderer {
                     GL20.glUniform1i(this.uNoise, 0);
 
                     if (geomMode == 1 && this.triVaoId > 0) {
-                        GL30.glBindVertexArray(this.triVaoId);
+                        GlStateCache.bindVertexArray(this.triVaoId);
                         try {
                             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
                         } finally {
-                            GL30.glBindVertexArray(0);
+                            GlStateCache.unbindVertexArray();
                         }
                     } else if (geomMode == 2 && this.triVboId > 0) {
                         GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, this.triVboId);
@@ -734,7 +734,7 @@ public final class BlackHoleEmergenceRenderer {
                     if (caps.OpenGL30) {
                         vao = GL30.glGenVertexArrays();
                         if (vao > 0) {
-                            GL30.glBindVertexArray(vao);
+                            GlStateCache.bindVertexArray(vao);
                             boundVao = true;
                             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
                             OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
@@ -742,7 +742,7 @@ public final class BlackHoleEmergenceRenderer {
                             GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
                             GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, 0L);
                             GL11.glTexCoordPointer(2, GL11.GL_FLOAT, 16, 8L);
-                            GL30.glBindVertexArray(0);
+                            GlStateCache.unbindVertexArray();
                             boundVao = false;
                         } else {
                             vao = -1;
@@ -759,7 +759,7 @@ public final class BlackHoleEmergenceRenderer {
         } catch (Exception | LinkageError ignored) {
             if (boundVao) {
                 try {
-                    GL30.glBindVertexArray(0);
+                    GlStateCache.unbindVertexArray();
                 } catch (Exception | LinkageError ignored2) {
                 }
             }
@@ -779,11 +779,11 @@ public final class BlackHoleEmergenceRenderer {
     private static void drawMenuBlitQuad() {
         int mode = ensureBlitGeometry();
         if (mode == 1 && blitVaoId > 0) {
-            GL30.glBindVertexArray(blitVaoId);
+            GlStateCache.bindVertexArray(blitVaoId);
             try {
                 GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
             } finally {
-                GL30.glBindVertexArray(0);
+                GlStateCache.unbindVertexArray();
             }
             return;
         }

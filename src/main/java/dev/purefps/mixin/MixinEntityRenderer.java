@@ -2,6 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.client.ZoomController;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.GlStateCache;
 import dev.purefps.core.LiveFrameProfiler;
 import dev.purefps.module.MashFlags;
 import net.minecraft.block.Block;
@@ -14,13 +15,17 @@ import net.minecraft.client.particle.EffectRenderer;
 import net.minecraft.client.renderer.ActiveRenderInfo;
 import net.minecraft.client.renderer.EntityRenderer;
 import net.minecraft.client.renderer.GlStateManager;
+import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.RenderGlobal;
+import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.entity.Entity;
 import net.minecraft.item.ItemBow;
 import net.minecraft.potion.Potion;
 import net.minecraft.potion.PotionEffect;
 import net.minecraft.util.MathHelper;
 import net.minecraftforge.client.ForgeHooksClient;
+import org.lwjgl.opengl.GL11;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -45,7 +50,14 @@ public class MixinEntityRenderer {
     private Minecraft mc;
 
     @Shadow
+    @Final
+    private DynamicTexture lightmapTexture;
+
+    @Shadow
     private boolean lightmapUpdateNeeded;
+
+    @Unique
+    private boolean purefps$lightmapParamsDirty = true;
 
     @Shadow
     private void renderCloudsCheck(RenderGlobal renderGlobalIn, float partialTicks, int pass) {
@@ -331,6 +343,59 @@ public class MixinEntityRenderer {
         }
     }
 
+    @Inject(
+            method = "updateLightmap",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/texture/DynamicTexture;updateDynamicTexture()V",
+                    shift = At.Shift.AFTER
+            )
+    )
+    private void purefps$markLightmapParamsDirty(float partialTicks, CallbackInfo ci) {
+        this.purefps$lightmapParamsDirty = true;
+    }
+
+    @Inject(method = "enableLightmap", at = @At("HEAD"), cancellable = true)
+    private void purefps$optimizeEnableLightmap(CallbackInfo ci) {
+        if (!PureFPSConfig.enabled || this.lightmapTexture == null) {
+            return;
+        }
+        if (GlStateCache.isLightmapEnabled() && !this.purefps$lightmapParamsDirty && GlStateCache.isLightmapMatrixReady()) {
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            ci.cancel();
+            return;
+        }
+        GlStateManager.setActiveTexture(OpenGlHelper.lightmapTexUnit);
+        if (!GlStateCache.isLightmapMatrixReady()) {
+            GlStateManager.matrixMode(GL11.GL_TEXTURE);
+            GlStateManager.loadIdentity();
+            float f = 0.00390625F;
+            GlStateManager.scale(f, f, f);
+            GlStateManager.translate(8.0F, 8.0F, 8.0F);
+            GlStateManager.matrixMode(GL11.GL_MODELVIEW);
+            GlStateCache.setLightmapMatrixReady(true);
+        }
+        GlStateManager.bindTexture(this.lightmapTexture.getGlTextureId());
+        if (this.purefps$lightmapParamsDirty) {
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL11.GL_CLAMP);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL11.GL_CLAMP);
+            this.purefps$lightmapParamsDirty = false;
+        }
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        GlStateManager.enableTexture2D();
+        GlStateManager.setActiveTexture(OpenGlHelper.defaultTexUnit);
+        ci.cancel();
+    }
+
+    @Inject(method = "disableLightmap", at = @At("HEAD"), cancellable = true)
+    private void purefps$optimizeDisableLightmap(CallbackInfo ci) {
+        if (PureFPSConfig.enabled && GlStateCache.isLightmapKnownDisabled()) {
+            ci.cancel();
+        }
+    }
+
     @Inject(method = "updateLightmap", at = @At("RETURN"))
     private void purefps$endFullbrightLightmap(float partialTicks, CallbackInfo ci) {
         if (this.purefps$overrodeGamma) {
@@ -469,6 +534,11 @@ public class MixinEntityRenderer {
         }
     }
 
+    @Inject(method = "renderWorldPass", at = @At("RETURN"))
+    private void purefps$unbindVaoAfterWorldPass(int pass, float partialTicks, long finishTimeNano, CallbackInfo ci) {
+        GlStateCache.unbindVertexArray();
+    }
+
     @Redirect(
             method = "updateCameraAndRender",
             at = @At(
@@ -478,7 +548,11 @@ public class MixinEntityRenderer {
     )
     private void purefps$profRenderGameOverlay(GuiIngame guiIngame, float partialTicks) {
         if (!LiveFrameProfiler.ENABLED) {
-            guiIngame.renderGameOverlay(partialTicks);
+            try {
+                guiIngame.renderGameOverlay(partialTicks);
+            } finally {
+                GlStateCache.unbindVertexArray();
+            }
             return;
         }
         long t0 = System.nanoTime();
@@ -486,6 +560,7 @@ public class MixinEntityRenderer {
             guiIngame.renderGameOverlay(partialTicks);
         } finally {
             LiveFrameProfiler.addHudGuiNs(System.nanoTime() - t0);
+            GlStateCache.unbindVertexArray();
         }
     }
 
@@ -499,7 +574,11 @@ public class MixinEntityRenderer {
     )
     private void purefps$profDrawScreen(GuiScreen screen, int mouseX, int mouseY, float partialTicks) {
         if (!LiveFrameProfiler.ENABLED) {
-            ForgeHooksClient.drawScreen(screen, mouseX, mouseY, partialTicks);
+            try {
+                ForgeHooksClient.drawScreen(screen, mouseX, mouseY, partialTicks);
+            } finally {
+                GlStateCache.unbindVertexArray();
+            }
             return;
         }
         long t0 = System.nanoTime();
@@ -507,6 +586,7 @@ public class MixinEntityRenderer {
             ForgeHooksClient.drawScreen(screen, mouseX, mouseY, partialTicks);
         } finally {
             LiveFrameProfiler.addHudGuiNs(System.nanoTime() - t0);
+            GlStateCache.unbindVertexArray();
         }
     }
 }

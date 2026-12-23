@@ -5,8 +5,10 @@ import com.mojang.authlib.minecraft.MinecraftProfileTexture;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.FastSkullCache;
+import dev.purefps.core.StaticSkullVbo;
 import net.minecraft.client.model.ModelBase;
 import net.minecraft.client.model.ModelHumanoidHead;
+import net.minecraft.client.model.ModelSkeletonHead;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.tileentity.TileEntitySkullRenderer;
 import net.minecraft.client.resources.SkinManager;
@@ -14,6 +16,7 @@ import net.minecraft.entity.Entity;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.ResourceLocation;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -29,6 +32,39 @@ import java.util.Map;
  */
 @Mixin(TileEntitySkullRenderer.class)
 public abstract class MixinTileEntitySkullRenderer {
+
+    @Unique
+    private int purefps$currentDestroyStage = -1;
+
+    @Inject(method = "renderSkull", at = @At("HEAD"))
+    private void purefps$captureDestroyStage(
+            float x,
+            float y,
+            float z,
+            EnumFacing facing,
+            float rotationIn,
+            int skullType,
+            GameProfile profile,
+            int destroyStage,
+            CallbackInfo ci
+    ) {
+        this.purefps$currentDestroyStage = destroyStage;
+    }
+
+    @Inject(method = "renderSkull", at = @At("RETURN"))
+    private void purefps$resetDestroyStage(
+            float x,
+            float y,
+            float z,
+            EnumFacing facing,
+            float rotationIn,
+            int skullType,
+            GameProfile profile,
+            int destroyStage,
+            CallbackInfo ci
+    ) {
+        this.purefps$currentDestroyStage = -1;
+    }
 
     @Redirect(
             method = "renderSkull",
@@ -80,8 +116,20 @@ public abstract class MixinTileEntitySkullRenderer {
         if (model == null) {
             return;
         }
+        Class<?> modelClass = model.getClass();
+        boolean isVanillaSkullModel = modelClass == ModelSkeletonHead.class || modelClass == ModelHumanoidHead.class;
         if (PureFPSConfig.enabled
-                && model instanceof ModelHumanoidHead
+                && PureFPSConfig.fastSkullRendering
+                && this.purefps$currentDestroyStage < 0
+                && isVanillaSkullModel
+                && entity == null
+                && headPitch == 0.0F
+                && scale == 0.0625F
+                && StaticSkullVbo.tryDrawStaticSkull(modelClass == ModelHumanoidHead.class, netHeadYaw)) {
+            return;
+        }
+        if (PureFPSConfig.enabled
+                && isVanillaSkullModel
                 && EntityModelBatcher.isSupported()
                 && EntityModelBatcher.isBatchableLivingModel(model)) {
             EntityModelBatcher.beginBatch();

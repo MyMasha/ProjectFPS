@@ -123,6 +123,9 @@ public final class ImmediateVboUploader {
 
         int alignedOffset = uploadSlice(src, byteLen, stride);
         if (alignedOffset < 0) {
+            if (useVao) {
+                GlStateCache.unbindVertexArray();
+            }
             return false;
         }
         int baseVert = alignedOffset / stride;
@@ -311,7 +314,7 @@ public final class ImmediateVboUploader {
     private static void drawWithVao(
             int vaoId, VertexFormat format, int drawMode, int vertexCount, int baseVert, boolean useIndexedQuads
     ) {
-        GL30.glBindVertexArray(vaoId);
+        GlStateCache.bindVertexArray(vaoId);
         try {
             if (useIndexedQuads) {
                 int remaining = vertexCount;
@@ -327,7 +330,6 @@ public final class ImmediateVboUploader {
                 GL11.glDrawArrays(drawMode, baseVert, vertexCount);
             }
         } finally {
-            GL30.glBindVertexArray(0);
             if (format.hasColor()) {
                 GlStateManager.resetColor();
             }
@@ -341,6 +343,7 @@ public final class ImmediateVboUploader {
             VertexFormat format, int stride, int drawMode, int vertexCount,
             int alignedOffset, int baseVert, boolean useIndexedQuads, int quadEboId
     ) {
+        GlStateCache.unbindVertexArray();
         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
         boolean pointersEnabled = false;
         boolean eboBound = false;
@@ -441,7 +444,7 @@ public final class ImmediateVboUploader {
         }
         boolean ok = false;
         try {
-            GL30.glBindVertexArray(vao);
+            GlStateCache.bindVertexArray(vao);
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, ringVboId);
             if (quadEboId > 0) {
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, quadEboId);
@@ -455,15 +458,18 @@ public final class ImmediateVboUploader {
                 OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
             } catch (Exception | LinkageError ignored) {
             }
-            try {
-                GL30.glBindVertexArray(0);
-            } catch (Exception | LinkageError ignored) {
+            if (!ok) {
+                try {
+                    GlStateCache.unbindVertexArray();
+                } catch (Exception | LinkageError ignored) {
+                }
             }
             try {
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             } catch (Exception | LinkageError ignored) {
             }
             if (!ok) {
+                GlStateCache.onVaoDeleted(vao);
                 GlStateCache.deleteVaoSafe(vao);
             }
         }
@@ -592,7 +598,9 @@ public final class ImmediateVboUploader {
     private static void deleteCachedVaos() {
         for (Integer vao : VAO_CACHE.values()) {
             if (vao != null && vao.intValue() > 0) {
-                GlStateCache.deleteVaoSafe(vao.intValue());
+                int vaoId = vao.intValue();
+                GlStateCache.onVaoDeleted(vaoId);
+                GlStateCache.deleteVaoSafe(vaoId);
             }
         }
         VAO_CACHE.clear();

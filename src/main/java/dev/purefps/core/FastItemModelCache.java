@@ -82,6 +82,7 @@ public final class FastItemModelCache {
 
     private static int arenaVboId = -1;
     private static int arenaVaoId = -1;
+    private static int arenaVaoEboId = -1;
     private static int arenaCapacityVerts = 0;
     private static int arenaUsedVerts = 0;
 
@@ -140,7 +141,6 @@ public final class FastItemModelCache {
 
         // Rejet rapide hors cache des modèles dynamiques / moddés (ne pollue JAMAIS CACHE)
         if (model.isBuiltInRenderer()
-                || model instanceof WeightedBakedModel
                 || model instanceof ISmartItemModel
                 || model instanceof ISmartBlockModel) {
             return false;
@@ -385,6 +385,7 @@ public final class FastItemModelCache {
 
     private static CachedVboSlices inspectStaticModel(IBakedModel model) {
         if (!(model instanceof SimpleBakedModel)
+                && model.getClass() != WeightedBakedModel.class
                 && !model.getClass().getName().startsWith("net.minecraftforge.client.model.")) {
             return null;
         }
@@ -744,9 +745,12 @@ public final class FastItemModelCache {
         boolean boundVao = false;
         try {
             // Prépare l'EBO partagé avant de lier le VAO afin de ne pas polluer le VAO courant
+            GlStateCache.unbindVertexArray();
             int eboId = QuadIndexBuffer.ensureIndexBufferReady(QuadIndexBuffer.MAX_USHORT_VERTICES);
             if (eboId <= 0) {
+                GlStateCache.onVaoDeleted(arenaVaoId);
                 arenaVaoId = GlStateCache.deleteVaoSafe(arenaVaoId);
+                arenaVaoEboId = -1;
                 vaoFailed = true;
                 return;
             }
@@ -757,12 +761,12 @@ public final class FastItemModelCache {
                 vaoFailed = true;
                 return;
             }
-            GL30.glBindVertexArray(arenaVaoId);
+            GlStateCache.bindVertexArray(arenaVaoId);
             boundVao = true;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
             GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
             enableAndBindItemPointers();
-            GL30.glBindVertexArray(0);
+            arenaVaoEboId = eboId;
             boundVao = false;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         } catch (RuntimeException | Error t) {
@@ -772,7 +776,7 @@ public final class FastItemModelCache {
             }
             if (boundVao) {
                 try {
-                    GL30.glBindVertexArray(0);
+                    GlStateCache.unbindVertexArray();
                 } catch (Exception | LinkageError ignored2) {
                 }
             }
@@ -781,7 +785,9 @@ public final class FastItemModelCache {
             } catch (Exception | LinkageError ignored2) {
             }
             GlStateCache.invalidateArrayBuffer();
+            GlStateCache.onVaoDeleted(arenaVaoId);
             arenaVaoId = GlStateCache.deleteVaoSafe(arenaVaoId);
+            arenaVaoEboId = -1;
             vaoFailed = true;
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
@@ -794,8 +800,12 @@ public final class FastItemModelCache {
             return false;
         }
         if (gl32BaseVertexSupported && arenaVaoId > 0 && !vaoFailed) {
-            GL30.glBindVertexArray(arenaVaoId);
-            try {
+            int readyEbo = QuadIndexBuffer.ensureIndexBufferReady(QuadIndexBuffer.MAX_USHORT_VERTICES);
+            if (readyEbo > 0 && arenaVaoEboId != readyEbo) {
+                rebuildArenaVao();
+            }
+            if (readyEbo > 0 && arenaVaoId > 0 && !vaoFailed) {
+                GlStateCache.bindVertexArray(arenaVaoId);
                 int remaining = vertCount;
                 int base = firstVert;
                 while (remaining > 0) {
@@ -808,11 +818,10 @@ public final class FastItemModelCache {
                     remaining -= sliceVerts;
                 }
                 return true;
-            } finally {
-                GL30.glBindVertexArray(0);
             }
         }
 
+        GlStateCache.unbindVertexArray();
         int eboId = QuadIndexBuffer.ensureIndexBufferReady(QuadIndexBuffer.MAX_USHORT_VERTICES);
         if (eboId <= 0) {
             return false;
@@ -847,14 +856,11 @@ public final class FastItemModelCache {
 
     static void drawItemTrianglesVboOrVao(int vboId, int vaoId, int firstVert, int vertCount) {
         if (vaoId > 0) {
-            GL30.glBindVertexArray(vaoId);
-            try {
-                GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, vertCount);
-            } finally {
-                GL30.glBindVertexArray(0);
-            }
+            GlStateCache.bindVertexArray(vaoId);
+            GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, vertCount);
             return;
         }
+        GlStateCache.unbindVertexArray();
         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
         try {
             enableAndBindItemPointers();
@@ -881,7 +887,9 @@ public final class FastItemModelCache {
         TEMP_ANIM_MASKS[0] = 0L;
         TEMP_ANIM_MASKS[1] = 0L;
         tempSingleTintIndex = -2;
+        GlStateCache.onVaoDeleted(arenaVaoId);
         arenaVaoId = GlStateCache.deleteVaoSafe(arenaVaoId);
+        arenaVaoEboId = -1;
         arenaVboId = GlStateCache.deleteBufferSafe(arenaVboId);
     }
 }

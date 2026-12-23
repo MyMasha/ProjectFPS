@@ -205,7 +205,7 @@ public final class MenuCursorRenderer {
                     if (caps.OpenGL30) {
                         vao = GL30.glGenVertexArrays();
                         if (vao > 0) {
-                            GL30.glBindVertexArray(vao);
+                            GlStateCache.bindVertexArray(vao);
                             boundVao = true;
                             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vbo);
                             OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
@@ -213,7 +213,7 @@ public final class MenuCursorRenderer {
                             GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
                             GL11.glVertexPointer(2, GL11.GL_FLOAT, 16, 0L);
                             GL11.glTexCoordPointer(2, GL11.GL_FLOAT, 16, 8L);
-                            GL30.glBindVertexArray(0);
+                            GlStateCache.unbindVertexArray();
                             boundVao = false;
                         } else {
                             vao = -1;
@@ -230,7 +230,7 @@ public final class MenuCursorRenderer {
         } catch (Exception | LinkageError ignored) {
             if (boundVao) {
                 try {
-                    GL30.glBindVertexArray(0);
+                    GlStateCache.unbindVertexArray();
                 } catch (Exception | LinkageError ignored2) {
                 }
             }
@@ -299,7 +299,7 @@ public final class MenuCursorRenderer {
 
             int mode = ensureQuadGeometry();
             if (mode == 1 && quadVaoId > 0) {
-                GL30.glBindVertexArray(quadVaoId);
+                GlStateCache.bindVertexArray(quadVaoId);
                 boundVao = true;
             } else if (mode == 2 && quadVboId > 0) {
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, quadVboId);
@@ -342,7 +342,7 @@ public final class MenuCursorRenderer {
         } finally {
             if (boundVao) {
                 try {
-                    GL30.glBindVertexArray(0);
+                    GlStateCache.unbindVertexArray();
                 } catch (Exception | LinkageError ignored) {
                 }
             }
