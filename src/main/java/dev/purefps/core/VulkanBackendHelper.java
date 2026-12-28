@@ -637,6 +637,30 @@ public final class VulkanBackendHelper {
         return flag;
     }
 
+    /** Écrit une fois dans le journal ce qui explique le plus souvent un FPS trop bas. */
+    public static void logGraphicsSetup() {
+        try {
+            String renderer = GL11.glGetString(GL11.GL_RENDERER);
+            net.minecraft.client.settings.GameSettings gs = net.minecraft.client.Minecraft.getMinecraft().gameSettings;
+            MashLog.info("[FPS] Carte graphique utilisée : " + renderer + " | OpenGL " + GL11.glGetString(GL11.GL_VERSION)
+                    + " | " + Display.getWidth() + "x" + Display.getHeight()
+                    + " | distance " + gs.renderDistanceChunks + " chunks | limite " + gs.limitFramerate
+                    + " | VSync " + gs.enableVsync + " | graphismes " + (gs.fancyGraphics ? "détaillés" : "rapides"));
+            if (isSlowRenderer(renderer)) {
+                MashLog.info("[FPS] Attention : le jeu n'utilise pas de carte graphique dédiée, les FPS seront limités.");
+            }
+        } catch (Exception | LinkageError e) {
+            MashLog.warnOnce("Lecture de la carte graphique", e);
+        }
+    }
+
+    /** Rendu logiciel ou puce Intel intégrée (les cartes Intel Arc sont des cartes dédiées). */
+    static boolean isSlowRenderer(String renderer) {
+        String r = renderer == null ? "" : renderer.toLowerCase(Locale.ROOT);
+        return r.contains("gdi generic") || r.contains("llvmpipe") || r.contains("lavapipe") || r.contains("swiftshader")
+                || (r.contains("intel") && !r.contains("arc"));
+    }
+
     public static boolean isVulkanActive() {
         if (cachedZinkState == 0) {
             try {

@@ -137,6 +137,11 @@ public final class MixinBridges {
     /**
      * Accès direct O(1) à ViewFrustum.getRenderChunk(BlockPos) sans allouer de BlockPos.
      */
+    public interface SealedCavityAccess {
+        /** Renvoie vrai une seule fois si la section cachait une cavité fermée, puis oublie l'information. */
+        boolean purefps$takeSealedCavity();
+    }
+
     public interface FastViewFrustumAccess {
         net.minecraft.client.renderer.chunk.RenderChunk purefps$getRenderChunk(int blockX, int blockY, int blockZ);
     }

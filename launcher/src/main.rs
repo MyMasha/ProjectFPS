@@ -24,7 +24,7 @@ use config::{
     load_microsoft_account, load_modules_json, public_account_views, remove_microsoft_account,
     sanitize_offline_username, sanitize_quick_server_entry, sanitize_resolution,
     sanitize_server_address, sanitize_server_name, save_all_client_configs,
-    save_custom_profile_entry, save_launcher_prefs, save_microsoft_account,
+    save_custom_profile_entry, save_launcher_prefs, save_microsoft_account, update_existing_microsoft_account,
     switch_microsoft_account, sync_pure_settings_to_modules_json, CustomProfile,
     CustomProfileSummary, InstanceFlavor, LaunchMode, LauncherPrefs, MicrosoftAccount,
     PublicAccountView, PureClientSettings, PureProfile, QuickServerEntry, MAX_CUSTOM_SERVERS,
@@ -34,6 +34,7 @@ use events::{IpcCommand, MAX_IPC_PAYLOAD_BYTES};
 use fs_utils::{ends_with_ci, is_regular_file, starts_with_ci};
 use mods_manager::InstalledModEntry;
 use platform::{is_unc_or_control_path, SingleInstanceGuard, SystemTray};
+use MashClient::i18n;
 use runner::{
     auto_fetch_mod_jar_if_needed, offline_uuid_hex, run_direct_jvm_blocking, CrashReportInfo,
 };
@@ -376,6 +377,32 @@ fn build_webview_push_script(serialized: &str) -> String {
     script
 }
 
+/// Langue de l'interface, tenue à jour par `Controller::push_full_state`.
+static UI_IN_ENGLISH: AtomicBool = AtomicBool::new(false);
+
+/// Traduit les messages du launcher ; dans un état complet, les données du joueur ne sont pas touchées.
+fn translate_payload(payload: &mut serde_json::Value) {
+    match payload.get_mut("data") {
+        Some(data) => {
+            for key in ["update", "launch_progress", "java_status_label"] {
+                if let Some(v) = data.get_mut(key) {
+                    i18n::translate_json(v);
+                }
+            }
+        }
+        None => i18n::translate_json(payload),
+    }
+}
+
+/// Dates de modification de `purefps.properties` et `mashclient_modules.json`.
+type ConfigStamp = [Option<std::time::SystemTime>; 2];
+
+fn config_stamp(game_dir: &str) -> ConfigStamp {
+    let cfg = Path::new(game_dir).join("config");
+    ["purefps.properties", "mashclient_modules.json"]
+        .map(|f| std::fs::metadata(cfg.join(f)).and_then(|m| m.modified()).ok())
+}
+
 struct Controller {
     prefs: LauncherPrefs,
     settings: PureClientSettings,
@@ -398,6 +425,9 @@ struct Controller {
     launch_progress: LaunchProgressInfo,
     active_game_pid: Arc<AtomicU32>,
     manual_diag_flag: Arc<AtomicBool>,
+    /// Renouvelé à chaque lancement : annuler l'ancien ne peut jamais toucher le suivant.
+    launch_cancel: Arc<AtomicBool>,
+    config_stamp: ConfigStamp,
     hidden_in_tray: bool,
     curtain_id: u64,
     curtain_active: bool,
@@ -476,6 +506,8 @@ impl Controller {
             launch_progress: LaunchProgressInfo::inactive(),
             active_game_pid: Arc::new(AtomicU32::new(0)),
             manual_diag_flag: Arc::new(AtomicBool::new(false)),
+            launch_cancel: Arc::new(AtomicBool::new(false)),
+            config_stamp: config_stamp(&active_dir),
             hidden_in_tray: false,
             curtain_id: 0,
             curtain_active: false,
@@ -507,9 +539,43 @@ impl Controller {
         runtimes::resolve_active_game_dir(&self.prefs)
     }
 
-    fn save_active_configs(&self) -> Result<(), String> {
+    fn save_active_configs(&mut self) -> Result<(), String> {
         let active_dir = self.active_game_dir();
-        save_all_client_configs(&active_dir, &self.settings, &self.modules_json)
+        let res = save_all_client_configs(&active_dir, &self.settings, &self.modules_json);
+        if let Err(ref e) = res {
+            eprintln!("[MashClient] Réglages non enregistrés : {e}");
+        }
+        self.config_stamp = config_stamp(&active_dir);
+        res
+    }
+
+    /// Reprend les réglages modifiés depuis le jeu avant d'y appliquer un changement fait dans le launcher.
+    fn absorb_game_side_config_changes(&mut self) {
+        if self.game_running && config_stamp(&self.active_game_dir()) != self.config_stamp {
+            self.pull_newer_watched_configs_and_reload();
+        }
+    }
+
+    fn cancel_pending_launch(&mut self) {
+        if self.active_game_pid.load(Ordering::Acquire) == 0 {
+            self.launch_cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// Refuse une action qui remplacerait des fichiers utilisés par le jeu en cours.
+    fn reject_while_session_busy(&self, webview: &wry::WebView) -> bool {
+        if !self.is_session_busy() {
+            return false;
+        }
+        Self::push_toast(
+            webview,
+            self.tr(
+                "Fermez d'abord Minecraft : cette action est impossible pendant une partie ou un lancement.",
+                "Close Minecraft first: this cannot be done while the game is running or launching.",
+            ),
+            true,
+        );
+        true
     }
 
     fn require_offline_unlocked(&self, webview: &wry::WebView) -> bool {
@@ -667,6 +733,7 @@ impl Controller {
         }
         self.settings = settings;
         self.modules_json = modules_json;
+        self.config_stamp = config_stamp(&active_dir_str);
         self.installed_mods = mods_manager::list_installed_mods(&active_dir_str);
     }
 
@@ -696,12 +763,21 @@ impl Controller {
     }
 
     fn push_webview_event(webview: &wry::WebView, payload: &WebviewPushPayload<'_>) {
-        if let Ok(serialized) = serde_json::to_string(payload) {
+        let serialized = if UI_IN_ENGLISH.load(Ordering::Relaxed) {
+            serde_json::to_value(payload).and_then(|mut v| {
+                translate_payload(&mut v);
+                serde_json::to_string(&v)
+            })
+        } else {
+            serde_json::to_string(payload)
+        };
+        if let Ok(serialized) = serialized {
             let _ = webview.evaluate_script(&build_webview_push_script(&serialized));
         }
     }
 
     fn push_full_state(&self, webview: &wry::WebView) {
+        UI_IN_ENGLISH.store(self.prefs.language != "fr", Ordering::Relaxed);
         if self.hidden_in_tray {
             return;
         }
@@ -906,7 +982,8 @@ impl Controller {
         self.reset_curtain_state(false, false);
         self.launch_progress = LaunchProgressInfo::inactive();
 
-        Self::set_webview_suspended(webview, false);
+        // Pendant une partie, l'animation WebGL reste coupée : elle prendrait la carte graphique au jeu.
+        Self::set_webview_suspended(webview, self.game_running);
         Self::push_plunge_command(webview, "reset");
         self.push_launch_progress(webview);
         self.push_full_state(webview);
@@ -970,6 +1047,8 @@ fn begin_singularity_launch_now(
 
     let game_pid_arc = Arc::clone(&ctrl.active_game_pid);
     let manual_diag_arc = Arc::clone(&ctrl.manual_diag_flag);
+    ctrl.launch_cancel = Arc::new(AtomicBool::new(false));
+    let cancel_arc = Arc::clone(&ctrl.launch_cancel);
     let is_fr = ctrl.prefs.language == "fr";
 
     match ctrl.prefs.launch_mode {
@@ -1019,7 +1098,11 @@ fn begin_singularity_launch_now(
                 });
                 let active_acc = match refreshed {
                     Ok(fresh) => {
-                        let _ = save_microsoft_account(&fresh);
+                        if let Err(e) = update_existing_microsoft_account(&fresh) {
+                            let _ = p.send_event(AppEvent::LogLine(format!(
+                                "[MashClient] Session Microsoft renouvelée mais non enregistrée : {e}"
+                            )));
+                        }
                         fresh
                     }
                     Err(err_msg) => {
@@ -1056,6 +1139,7 @@ fn begin_singularity_launch_now(
                     p.clone(),
                     game_pid_arc,
                     manual_diag_arc,
+                    cancel_arc,
                 ) {
                     let _ = p.send_event(AppEvent::LaunchAborted(e));
                 }
@@ -1088,6 +1172,7 @@ fn begin_singularity_launch_now(
                     p.clone(),
                     game_pid_arc,
                     manual_diag_arc,
+                    cancel_arc,
                 ) {
                     let _ = p.send_event(AppEvent::LaunchAborted(e));
                 }
@@ -1264,6 +1349,11 @@ impl IpcContext<'_> {
     }
 
     fn on_close(&mut self) -> IpcOutcome {
+        if self.ctrl.game_running {
+            // Le launcher surveille la partie (plantages, réglages) : il reste disponible près de l'horloge.
+            return self.on_minimize_to_tray();
+        }
+        self.ctrl.cancel_pending_launch();
         self.ctrl.auth_cancel.store(true, Ordering::Release);
         IpcOutcome::ExitApp
     }
@@ -1275,12 +1365,24 @@ impl IpcContext<'_> {
         self.ctrl.settings.apply_profile(target);
         self.ctrl.active_custom_profile_id = None;
         sync_pure_settings_to_modules_json(&self.ctrl.settings, &mut self.ctrl.modules_json);
+        if !self.ctrl.game_running {
+            let dir = self.ctrl.active_game_dir();
+            self.ctrl.settings.apply_profile_to_options_txt(&dir);
+        }
         if let Err(e) = self.ctrl.save_active_configs() {
             Controller::push_toast(self.webview, &e, true);
         } else {
             Controller::push_toast(
                 self.webview,
-                &format!("Profil '{}' synchronisé.", target.id().to_uppercase()),
+                &format!(
+                    "Profil '{}' appliqué{}.",
+                    target.id().to_uppercase(),
+                    match (self.ctrl.game_running, target) {
+                        (true, _) => " (réglages graphiques : à changer aussi dans le jeu)",
+                        (_, PureProfile::Fps) => " : distance de rendu 8 max, graphismes rapides, FPS illimités",
+                        _ => "",
+                    }
+                ),
                 false,
             );
         }
@@ -1773,6 +1875,7 @@ impl IpcContext<'_> {
                 self.ctrl.prefs.libraries_dir = p.join("libraries").to_string_lossy().into_owned();
                 self.ctrl.prefs.assets_dir = p.join("assets").to_string_lossy().into_owned();
                 self.ctrl.prefs.game_dir = valid_dir;
+                self.ctrl.prefs.game_dir_user_set = true;
                 self.ctrl.reload_active_instance_state();
                 let _ = save_launcher_prefs(&self.ctrl.prefs);
                 self.ctrl.push_full_state(self.webview);
@@ -2072,7 +2175,9 @@ impl IpcContext<'_> {
     }
 
     fn on_install_update(&mut self) -> IpcOutcome {
-        if self.ctrl.update_view.status == "downloading" {
+        if self.ctrl.update_view.status == "downloading"
+            || self.ctrl.reject_while_session_busy(self.webview)
+        {
             return IpcOutcome::Continue;
         }
         let Some(plan) = self.ctrl.pending_update.clone() else {
@@ -2094,6 +2199,9 @@ impl IpcContext<'_> {
     }
 
     fn on_restart_launcher(&mut self) -> IpcOutcome {
+        if self.ctrl.reject_while_session_busy(self.webview) {
+            return IpcOutcome::Continue;
+        }
         self.single_instance.release();
         match restart_launcher_process() {
             Ok(()) => {
@@ -2145,6 +2253,7 @@ impl IpcContext<'_> {
     }
 
     fn on_abort_launch_curtain(&mut self) -> IpcOutcome {
+        self.ctrl.cancel_pending_launch();
         self.ctrl
             .restore_normal_window(self.window, self.webview, self.tray);
         IpcOutcome::Continue
@@ -2154,6 +2263,7 @@ impl IpcContext<'_> {
 /// Routeur IPC exhaustif et extensible : chaque variante validée d'`IpcCommand` est
 /// acheminée vers son gestionnaire métier dédié sur `IpcContext`.
 fn dispatch_ipc(cmd: IpcCommand, ctx: &mut IpcContext<'_>) -> IpcOutcome {
+    ctx.ctrl.absorb_game_side_config_changes();
     match cmd {
         // Window & Lifecycle
         IpcCommand::UiReady => ctx.on_ui_ready(),
@@ -2516,7 +2626,14 @@ fn main() -> wry::Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => request_exit(&ctrl, control_flow),
+            } => {
+                if ctrl.game_running {
+                    ctrl.suspend_to_system_tray(&window, &webview, &tray, true);
+                } else {
+                    ctrl.cancel_pending_launch();
+                    request_exit(&ctrl, control_flow);
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::Focused(false),
                 ..
@@ -2636,7 +2753,26 @@ fn main() -> wry::Result<()> {
                     }
                     match result {
                         Ok(acc) => {
-                            let _ = save_microsoft_account(&acc);
+                            // Sans `flow_id`, c'est un simple rafraîchissement : un compte retiré entre-temps le reste.
+                            let saved = if flow_id.is_some() {
+                                save_microsoft_account(&acc).map(|()| true)
+                            } else {
+                                update_existing_microsoft_account(&acc)
+                            };
+                            match saved {
+                                Ok(true) => {}
+                                Ok(false) => return,
+                                Err(e) => {
+                                    ctrl.active_challenge = None;
+                                    ctrl.push_full_state(&webview);
+                                    Controller::push_toast(
+                                        &webview,
+                                        &format!("Compte Microsoft non enregistré : {e}"),
+                                        true,
+                                    );
+                                    return;
+                                }
+                            }
                             ctrl.refresh_accounts_cache();
                             ctrl.active_challenge = None;
                             ctrl.prefs.launch_mode = LaunchMode::DirectMicrosoft;
@@ -2831,6 +2967,8 @@ fn main() -> wry::Result<()> {
                             || !window.is_visible()
                         {
                             ctrl.restore_normal_window(&window, &webview, &tray);
+                        } else {
+                            Controller::set_webview_suspended(&webview, false);
                         }
                     }
                     ctrl.push_full_state(&webview);
@@ -2899,6 +3037,17 @@ fn main() -> wry::Result<()> {
                             ctrl.restore_normal_window(&window, &webview, &tray);
                         }
                     }
+                }
+                AppEvent::LaunchAborted(err_msg) if err_msg == runner::LAUNCH_CANCELLED => {
+                    ctrl.game_running = false;
+                    ctrl.launch_progress = LaunchProgressInfo::inactive();
+                    ctrl.push_launch_progress(&webview);
+                    ctrl.push_full_state(&webview);
+                    Controller::push_toast(
+                        &webview,
+                        ctrl.tr("Lancement annulé.", "Launch cancelled."),
+                        false,
+                    );
                 }
                 AppEvent::LaunchAborted(err_msg) => {
                     ctrl.game_running = false;

@@ -238,8 +238,9 @@ public abstract class MixinMinecraft {
         }
         PureFPSConfig.syncStartupGameSettingsIfNeeded();
         if (Display.isCreated()) {
-            Display.setTitle(dev.purefps.core.VulkanBackendHelper.getWindowTitle("1.0.0"));
+            Display.setTitle(dev.purefps.core.VulkanBackendHelper.getWindowTitle(dev.purefps.PureFPSMod.VERSION));
         }
+        dev.purefps.core.VulkanBackendHelper.logGraphicsSetup();
         BorderlessWindowHelper.ensureMenuCursorVisible();
         dev.purefps.core.ClientHangWatchdog.markStartupComplete();
     }

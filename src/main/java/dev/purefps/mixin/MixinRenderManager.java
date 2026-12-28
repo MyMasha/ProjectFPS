@@ -1,5 +1,7 @@
 package dev.purefps.mixin;
 
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.GpuUploadBudget;
@@ -135,5 +137,14 @@ public abstract class MixinRenderManager {
         }
 
         return true;
+    }
+
+    @Inject(method = "renderDebugBoundingBox", at = @At("HEAD"), cancellable = true)
+    private void purefps$customHitbox(
+            Entity entity, double x, double y, double z, float yaw, float partialTicks, CallbackInfo ci
+    ) {
+        if (dev.purefps.client.ComfortModules.renderHitbox(entity, x, y, z, partialTicks)) {
+            ci.cancel();
+        }
     }
 }

@@ -1,5 +1,6 @@
 package dev.purefps.gui;
 
+import dev.purefps.client.ClientEventBridge;
 import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.client.ui.SmoothFontRenderer;
@@ -1631,7 +1632,7 @@ public class GuiMashClientMenu extends GuiScreen {
             this.mc.displayGuiScreen(this.parentScreen);
             return;
         }
-        if (keyCode == Keyboard.KEY_RSHIFT) {
+        if (keyCode == ClientEventBridge.MENU_KEY.getKeyCode() && keyCode != 0) {
             if (!Keyboard.isRepeatEvent()) {
                 this.mc.displayGuiScreen(this.parentScreen);
             }

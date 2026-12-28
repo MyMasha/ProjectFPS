@@ -55,6 +55,7 @@ jobs:
           echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
           sed -i "s/^version=.*/version=${CLEAN_VER}/" gradle.properties
+          sed -i -E "s/(String VERSION = \")[^\"]+/\1${CLEAN_VER}/" src/main/java/dev/purefps/PureFPSMod.java
           chmod +x ./gradlew
           ./gradlew test remapJar --no-daemon \
             -Dorg.gradle.java.home="${JAVA_HOME_17_X64}" \

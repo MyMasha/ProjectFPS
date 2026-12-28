@@ -1,6 +1,7 @@
 package dev.purefps;
 
 import dev.purefps.client.ClientEventBridge;
+import dev.purefps.client.ComfortModules;
 import dev.purefps.client.audio.LowLatencyAudioConfigurator;
 import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.command.PureFPSCommand;
@@ -11,6 +12,7 @@ import dev.purefps.core.VulkanBackendHelper;
 import dev.purefps.module.MashModules;
 import net.minecraftforge.client.ClientCommandHandler;
 import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.fml.client.registry.ClientRegistry;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.common.event.FMLInitializationEvent;
 import net.minecraftforge.fml.common.event.FMLPreInitializationEvent;
@@ -74,7 +76,9 @@ public class PureFPSMod {
         ClientHangWatchdog.markPhase("FML:init", true);
         if (MinecraftForge.EVENT_BUS != null) {
             MinecraftForge.EVENT_BUS.register(new ClientEventBridge());
+            MinecraftForge.EVENT_BUS.register(new ComfortModules());
         }
+        ClientRegistry.registerKeyBinding(ClientEventBridge.MENU_KEY);
         PureFPSCommand cmd = new PureFPSCommand();
         commandInstance = cmd;
         if (ClientCommandHandler.instance != null) {

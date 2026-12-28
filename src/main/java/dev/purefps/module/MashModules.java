@@ -1,5 +1,8 @@
 package dev.purefps.module;
 
+import dev.purefps.core.MashLog;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
@@ -51,6 +54,7 @@ public final class MashModules {
     private static boolean loadingConfig = false;
     private static volatile boolean dirty = false;
     private static volatile File modulesFile = null;
+    private static volatile long knownFileMtime = 0L;
 
     // Références rapides aux modules principaux
     public static MashModule MOD_CROSSHAIR;
@@ -95,12 +99,12 @@ public final class MashModules {
             HUD_MODULES.clear();
             BY_ID.clear();
 
-            registerAll65HudModules();
-            registerAll30PvpModules();
-            registerAll35VisualModules();
-            registerAll25HypixelModules();
-            registerAll20WorldModules();
-            registerAll25EngineModules();
+            registerHudModules();
+            registerPvpModules();
+            registerVisualModules();
+            registerHypixelModules();
+            registerWorldModules();
+            registerEngineModules();
 
             registered = true;
         } finally {
@@ -321,11 +325,12 @@ public final class MashModules {
         }
         dirty = false;
         final File target = modulesFile;
-        // Déporter la sérialisation Gson (203 modules) sur le thread IO : 0 ms de stall sur le thread de rendu
+        // Déporter la sérialisation Gson (tous les modules) sur le thread IO : 0 ms de stall sur le thread de rendu
         IO_EXECUTOR.execute(() -> {
             try {
                 writeStringToFile(target, serializeToJsonString());
-            } catch (Exception | LinkageError ignored) {
+            } catch (Exception | LinkageError e) {
+                MashLog.warnOnce("Enregistrement des modules", e);
             }
         });
         PureFPSConfig.saveIfDirty();
@@ -358,6 +363,33 @@ public final class MashModules {
         }
     }
 
+    /**
+     * Applique en jeu les réglages changés depuis le launcher. Une modification faite en jeu et pas
+     * encore enregistrée reste prioritaire.
+     */
+    public static void reloadIfChangedOnDisk() {
+        File file = modulesFile;
+        if (file == null || dirty) {
+            return;
+        }
+        boolean modulesChanged = differsFromKnown(file);
+        if (modulesChanged) {
+            synchronized (FILE_IO_LOCK) {
+                modulesChanged = differsFromKnown(file);
+            }
+        }
+        boolean configChanged = PureFPSConfig.reloadIfChangedOnDisk();
+        if (modulesChanged || configChanged) {
+            loadNow();
+            reloadRenderersIfInWorld();
+        }
+    }
+
+    private static boolean differsFromKnown(File file) {
+        long mtime = file.lastModified();
+        return mtime != 0L && mtime != knownFileMtime;
+    }
+
     public static void loadNow() {
         ensureRegistered();
         if (modulesFile == null || !modulesFile.isFile()) {
@@ -370,6 +402,7 @@ public final class MashModules {
         try {
             byte[] rawBytes;
             synchronized (FILE_IO_LOCK) {
+                knownFileMtime = modulesFile.lastModified();
                 try (FileInputStream fis = new FileInputStream(modulesFile)) {
                     rawBytes = PureFPSIo.readAllBytesBounded(fis, MAX_MODULES_JSON_BYTES);
                 }
@@ -386,7 +419,14 @@ public final class MashModules {
                     applyModulesFromRoot(root);
                 }
             }
-        } catch (Exception | LinkageError ignored) {
+        } catch (Exception | LinkageError e) {
+            MashLog.warnOnce("Lecture de mashclient_modules.json (copie gardée en .corrupt.bak)", e);
+            try {
+                Files.copy(modulesFile.toPath(), new File(modulesFile.getPath() + ".corrupt.bak").toPath(),
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (Exception | LinkageError copyError) {
+                MashLog.warnOnce("Copie de secours de mashclient_modules.json", copyError);
+            }
         } finally {
             suppressCallbacks = false;
         }
@@ -464,7 +504,10 @@ public final class MashModules {
             return;
         }
         synchronized (FILE_IO_LOCK) {
-            PureFPSIo.writeAtomicUtf8(file, content);
+            if (!PureFPSIo.writeAtomicUtf8(file, content)) {
+                MashLog.warnOnce("Enregistrement de " + file.getName(), null);
+            }
+            knownFileMtime = file.lastModified();
         }
     }
 
@@ -952,7 +995,7 @@ public final class MashModules {
     // =========================================================================
     // 1. 65 MODULES HUD
     // =========================================================================
-    private static void registerAll65HudModules() {
+    private static void registerHudModules() {
         MashModule m;
 
         // 1..10
@@ -1113,7 +1156,7 @@ public final class MashModules {
     // =========================================================================
     // 2. 30 MODULES PVP & CAMÉRA
     // =========================================================================
-    private static void registerAll30PvpModules() {
+    private static void registerPvpModules() {
         MashModule m;
 
         MOD_CROSSHAIR = regMod("pvp_crosshair", "Réticule", "Viseur personnalisé : forme, taille, écart, contour et couleur sur cible", "crosshair curseur viseur point croix", MashCategory.PVP, false);
@@ -1154,15 +1197,12 @@ public final class MashModules {
         MOD_TOGGLE_SPRINT = regMod("pvp_toggle_sprint", "Toggle Sprint", "Maintient la course ou le sneak d'une simple pression", "toggle sprint sneak course auto", MashCategory.PVP, true);
         MOD_TOGGLE_SPRINT.addSetting(new MashSetting.BooleanSetting("sprint_on", "Sprint maintenu", "Active la course par bascule", true));
         MOD_TOGGLE_SPRINT.addSetting(new MashSetting.BooleanSetting("sneak_on", "Sneak maintenu", "Relâché automatiquement à l'ouverture d'un menu", false));
-        MOD_TOGGLE_SPRINT.addSetting(new MashSetting.BooleanSetting("fly_keep", "Actif en vol", "Conserve le sprint en vol", true));
 
         MOD_HIT_COLOR = regMod("pvp_hit_color", "Couleur de coup", "Modifie la teinte sur les entités touchées", "hit color damage flash rouge impact", MashCategory.PVP, false);
         MOD_HIT_COLOR.addSetting(new MashSetting.ColorSetting("tint_col", "Couleur", "Teinte et opacité à l'impact", 0x66FF2A2A, false));
-        MOD_HIT_COLOR.addSetting(new MashSetting.BooleanSetting("tint_armor", "Colorer l'armure", "Applique la teinte aux armures", true));
 
         MOD_LOW_FIRE = regMod("pvp_low_fire", "Feu bas", "Abaisse les flammes en vue subjective", "low fire feu bas flammes", MashCategory.PVP, true);
         MOD_LOW_FIRE.addSetting(new MashSetting.NumberSetting("fire_height", "Hauteur", "Décalage vertical des flammes", -0.26F, -0.55F, 0.00F, 0.02F, ""));
-        MOD_LOW_FIRE.addSetting(new MashSetting.BooleanSetting("hide_creative", "Masquer en Créatif", "Cache le feu en mode Créatif", true));
 
         MOD_NO_HURTCAM = regMod("pvp_no_hurtcam", "HurtCam", "Réduit ou désactive l'inclinaison d'écran lors d'un dégât", "no hurtcam shake tremblement degats", MashCategory.PVP, false);
         MOD_NO_HURTCAM.addSetting(new MashSetting.NumberSetting("shake_pct", "Intensité", "0% désactive la secousse, 100% garde Vanilla", 0.0F, 0.0F, 100.0F, 5.0F, "%"));
@@ -1173,20 +1213,12 @@ public final class MashModules {
         MOD_VIEWMODEL.addSetting(new MashSetting.NumberSetting("offset_z", "Profondeur Z", "Distance caméra", 0.0F, -0.80F, 0.80F, 0.02F, ""));
         MOD_VIEWMODEL.addSetting(new MashSetting.NumberSetting("item_scale", "Échelle", "Taille de l'objet", 1.0F, 0.50F, 1.50F, 0.05F, "x"));
 
-        m = regMod("pvp_old_animations", "Animations 1.7", "Animations classiques de parade, d'arc et de consommation", "1.7 old animations blockhit", MashCategory.PVP, true);
-        m.addSetting(new MashSetting.BooleanSetting("block_hit", "Block-hit 1.7", "Animation classique d'épée en parade", true));
-        m.addSetting(new MashSetting.BooleanSetting("bow_17", "Arc 1.7", "Tenue d'arc style 1.7", true));
-        m.addSetting(new MashSetting.BooleanSetting("eat_17", "Nourriture 1.7", "Animation classique en mangeant", true));
-
         m = regMod("pvp_hitbox", "Hitboxes", "Personnalise le cadre des boîtes de collision (F3+B)", "hitbox hitboxes collision f3b", MashCategory.PVP, false);
         m.addSetting(new MashSetting.ColorSetting("box_col", "Couleur", "Couleur du cadre 3D", 0xFFFFFFFF, false));
         m.addSetting(new MashSetting.BooleanSetting("eye_line", "Hauteur des yeux", "Affiche la ligne rouge des yeux", true));
         m.addSetting(new MashSetting.BooleanSetting("look_vec", "Direction du regard", "Affiche le vecteur de visée", false));
 
         // 11..30 PvP
-        m = regMod("pvp_particles_mult", "Particules de coup", "Augmente le nombre de particules Crit et Sharpness", "particles multiplier crit sharpness", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.NumberSetting("mult", "Multiplicateur", "Facteur de particules par coup", 2.0F, 1.0F, 4.0F, 1.0F, "x"));
-        m.addSetting(new MashSetting.BooleanSetting("always_sharp", "Sharpness constant", "Affiche les particules bleues sur chaque coup", false));
 
         MOD_FREELOOK = regMod("pvp_freelook", "Freelook", "Rotation libre à 360° autour du joueur sans changer de cap", "freelook perspective 360 alt camera", MashCategory.PVP, true);
         MOD_FREELOOK.addSetting(new MashSetting.KeybindSetting("keybind", "Touche", "Maintenir pour activer la vue libre", Keyboard.KEY_LMENU));
@@ -1198,60 +1230,23 @@ public final class MashModules {
         MOD_BOW_CHARGE = regMod("pvp_bow_charge_tint", "Jauge d'arc", "Indicateur de tension sous le viseur en bandant un arc", "bow charge arc tension", MashCategory.PVP, true);
         MOD_BOW_CHARGE.addSetting(new MashSetting.NumberSetting("radius", "Rayon", "Écart autour du viseur", 10.0F, 5.0F, 24.0F, 1.0F, "px"));
 
-        m = regMod("pvp_shield_sword_pos", "Hauteur de parade", "Abaisse légèrement l'épée lors du clic droit", "sword block parade angle", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.NumberSetting("lower", "Abaissement", "Décalage vers le bas", 0.10F, 0.00F, 0.35F, 0.05F, ""));
-
         MOD_DAMAGE_TINT = regMod("pvp_damage_tint", "Alerte PV bas", "Vignette rouge discrète sous un seuil de vie", "damage tint low health vie critique", MashCategory.PVP, false);
         MOD_DAMAGE_TINT.addSetting(new MashSetting.NumberSetting("hearts_thresh", "Seuil", "Nombre de cœurs déclenchant l'alerte", 3.5F, 1.0F, 8.0F, 0.5F, " cœurs"));
-
-        m = regMod("pvp_rod_tracer_vis", "Flotteur de canne", "Ajuste la taille du bouchon de canne à pêche", "fishing rod canne flotteur", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.NumberSetting("scale", "Taille", "Échelle du flotteur", 1.15F, 0.8F, 1.6F, 0.05F, "x"));
-
-        m = regMod("pvp_potion_glint_col", "Reflet d'enchantement", "Couleur et intensité du reflet sur les objets enchantés", "glint color enchantement reflet", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.ColorSetting("col", "Couleur", "Teinte du reflet", 0xFFA855F7, false));
-        m.addSetting(new MashSetting.NumberSetting("strength", "Opacité", "Intensité du reflet", 75.0F, 10.0F, 100.0F, 5.0F, "%"));
-
-        m = regMod("pvp_minimal_bobbing", "Mouvement de marche réduit", "Garde le mouvement du bras sans secouer le viseur", "minimal bobbing tremblement marche", MashCategory.PVP, true);
-        m.addSetting(new MashSetting.BooleanSetting("keep_hand", "Animer la main", "Conserve le balancement du bras", true));
-
-        m = regMod("pvp_tall_grass_clear", "Contour herbes atténué", "Estompe la sélection des herbes hautes l'épée en main", "tall grass herbes fleurs", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.BooleanSetting("only_sword", "Épée uniquement", "Actif seulement avec une épée", true));
 
         m = regMod("pvp_sound_hit_confirm", "Son d'impact", "Ajuste la hauteur sonore des coups reçus et portés", "hit sound audio impact", MashCategory.PVP, false);
         m.addSetting(new MashSetting.NumberSetting("pitch", "Tonalité", "Hauteur du son", 1.0F, 0.7F, 1.4F, 0.05F, "x"));
 
-        m = regMod("pvp_team_marker", "Repère d'équipe", "Colore les indicateurs selon le cuir équipé", "team color equipe allie", MashCategory.PVP, true);
-        m.addSetting(new MashSetting.BooleanSetting("match_armor", "Lire l'armure cuir", "Détecte la teinte BedWars", true));
-
-        m = regMod("pvp_respawn_fast_ui", "Écran de mort atténué", "Réduit l'opacité rouge de l'écran de défaite", "death screen mort respawn", MashCategory.PVP, true);
-        m.addSetting(new MashSetting.NumberSetting("opacity", "Opacité", "Intensité du filtre rouge", 45.0F, 0.0F, 100.0F, 5.0F, "%"));
-
         m = regMod("pvp_cursor_lock_fix", "Recentrage souris", "Évite les à-coups caméra en fermant un inventaire", "raw mouse cursor jump fix", MashCategory.PVP, true);
-        m.addSetting(new MashSetting.BooleanSetting("center_exact", "Centrage strict", "Replace le curseur au centre exact", true));
-
-        m = regMod("pvp_sprint_particles", "Masquer particules de course", "Cache vos propres particules de pas en 1re personne", "footstep sprint particles pas", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.BooleanSetting("first_person_only", "1re personne seule", "Les garde visibles en F5", true));
-
-        m = regMod("pvp_bow_trajectory_fov", "Sensibilité à l'arc", "Adoucit la vitesse de souris quand l'arc est tendu", "bow aim sensibilite arc", MashCategory.PVP, true);
-        m.addSetting(new MashSetting.NumberSetting("damp", "Sensibilité", "Facteur appliqué en visée", 85.0F, 50.0F, 100.0F, 5.0F, "%"));
-
-        m = regMod("pvp_hotbar_lock", "Anti-drop d'arme", "Demande un double appui avant de jeter une épée", "slot lock drop sword protection", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.NumberSetting("delay_ms", "Délai double appui", "Fenêtre de confirmation", 450.0F, 200.0F, 1000.0F, 50.0F, "ms"));
-
-        m = regMod("pvp_clean_water_overlay", "Eau claire", "Allège le filtre bleu sous l'eau", "clear water eau claire", MashCategory.PVP, true);
-        m.addSetting(new MashSetting.NumberSetting("clarity", "Clarté", "Réduction de l'opacité sous-marine", 70.0F, 10.0F, 100.0F, 5.0F, "%"));
 
         m = regMod("pvp_clean_pumpkin", "Masque citrouille", "Masque ou atténue la texture de citrouille équipée", "pumpkin overlay citrouille", MashCategory.PVP, true);
         m.addSetting(new MashSetting.NumberSetting("opacity", "Opacité", "0% rend le masque invisible", 0.0F, 0.0F, 100.0F, 10.0F, "%"));
 
-        m = regMod("pvp_low_shield_fire_ext", "Fin de brûlure", "Bref repère visuel lorsque le feu s'éteint", "fire extinguish brulure", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.BooleanSetting("flash_cool", "Repère bleu", "Affiche un léger contour bleu", true));
     }
 
     // =========================================================================
     // 3. 35 MODULES VISUEL & INTERFACE
     // =========================================================================
-    private static void registerAll35VisualModules() {
+    private static void registerVisualModules() {
         MashModule m;
 
         MOD_FULLBRIGHT = regMod("vis_fullbright", "Fullbright", "Luminosité maximale dans les zones sombres", "fullbright gamma lumiere grottes", MashCategory.VISUAL, true);
@@ -1273,7 +1268,6 @@ public final class MashModules {
         m = regMod("vis_nametags", "Pseudos (Nametags)", "Affiche votre pseudo en F5 et règle le fond des étiquettes", "nametags pseudos noms joueurs", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.BooleanSetting("own_tag_f5", "Mon pseudo en F5", "Visible à la 3e personne", true));
         m.addSetting(new MashSetting.BooleanSetting("transparent_bg", "Sans fond", "Retire le rectangle sombre", false));
-        m.addSetting(new MashSetting.BooleanSetting("text_shadow", "Ombre du texte", "Ajoute une ombre aux lettres", true));
 
         MOD_SCOREBOARD = regMod("vis_scoreboard", "Scoreboard", "Masque les chiffres rouges et ajuste la position verticale", "scoreboard sidebar points rouge", MashCategory.VISUAL, true);
         MOD_SCOREBOARD.addSetting(new MashSetting.BooleanSetting("hide_red_nums", "Sans chiffres rouges", "Cache la colonne de scores à droite", true));
@@ -1286,7 +1280,6 @@ public final class MashModules {
 
         MOD_TAB_LIST = regMod("vis_tab_list", "Liste Tab", "Affiche le ping numérique en ms dans la liste des joueurs", "tab list tablist ping chiffres joueurs", MashCategory.VISUAL, true);
         MOD_TAB_LIST.addSetting(new MashSetting.BooleanSetting("numeric_ping", "Ping en ms", "Remplace les barres par la latence chiffrée", true));
-        MOD_TAB_LIST.addSetting(new MashSetting.BooleanSetting("show_header", "En-tête serveur", "Affiche le texte supérieur du serveur", true));
 
         m = regMod("vis_tnt_timer", "TNT Timer", "Affiche le compte à rebours en secondes au-dessus des TNT amorcées", "tnt timer explosion bedwars", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.BooleanSetting("color_code", "Couleur dynamique", "Passe du vert au rouge avant l'explosion", true));
@@ -1296,59 +1289,8 @@ public final class MashModules {
         m.addSetting(new MashSetting.NumberSetting("spin_speed", "Vitesse de rotation", "Facteur de rotation", 1.0F, 0.0F, 2.0F, 0.1F, "x"));
 
         // 11..35 Visuel
-        m = regMod("vis_motion_blur", "Motion Blur", "Flou de mouvement léger lors des rotations rapides", "motion blur flou fluidite", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.NumberSetting("amount", "Intensité", "Force du flou", 25.0F, 5.0F, 70.0F, 5.0F, "%"));
-
-        m = regMod("vis_menu_blur", "Fond des menus", "Assombrit l'arrière-plan dans les coffres et inventaires", "menu background blur inventaire", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("darkness", "Opacité", "Niveau d'assombrissement", 70.0F, 0.0F, 100.0F, 5.0F, "%"));
-
-        m = regMod("vis_inv_shift_fix", "Inventaire centré", "Empêche les effets de potion de décaler l'inventaire", "inventory shift potion centre", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.BooleanSetting("keep_badges", "Afficher les effets", "Garde la liste des potions à gauche", true));
-
-        m = regMod("vis_scrollable_tooltips", "Infobulles défilantes", "Fait défiler les longues descriptions d'objets à la molette", "scrollable tooltips descriptions skyblock", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("speed", "Vitesse", "Pixels par cran de molette", 14.0F, 6.0F, 32.0F, 2.0F, "px"));
-
-        m = regMod("vis_clear_glass", "Verre net", "Améliore la netteté des vitres à distance", "clear glass verre vitres", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.BooleanSetting("tinted", "Verres teintés", "Inclut les vitres colorées", true));
-
-        m = regMod("vis_sky_color", "Couleur du ciel", "Personnalise la teinte supérieure du ciel", "sky color couleur ciel", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.ColorSetting("zenith", "Couleur", "Teinte au zénith", 0xFF78A7FF, false));
-
-        m = regMod("vis_fog_customizer", "Brouillard", "Recule ou réduit le brouillard de distance", "fog brouillard distance", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("density", "Densité", "0% supprime le brouillard", 65.0F, 0.0F, 120.0F, 5.0F, "%"));
-
-        m = regMod("vis_hurt_flash_sky", "Sans flash d'orage", "Coupe les éclairs blancs plein écran pendant l'orage", "lightning flash foudre orage", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.BooleanSetting("keep_bolt", "Garder l'éclair", "Affiche toujours l'éclair 3D", true));
-
-        m = regMod("vis_void_tint", "Horizon du vide", "Supprime la bande noire sous Y=60 en SkyWars et BedWars", "void sky horizon vide noir", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.BooleanSetting("smooth_horizon", "Ciel continu", "Unifie la couleur de l'horizon", true));
-
-        m = regMod("vis_glint_particles", "Particules ambiantes", "Réduit les particules de portails et tables d'enchantement", "enchant portal particles", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.NumberSetting("rate", "Quantité", "Particules conservées", 50.0F, 10.0F, 100.0F, 10.0F, "%"));
-
-        m = regMod("vis_saturation_color", "Contraste UI", "Ajuste la netteté des textes d'interface", "vibrance contrast eclat", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("contrast", "Contraste", "Niveau de contraste", 100.0F, 80.0F, 120.0F, 5.0F, "%"));
 
         m = regMod("vis_vignette_ctrl", "Sans vignette", "Désactive l'assombrissement des coins d'écran", "vignette coins sombres fps", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.BooleanSetting("keep_border_warn", "Alerte bordure", "Garde l'indicateur rouge WorldBorder", true));
-
-        m = regMod("vis_titles_scale", "Taille des titres", "Réduit les annonces centrales du serveur", "titles scale sous-titres annonces", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("scale", "Échelle", "Facteur de taille", 0.75F, 0.30F, 1.10F, 0.05F, "x"));
-
-        m = regMod("vis_hotbar_style", "Numéros de slots", "Affiche les raccourcis 1 à 9 sur la hotbar", "hotbar style slots", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.BooleanSetting("slot_numbers", "Numéros 1-9", "Affiche le chiffre dans chaque case", true));
-
-        m = regMod("vis_xp_bar_clean", "Couleur niveau XP", "Personnalise la couleur du numéro d'expérience", "xp bar experience", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.ColorSetting("num_col", "Couleur", "Couleur du chiffre", 0xFF80FF20, false));
-
-        m = regMod("vis_crosshair_f3", "Axes F3 réduits", "Réduit la taille du repère XYZ en mode F3", "f3 crosshair axes", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("scale", "Échelle", "Taille des axes", 0.70F, 0.30F, 1.00F, 0.05F, "x"));
-
-        m = regMod("vis_rain_splash", "Pluie allégée", "Réduit les éclaboussures de pluie au sol", "rain splash gouttes sol", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("density", "Quantité", "Densité au sol", 35.0F, 0.0F, 100.0F, 5.0F, "%"));
-
-        m = regMod("vis_cloud_height", "Hauteur des nuages", "Rehausse la couche de nuages", "cloud height nuages hauteur", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.NumberSetting("offset", "Décalage", "Blocs ajoutés à Y=128", 48.0F, 0.0F, 128.0F, 8.0F, "m"));
 
         m = regMod("vis_cape_physics", "Portée des capes", "Masque les capes au-delà d'une certaine distance", "cape physics manteau", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.NumberSetting("cull_dist", "Distance max", "Portée d'affichage des capes", 48.0F, 16.0F, 96.0F, 4.0F, "m"));
@@ -1359,17 +1301,7 @@ public final class MashModules {
         m = regMod("vis_bed_hide_plates", "Portée des panneaux", "Affiche le texte des pancartes uniquement de près", "signs text panneaux pancartes", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.NumberSetting("read_dist", "Distance de lecture", "Portée du texte", 24.0F, 8.0F, 64.0F, 2.0F, "m"));
 
-        m = regMod("vis_beacon_beam", "Faisceau de balise", "Permet de masquer le rayon vertical des balises", "beacon beam balise rayon", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.BooleanSetting("hide_beam", "Masquer le rayon", "Cache uniquement le faisceau", false));
-
-        m = regMod("vis_falling_blocks", "Blocs en chute", "Allège le rendu du sable et du gravier en chute", "falling sand gravel blocs", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.BooleanSetting("fast_light", "Lumière directe", "Évite le recalcul par tick", true));
-
-        m = regMod("vis_fireworks_ctrl", "Feux d'artifice limités", "Plafonne les particules de feux d'artifice", "fireworks victoire lag particules", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("cap_pct", "Plafond", "Particules affichées", 40.0F, 10.0F, 100.0F, 10.0F, "%"));
-
         m = regMod("vis_gui_font_hd", "Police lissée", "Utilise une police nette sur le HUD et les menus", "font hd police lisse", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.BooleanSetting("hud_smooth", "Actif sur le HUD", "Applique la police aux widgets", true));
 
         m = regMod("vis_custom_pointer", "Pointeur personnalisé", "Remplace optionnellement le curseur Windows par un pointeur personnalisé dans les menus", "pointeur personnalise curseur souris menu fleche custom mouse pointer", MashCategory.VISUAL, false);
         m.addSetting(new MashSetting.ModeSetting("style", "Style", "Forme du pointeur dans les menus", 0, "Flèche Système", "Flèche Mash", "Diamant", "Croix"));
@@ -1383,13 +1315,12 @@ public final class MashModules {
     // =========================================================================
     // 4. 25 MODULES HYPIXEL & CHAT
     // =========================================================================
-    private static void registerAll25HypixelModules() {
+    private static void registerHypixelModules() {
         MashModule m;
 
         MOD_CHAT_PRO = regMod("hyp_chat_pro", "Chat", "Fond transparent, horodatage et ombre du texte", "chat transparent timestamps horodatage", MashCategory.HYPIXEL, true);
         MOD_CHAT_PRO.addSetting(new MashSetting.BooleanSetting("transparent_bg", "Fond transparent", "Retire le rectangle noir du chat", false));
         MOD_CHAT_PRO.addSetting(new MashSetting.BooleanSetting("timestamps", "Horodatage [HH:mm]", "Ajoute l'heure devant chaque message", false));
-        MOD_CHAT_PRO.addSetting(new MashSetting.BooleanSetting("text_shadow", "Ombre du texte", "Facilite la lecture sur fond clair", true));
 
         m = regMod("hyp_chat_tabs", "Onglets Chat (All/Team/Party)", "Affiche les onglets ALL, TEAM et PARTY au-dessus de la barre du chat", "chat tabs all team party canal groupe equipe hypixel", MashCategory.HYPIXEL, true);
         m.addSetting(new MashSetting.BooleanSetting("auto_prefix", "Routage auto (/ac, /pc)", "Envoie automatiquement dans le canal sélectionné", true));
@@ -1399,91 +1330,38 @@ public final class MashModules {
         m.addSetting(new MashSetting.ModeSetting("phrase", "Message", "Formule affichée", 0, "gg", "gf", "Good Game"));
         m.addSetting(new MashSetting.NumberSetting("delay_s", "Délai", "Attente après la fin de partie", 1.2F, 0.5F, 3.0F, 0.1F, "s"));
 
-        m = regMod("hyp_autotip_reminder", "Rappel Karma", "Notification périodique discrète en session longue", "autotip karma hypixel", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.NumberSetting("interval_min", "Intervalle", "Minutes entre deux rappels", 15.0F, 5.0F, 60.0F, 5.0F, "m"));
-
         MOD_NICK_HIDER = regMod("hyp_nick_hider", "Nick Hider", "Remplace votre pseudo à l'écran", "nick hider streamer pseudo cache", MashCategory.HYPIXEL, false);
         MOD_NICK_HIDER.addSetting(new MashSetting.ModeSetting("alias", "Alias", "Nom affiché localement", 0, "MashPlayer", "Vous", "Mash", "Joueur"));
 
         m = regMod("hyp_levelhead_tab", "Couleur Ping Tab", "Colore le ping des joueurs selon leur latence", "ping color tablist latence", MashCategory.HYPIXEL, true);
         m.addSetting(new MashSetting.NumberSetting("good_ms", "Seuil vert", "Latence affichée en vert", 55.0F, 20.0F, 100.0F, 5.0F, "ms"));
 
-        m = regMod("hyp_bedwars_team_color", "Couleur d'équipe BedWars", "Aligne les repères HUD sur la couleur de votre équipe", "bedwars team sync couleur lit", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.BooleanSetting("auto_detect", "Détection auto", "Lit la couleur de l'armure équipée", true));
-
         MOD_UHC_OVERLAY = regMod("hyp_uhc_overlay", "UHC Overlay", "Agrandit légèrement les pommes d'or et lingots au sol", "uhc overlay golden apple or", MashCategory.HYPIXEL, false);
         MOD_UHC_OVERLAY.addSetting(new MashSetting.NumberSetting("scale", "Échelle", "Taille au sol", 1.35F, 1.05F, 1.80F, 0.05F, "x"));
 
-        m = regMod("hyp_skywars_perk_timer", "Minuteur Force", "Met en valeur l'effet Force après une élimination", "skywars bulldozer strength force", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.NumberSetting("warn_s", "Durée", "Secondes suivies", 5.0F, 2.0F, 10.0F, 1.0F, "s"));
-
-        m = regMod("hyp_bridge_goal_alert", "Limite de hauteur", "Avertit à l'approche de la hauteur maximale de blocs", "build height limit bridge bedwars", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.NumberSetting("warn_margin", "Marge", "Blocs avant le plafond", 5.0F, 2.0F, 15.0F, 1.0F, "m"));
-
-        m = regMod("hyp_chat_copy", "Copie du chat", "Copie proprement un message dans le presse-papiers", "chat copy copier presse-papiers", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.BooleanSetting("strip_colors", "Sans codes couleur", "Retire les préfixes de formatage", true));
-
         m = regMod("hyp_compact_join_leave", "Filtre connexions lobby", "Masque les annonces d'entrée dans les lobbys", "lobby join spam filtre", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.BooleanSetting("keep_friends", "Garder amis et groupe", "Affiche toujours vos coéquipiers", true));
-
-        m = regMod("hyp_friend_highlight", "Mention du pseudo", "Surligne les messages contenant votre nom", "mention highlight ping pseudo", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.ColorSetting("col", "Couleur", "Couleur de mise en valeur", 0xFFF5B85C, false));
-
-        m = regMod("hyp_party_chat_badge", "Canaux Groupe & Guilde", "Distingue les messages d'équipe du chat global", "party guild chat canal", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.BooleanSetting("bold_tag", "Préfixe marqué", "Accentue le nom du canal", true));
 
         m = regMod("hyp_mystery_dust_mute", "Sons de lobby réduits", "Baisse le volume des effets cosmétiques dans les lobbys", "lobby sounds mute coffres", MashCategory.HYPIXEL, false);
         m.addSetting(new MashSetting.NumberSetting("vol", "Volume", "Niveau sonore en lobby", 25.0F, 0.0F, 100.0F, 5.0F, "%"));
 
-        m = regMod("hyp_bed_destroy_alert", "Alerte lit détruit", "Décale l'annonce de lit détruit hors du viseur", "bed destroyed lit detruit", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.NumberSetting("y_shift", "Décalage Y", "Position au-dessus du centre", -28.0F, -60.0F, 0.0F, 4.0F, "px"));
-
-        m = regMod("hyp_sumo_border_warn", "Bordure d'arène", "Repère visuel près du bord en Sumo et Bridge", "sumo edge border vide", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.NumberSetting("dist", "Distance", "Blocs avant le vide", 1.5F, 0.5F, 3.0F, 0.25F, "m"));
-
-        m = regMod("hyp_quick_play_menu", "Commandes rapides", "Raccourci vers les commandes fréquentes hors combat", "quickplay lobby hub commande", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.ModeSetting("default_cmd", "Commande", "Action sélectionnée", 0, "/lobby", "/rejoin", "/who"));
-
-        m = regMod("hyp_hide_lobby_npcs_tags", "Portée hologrammes", "Limite la distance d'affichage des textes flottants en lobby", "holograms armorstand lobby fps", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.NumberSetting("max_dist", "Portée max", "Distance en blocs", 24.0F, 8.0F, 48.0F, 2.0F, "m"));
-
-        m = regMod("hyp_kill_counter", "Compteur de kills", "Suit vos éliminations durant la session", "kills counter eliminations stats", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.BooleanSetting("reset_world", "Par partie", "Remet à zéro au changement de carte", false));
-
-        m = regMod("hyp_winstreak_tracker", "Série de victoires", "Suit votre série de parties gagnées en local", "winstreak serie victoires", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.BooleanSetting("toast_milestone", "Palier tous les 5", "Affiche un repère tous les 5 gains", true));
-
-        m = regMod("hyp_chat_search", "Filtre mot-clé", "Met en couleur les messages ciblés dans le chat", "chat filter search mot cle", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.ColorSetting("hl_col", "Couleur", "Teinte du mot-clé", 0xFF38BDF8, false));
-
-        m = regMod("hyp_anti_portal_trap_ui", "Chat dans les portails", "Garde le chat et l'inventaire utilisables dans un portail", "portal chat gui nether", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.BooleanSetting("reduce_wobble", "Réduire la distorsion", "Atténue l'ondulation violette", true));
-
         m = regMod("hyp_tablist_ping_sort_col", "Seuil ping élevé", "Règle la limite au-delà de laquelle le ping passe en rouge", "ping thresholds seuils ms", MashCategory.HYPIXEL, true);
         m.addSetting(new MashSetting.NumberSetting("red_ms", "Seuil rouge", "Latence haute en ms", 150.0F, 80.0F, 300.0F, 10.0F, "ms"));
 
-        m = regMod("hyp_guild_motd_clean", "Messages d'accueil compacts", "Réduit les lignes vides consécutives à la connexion", "motd clean banniere", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.BooleanSetting("trim_blank", "Fusionner les vides", "Supprime les sauts de ligne répétés", true));
-
-        m = regMod("hyp_gg_filter", "Regrouper les GG", "Condense les messages identiques en fin de manche", "compact gg anti flood", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.NumberSetting("window_s", "Durée", "Fenêtre de regroupement", 4.0F, 1.0F, 10.0F, 1.0F, "s"));
     }
 
     // =========================================================================
     // 5. 20 MODULES MONDE, FENÊTRE & AUDIO
     // =========================================================================
-    private static void registerAll20WorldModules() {
+    private static void registerWorldModules() {
         MashModule m;
 
         MOD_BORDERLESS = regMod("wld_borderless", "Plein écran sans bordure", "Bascule instantanément avec F11 et Alt-Tab sans écran noir", "borderless fullscreen plein ecran sans bordure f11", MashCategory.WORLD, true);
-        MOD_BORDERLESS.addSetting(new MashSetting.BooleanSetting("f11_instant", "F11 direct", "Bascule Win32 sans recréer le contexte OpenGL", true));
         MOD_BORDERLESS.addSetting(new MashSetting.BooleanSetting("dwm_safe_plus1", "Capture DWM (+1 px)", "Empêche Independent Flip/MPO sous Vulkan Zink pour que Win+Shift+S, PrintScreen et Discord fonctionnent", true));
 
         MOD_MUTE_UNFOCUSED = regMod("wld_mute_unfocused", "Muet en arrière-plan", "Coupe le son du jeu quand la fenêtre perd le focus", "mute unfocused alt tab son audio", MashCategory.WORLD, false);
         MOD_MUTE_UNFOCUSED.addSetting(new MashSetting.NumberSetting("bg_vol", "Volume hors focus", "0% coupe totalement le son", 0.0F, 0.0F, 50.0F, 5.0F, "%"));
 
         m = regMod("wld_async_screenshots", "Captures F2 asynchrones", "Enregistre les captures d'écran hors du thread de rendu", "screenshot f2 capture sans lag", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.BooleanSetting("chat_hint", "Lien dans le chat", "Affiche la confirmation de capture", true));
 
         m = regMod("wld_sound_limiter", "Limite de sons simultanés", "Évite la saturation lors de nombreuses explosions", "sound limiter explosions tnt", MashCategory.WORLD, true);
         m.addSetting(new MashSetting.NumberSetting("max_same", "Plafond par son", "Occurrences max sur un même tick", 6.0F, 2.0F, 16.0F, 1.0F, ""));
@@ -1498,37 +1376,18 @@ public final class MashModules {
         m.addSetting(new MashSetting.NumberSetting("vol", "Volume", "Niveau maximal", 35.0F, 0.0F, 100.0F, 5.0F, "%"));
 
         m = regMod("wld_f3_enhancer", "Infos GPU dans F3", "Ajoute les compteurs de lots et de culling à l'écran F3", "f3 debug stats mash", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.BooleanSetting("colored", "Couleurs", "Colore les valeurs clés", true));
 
-        m = regMod("wld_waypoints_local", "Coordonnées de mort", "Mémorise la position XYZ du dernier décès en Survie", "death coords waypoint mort", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.BooleanSetting("chat_print", "Noter dans le chat", "Affiche les coordonnées localement", true));
-
+        m = regMod("wld_waypoints_local", "Coordonnées de mort", "Affiche dans le chat la position XYZ de votre mort", "death coords waypoint mort", MashCategory.WORLD, true);
+        
         m = regMod("wld_chunk_borders", "Bordures de chunks", "Affiche les limites 16x16 autour du joueur", "chunk borders grille 16x16", MashCategory.WORLD, false);
         m.addSetting(new MashSetting.ColorSetting("grid_col", "Couleur", "Couleur des lignes", 0xAA38BDF8, false));
-
-        m = regMod("wld_lighting_debug", "Seuil d'apparition mobs", "Indique les blocs assez sombres pour faire apparaître des monstres", "light spawn mobs survie", MashCategory.WORLD, false);
-        m.addSetting(new MashSetting.NumberSetting("thresh", "Seuil lumière", "Niveau maximal signalé", 7.0F, 0.0F, 11.0F, 1.0F, ""));
-
-        m = regMod("wld_horse_stats", "Stats des chevaux", "Affiche la vitesse et la hauteur de saut des montures", "horse stats cheval vitesse", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.NumberSetting("decimals", "Décimales", "Précision des nombres", 2.0F, 1.0F, 2.0F, 1.0F, ""));
-
-        m = regMod("wld_book_page_num", "Navigation livres", "Tourne les pages d'un livre avec les flèches du clavier", "book pages livre", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.BooleanSetting("arrow_nav", "Touches fléchées", "Gauche et droite changent de page", true));
-
-        m = regMod("wld_sign_search", "Fermeture rapide panneaux", "Valide un panneau directement avec Échap", "sign edit panneau", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.BooleanSetting("fast_close", "Validation Échap", "Ferme et enregistre d'un coup", true));
 
         m = regMod("wld_disconnect_confirm", "Confirmation déconnexion", "Évite de quitter un serveur par erreur depuis Échap", "disconnect confirm securite", MashCategory.WORLD, false);
         m.addSetting(new MashSetting.BooleanSetting("pvp_only", "Multijoueur seul", "Désactivé en Solo", true));
 
         m = regMod("wld_server_reconnect", "Bouton Reconnecter", "Permet de rejoindre à nouveau le dernier serveur", "reconnect serveur deconnecte", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.NumberSetting("cooldown_s", "Délai", "Attente minimale avant reconnexion", 2.0F, 1.0F, 10.0F, 1.0F, "s"));
-
-        m = regMod("wld_memory_cleaner", "Vider les caches", "Libère les tampons obsolètes en changeant de monde", "memory cleaner cache purge", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.BooleanSetting("clear_skulls", "Cache des têtes", "Purge les skins inutilisés entre deux serveurs", true));
 
         m = regMod("wld_custom_main_menu", "Menu principal MashClient", "Écran d'accueil trou noir et ambiance sonore", "main menu trou noir mashclient", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.BooleanSetting("mouse_parallax", "Parallaxe souris", "Léger suivi du curseur", true));
         m.addSetting(new MashSetting.BooleanSetting("black_hole_sound", "Son du trou noir", "Ambiance gravitationnelle dans le menu (activable/désactivable)", true));
 
         m = regMod("wld_discord_status_fmt", "Masquer les IP privées", "Cache les adresses chiffrées dans les widgets serveur", "privacy server ip", MashCategory.WORLD, false);
@@ -1541,35 +1400,26 @@ public final class MashModules {
     // =========================================================================
     // 6. 28 MODULES PERFORMANCE (CONNECTÉS À PureFPSConfig)
     // =========================================================================
-    private static void registerAll25EngineModules() {
+    private static void registerEngineModules() {
         MashModule m;
 
         m = regMod("eng_region_multidraw", "Régions GPU (EBO)", "Regroupe le rendu des chunks en triangles indexés sur le GPU", "region multidraw vbo ebo triangles gpu fps", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("anti_seam", "Anti-fissures", "Supprime les jonctions visibles entre chunks", true));
 
         m = regMod("eng_island_core_cull", "Intérieur des îles", "Ignore les blocs enfouis au cœur des îles BedWars et SkyWars", "island core cull bedwars skywars buried blocks", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("preserve_beds", "Garder lits et coffres", "Ne touche jamais aux lits ni aux coffres", true));
 
         m = regMod("eng_smart_chunk_updates", "Priorité des chunks", "Met à jour aussitôt les blocs joueurs, lits et générateurs avant le décor", "smart chunk updates dynamic blocks beds generators", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("priority_beds_gens", "Lits et générateurs", "Priorité immédiate aux zones de jeu", true));
 
         m = regMod("eng_menu_world_unload", "Allègement en menu", "Réduit la distance de rendu et les effets quand un menu est ouvert", "menu unload shop inventory fps boost", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("shop_glint_opt", "Reflets en boutique", "Allège les reflets dans les grands coffres", true));
 
         m = regMod("eng_lazy_terrain_bfs", "Visibilité terrain", "Évite de recalculer les chunks visibles tant que la caméra bouge peu", "lazy terrain setup bfs chunks fps", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("frustum_fast", "Seuil angulaire", "Recalcule uniquement sur rotation notable", true));
 
         m = regMod("eng_frustum_pvertex", "Frustum rapide", "Teste un seul sommet par boîte de visibilité au lieu de huit", "frustum culling pvertex aabb", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("chunks_and_entities", "Chunks et entités", "Appliqué à toute la scène 3D", true));
 
         m = regMod("eng_fbo_blit_gl30", "Copie FBO directe", "Transfère l'image finale par copie matérielle OpenGL 3.0", "fbo blit gl30 framebuffer", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("linear_scale", "Rendu net", "Sans flou de redimensionnement", true));
 
         m = regMod("eng_no_gl_error", "Sans glGetError", "Supprime les vérifications OpenGL bloquantes à chaque image", "glgeterror stall driver nvidia amd", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("strict_zero", "Désactiver en jeu", "Aucune synchronisation pilote superflue", true));
 
         m = regMod("eng_smart_animations", "Textures visibles", "Anime uniquement l'eau, la lave et le feu visibles à l'écran", "smart animations lave eau feu textures", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("skip_hidden", "Ignorer hors champ", "Évite les envois GPU inutiles", true));
 
         m = regMod("eng_entity_culling", "Culling d'entités", "Masque les entités trop loin ou cachées derrière des murs", "entity culling occlusion murs distance", MashCategory.ENGINE, true);
         m.addSetting(new MashSetting.NumberSetting("max_dist", "Distance max", "Portée d'affichage des entités", 64.0F, 16.0F, 160.0F, 4.0F, "m"));
@@ -1582,49 +1432,37 @@ public final class MashModules {
         m.addSetting(new MashSetting.NumberSetting("detail_dist", "Distance détails", "Portée avec rendu complet", 32.0F, 16.0F, 64.0F, 4.0F, "m"));
 
         m = regMod("eng_baked_items", "Modèles d'objets", "Fusionne les faces des objets 3D en une seule liste", "baked item models objets 3d", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("fast_flat", "Passe unique", "Réduit les boucles par image", true));
 
         m = regMod("eng_tile_culling", "Coffres et blocs", "Masque les coffres et blocs spéciaux hors champ ou lointains", "tileentity chests coffres culling", MashCategory.ENGINE, true);
         m.addSetting(new MashSetting.NumberSetting("max_dist", "Portée max", "Distance d'affichage des coffres", 48.0F, 16.0F, 160.0F, 4.0F, "m"));
 
         m = regMod("eng_skull_cache", "Cache des têtes", "Met en cache les skins de têtes décoratives sur les serveurs", "skulls heads tetes cache lobby", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("thread_safe", "Cache partagé", "Évite le décodage répété", true));
 
         m = regMod("eng_fast_font", "Police rapide", "Met en cache la largeur des textes du chat, Tab et pseudos", "fast font police cache texte", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("width_cache", "Cache des largeurs", "Lecture directe sans recalcul", true));
 
         m = regMod("eng_fast_scoreboard_gpu", "Scoreboard groupé", "Dessine le fond du scoreboard en un seul appel OpenGL", "fast scoreboard gpu batch", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("zero_alloc", "Sans allocations", "Réutilise la même liste entre les frames", true));
 
         m = regMod("eng_particle_engine", "Limite de particules", "Ignore les particules hors caméra et plafonne leur nombre", "particles engine particules lag", MashCategory.ENGINE, true);
         m.addSetting(new MashSetting.NumberSetting("max_particles", "Plafond par couche", "Particules simultanées max", 1000.0F, 100.0F, 4000.0F, 100.0F, ""));
 
         m = regMod("eng_armor_stand_opt", "Supports d'armure", "Coupe la physique inutile sur les hologrammes et ArmorStands", "armorstand physics hologrammes", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("skip_lookup", "Sans collisions", "Allège le CPU dans les lobbys", true));
 
         m = regMod("eng_biome_cache", "Couleurs de biomes", "Met en cache la teinte de l'herbe, du feuillage et de l'eau", "biome colors herbe eau cache", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("fast_blend", "Mélange direct", "Accélère la compilation des chunks", true));
 
         m = regMod("eng_smooth_lighting_zero", "Lumière sans alloc", "Réutilise les tampons d'éclairage ambiant sans créer d'objets", "smooth lighting ao zero alloc", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("thread_local", "Par thread", "Compatible multi-cœurs", true));
 
         m = regMod("eng_quad_radix_sort", "Tri translucide", "Trie l'eau et le verre directement sur tableaux primitifs", "translucent sort eau vitres", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("in_place", "Tri sur place", "Sans copies intermédiaires", true));
 
         m = regMod("eng_chunk_threads", "Threads de chunks", "Compile les chunks en parallèle sur plusieurs cœurs CPU", "chunk threads workers coeurs cpu", MashCategory.ENGINE, true);
         m.addSetting(new MashSetting.NumberSetting("threads", "Threads (0 = Auto)", "0 choisit selon le processeur", 0.0F, 0.0F, 6.0F, 1.0F, ""));
 
         m = regMod("eng_skin_pacing", "Chargement des skins", "Envoie au maximum 1 skin joueur par frame vers le GPU", "skin upload pacing microfreeze", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("strict_budget", "1 skin / frame", "Évite les saccades en entrant au lobby", true));
 
         m = regMod("eng_distant_glint", "Reflet à distance", "Désactive le reflet d'enchantement au-delà de 20 blocs", "enchant glint distant gpu", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("keep_close", "Complet de près", "Aucun changement à courte portée", true));
 
         m = regMod("eng_void_fog_skip", "Sans brouillard vide", "Supprime les 1000 tests de particules du vide par tick", "void fog ticks cpu", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("all_worlds", "Tous les mondes", "Économise du temps CPU à chaque tick", true));
 
         m = regMod("eng_world_gc_guard", "Sans pause GC", "Bloque les appels System.gc() forcés en changeant de monde", "system gc freeze lobby", MashCategory.ENGINE, true);
-        m.addSetting(new MashSetting.BooleanSetting("integrated_too", "Actif en Solo", "S'applique aussi aux mondes locaux", true));
 
         m = regMod("eng_unfocused_saver", "Limite hors focus", "Réduit les FPS quand la fenêtre est réduite ou en pause", "unfocused fps economiseur gpu", MashCategory.ENGINE, true);
         m.addSetting(new MashSetting.NumberSetting("fps_cap", "FPS hors focus", "Plafond fenêtre inactive", 30.0F, 5.0F, 60.0F, 5.0F, " FPS"));
