@@ -1,0 +1,26 @@
+# 1. Atteindre 1600 FPS en OpenGL
+
+**But :** passer d'environ 1242 à 1600 FPS dans le lobby de référence, soit de 0,81 à 0,63 ms par image.
+
+## Déjà établi
+La carte graphique n'est pas limitée par le nombre de pixels (voir [`etat.md`](../etat.md)). Le frein est le processeur, le pilote ou l'affichage Windows.
+
+## Étape suivante
+Obtenir du propriétaire une capture F3, **sans bordure, +1px activé, sans menu ouvert**, avec la ligne `[Image]`, puis choisir :
+
+| Valeur la plus haute | Piste |
+|---|---|
+| `monde` | Détailler avec `LiveFrameProfiler` ; regarder le parcours des entités et les appels de dessin |
+| `HUD` | Tableau des scores, barre de boss, texte : garder en cache ce qui ne change pas. F3 lui-même gonfle cette valeur |
+| `tick` | Mise à jour des entités hors écran |
+| `affichage` | Attente dans `Display.update()` : file du pilote, carte graphique ou composition Windows. Comparer à `GPU` |
+| `reste` | Tout ce qui n'est pas mesuré : copie de l'image vers l'écran, entrées, son. Ajouter un repère avant de corriger |
+
+Si `GPU` est proche du temps total, la carte est bien occupée, mais par le nombre d'objets et non par les pixels.
+
+## Indices
+- Le lobby contient environ 660 entités, presque toutes masquées (`E: 1/658`). Un essai local avec 640 entités hors écran coûtait environ 90 µs de processeur par image, réparti, sans point dominant.
+- 663 morceaux de terrain partent en 145 appels de dessin : regrouper davantage est une piste.
+
+## Terminé quand
+Le propriétaire mesure 1600 FPS, ou une mesure montre que le reste ne dépend pas du client. Faire aussi confirmer que l'autre launcher est mesuré au même endroit, à la même résolution et à la même distance.

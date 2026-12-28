@@ -1,5 +1,6 @@
 package dev.purefps.mixin;
 
+import dev.purefps.core.FrameCost;
 import dev.purefps.PureFPSMod;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastFontBatcher;
@@ -109,6 +110,10 @@ public class MixinGuiOverlayDebug {
                 this.purefps$cachedF3Line = sb.toString();
             }
             lines.add(this.purefps$cachedF3Line);
+            String costLine = FrameCost.getLine();
+            if (!costLine.isEmpty()) {
+                lines.add(costLine);
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 package dev.purefps.mixin;
 
+import dev.purefps.core.FrameCost;
 import dev.purefps.client.ZoomController;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.GlStateCache;
@@ -548,9 +549,11 @@ public class MixinEntityRenderer {
     )
     private void purefps$profRenderGameOverlay(GuiIngame guiIngame, float partialTicks) {
         if (!LiveFrameProfiler.ENABLED) {
+            long costStart = FrameCost.start();
             try {
                 guiIngame.renderGameOverlay(partialTicks);
             } finally {
+                FrameCost.end(FrameCost.HUD, costStart);
                 GlStateCache.unbindVertexArray();
             }
             return;
@@ -588,5 +591,18 @@ public class MixinEntityRenderer {
             LiveFrameProfiler.addHudGuiNs(System.nanoTime() - t0);
             GlStateCache.unbindVertexArray();
         }
+    }
+
+    @Unique
+    private long purefps$worldCostStart;
+
+    @Inject(method = "renderWorld(FJ)V", at = @At("HEAD"))
+    private void purefps$worldCostHead(float partialTicks, long finishTimeNano, CallbackInfo ci) {
+        this.purefps$worldCostStart = FrameCost.start();
+    }
+
+    @Inject(method = "renderWorld(FJ)V", at = @At("RETURN"))
+    private void purefps$worldCostReturn(float partialTicks, long finishTimeNano, CallbackInfo ci) {
+        FrameCost.end(FrameCost.WORLD, this.purefps$worldCostStart);
     }
 }

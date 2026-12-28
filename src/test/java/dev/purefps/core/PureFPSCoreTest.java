@@ -3225,6 +3225,15 @@ public class PureFPSCoreTest {
     }
 
     @Test
+    public void testFrameCostLineAddsUp() {
+        // 1000 images en 1 s : tick 0,1 ms, monde 0,4 ms, HUD 0,1 ms, affichage 0,2 ms, donc reste 0,2 ms.
+        String line = FrameCost.format(1_000_000_000L, 1000,
+                new long[]{100_000_000L, 400_000_000L, 100_000_000L, 200_000_000L}, 300_000L, false);
+        assertTrue(line, line.contains("1.00 ms | GPU 0.30 ms | monde 0.40 + HUD 0.10 + tick 0.10 + affichage 0.20 + reste 0.20"));
+        assertTrue(FrameCost.format(1L, 0, new long[4], -1L, true).contains("GPU ?"));
+    }
+
+    @Test
     public void testSlowRendererDetection() {
         assertTrue(VulkanBackendHelper.isSlowRenderer("Intel(R) UHD Graphics 630"));
         assertTrue(VulkanBackendHelper.isSlowRenderer("GDI Generic"));
