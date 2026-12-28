@@ -1,8 +1,8 @@
 # État du projet (28 décembre 2026)
 
-Dernière version publiée : **1.0.12** (audit complet corrigé, puis optimisation).
+Dernière version : **1.0.13**. La 1.0.12 contenait l'audit complet corrigé et l'optimisation.
 
-Pas encore publié :
+Nouveautés de la 1.0.13 :
 - ligne `[Image]` dans F3, qui montre où part le temps de chaque image (`core/FrameCost.java`) ;
 - conseil d'affichage corrigé dans les réglages du launcher.
 
