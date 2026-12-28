@@ -109,28 +109,14 @@ public final class MashEnglishCatalog {
         put("pvp_low_fire", "Low Fire", "lower fire reduced fire flame height fire overlay", "Lowers the first-person fire overlay on screen");
         put("pvp_no_hurtcam", "No Hurt Cam", "hurtcam hurt camera screen shake damage tilt", "Reduces or disables camera shake when taking damage");
         put("pvp_viewmodel", "Item Viewmodel", "animations hand position sword scale item transform", "Adjusts XYZ offset and scale of the held item");
-        put("pvp_old_animations", "1.7 Visuals", "old animations 1.7 animations blockhit sword block eating", "Classic 1.7 sword block-hit, bow and eating animations");
         put("pvp_hitbox", "Hitboxes", "hitbox f3+b bounding box eye line look vector", "Customizes entity collision bounding boxes (F3+B)");
-        put("pvp_particles_mult", "Particle Multiplier", "more particles crit particles sharpness stars", "Multiplies Critical and Sharpness hit particles");
         put("pvp_freelook", "Freelook", "perspective mod 360 camera free look alt look", "360-degree camera rotation around the player without changing movement direction");
         put("pvp_snaplook", "Snaplook", "rear view look behind instant third person", "Instant rear-view perspective while holding the key");
         put("pvp_bow_charge_tint", "Bow Charge", "bow indicator arrow pull charge bar", "Displays a bow pull progress bar below the crosshair");
-        put("pvp_shield_sword_pos", "Sword Block Position", "blocking angle lower sword guard", "Slightly lowers the sword when blocking");
         put("pvp_damage_tint", "Damage Tint", "low health vignette blood border critical hp", "Subtle red vignette warning when health is low");
-        put("pvp_rod_tracer_vis", "Fishing Rod Bobber", "rod hook bobber scale", "Adjusts the size of the fishing rod bobber");
-        put("pvp_potion_glint_col", "Glint Color", "enchantment glint custom glint shiny", "Custom color and intensity for enchantment glint");
-        put("pvp_minimal_bobbing", "Minimal View Bobbing", "no screen bobbing steady crosshair view bob", "Keeps hand bobbing while stabilizing camera shake");
-        put("pvp_tall_grass_clear", "Clean Tall Grass", "grass hitbox flower outline", "Hides tall grass selection outlines while holding a sword");
         put("pvp_sound_hit_confirm", "Hit Sound Pitch", "combat audio hit sound", "Adjusts audio pitch of combat hit sounds");
-        put("pvp_team_marker", "Team View", "teammate color team marker allies", "Colors HUD indicators based on equipped leather armor");
-        put("pvp_respawn_fast_ui", "Clean Death Screen", "game over tint respawn ui", "Reduces the red tint opacity on the death screen");
         put("pvp_cursor_lock_fix", "Raw Mouse Fix", "cursor jump fix inventory mouse reset", "Prevents camera jumps when closing inventories");
-        put("pvp_sprint_particles", "Hide Sprint Particles", "no footstep particles clean ground", "Hides your own sprinting footstep particles in first person");
-        put("pvp_bow_trajectory_fov", "Bow Aim Stabilizer", "archer sensitivity bow damp", "Smooths mouse sensitivity while drawing a bow");
-        put("pvp_hotbar_lock", "Slot Lock", "drop protection prevent sword drop lock slot", "Requires double-pressing drop before throwing a weapon");
-        put("pvp_clean_water_overlay", "Clear Water", "underwater overlay clean water visibility", "Reduces the blue underwater overlay opacity");
         put("pvp_clean_pumpkin", "Clear Pumpkin", "no pumpkin blur transparent pumpkin overlay", "Hides or reduces the carved pumpkin blur overlay");
-        put("pvp_low_shield_fire_ext", "Fire Extinguish Alert", "burn end indicator", "Subtle visual cue when fire burning ends");
 
         // =====================================================================
         // 3. 35 VISUAL & UI MODULES
@@ -145,30 +131,10 @@ public final class MashEnglishCatalog {
         put("vis_tab_list", "Tab Editor", "tablist numeric ping ping numbers player list", "Displays numeric ping in ms inside the Tab player list");
         put("vis_tnt_timer", "TNT Timer", "tnt countdown explosion fuse primed tnt", "Displays a countdown timer in seconds above primed TNT");
         put("vis_item_physics", "Item Physics", "3d items dropped items spin ground items", "Controls rotation speed of dropped items on the ground");
-        put("vis_motion_blur", "Motion Blur", "camera blur smooth frame blur", "Subtle camera motion blur during fast turns");
-        put("vis_menu_blur", "Menu Blur", "gui background inventory blur container tint", "Dims the background behind chests and inventories");
-        put("vis_inv_shift_fix", "Centered Inventory", "no potion shift fix inventory offset", "Prevents active potion effects from shifting the inventory off-center");
-        put("vis_scrollable_tooltips", "Scrollable Tooltips", "scroll lore item description skyblock", "Scrolls long item lore tooltips with the mouse wheel");
-        put("vis_clear_glass", "Clear Glass", "clean glass stained glass panes", "Improves clarity of glass blocks at a distance");
-        put("vis_sky_color", "Custom Sky", "sky color atmosphere tint", "Customizes the upper sky zenith color");
-        put("vis_fog_customizer", "Fog Customizer", "no fog render fog distance fog", "Pushes back or removes distance fog");
-        put("vis_hurt_flash_sky", "No Lightning Flash", "anti flash thunder sky", "Disables full-screen white sky flashes during thunderstorms");
-        put("vis_void_tint", "Clean Void Horizon", "no black void skywars horizon", "Removes the black void horizon below Y=60 in SkyWars and BedWars");
-        put("vis_glint_particles", "Enchant Particles", "portal particles rune density", "Reduces portal and enchantment table particle density");
-        put("vis_saturation_color", "UI Contrast", "vibrance crisp text", "Adjusts UI text contrast and sharpness");
         put("vis_vignette_ctrl", "No Vignette", "remove vignette dark screen corners", "Disables dark screen corner vignette shading");
-        put("vis_titles_scale", "Titles", "title scale resize announcements subtitles", "Scales down large center-screen server titles");
-        put("vis_hotbar_style", "Hotbar Numbers", "keybind numbers clean hotbar", "Displays slot numbers 1 to 9 on the hotbar");
-        put("vis_xp_bar_clean", "Clean XP Bar", "experience level color", "Customizes the experience level number color");
-        put("vis_crosshair_f3", "F3 Crosshair", "debug axes scale", "Scales down the XYZ debug axes in F3 mode");
-        put("vis_rain_splash", "Minimal Rain", "rain splash droplets", "Reduces rain splash particles on the ground");
-        put("vis_cloud_height", "Cloud Height", "raise clouds sky height", "Raises the cloud layer altitude");
         put("vis_cape_physics", "Smooth Capes", "cape physics cloak fps", "Culls player capes beyond a configurable distance");
         put("vis_armor_glint_toggle", "Distant Armor Readability", "team leather glint", "Disables enchantment glint on distant armor for clearer team colors");
         put("vis_bed_hide_plates", "Smart Sign Text", "sign text distance culling", "Renders sign text only when close enough to read");
-        put("vis_beacon_beam", "Beacon Beam", "hide beacon light ray", "Optionally hides the vertical beacon light beam");
-        put("vis_falling_blocks", "Smooth Falling Blocks", "falling sand gravel anvil", "Optimizes rendering of falling sand and gravel");
-        put("vis_fireworks_ctrl", "Firework Limiter", "anti firework lag spark cap", "Caps firework particle spawns to prevent lag");
         put("vis_gui_font_hd", "Smooth Font", "custom font hd typography ttf", "Uses anti-aliased vector font on HUD and client menus");
         put("vis_custom_pointer", "Custom Mouse Pointer", "menu cursor custom cursor mouse pointer arrow", "Replaces the system cursor with a custom vector pointer in menus");
 
@@ -178,29 +144,12 @@ public final class MashEnglishCatalog {
         put("hyp_chat_pro", "Chat", "custom chat transparent chat timestamps", "Transparent chat background, [HH:mm] timestamps and text shadow");
         put("hyp_chat_tabs", "Chat Channel Tabs (All/Team/Party)", "all team party chat tabs channel bar hypixel", "Displays clickable ALL, TEAM and PARTY channel tabs above the chat bar");
         put("hyp_autogg", "AutoGG", "auto gg good game karma", "Automatically sends GG at the end of a match");
-        put("hyp_autotip_reminder", "AutoTip Tracker", "karma reminder network xp", "Subtle periodic reminder during long sessions");
         put("hyp_nick_hider", "Nick Hider", "nickhider streamer mode hide name disguise", "Replaces your username on screen, in chat, tab and nametags");
         put("hyp_levelhead_tab", "LevelHead / Ping Color", "levelhead tab ping quality", "Color-codes player ping in Tab based on latency");
-        put("hyp_bedwars_team_color", "BedWars Team Sync", "bedwars armor color match", "Syncs HUD accents with your BedWars team armor color");
         put("hyp_uhc_overlay", "UHC Overlay", "gold ingot scale golden apple size", "Slightly enlarges dropped golden apples and gold ingots");
-        put("hyp_skywars_perk_timer", "SkyWars Strength Timer", "bulldozer perk kill buff", "Highlights active Strength duration after a kill");
-        put("hyp_bridge_goal_alert", "Height Limit Overlay", "max build height warning bridge", "Warns when approaching the maximum block build height");
-        put("hyp_chat_copy", "Copy Chat", "clipboard copy message", "Cleanly copies chat messages to the clipboard");
         put("hyp_compact_join_leave", "Lobby Spam Filter", "hide join messages hub filter", "Hides noisy lobby join and mystery box announcements");
-        put("hyp_friend_highlight", "Chat Mention", "name highlight ping alert", "Highlights chat messages mentioning your username");
-        put("hyp_party_chat_badge", "Party & Guild Badges", "channel tags team chat", "Distinguishes Party, Team and Guild messages from All chat");
         put("hyp_mystery_dust_mute", "Quiet Lobby", "mute hub explosions mystery box", "Lowers cosmetic sound volume in lobbies");
-        put("hyp_bed_destroy_alert", "Bed Destroyed Alert", "bedwars title shift", "Shifts the Bed Destroyed title away from your crosshair");
-        put("hyp_sumo_border_warn", "Sumo Edge Alert", "void border duel warning", "Visual warning near the arena edge in Sumo and Bridge");
-        put("hyp_quick_play_menu", "QuickPlay", "quick play /lobby /rejoin", "Quick shortcut for common lobby and rejoin commands");
-        put("hyp_hide_lobby_npcs_tags", "Hologram Culling", "lobby armorstand nametags fps", "Limits render distance of floating hologram text in lobbies");
-        put("hyp_kill_counter", "Kill Counter", "session kills tracker", "Tracks your kills during the current session");
-        put("hyp_winstreak_tracker", "Winstreak", "win streak tracker", "Tracks your local match win streak");
-        put("hyp_chat_search", "Chat Filter", "keyword highlight chat search", "Highlights targeted keywords in chat");
-        put("hyp_anti_portal_trap_ui", "Portal Chat", "gui in nether portal", "Keeps chat and inventory usable while standing in a Nether portal");
         put("hyp_tablist_ping_sort_col", "Ping Thresholds", "custom ms color limits", "Sets the latency threshold where ping turns red");
-        put("hyp_guild_motd_clean", "Clean MOTD", "compact guild banner", "Collapses consecutive blank lines on server join");
-        put("hyp_gg_filter", "Compact Chat", "stack gg anti spam flood", "Stacks duplicate GG messages at the end of a round");
 
         // =====================================================================
         // 5. 20 WORLD, WINDOW & AUDIO MODULES
@@ -213,15 +162,10 @@ public final class MashEnglishCatalog {
         put("wld_portal_sound_mute", "Quiet Portals", "mute nether portal noise", "Lowers ambient Nether portal noise");
         put("wld_wither_dragon_mute", "Boss Sound Limiter", "quiet dragon wither roar", "Reduces Wither and Ender Dragon roar volume");
         put("wld_f3_enhancer", "Enhanced F3", "gpu telemetry debug screen", "Adds GPU MultiDraw batch and culling counters to the F3 screen");
-        put("wld_waypoints_local", "Waypoints", "death coords last death location", "Remembers the XYZ coordinates of your last survival death");
+        put("wld_waypoints_local", "Death Coordinates", "death coords last death location", "Shows the XYZ position of your death in chat");
         put("wld_chunk_borders", "Chunk Borders", "chunk grid 16x16 lines", "Displays 16x16 chunk boundary lines around the player");
-        put("wld_lighting_debug", "Light Overlay", "mob spawn light level", "Highlights blocks dark enough for hostile mobs to spawn");
-        put("wld_horse_stats", "Horse Stats", "mount speed jump inspection", "Displays horse movement speed and jump height");
-        put("wld_book_page_num", "Fast Book Pages", "keyboard book navigation", "Flips book pages using keyboard arrow keys");
-        put("wld_sign_search", "Quick Sign Close", "fast sign editing", "Confirms and closes signs immediately with Escape");
         put("wld_disconnect_confirm", "Disconnect Confirm", "prevent accidental quit", "Prevents accidentally disconnecting from a server via Escape");
         put("wld_server_reconnect", "Auto Reconnect", "fast rejoin server", "Adds a Reconnect button to rejoin the last server");
-        put("wld_memory_cleaner", "Memory Cleaner", "world switch cache purge", "Frees stale buffers when switching worlds without GC freezes");
         put("wld_custom_main_menu", "MashClient Main Menu", "black hole title screen custom menu", "3D Black Hole main menu and gravitational ambient sound");
         put("wld_discord_status_fmt", "Server Privacy", "hide numeric server ip", "Hides numeric private server IPs on HUD badges");
         put("wld_auto_sprint_resume", "Inventory Move Sync", "resume keys after gui", "Restores held WASD movement keys right after closing a GUI or chat");

@@ -1,5 +1,7 @@
 package dev.purefps.gui;
 
+import net.minecraft.client.settings.GameSettings;
+import dev.purefps.client.ClientEventBridge;
 import dev.purefps.PureFPSMod;
 import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.client.ui.NanoUiRenderer;
@@ -328,9 +330,10 @@ public class GuiPureMainMenu extends GuiScreen {
         bodyF.drawString("Modules", STACK_X + 32.0F, modY + (MOD_H - bodyF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(modHov ? 0xFFFFDF9E : 0xFFF2C879, uiAlpha));
         bodyF.endBatch();
 
+        String menuKeyLabel = GameSettings.getKeyDisplayString(ClientEventBridge.MENU_KEY.getKeyCode());
         smallF.beginBatch();
         smallF.drawString(sessionName, sessX + 21.0F, TOP_Y + 8.0F, NanoUiRenderer.mulAlpha(0xFFECEFF6, uiAlpha));
-        smallF.drawString("RSHIFT", STACK_X + STACK_W - smallF.getStringWidth("RSHIFT") - 10.0F, modY + (MOD_H - smallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(0xFF7D869C, uiAlpha));
+        smallF.drawString(menuKeyLabel, STACK_X + STACK_W - smallF.getStringWidth(menuKeyLabel) - 10.0F, modY + (MOD_H - smallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(0xFF7D869C, uiAlpha));
         smallF.drawCentered("Hypixel", STACK_X + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(hypHov ? 0xFFFFDF9E : 0xFFB8C1D4, uiAlpha), false);
         smallF.drawCentered("Options", STACK_X + subW + SUB_GAP + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(optHov ? 0xFFFFFFFF : 0xFFB8C1D4, uiAlpha), false);
         smallF.drawCentered("Mods", STACK_X + (subW + SUB_GAP) * 2.0F + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(fmlHov ? 0xFFFFFFFF : 0xFFB8C1D4, uiAlpha), false);
@@ -516,7 +519,7 @@ public class GuiPureMainMenu extends GuiScreen {
             return;
         }
 
-        if (keyCode == Keyboard.KEY_RSHIFT) {
+        if (keyCode == ClientEventBridge.MENU_KEY.getKeyCode() && keyCode != 0) {
             triggerAction(ACT_MODULES);
             return;
         }

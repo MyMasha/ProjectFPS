@@ -341,6 +341,9 @@ pub struct LauncherPrefs {
     pub display_mode: String,
     #[serde(default = "default_true")]
     pub borderless_dwm_safe: bool,
+    /// Vrai dès que l'utilisateur a choisi lui-même son dossier de jeu : ce choix n'est plus jamais remplacé.
+    #[serde(default)]
+    pub game_dir_user_set: bool,
 }
 
 /// Detects and ranks all available 64-bit Java 8 installations on the machine,
@@ -515,6 +518,7 @@ impl Default for LauncherPrefs {
             language: default_language(),
             display_mode: default_display_mode(),
             borderless_dwm_safe: true,
+            game_dir_user_set: false,
         }
     }
 }
@@ -1065,11 +1069,8 @@ impl PureClientSettings {
         write_file_atomic(&path, &out, false)
             .map_err(|e| format!("Écriture purefps.properties: {e}"))?;
 
-        if self.enabled && matches!(self.active_profile, PureProfile::Fps | PureProfile::Balanced) {
-            self.sync_vanilla_options_txt(game_dir);
-        } else {
-            self.sync_options_txt_fullscreen(game_dir);
-        }
+        // VSync, plafond de FPS et VBO appartiennent au joueur : seul `fullscreen:` suit `display_mode`.
+        self.sync_options_txt_fullscreen(game_dir);
         Ok(())
     }
 
@@ -1080,111 +1081,233 @@ impl PureClientSettings {
         let Ok(existing) = std::fs::read_to_string(&options_path) else {
             return;
         };
-        let expected_fullscreen = if normalize_display_mode(&self.display_mode) == "fullscreen" {
-            "fullscreen:true"
-        } else {
-            "fullscreen:false"
-        };
-        let mut updated_lines: Vec<&str> = Vec::with_capacity(existing.lines().count() + 1);
-        let mut saw_fullscreen = false;
-        let mut changed = false;
-        for line in existing.lines() {
-            if line.starts_with("fullscreen:") {
-                saw_fullscreen = true;
-                if line.trim() != expected_fullscreen {
-                    updated_lines.push(expected_fullscreen);
-                    changed = true;
-                } else {
-                    updated_lines.push(line);
-                }
-            } else {
-                updated_lines.push(line);
-            }
-        }
-        if !saw_fullscreen {
-            updated_lines.push(expected_fullscreen);
-            changed = true;
-        }
-        if changed {
-            let mut content = String::with_capacity(existing.len() + 24);
-            for line in updated_lines {
-                content.push_str(line);
-                content.push('\n');
-            }
-            let _ = write_file_atomic(&options_path, &content, false);
+        let updated = merge_options_txt(&existing, &[self.fullscreen_option()]);
+        if updated != existing {
+            let _ = write_file_atomic(&options_path, &updated, false);
         }
     }
 
-    /// Débride automatiquement les réglages bloquants de Minecraft Vanilla (`options.txt`) :
-    /// `useVbo:true`, `enableVsync:false`, `maxFps:260` (FPS illimités)
-    /// et aligne `fullscreen:` sur `display_mode` (`true` uniquement en `"fullscreen"`).
-    pub fn sync_vanilla_options_txt(&self, game_dir: &str) {
+    fn fullscreen_option(&self) -> (&'static str, String) {
+        let fs = normalize_display_mode(&self.display_mode) == "fullscreen";
+        ("fullscreen", fs.to_string())
+    }
+
+    /// Applique à `options.txt` les réglages graphiques Minecraft du profil choisi (action explicite
+    /// du joueur), à l'identique de `PureFPSConfig.applyVanillaGraphicsForProfile` côté mod.
+    /// Le profil FPS ramène aussi la distance de rendu à 8 chunks si elle est plus élevée.
+    pub fn apply_profile_to_options_txt(&self, game_dir: &str) {
         let options_path = Path::new(game_dir).join("options.txt");
-        let Ok(existing) = std::fs::read_to_string(&options_path) else {
-            return;
+        let existing = std::fs::read_to_string(&options_path).unwrap_or_default();
+        let mut rules: Vec<(&str, String)> = match self.active_profile {
+            PureProfile::Fps => vec![
+                ("fancyGraphics", "false".into()),
+                ("ao", "0".into()),
+                ("renderClouds", "false".into()),
+                ("particles", "2".into()),
+                ("entityShadows", "false".into()),
+            ],
+            PureProfile::Balanced => vec![
+                ("fancyGraphics", "false".into()),
+                ("ao", "1".into()),
+                ("renderClouds", "false".into()),
+                ("particles", "1".into()),
+                ("entityShadows", "false".into()),
+            ],
+            PureProfile::Quality => vec![
+                ("fancyGraphics", "true".into()),
+                ("ao", "2".into()),
+                ("renderClouds", "true".into()),
+                ("particles", "0".into()),
+                ("entityShadows", "true".into()),
+            ],
+            PureProfile::Custom => return,
         };
+        rules.push(("useVbo", "true".into()));
+        if self.active_profile != PureProfile::Quality {
+            rules.push(("enableVsync", "false".into()));
+            rules.push(("maxFps", "260".into()));
+        }
+        if self.active_profile == PureProfile::Fps
+            && read_option_i32(&existing, "renderDistance").unwrap_or(12) > FPS_RENDER_DISTANCE
+        {
+            rules.push(("renderDistance", FPS_RENDER_DISTANCE.to_string()));
+        }
+        rules.push(self.fullscreen_option());
+        let updated = merge_options_txt(&existing, &rules);
+        if updated != existing {
+            let _ = write_file_atomic(&options_path, &updated, false);
+        }
+    }
+}
 
-        let mut updated_lines: Vec<&str> = Vec::with_capacity(existing.lines().count() + 4);
-        let mut saw = [false; 4]; // [useVbo, enableVsync, maxFps, fullscreen]
-        let mut changed = false;
+/// Distance de rendu (chunks) conseillée pour les très hauts FPS en 1.8.9.
+const FPS_RENDER_DISTANCE: i32 = 8;
+/// Au-delà, le coût GPU explose en 1.8.9 (surface ~ carré de la distance).
+const HEAVY_RENDER_DISTANCE: i32 = 12;
+const OPTIONS_READY_MARKER: &str = ".mash_options_v1";
 
-        let expected_fullscreen = if normalize_display_mode(&self.display_mode) == "fullscreen" {
-            "fullscreen:true"
+/// Valeurs de départ 1.8.9 orientées FPS : elles complètent les clés absentes, sans écraser un choix existant.
+const TUNED_OPTIONS_189: &[(&str, &str)] = &[
+    ("renderDistance", "8"),
+    ("fancyGraphics", "false"),
+    ("ao", "1"),
+    ("renderClouds", "false"),
+    ("particles", "1"),
+    ("entityShadows", "false"),
+    ("mipmapLevels", "4"),
+];
+
+fn option_value<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    raw.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+        .map(str::trim)
+}
+
+fn read_option_i32(raw: &str, key: &str) -> Option<i32> {
+    option_value(raw, key)?.parse().ok()
+}
+
+/// Remplace (ou ajoute) les clés de `rules` dans un `options.txt`, en gardant toutes les autres lignes.
+fn merge_options_txt(existing: &str, rules: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(existing.len() + rules.len() * 24);
+    let mut seen = vec![false; rules.len()];
+    for line in existing.lines() {
+        let key = line.split(':').next().unwrap_or("");
+        if let Some(i) = rules.iter().position(|(k, _)| *k == key) {
+            if !seen[i] {
+                seen[i] = true;
+                out.push_str(&format!("{key}:{}\n", rules[i].1));
+            }
         } else {
-            "fullscreen:false"
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for (i, (k, v)) in rules.iter().enumerate() {
+        if !seen[i] {
+            out.push_str(&format!("{k}:{v}\n"));
+        }
+    }
+    out
+}
+
+/// Convertit un `options.txt` de Minecraft moderne (1.9+, ligne `version:`) vers la 1.8.9.
+/// Seuls les réglages de confort compatibles sont repris : distance de rendu, graphismes et touches
+/// modernes sont soit très coûteux, soit illisibles en 1.8.9.
+fn convert_modern_options_txt(raw: &str) -> String {
+    const PORTABLE: &[&str] = &[
+        "invertYMouse",
+        "mouseSensitivity",
+        "fov",
+        "gamma",
+        "guiScale",
+        "chatVisibility",
+        "chatColors",
+        "chatLinks",
+        "chatOpacity",
+    ];
+    let mut out = String::new();
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
         };
-
-        let fixed_rules: [(usize, &str, &str, bool); 3] = [
-            (0, "useVbo:", "useVbo:true", true),
-            (1, "enableVsync:", "enableVsync:false", true),
-            (3, "fullscreen:", expected_fullscreen, true),
-        ];
-
-        'lines: for line in existing.lines() {
-            for &(idx, prefix, expected, active) in &fixed_rules {
-                if active && line.starts_with(prefix) {
-                    saw[idx] = true;
-                    if line.trim() != expected {
-                        updated_lines.push(expected);
-                        changed = true;
-                    } else {
-                        updated_lines.push(line);
-                    }
-                    continue 'lines;
-                }
-            }
-            if let Some(raw_fps) = line.strip_prefix("maxFps:") {
-                saw[2] = true;
-                if raw_fps.trim().parse::<i32>().unwrap_or(120) <= 240 {
-                    updated_lines.push("maxFps:260");
-                    changed = true;
-                } else {
-                    updated_lines.push(line);
-                }
-            } else {
-                updated_lines.push(line);
+        let legacy_key = k.starts_with("key_") && v.trim().parse::<i32>().is_ok();
+        // Les options à valeur textuelle (ex. fov:"NORMAL") ne sont pas relisibles par la 1.8.9.
+        let numeric_or_bool = v.trim().parse::<f64>().is_ok() || matches!(v.trim(), "true" | "false");
+        if legacy_key
+            || ((PORTABLE.contains(&k) || k.starts_with("soundCategory_")) && numeric_or_bool)
+        {
+            out.push_str(line.trim_end());
+            out.push('\n');
+        } else if k == "lang" {
+            // `fr_fr` (moderne) -> `fr_FR` (1.8.9)
+            if let Some((a, b)) = v.trim().trim_matches('"').split_once('_') {
+                out.push_str(&format!("lang:{}_{}\n", a, b.to_ascii_uppercase()));
             }
         }
+    }
+    out
+}
 
-        for (missing, entry) in [
-            (!saw[0], "useVbo:true"),
-            (!saw[1], "enableVsync:false"),
-            (!saw[2], "maxFps:260"),
-            (!saw[3], expected_fullscreen),
-        ] {
-            if missing {
-                updated_lines.push(entry);
-                changed = true;
-            }
-        }
+fn is_modern_options_txt(raw: &str) -> bool {
+    option_value(raw, "version").is_some()
+}
 
-        if changed {
-            let mut content = String::with_capacity(existing.len() + 64);
-            for line in updated_lines {
-                content.push_str(line);
-                content.push('\n');
+/// Prépare `options.txt` UNE SEULE FOIS par dossier de jeu : débride VSync / plafond de FPS et complète
+/// les réglages absents. Ensuite, le fichier appartient entièrement au joueur.
+pub fn prepare_options_txt_once(game_dir: &str) {
+    let root = Path::new(game_dir);
+    let marker = root.join("config").join(OPTIONS_READY_MARKER);
+    if marker.exists() {
+        return;
+    }
+    let options_path = root.join("options.txt");
+    let mut raw = std::fs::read_to_string(&options_path).unwrap_or_default();
+    if is_modern_options_txt(&raw) {
+        raw = convert_modern_options_txt(&raw);
+    }
+    let mut rules: Vec<(&str, String)> = TUNED_OPTIONS_189
+        .iter()
+        .filter(|(k, _)| option_value(&raw, k).is_none())
+        .map(|(k, v)| (*k, (*v).to_owned()))
+        .collect();
+    rules.push(("useVbo", "true".to_owned()));
+    rules.push(("enableVsync", "false".to_owned()));
+    if read_option_i32(&raw, "maxFps").is_none_or(|v| v <= 240) {
+        rules.push(("maxFps", "260".to_owned()));
+    }
+    let updated = merge_options_txt(&raw, &rules);
+    if write_file_atomic(&options_path, &updated, false).is_ok() {
+        let _ = std::fs::create_dir_all(root.join("config"));
+        let _ = write_file_atomic(&marker, "1\n", false);
+    }
+}
+
+/// Réglages Minecraft actifs qui font chuter les FPS, en clair, pour le journal du launcher.
+pub fn heavy_options_report(game_dir: &str, french: bool) -> Vec<String> {
+    let raw = std::fs::read_to_string(Path::new(game_dir).join("options.txt")).unwrap_or_default();
+    let mut out = Vec::new();
+    if let Some(rd) = read_option_i32(&raw, "renderDistance").filter(|v| *v > HEAVY_RENDER_DISTANCE) {
+        out.push(if french {
+            format!("Distance de rendu élevée ({rd} chunks) : passez à {FPS_RENDER_DISTANCE} pour beaucoup plus de FPS")
+        } else {
+            format!("High render distance ({rd} chunks): use {FPS_RENDER_DISTANCE} for far more FPS")
+        });
+    }
+    if option_value(&raw, "enableVsync") == Some("true") {
+        out.push(
+            if french { "VSync activée : FPS limités à la fréquence de l'écran" } else { "VSync is on: FPS capped to the display refresh rate" }
+                .to_owned(),
+        );
+    }
+    if let Some(cap) = read_option_i32(&raw, "maxFps").filter(|v| *v < 260) {
+        out.push(if french { format!("Limite de FPS réglée à {cap}") } else { format!("FPS limit set to {cap}") });
+    }
+    if option_value(&raw, "fancyGraphics") == Some("true") {
+        out.push(
+            if french { "Graphismes « Détaillés » actifs : plus coûteux que « Rapides »" } else { "Fancy graphics are on: costlier than Fast" }
+                .to_owned(),
+        );
+    }
+    out
+}
+
+/// Lit un fichier JSON ; s'il est illisible, en garde une copie `.corrupt.bak` avant de repartir à neuf.
+fn read_json_or_backup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = std::fs::read(path).ok()?;
+    match serde_json::from_slice::<T>(&raw) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            if !raw.is_empty() {
+                let backup = crate::fs_utils::with_appended_ext(path, "corrupt.bak");
+                let _ = std::fs::copy(path, &backup);
+                eprintln!(
+                    "[MashClient] {} illisible ({e}) : copie conservée dans {}",
+                    path.display(),
+                    backup.display()
+                );
             }
-            let _ = write_file_atomic(&options_path, &content, false);
+            None
         }
     }
 }
@@ -1213,9 +1336,7 @@ fn normalize_modules_root(
 
 pub fn load_modules_json(game_dir: &str) -> serde_json::Value {
     let path = Path::new(game_dir).join("config").join("mashclient_modules.json");
-    let mut root = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+    let mut root = read_json_or_backup::<serde_json::Value>(&path)
         .filter(|v| v.is_object())
         .unwrap_or_else(empty_modules_json);
     let _ = normalize_modules_root(&mut root);
@@ -1525,10 +1646,7 @@ fn migrate_legacy_game_dir_contents(src_game_dir: &Path, dst_game_dir: &Path, co
 
 pub fn load_launcher_prefs() -> LauncherPrefs {
     let path = app_storage_dir().join("launcher.json");
-    let mut prefs = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<LauncherPrefs>(&s).ok())
-        .unwrap_or_default();
+    let mut prefs = read_json_or_backup::<LauncherPrefs>(&path).unwrap_or_default();
     prefs.sanitize();
 
     if prefs.quick_join_hypixel && prefs.selected_server.is_none() {
@@ -1540,7 +1658,7 @@ pub fn load_launcher_prefs() -> LauncherPrefs {
     let local_appdata = resolve_user_local_appdata();
     let (std_game, std_libs, std_assets) = detect_minecraft_189_dirs(&appdata, &local_appdata);
     let needs_purefps_migration = prefs.game_dir.trim().is_empty()
-        || !prefs.game_dir.to_ascii_lowercase().contains(".purefps");
+        || (!prefs.game_dir_user_set && !prefs.game_dir.to_ascii_lowercase().contains(".purefps"));
     if needs_purefps_migration {
         let old_game_path = PathBuf::from(&prefs.game_dir);
         migrate_legacy_game_dir_contents(&old_game_path, Path::new(&std_game), true);
@@ -1568,6 +1686,7 @@ pub fn load_launcher_prefs() -> LauncherPrefs {
     if vanilla_mc.is_dir() && vanilla_mc != game_path {
         migrate_legacy_game_dir_contents(&vanilla_mc, game_path, false);
     }
+    prepare_options_txt_once(&prefs.game_dir);
 
     let cur_java_file = Path::new(&prefs.java_path);
     let cur_probe = crate::runtimes::probe_java8_executable(cur_java_file);
@@ -1811,10 +1930,8 @@ fn uuids_equal(a: &str, b: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn load_account_store_in_dir_unlocked(dir: &Path) -> AccountStore {
-    let mut store: AccountStore = std::fs::read_to_string(dir.join("accounts.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<AccountStore>(&s).ok())
-        .unwrap_or_default();
+    let mut store: AccountStore =
+        read_json_or_backup(&dir.join("accounts.json")).unwrap_or_default();
 
     let mut needs_resave = false;
     let legacy_path = dir.join("account.json");
@@ -1982,6 +2099,26 @@ pub fn upsert_microsoft_account_in_dir(dir: &Path, acc: &MicrosoftAccount) -> Re
     save_account_store_in_dir_unlocked(dir, &store)
 }
 
+/// Met à jour les jetons d'un compte déjà enregistré, sans changer le compte actif.
+/// Renvoie `false` si le compte a été retiré entre-temps : il n'est alors pas recréé.
+pub fn update_existing_microsoft_account_in_dir(
+    dir: &Path,
+    acc: &MicrosoftAccount,
+) -> Result<bool, String> {
+    let _guard = lock_unpoisoned(&ACCOUNT_STORE_LOCK);
+    let mut store = load_account_store_in_dir_unlocked(dir);
+    let Some(existing) = store.accounts.iter_mut().find(|a| uuids_equal(&a.uuid, &acc.uuid)) else {
+        return Ok(false);
+    };
+    *existing = acc.clone();
+    save_account_store_in_dir_unlocked(dir, &store)?;
+    Ok(true)
+}
+
+pub fn update_existing_microsoft_account(acc: &MicrosoftAccount) -> Result<bool, String> {
+    update_existing_microsoft_account_in_dir(&app_storage_dir(), acc)
+}
+
 pub fn save_microsoft_account(acc: &MicrosoftAccount) -> Result<(), String> {
     upsert_microsoft_account_in_dir(&app_storage_dir(), acc)
 }
@@ -2063,10 +2200,8 @@ fn slugify_profile_id(name: &str) -> String {
 }
 
 fn load_custom_profiles_in_dir_unlocked(dir: &Path) -> Vec<CustomProfile> {
-    let mut list = std::fs::read_to_string(dir.join("custom_profiles.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<CustomProfile>>(&s).ok())
-        .unwrap_or_default();
+    let mut list: Vec<CustomProfile> =
+        read_json_or_backup(&dir.join("custom_profiles.json")).unwrap_or_default();
     for profile in &mut list {
         profile.settings.sanitize_bounds();
         let _ = normalize_modules_root(&mut profile.modules);
@@ -2340,11 +2475,33 @@ mod tests {
         assert!(reloaded.smart_chunk_updates);
         assert!(reloaded.menu_world_unload);
 
+        // Une simple sauvegarde ne touche ni à la VSync ni au plafond de FPS du joueur
+        let saved_opts = std::fs::read_to_string(&opts_path).unwrap();
+        assert!(saved_opts.contains("maxFps:120"));
+        assert!(saved_opts.contains("enableVsync:true"));
+        assert!(saved_opts.contains("fullscreen:false"));
+
+        // Première préparation du dossier -> débridage, une seule fois
+        let dir_str = tmp.to_string_lossy().into_owned();
+        prepare_options_txt_once(&dir_str);
         let patched_opts = std::fs::read_to_string(&opts_path).unwrap();
         assert!(patched_opts.contains("useVbo:true"));
         assert!(patched_opts.contains("enableVsync:false"));
         assert!(patched_opts.contains("maxFps:260"));
-        assert!(patched_opts.contains("fullscreen:false"));
+        assert!(patched_opts.contains("renderDistance:8"));
+        assert!(patched_opts.contains("fov:0.5"));
+        std::fs::write(&opts_path, "enableVsync:true\nmaxFps:144\nrenderDistance:24\n").unwrap();
+        prepare_options_txt_once(&dir_str);
+        assert!(std::fs::read_to_string(&opts_path).unwrap().contains("maxFps:144"));
+        assert_eq!(heavy_options_report(&dir_str, true).len(), 3);
+
+        // Choix explicite du profil FPS -> réglages graphiques rapides
+        cfg.apply_profile_to_options_txt(&dir_str);
+        let fps_opts = std::fs::read_to_string(&opts_path).unwrap();
+        for expected in ["renderDistance:8", "fancyGraphics:false", "enableVsync:false", "maxFps:260"] {
+            assert!(fps_opts.contains(expected), "{expected}");
+        }
+        assert!(heavy_options_report(&dir_str, true).is_empty());
 
         // Mode fullscreen explicite -> écrit fullscreen:true dans options.txt
         cfg.set_field("display_mode", &serde_json::json!("fullscreen"));
@@ -2595,6 +2752,38 @@ mod tests {
                 .is_none()
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_modern_options_txt_is_converted_for_189() {
+        let modern = "version:3465\nrenderDistance:32\nfov:0.25\nlang:fr_fr\ngraphicsMode:2\nkey_key.jump:key.keyboard.space\nmouseSensitivity:0.4\nmaxFps:120\n";
+        assert!(is_modern_options_txt(modern));
+        let out = convert_modern_options_txt(modern);
+        assert_eq!(out, "fov:0.25\nlang:fr_FR\nmouseSensitivity:0.4\n");
+        assert!(!is_modern_options_txt("renderDistance:12\nlang:fr_FR\n"));
+    }
+
+    #[test]
+    fn test_corrupt_json_is_backed_up_and_removed_account_stays_removed() {
+        let tmp = std::env::temp_dir().join("mashclient_corrupt_json_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("custom_profiles.json"), "[{ cassé").unwrap();
+        assert!(load_custom_profiles_in_dir(&tmp).is_empty());
+        assert!(tmp.join("custom_profiles.json.corrupt.bak").is_file());
+
+        let acc = MicrosoftAccount {
+            uuid: "069a79f444e94726a5befca90e38aaf5".into(),
+            username: "Joueur".into(),
+            access_token: "a".into(),
+            refresh_token: "b".into(),
+            obtained_epoch_secs: 0,
+        };
+        assert!(!update_existing_microsoft_account_in_dir(&tmp, &acc).unwrap());
+        assert!(load_account_store_in_dir(&tmp).accounts.is_empty());
+        upsert_microsoft_account_in_dir(&tmp, &acc).unwrap();
+        assert!(update_existing_microsoft_account_in_dir(&tmp, &acc).unwrap());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

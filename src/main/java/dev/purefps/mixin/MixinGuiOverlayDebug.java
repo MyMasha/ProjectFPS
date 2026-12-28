@@ -1,5 +1,6 @@
 package dev.purefps.mixin;
 
+import dev.purefps.PureFPSMod;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.VulkanBackendHelper;
@@ -76,8 +77,8 @@ public class MixinGuiOverlayDebug {
         }
         if (!PureFPSConfig.enabled) {
             lines.add(PureFPSConfig.isEnglish()
-                    ? "\u00a7b[MashClient 1.0.0]\u00a7r Disabled (/mashclient)"
-                    : "\u00a7b[MashClient 1.0.0]\u00a7r Désactivé (/mashclient)");
+                    ? "\u00a7b[MashClient " + PureFPSMod.VERSION + "]\u00a7r Disabled (/mashclient)"
+                    : "\u00a7b[MashClient " + PureFPSMod.VERSION + "]\u00a7r Désactivé (/mashclient)");
         } else {
             long now = System.currentTimeMillis();
             if (now - this.purefps$lastF3BuildMs >= 100L || now < this.purefps$lastF3BuildMs || this.purefps$cachedF3Line.isEmpty()) {
@@ -87,7 +88,7 @@ public class MixinGuiOverlayDebug {
                 String profileName = PureFPSConfig.activeProfile != null
                         ? PureFPSConfig.activeProfile.getColoredName()
                         : "\u00a7fCUSTOM";
-                sb.append("\u00a7b[MashClient 1.0.0 | ")
+                sb.append("\u00a7b[MashClient " + PureFPSMod.VERSION + " | ")
                         .append(profileName)
                         .append("\u00a7b | ")
                         .append(VulkanBackendHelper.getF3BackendBadge())

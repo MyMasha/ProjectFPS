@@ -431,6 +431,7 @@ pub trait SystemPlatformBackend: Send + Sync {
     fn set_clipboard_unicode(&self, text: &str) -> bool;
     fn show_native_error_box(&self, title: &str, message: &str);
     fn terminate_pid_forcefully(&self, pid: u32) -> bool;
+    fn prefer_high_performance_gpu(&self, exe: &Path) -> bool;
     fn collect_system_hardware_info(&self) -> SystemHardwareInfo;
 }
 
@@ -461,8 +462,9 @@ pub fn native_platform() -> &'static impl PlatformBackend {
 mod imp {
     use super::{
         classify_windows_build, dpi_to_scale_pct, encode_wide_null, utf16_slice_to_string,
-        SystemHardwareInfo, WindowsVersionInfo,
+        is_unc_or_control_path, strip_windows_verbatim_prefix, SystemHardwareInfo, WindowsVersionInfo,
     };
+    use std::path::Path;
     use core::ffi::{c_char, c_void, CStr};
     use std::ptr::{null, null_mut};
     use tao::platform::windows::WindowExtWindows;
@@ -655,6 +657,25 @@ mod imp {
             lpData: *mut u8,
             lpcbData: *mut u32,
         ) -> i32;
+        fn RegCreateKeyExW(
+            hKey: HKEY,
+            lpSubKey: *const u16,
+            Reserved: u32,
+            lpClass: *mut u16,
+            dwOptions: u32,
+            samDesired: u32,
+            lpSecurityAttributes: *mut c_void,
+            phkResult: *mut HKEY,
+            lpdwDisposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hKey: HKEY,
+            lpValueName: *const u16,
+            Reserved: u32,
+            dwType: u32,
+            lpData: *const u8,
+            cbData: u32,
+        ) -> i32;
         fn RegCloseKey(hKey: HKEY) -> i32;
     }
 
@@ -736,6 +757,51 @@ mod imp {
             Some(utf16_slice_to_string(&buf[..units]))
         } else {
             None
+        }
+    }
+
+    /// Demande à Windows 10/11 d'utiliser la carte graphique dédiée pour `exe` (équivaut à
+    /// Paramètres > Affichage > Graphiques > Hautes performances). Vaut pour OpenGL comme pour Vulkan.
+    /// Un choix déjà fait par l'utilisateur pour ce programme est toujours respecté.
+    pub fn prefer_high_performance_gpu(exe: &Path) -> bool {
+        const SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+        const KEY_SET_VALUE: u32 = 0x0002;
+        let exe_str = strip_windows_verbatim_prefix(exe).to_string_lossy().into_owned();
+        if !exe.is_absolute() || is_unc_or_control_path(&exe_str) {
+            return false;
+        }
+        unsafe {
+            let current = read_reg_sz(HKEY_CURRENT_USER, SUBKEY, &exe_str);
+            if current.is_some_and(|v| v.contains("GpuPreference=")) {
+                return false;
+            }
+            let subkey_w = encode_wide_null(SUBKEY);
+            let mut hkey: HKEY = null_mut();
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                null_mut(),
+                0,
+                KEY_SET_VALUE,
+                null_mut(),
+                &mut hkey,
+                null_mut(),
+            ) != 0
+            {
+                return false;
+            }
+            let _guard = RegKeyGuard(hkey);
+            let name_w = encode_wide_null(&exe_str);
+            let data_w = encode_wide_null("GpuPreference=2;");
+            RegSetValueExW(
+                hkey,
+                name_w.as_ptr(),
+                0,
+                REG_SZ,
+                data_w.as_ptr().cast::<u8>(),
+                core::mem::size_of_val(data_w.as_slice()) as u32,
+            ) == 0
         }
     }
 
@@ -1193,6 +1259,7 @@ mod imp {
         sanitize_dialog_text, SystemHardwareInfo, WindowsVersionInfo,
     };
     use std::io::Write;
+    use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
     use tao::window::Window;
@@ -1359,6 +1426,10 @@ mod imp {
 
     pub fn focus_visible_lwjgl_window() {}
 
+    pub fn prefer_high_performance_gpu(_exe: &Path) -> bool {
+        false
+    }
+
     pub fn terminate_pid_forcefully(pid: u32) -> bool {
         #[cfg(unix)]
         {
@@ -1490,6 +1561,10 @@ impl SystemPlatformBackend for NativePlatform {
         imp::terminate_pid_forcefully(pid)
     }
 
+    fn prefer_high_performance_gpu(&self, exe: &Path) -> bool {
+        imp::prefer_high_performance_gpu(exe)
+    }
+
     fn collect_system_hardware_info(&self) -> SystemHardwareInfo {
         imp::collect_system_hardware_info()
     }
@@ -1601,6 +1676,10 @@ pub fn focus_visible_lwjgl_window() {
 
 pub fn terminate_pid_forcefully(pid: u32) -> bool {
     native_platform().terminate_pid_forcefully(pid)
+}
+
+pub fn prefer_high_performance_gpu(exe: &Path) -> bool {
+    native_platform().prefer_high_performance_gpu(exe)
 }
 
 pub fn collect_system_hardware_info() -> SystemHardwareInfo {

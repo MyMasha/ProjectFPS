@@ -2,6 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.AsyncScreenshotManager;
+import dev.purefps.module.MashModules;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.shader.Framebuffer;
@@ -50,7 +51,7 @@ public class MixinScreenShotHelper {
             Framebuffer buffer,
             CallbackInfoReturnable<IChatComponent> cir
     ) {
-        if (!PureFPSConfig.enabled) {
+        if (!PureFPSConfig.enabled || !MashModules.isOn("wld_async_screenshots")) {
             return;
         }
         try {

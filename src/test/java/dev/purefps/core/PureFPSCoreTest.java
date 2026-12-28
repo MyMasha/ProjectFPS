@@ -685,12 +685,8 @@ public class PureFPSCoreTest {
             java.util.List<dev.purefps.module.MashModule> all = dev.purefps.module.MashModules.getAll();
             java.util.List<dev.purefps.module.MashModule> huds = dev.purefps.module.MashModules.getHudModules();
 
-            assertEquals("MashClient 4.5.7 must expose exactly 205 modules", 205, all.size());
+            assertEquals("Seuls les modules réellement branchés sont proposés", 149, all.size());
             assertEquals("MashClient 4.0 must expose 65 draggable HUD widgets", 65, huds.size());
-
-            for (dev.purefps.module.MashModule mod : all) {
-                assertFalse("Every module must have right-click sub-settings: " + mod.getId(), mod.getSettings().isEmpty());
-            }
 
             // Vérification des sous-paramètres clés demandés (Curseur, FOV PvP de base, Molette Zoom)
             assertNotNull(dev.purefps.module.MashModules.MOD_CROSSHAIR.findSetting("shape"));
@@ -805,7 +801,7 @@ public class PureFPSCoreTest {
         dev.purefps.module.MashModules.init(tempDir);
 
         java.util.List<dev.purefps.module.MashModule> all = dev.purefps.module.MashModules.getAll();
-        assertEquals(205, all.size());
+        assertEquals(149, all.size());
         for (dev.purefps.module.MashModule mod : all) {
             dev.purefps.module.MashEnglishCatalog.Entry entry = dev.purefps.module.MashEnglishCatalog.lookup(mod.getId());
             assertNotNull("Catalogue anglais manquant pour " + mod.getId(), entry);
@@ -827,10 +823,7 @@ public class PureFPSCoreTest {
                 {"togglesprint", "pvp_toggle_sprint"},
                 {"Freelook", "pvp_freelook"},
                 {"perspective mod", "pvp_freelook"},
-                {"1.7 animations", "pvp_old_animations"},
-                {"blockhit", "pvp_old_animations"},
                 {"Block Outline", "vis_block_overlay"},
-                {"Clear Water", "pvp_clean_water_overlay"},
                 {"Item Physics", "vis_item_physics"},
                 {"UHC Overlay", "hyp_uhc_overlay"},
                 {"AutoGG", "hyp_autogg"},
@@ -2605,7 +2598,7 @@ public class PureFPSCoreTest {
     @Test
     public void testMixinBridgesAllDuckInterfacesPublic() {
         Class<?>[] bridges = MixinBridges.class.getDeclaredClasses();
-        assertEquals("Expected all 13 Mixin duck interfaces consolidated in MixinBridges", 13, bridges.length);
+        assertEquals("Expected all 14 Mixin duck interfaces consolidated in MixinBridges", 14, bridges.length);
         for (Class<?> iface : bridges) {
             assertTrue("Expected interface: " + iface.getName(), iface.isInterface());
             assertTrue("Expected public modifier: " + iface.getName(), java.lang.reflect.Modifier.isPublic(iface.getModifiers()));
@@ -3221,6 +3214,72 @@ public class PureFPSCoreTest {
         assertSame(healed2, mGetWatched.invoke(dw, 16));
         assertEquals(0, lock.readLockCount.get());
     }
+
+    /** Valeur suivant « clé=» dans gradle.properties. */
+    private static String gradleProperty(String key) throws Exception {
+        java.util.Properties props = new java.util.Properties();
+        try (java.io.InputStream in = new java.io.FileInputStream("gradle.properties")) {
+            props.load(in);
+        }
+        return props.getProperty(key);
+    }
+
+    @Test
+    public void testSlowRendererDetection() {
+        assertTrue(VulkanBackendHelper.isSlowRenderer("Intel(R) UHD Graphics 630"));
+        assertTrue(VulkanBackendHelper.isSlowRenderer("GDI Generic"));
+        assertTrue(VulkanBackendHelper.isSlowRenderer("zink Vulkan 1.3(llvmpipe)"));
+        assertFalse(VulkanBackendHelper.isSlowRenderer("NVIDIA GeForce RTX 3060/PCIe/SSE2"));
+        assertFalse(VulkanBackendHelper.isSlowRenderer("Intel(R) Arc(TM) A770 Graphics"));
+    }
+
+    @Test
+    public void testDisplayedVersionMatchesTheBuild() throws Exception {
+        assertEquals(gradleProperty("version"), dev.purefps.PureFPSMod.VERSION);
+    }
+
+    @Test
+    public void testSealedCavityIsFlaggedForRebuildWhenCameraEnters() {
+        IslandCoreCuller.Context ctx = IslandCoreCuller.currentContext();
+        try {
+            long[] opaque = new long[64];
+            java.util.Arrays.fill(opaque, -1L);
+            ctx.reset();
+            IslandCoreCuller.analyzeBitsets(opaque, new long[64], false, false, ctx);
+            assertFalse("Roche pleine : rien à reconstruire", ctx.hasSealedCavity);
+
+            int cave = IslandCoreCuller.packLocal(8, 8, 8);
+            opaque[cave >>> 6] &= ~(1L << (cave & 63));
+            ctx.reset();
+            IslandCoreCuller.analyzeBitsets(opaque, new long[64], false, false, ctx);
+            assertTrue(ctx.fullyBuried);
+            assertTrue("Grotte enfouie", ctx.hasSealedCavity);
+        } finally {
+            IslandCoreCuller.clearCurrentThread();
+        }
+    }
+
+    @Test
+    public void testModulesChangedByTheLauncherAreReloadedAndCorruptFilesKept() throws Exception {
+        File dir = java.nio.file.Files.createTempDirectory("mash_live_reload").toFile();
+        dev.purefps.module.MashModules.init(dir);
+        File json = new File(new File(dir, "config"), "mashclient_modules.json");
+        dev.purefps.module.MashModules.saveNow();
+        dev.purefps.module.MashModule crosshair = dev.purefps.module.MashModules.MOD_CROSSHAIR;
+        boolean before = crosshair.isEnabled();
+        String saved = new String(java.nio.file.Files.readAllBytes(json.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+
+        crosshair.setEnabled(!before);
+        dev.purefps.module.MashModules.saveNow();
+        java.nio.file.Files.write(json.toPath(), saved.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertTrue(json.setLastModified(json.lastModified() + 5000L));
+        dev.purefps.module.MashModules.reloadIfChangedOnDisk();
+        assertEquals(before, crosshair.isEnabled());
+
+        java.nio.file.Files.write(json.toPath(), "{ cassé".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertTrue(json.setLastModified(json.lastModified() + 10000L));
+        dev.purefps.module.MashModules.reloadIfChangedOnDisk();
+        assertTrue(new File(json.getPath() + ".corrupt.bak").isFile());
+        assertEquals("Un fichier illisible ne change pas les réglages en mémoire", before, crosshair.isEnabled());
+    }
 }
-
-

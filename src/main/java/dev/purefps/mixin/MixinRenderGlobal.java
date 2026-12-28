@@ -1174,6 +1174,11 @@ public class MixinRenderGlobal {
 
         MixinBridges.FastViewFrustumAccess fastFrustum = (MixinBridges.FastViewFrustumAccess) this.viewFrustum;
         RenderChunk startChunk = fastFrustum.purefps$getRenderChunk(eyeX, eyeY, eyeZ);
+        if (startChunk != null && ((MixinBridges.SealedCavityAccess) startChunk).purefps$takeSealedCavity()) {
+            // La caméra vient d'entrer dans une cavité qui n'avait pas été dessinée.
+            startChunk.setNeedsUpdate(true);
+            this.displayListEntitiesDirty = true;
+        }
 
         int camChunkX = MathHelper.floor_double(interpX / 16.0D) << 4;
         int camChunkY = MathHelper.floor_double(interpY / 16.0D) << 4;

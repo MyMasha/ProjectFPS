@@ -1,5 +1,6 @@
 package dev.purefps.config;
 
+import dev.purefps.core.MashLog;
 import dev.purefps.PureFPSMod;
 import dev.purefps.core.GlStateCache;
 import dev.purefps.core.GpuUploadBudget;
@@ -232,6 +233,8 @@ public final class PureFPSConfig {
     private static volatile boolean initialized = false;
     private static File configFile;
     private static long loadedFileLastModified = 0L;
+    /** Date du fichier après notre dernière lecture ou écriture : toute autre valeur vient du launcher. */
+    private static volatile long knownFileMtime = 0L;
     private static volatile boolean dirty = false;
     private static final Object SAVE_LOCK = new Object();
     private static final ExecutorService SAVE_EXECUTOR =
@@ -473,8 +476,7 @@ public final class PureFPSConfig {
     }
 
     /**
-     * Synchronise VBO, VSync et limitFramerate au démarrage du client lorsque le profil FPS ou BALANCED
-     * est actif, afin d'éviter qu'un ancien plafond 120/160 FPS ou VSync dans options.txt ne bride PureClient.
+     * Active les VBO au démarrage et, une seule fois par installation, retire la VSync et l'ancien plafond de FPS.
      */
     public static void syncStartupGameSettingsIfNeeded() {
         if (!enabled) {
@@ -495,30 +497,27 @@ public final class PureFPSConfig {
         } catch (Exception | LinkageError ignored) {
         }
 
-        if (activeProfile != PureFPSProfile.QUALITY) {
+        // Débridage unique, au tout premier démarrage : ensuite VSync et limite de FPS appartiennent au joueur.
+        if (activeProfile != PureFPSProfile.QUALITY && !fpsUncapped451Migrated) {
             if (gs.enableVsync) {
                 gs.enableVsync = false;
                 try {
                     if (Display.isCreated()) {
                         Display.setVSyncEnabled(false);
                     }
-                } catch (Exception | LinkageError ignored) {
+                } catch (Exception | LinkageError e) {
+                    MashLog.warnOnce("Désactivation de la VSync", e);
                 }
                 changed = true;
             }
-            fpsPacingMigrated = true;
-            if (!fpsUncapped451Migrated) {
-                if (gs.limitFramerate <= 240) {
-                    gs.limitFramerate = 260;
-                    changed = true;
-                }
-                fpsUncapped451Migrated = true;
-                markDirty();
-                saveIfDirty();
-            } else if (gs.limitFramerate < 60) {
+            if (gs.limitFramerate <= 240) {
                 gs.limitFramerate = 260;
                 changed = true;
             }
+            fpsPacingMigrated = true;
+            fpsUncapped451Migrated = true;
+            markDirty();
+            saveIfDirty();
         }
 
         if (changed) {
@@ -547,6 +546,7 @@ public final class PureFPSConfig {
         if (profile == PureFPSProfile.FPS) {
             gs.fancyGraphics = false;
             gs.ambientOcclusion = 0;
+            gs.renderDistanceChunks = Math.min(gs.renderDistanceChunks, 8);
             gs.clouds = 0;
             gs.particleSetting = 2;
             gs.entityShadows = false;
@@ -646,6 +646,29 @@ public final class PureFPSConfig {
 
     public static long getLoadedFileLastModified() {
         return loadedFileLastModified;
+    }
+
+    /** Relit le fichier quand le launcher l'a modifié pendant la partie. */
+    public static boolean reloadIfChangedOnDisk() {
+        File file = configFile;
+        if (file == null || dirty) {
+            return false;
+        }
+        long mtime = file.lastModified();
+        if (mtime == 0L || mtime == knownFileMtime) {
+            return false;
+        }
+        synchronized (SAVE_LOCK) {
+            // Relecture sous verrou : la différence pouvait venir de notre propre écriture en cours.
+            mtime = file.lastModified();
+            if (dirty || mtime == 0L || mtime == knownFileMtime) {
+                return false;
+            }
+            loadedFileLastModified = mtime;
+            knownFileMtime = mtime;
+            load();
+            return true;
+        }
     }
 
     private static boolean sameFilePath(File a, File b) {
@@ -830,7 +853,10 @@ public final class PureFPSConfig {
             props.setProperty("lastServerName", lastServerName);
 
             final String header = "MashClient " + PureFPSMod.VERSION + " Configuration";
-            PureFPSIo.writeAtomic(configFile, out -> props.store(out, header), true);
+            if (!PureFPSIo.writeAtomic(configFile, out -> props.store(out, header), true)) {
+                MashLog.warnOnce("Enregistrement de purefps.properties", null);
+            }
+            knownFileMtime = configFile.lastModified();
         }
     }
 

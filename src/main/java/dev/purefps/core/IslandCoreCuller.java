@@ -31,6 +31,8 @@ public final class IslandCoreCuller {
         public boolean fullyBuried;
         public boolean hasTileEntities;
         public int opaqueCount;
+        /** Vrai si la section cache une cavité fermée : à reconstruire si la caméra y entre (téléportation, spectateur). */
+        public boolean hasSealedCavity;
         public int baseX;
         public int baseY;
         public int baseZ;
@@ -75,6 +77,7 @@ public final class IslandCoreCuller {
             this.fullyBuried = false;
             this.hasTileEntities = false;
             this.opaqueCount = 0;
+            this.hasSealedCavity = false;
         }
     }
 
@@ -322,6 +325,7 @@ public final class IslandCoreCuller {
         if (exposedBoundaryCells == 0 && !hasTileEntities) {
             out.fullyBuried = true;
             out.active = true;
+            out.hasSealedCavity = hasUnreachableOpening(out);
             return;
         }
 
@@ -345,6 +349,16 @@ public final class IslandCoreCuller {
 
         out.fullyBuried = false;
         out.active = true;
+        out.hasSealedCavity = hasUnreachableOpening(out);
+    }
+
+    private static boolean hasUnreachableOpening(Context ctx) {
+        for (int i = 0; i < 64; i++) {
+            if ((~ctx.opaqueBits[i] & ~ctx.exteriorReachableBits[i]) != 0L) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

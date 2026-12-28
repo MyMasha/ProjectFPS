@@ -18,6 +18,7 @@ import net.minecraft.client.multiplayer.GuiConnecting;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.settings.GameSettings;
 import net.minecraft.client.settings.KeyBinding;
+import net.minecraft.util.ChatComponentText;
 import net.minecraftforge.client.event.GuiOpenEvent;
 import net.minecraftforge.client.event.GuiScreenEvent;
 import net.minecraftforge.client.event.MouseEvent;
@@ -42,13 +43,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   et interroge Freelook / Snaplook à chaque frame de rendu (240+ Hz)
  * - Molette Zoom : capture uniquement la molette si l'option "Zoomer avec la molette" est activée
  * - ToggleSprint & ToggleSneak sécurisés (désactive le sneak dès qu'un inventaire s'ouvre)
- * - Freelook 360° & Snaplook purement locaux (caméra uniquement, 0 paquet serveur altéré — utilisez Freelook
- *   en respectant les règles de votre serveur, à vos risques sur Hypixel)
+ * - Freelook 360° & Snaplook purement locaux (caméra uniquement, 0 paquet serveur altéré). Freelook est
+ *   bloqué sur Hypixel, dont le règlement l'interdit)
  * - File d'attente différée AutoGG (respecte le délai configuré et se limite aux serveurs *.hypixel.net)
  * - Reconnexion rapide en 1 clic sur l'écran GuiDisconnected + mémorisation du dernier serveur
  * - Réinitialisation complète des états transitoires à la déconnexion / déchargement de monde
  */
 public final class ClientEventBridge {
+
+    /** Touche d'ouverture du menu, modifiable dans Options > Contrôles (Maj droite par défaut). */
+    public static final KeyBinding MENU_KEY = new KeyBinding("Menu MashClient", Keyboard.KEY_RSHIFT, "MashClient");
 
     private static final int RECONNECT_BTN_ID = 9450;
 
@@ -72,6 +76,7 @@ public final class ClientEventBridge {
     private int savedThirdPersonBeforeFreelook = 0;
     private int savedThirdPersonBeforeSnaplook = 0;
     private int saveDebounceTicks = 0;
+    private boolean freelookBlockNoticeShown = false;
 
     private static final class ToggleHold {
         private boolean heldByToggle = false;
@@ -318,6 +323,7 @@ public final class ClientEventBridge {
         saveDebounceTicks = 0;
 
         if (isDisconnect) {
+            freelookBlockNoticeShown = false;
             MashModules.saveAsyncIfDirty();
             PureFPSConfig.saveIfDirty();
         }
@@ -487,7 +493,7 @@ public final class ClientEventBridge {
         if (mc == null) {
             return;
         }
-        if (key == Keyboard.KEY_RSHIFT && mc.currentScreen == null) {
+        if (key == MENU_KEY.getKeyCode() && mc.currentScreen == null) {
             MashAudioEngine.playMenuOpen();
             mc.displayGuiScreen(new GuiMashClientMenu(null));
             return;
@@ -581,6 +587,11 @@ public final class ClientEventBridge {
         }
     }
 
+    private static boolean isOnHypixel(Minecraft mc) {
+        ServerData server = mc.getCurrentServerData();
+        return server != null && isHypixelServerAddress(server.serverIP);
+    }
+
     private void updateCameraPerspectiveKeys(Minecraft mc) {
         boolean inGame = PureFPSConfig.enabled
                 && mc.thePlayer != null
@@ -592,6 +603,16 @@ public final class ClientEventBridge {
         boolean wantFreelook = inGame
                 && MashFlags.freelookEnabled
                 && isKeybindPhysicallyDown(MashFlags.freelookKeyCode);
+        if (wantFreelook && !MashFlags.freelookActive && isOnHypixel(mc)) {
+            wantFreelook = false;
+            if (!freelookBlockNoticeShown) {
+                freelookBlockNoticeShown = true;
+                mc.thePlayer.addChatMessage(new ChatComponentText("\u00a7b[MashClient]\u00a7r "
+                        + (PureFPSConfig.isEnglish()
+                        ? "Freelook is disabled on Hypixel: the server bans for it."
+                        : "Freelook est désactivé sur Hypixel : le serveur le sanctionne.")));
+            }
+        }
 
         if (wantFreelook && !MashFlags.freelookActive) {
             if (MashFlags.snaplookActive) {
@@ -663,6 +684,8 @@ public final class ClientEventBridge {
         if (++saveDebounceTicks >= 100) {
             saveDebounceTicks = 0;
             MashModules.saveAsyncIfDirty();
+            PureFPSConfig.saveIfDirty();
+            MashModules.reloadIfChangedOnDisk();
         }
 
         // 1. Freelook & Snaplook

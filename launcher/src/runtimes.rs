@@ -34,7 +34,7 @@ pub const VULKAN_OPTIONAL_COMPANION_DLLS: &[&str] = &[
     "zink_dri.dll",
 ];
 
-const USER_AGENT: &str = "MashClient-Runtimes/1.0.0";
+const USER_AGENT: &str = concat!("MashClient-Runtimes/", env!("CARGO_PKG_VERSION"));
 const MAX_RUNTIME_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
