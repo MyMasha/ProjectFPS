@@ -151,22 +151,24 @@ public final class FastScoreboardRenderer {
         drawScoreboardBackground(bgLeftX, headerTopY, headerBottomY, rightX, bottomY);
 
         int titleX = leftX + maxWidth / 2 - cachedTitleWidth / 2;
+        // Couleur vanilla presque transparente mais dessinée sans mélange : dans le cache HUD, il faut l'opacité réelle.
+        int textColor = HudCache.capturing ? 0xFFFFFFFF : 553648127;
         FastFontBatcher.beginOuterBatch();
         try {
             if (cachedTitle != null) {
-                font.drawString(cachedTitle, titleX, topRowY - fontHeight, 553648127);
+                font.drawString(cachedTitle, titleX, topRowY - fontHeight, textColor);
             }
 
             for (int i = 0; i < count; i++) {
                 int rowY = bottomY - (i + 1) * fontHeight;
                 String name = CACHED_NAMES[i];
                 if (name != null) {
-                    font.drawString(name, leftX, rowY, 553648127);
+                    font.drawString(name, leftX, rowY, textColor);
                 }
                 if (!hideNumbers) {
                     String pts = CACHED_POINTS[i];
                     if (pts != null && !pts.isEmpty()) {
-                        font.drawString(pts, rightX - CACHED_POINTS_WIDTH[i], rowY, 553648127);
+                        font.drawString(pts, rightX - CACHED_POINTS_WIDTH[i], rowY, textColor);
                     }
                 }
             }

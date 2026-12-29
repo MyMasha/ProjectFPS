@@ -6,6 +6,8 @@ Nouveautés de la 1.0.13 :
 - ligne `[Image]` dans F3, qui montre où part le temps de chaque image (`core/FrameCost.java`) ;
 - conseil d'affichage corrigé dans les réglages du launcher.
 
+Pas encore publié : cache du HUD (`core/HudCache.java`), avec l'interrupteur `/mashclient hudcache`.
+
 ## Où se trouve quoi
 | Sujet | Fichier (sous `src/main/java/dev/purefps/`) |
 |---|---|
@@ -36,6 +38,11 @@ Ce sont des relevés uniques : un lobby varie d'un moment à l'autre.
 - Quatre fois moins de pixels ne donne aucun gain : le remplissage de l'image par la carte graphique **n'est pas** le frein.
 - Couper le +1px rapporte environ 5 %, mais bloque les captures d'écran et fige les streams Discord. Il doit rester activé.
 - Le mode fenêtré est plus lent. La cause n'est pas prouvée (composition Windows probable).
+
+### Répartition mesurée (1.0.13, OpenGL, sans bordure +1px, F3 ouvert, 1289 FPS affichés)
+`1.54 ms | GPU 0.43 ms | world 0.76 + HUD 0.48 + tick 0.05 + display 0.18 + other 0.07`
+
+Le processeur est donc le frein, pas la carte graphique. La demi-seconde mesurée était plus lente (1,54 ms) que la moyenne affichée. Le propriétaire a aussi vu un pic à 1700 FPS.
 
 ### Mesures à ne pas utiliser
 - Avec le menu pause ou un menu ouvert : le client ralentit exprès le rendu du monde.

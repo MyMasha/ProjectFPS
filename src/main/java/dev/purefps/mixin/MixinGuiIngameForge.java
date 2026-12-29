@@ -1,6 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.HudCache;
 import net.minecraft.block.material.Material;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
@@ -33,7 +34,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * en 1 seul lot Tessellator GL_QUADS par barre (zéro méthode static sur la classe @Mixin).
  */
 @Mixin(value = GuiIngameForge.class, remap = false)
-public abstract class MixinGuiIngameForge extends GuiIngame {
+public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.CrosshairAccess {
 
     public MixinGuiIngameForge(Minecraft mcIn) {
         super(mcIn);
@@ -52,6 +53,26 @@ public abstract class MixinGuiIngameForge extends GuiIngame {
     @Shadow(remap = false)
     private void bind(ResourceLocation res) {
         throw new AbstractMethodError("Shadow");
+    }
+
+    @Shadow(remap = false)
+    protected abstract void renderCrosshairs(int width, int height);
+
+    @Shadow(remap = false)
+    public static boolean renderCrosshairs;
+
+    @Override
+    public void purefps$drawCrosshair(int width, int height) {
+        if (renderCrosshairs) {
+            this.renderCrosshairs(width, height);
+        }
+    }
+
+    @Inject(method = "renderCrosshairs(II)V", at = @At("HEAD"), cancellable = true, remap = false)
+    private void purefps$keepCrosshairOutOfHudCache(int width, int height, CallbackInfo ci) {
+        if (HudCache.capturing) {
+            ci.cancel();
+        }
     }
 
     @Unique

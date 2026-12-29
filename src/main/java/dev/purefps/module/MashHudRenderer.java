@@ -902,6 +902,21 @@ public final class MashHudRenderer {
         invEmerald = emerald;
     }
 
+    /** Appelé à chaque image, même quand le HUD vient du cache, pour que le temps par image reste exact. */
+    public static void onFrame(long nowNano) {
+        if (!Display.isCreated() || Display.isActive()) {
+            if (lastFrameNano != 0L) {
+                float dtMs = (nowNano - lastFrameNano) * 1.0e-6F;
+                if (dtMs > 0.05F && dtMs < 200.0F) {
+                    smoothedFrameMs = smoothedFrameMs * 0.90F + dtMs * 0.10F;
+                }
+            }
+            lastFrameNano = nowNano;
+        } else {
+            lastFrameNano = 0L;
+        }
+    }
+
     public static void renderOverlay(
             Minecraft mc,
             ScaledResolution sr,
@@ -930,19 +945,6 @@ public final class MashHudRenderer {
         MashModule[] activeHudMods = MashModules.getEnabledHudModules();
         int scaleFactor = sr.getScaleFactor();
         NanoUiRenderer.setScaleFactor(scaleFactor > 0 ? scaleFactor : 1);
-
-        long nowNano = System.nanoTime();
-        if (!Display.isCreated() || Display.isActive()) {
-            if (lastFrameNano != 0L) {
-                float dtMs = (nowNano - lastFrameNano) * 1.0e-6F;
-                if (dtMs > 0.05F && dtMs < 200.0F) {
-                    smoothedFrameMs = smoothedFrameMs * 0.90F + dtMs * 0.10F;
-                }
-            }
-            lastFrameNano = nowNano;
-        } else {
-            lastFrameNano = 0L;
-        }
 
         long nowMs = System.currentTimeMillis();
         activeFastFormatTick = (lastFastFormatMs == 0L || nowMs < lastFastFormatMs || nowMs - lastFastFormatMs >= FAST_FORMAT_INTERVAL_MS);

@@ -184,4 +184,24 @@ public class MixinOpenGlHelper {
             GlStateCache.invalidateFramebuffer();
         }
     }
+
+    /** Forge appelle cette méthode sans passer par GlStateManager : c'est donc ici que l'alpha du cache HUD est corrigé. */
+    @org.spongepowered.asm.mixin.injection.Inject(
+            method = "glBlendFunc",
+            at = @org.spongepowered.asm.mixin.injection.At("HEAD"),
+            cancellable = true
+    )
+    private static void purefps$blendForHudCache(
+            int src, int dst, int srcAlpha, int dstAlpha,
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci
+    ) {
+        if (dev.purefps.core.HudCache.capturing) {
+            int wantSrc = dev.purefps.core.HudCache.alphaSource(dst);
+            int wantDst = dev.purefps.core.HudCache.alphaDest(dst);
+            if (srcAlpha != wantSrc || dstAlpha != wantDst) {
+                OpenGlHelper.glBlendFunc(src, dst, wantSrc, wantDst);
+                ci.cancel();
+            }
+        }
+    }
 }

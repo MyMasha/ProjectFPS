@@ -1,6 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.core.FrameCost;
+import dev.purefps.core.HudCache;
 import dev.purefps.client.ZoomController;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.GlStateCache;
@@ -551,7 +552,7 @@ public class MixinEntityRenderer {
         if (!LiveFrameProfiler.ENABLED) {
             long costStart = FrameCost.start();
             try {
-                guiIngame.renderGameOverlay(partialTicks);
+                HudCache.render(Minecraft.getMinecraft(), guiIngame, partialTicks);
             } finally {
                 FrameCost.end(FrameCost.HUD, costStart);
                 GlStateCache.unbindVertexArray();
@@ -560,7 +561,7 @@ public class MixinEntityRenderer {
         }
         long t0 = System.nanoTime();
         try {
-            guiIngame.renderGameOverlay(partialTicks);
+            HudCache.render(Minecraft.getMinecraft(), guiIngame, partialTicks);
         } finally {
             LiveFrameProfiler.addHudGuiNs(System.nanoTime() - t0);
             GlStateCache.unbindVertexArray();
