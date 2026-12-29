@@ -79,6 +79,8 @@ public final class PureFPSConfig {
     public static boolean fastBakedItemModels = true;
     public static boolean limitDistantGlint = true;
     public static boolean fastScoreboard = true;
+    /** HUD gardé dans une texture et redessiné 125 fois par seconde (voir HudCache). */
+    public static boolean hudCache = true;
     public static boolean smartAnimations = true;
     public static boolean fastFontRenderer = true;
     public static boolean fastSkullRendering = true;
@@ -250,7 +252,7 @@ public final class PureFPSConfig {
             "multiThreadedChunkBuild", "disableWorldLoadGC", "skipVoidFogLoop", "islandCoreCulling",
             "smartChunkUpdates", "menuWorldUnload", "regionMultiDraw", "hardwareRegionVao", "fastFboBlit",
             "fastFrustumPVertex", "asyncSkinUploadPacing", "fastItemRender", "fastBakedItemModels",
-            "limitDistantGlint", "fastScoreboard", "smartAnimations", "fastFontRenderer", "fastSkullRendering",
+            "limitDistantGlint", "fastScoreboard", "hudCache", "smartAnimations", "fastFontRenderer", "fastSkullRendering",
             "fastLightmapCoords", "disableVignette", "entityOcclusionCulling", "entityDistanceCulling",
             "fastDroppedItems", "fastItemFrames", "fastPlayerRendering", "fastSignText",
             "tileEntityFrustumCulling", "tileEntityDistanceCulling", "fastArmorStands", "fastNametags",
@@ -404,6 +406,7 @@ public final class PureFPSConfig {
         fastItemRender = true;
         fastBakedItemModels = true;
         fastScoreboard = true;
+        hudCache = true;
         fastFontRenderer = true;
         fastSkullRendering = true;
         fastLightmapCoords = true;

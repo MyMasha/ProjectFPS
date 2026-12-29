@@ -3234,6 +3234,22 @@ public class PureFPSCoreTest {
     }
 
     @Test
+    public void testHudCacheRefreshAndAlpha() {
+        assertFalse(HudCache.isExpired(1_000L, 1_000L));
+        assertFalse(HudCache.isExpired(HudCache.refreshNs - 1L, 0L));
+        assertTrue(HudCache.isExpired(HudCache.refreshNs, 0L));
+        assertTrue("Horloge revenue en arrière", HudCache.isExpired(0L, 5L));
+
+        // Un texte lissé à 50 % sur un fond opaque doit laisser le fond opaque : 0,5 + 1 x (1 - 0,5) = 1.
+        assertEquals(1, HudCache.alphaSource(771));
+        assertEquals(771, HudCache.alphaDest(771));
+        // Un reflet additif ne change pas l'opacité ; un dessin sans mélange la remplace.
+        assertEquals(0, HudCache.alphaSource(1));
+        assertEquals(1, HudCache.alphaDest(1));
+        assertEquals(0, HudCache.alphaDest(0));
+    }
+
+    @Test
     public void testSlowRendererDetection() {
         assertTrue(VulkanBackendHelper.isSlowRenderer("Intel(R) UHD Graphics 630"));
         assertTrue(VulkanBackendHelper.isSlowRenderer("GDI Generic"));
