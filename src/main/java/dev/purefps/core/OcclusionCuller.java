@@ -40,6 +40,11 @@ public final class OcclusionCuller {
     private static final int MAX_DDA_STEPS = 128;
     private static final WorldVoxelScanner WORLD_SCANNER = new WorldVoxelScanner();
     private static ICamera activeCamera;
+    /**
+     * Vrai si le dernier refus de {@code RenderManager.shouldRender} ne dépend pas de l'orientation de la caméra
+     * (distance, support d'armure vide, mur) : il reste valable jusqu'au tick suivant.
+     */
+    public static boolean lastRejectStable;
 
     private static final class WorldVoxelScanner implements VoxelOpaquePredicate {
         private final BlockPos.MutableBlockPos rayPos = new BlockPos.MutableBlockPos();

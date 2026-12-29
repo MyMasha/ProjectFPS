@@ -51,6 +51,12 @@ Le processeur est donc le frein, pas la carte graphique. La demi-seconde mesuré
 
 1340 FPS affichés avec F3, **1570 FPS sans F3**. Le HUD passe de 0,48 à 0,04 ms. Les autres postes ont aussi baissé alors que le code n'a pas changé : la demi-seconde mesurée en 1.0.13 était plus lente que la moyenne, les deux lignes ne se comparent donc pas poste par poste.
 
+### 1.0.15, distance 12 (et non 8), autre endroit du lobby
+`0.78 ms | GPU 0.35 | world 0.47 + HUD 0.06 + tick 0.03 + display 0.16 + other 0.06`
+`terrain 0.089 + glass/water 0.023 + entities 0.197 + sky 0.019 + visibility 0.013 + other 0.130`
+
+1309 FPS avec F3, 1475 sans. 13 appels de dessin au lieu de 147. Non comparable aux relevés précédents, pris à distance 8. Entités : 2 affichées sur 697, 541 écartées, plus 414 têtes et panneaux.
+
 ### Mesures à ne pas utiliser
 - Avec le menu pause ou un menu ouvert : le client ralentit exprès le rendu du monde.
 - Avec le jeu en arrière-plan : le client se limite exprès à 60 FPS.

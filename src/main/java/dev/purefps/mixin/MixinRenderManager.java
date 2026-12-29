@@ -85,6 +85,7 @@ public abstract class MixinRenderManager {
      */
     @Overwrite
     public boolean shouldRender(Entity entity, ICamera camera, double camX, double camY, double camZ) {
+        OcclusionCuller.lastRejectStable = false;
         if (entity == null) {
             return false;
         }
@@ -94,16 +95,19 @@ public abstract class MixinRenderManager {
                 if (OcclusionCuller.isInvisibleEmptyArmorStand(entity)
                         || OcclusionCuller.isDistantHologramArmorStand(entity, camX, camY, camZ)) {
                     PureFPSConfig.frameEntitiesAccumulator++;
+                    OcclusionCuller.lastRejectStable = true;
                     return false;
                 }
             }
             if (OcclusionCuller.isDistantSpecialEntity(entity, camX, camY, camZ)) {
                 PureFPSConfig.frameEntitiesAccumulator++;
+                OcclusionCuller.lastRejectStable = true;
                 return false;
             }
             if (PureFPSConfig.entityDistanceCulling
                     && OcclusionCuller.isBeyondEntityDistance(entity, camX, camY, camZ, PureFPSConfig.maxEntityRenderDistance)) {
                 PureFPSConfig.frameEntitiesAccumulator++;
+                OcclusionCuller.lastRejectStable = true;
                 return false;
             }
         }
@@ -121,6 +125,7 @@ public abstract class MixinRenderManager {
                 long packedEnt = OcclusionCuller.packBlockPos(entity.posX, entity.posY + entity.height * 0.5D, entity.posZ);
                 int cached = cache.purefps$getCachedOcclusionState(tick, packedCam, packedEnt);
                 boolean occluded;
+                boolean measured = true;
                 if (cached != -1) {
                     occluded = (cached == 1);
                 } else if (GpuUploadBudget.tryAcquireRaymarch()) {
@@ -128,9 +133,11 @@ public abstract class MixinRenderManager {
                     cache.purefps$setCulledResult(tick, packedCam, packedEnt, occluded);
                 } else {
                     occluded = cache.purefps$getLastKnownOccluded();
+                    measured = false;
                 }
                 if (occluded) {
                     PureFPSConfig.frameEntitiesAccumulator++;
+                    OcclusionCuller.lastRejectStable = measured;
                     return false;
                 }
             }

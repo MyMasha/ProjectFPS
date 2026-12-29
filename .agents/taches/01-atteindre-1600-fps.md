@@ -14,8 +14,10 @@ Vitres, glace et eau groupées (`core/TranslucentBatch.java`, 1.0.15) : toute la
 
 F3 affiche une deuxième ligne, `[Monde]`, qui détaille terrain, vitres/eau, entités, ciel et visibilité.
 
+Tri des entités gardé jusqu'au tick suivant (`core/CullWindow.java`, pas encore publié) : les entités, têtes et panneaux écartés pour leur distance ou un mur ne sont plus retestés à chaque image. Refait si le tick change, si la caméra bouge d'un quart de bloc, si leur nombre change ou après 50 ms. Mesuré ici sur processeur seul, une fois : 205 → 143 µs par image (207 entités écartées ; environ 540 dans le lobby).
+
 ## Étape suivante
-Relever la ligne `[Monde]` dans le lobby de référence, puis traiter le poste le plus haut. Pistes repérées : `glUseProgram` est rappelé entre les couches opaques du terrain ; `enableStandardItemLighting` renvoie la position des lampes plusieurs fois par image.
+Confirmer `entities` sur le PC de référence (0,197 ms en 1.0.15), puis traiter `other` (0,130 ms), désormais séparé en particules, main et reste. Pistes : `glUseProgram` rappelé entre les couches opaques ; `enableStandardItemLighting` qui renvoie la position des lampes plusieurs fois par image.
 
 | Valeur la plus haute | Piste |
 |---|---|
@@ -29,7 +31,7 @@ Si `GPU` est proche du temps total, la carte est bien occupée, mais par le nomb
 
 ## Indices
 - Le lobby contient environ 660 entités, presque toutes masquées (`E: 1/658`). Un essai local avec 640 entités hors écran coûtait environ 90 µs de processeur par image, réparti, sans point dominant.
-- 663 morceaux de terrain partaient en 145 appels de dessin, sans doute surtout des vitres (hypothèse) : à revérifier avec le dessin groupé.
+- 663 morceaux de terrain partaient en 145 appels de dessin ; 13 depuis le dessin groupé des vitres (1.0.15).
 
 ## Terminé quand
 Le propriétaire mesure 1600 FPS, ou une mesure montre que le reste ne dépend pas du client. Faire aussi confirmer que l'autre launcher est mesuré au même endroit, à la même résolution et à la même distance.

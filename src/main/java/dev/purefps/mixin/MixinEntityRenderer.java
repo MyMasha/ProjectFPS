@@ -445,7 +445,9 @@ public class MixinEntityRenderer {
     )
     private void purefps$profRenderLitParticles(EffectRenderer effectRenderer, Entity entityIn, float partialTicks) {
         if (!LiveFrameProfiler.ENABLED) {
+            long costStart = FrameCost.start();
             effectRenderer.renderLitParticles(entityIn, partialTicks);
+            FrameCost.end(FrameCost.PARTICLES, costStart);
             return;
         }
         long t0 = System.nanoTime();
@@ -465,7 +467,9 @@ public class MixinEntityRenderer {
     )
     private void purefps$profRenderParticles(EffectRenderer effectRenderer, Entity entityIn, float partialTicks) {
         if (!LiveFrameProfiler.ENABLED) {
+            long costStart = FrameCost.start();
             effectRenderer.renderParticles(entityIn, partialTicks);
+            FrameCost.end(FrameCost.PARTICLES, costStart);
             return;
         }
         long t0 = System.nanoTime();
@@ -598,6 +602,19 @@ public class MixinEntityRenderer {
 
     @Unique
     private long purefps$worldCostStart;
+
+    @Unique
+    private long purefps$handCostStart;
+
+    @Inject(method = "renderHand", at = @At("HEAD"))
+    private void purefps$handCostHead(float partialTicks, int xOffset, CallbackInfo ci) {
+        this.purefps$handCostStart = FrameCost.start();
+    }
+
+    @Inject(method = "renderHand", at = @At("RETURN"))
+    private void purefps$handCostReturn(float partialTicks, int xOffset, CallbackInfo ci) {
+        FrameCost.end(FrameCost.HAND, this.purefps$handCostStart);
+    }
 
     @Inject(method = "renderWorld(FJ)V", at = @At("HEAD"))
     private void purefps$worldCostHead(float partialTicks, long finishTimeNano, CallbackInfo ci) {

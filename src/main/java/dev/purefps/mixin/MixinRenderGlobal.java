@@ -3,6 +3,7 @@ package dev.purefps.mixin;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.ChunkRegionManager;
 import dev.purefps.core.EntityShadowBatcher;
+import dev.purefps.core.CullWindow;
 import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.FrameCost;
 import dev.purefps.core.FastNametagRenderer;
@@ -41,6 +42,7 @@ import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.projectile.EntityWitherSkull;
 import net.minecraft.tileentity.TileEntity;
+import net.minecraft.tileentity.TileEntityBeacon;
 import net.minecraft.tileentity.TileEntityChest;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.BlockPos;
@@ -473,6 +475,21 @@ public class MixinRenderGlobal {
     // Listes pass-1 réutilisables pour renderEntities
     @Unique
     private final ArrayList<Entity> purefps$pass1Entities = new ArrayList<Entity>(32);
+
+    /** Entités gardées par le dernier tri complet, et nombre d'entités écartées jusqu'au tick suivant. */
+    @Unique
+    private final ArrayList<Entity> purefps$keptEntities = new ArrayList<Entity>(256);
+    @Unique
+    private final CullWindow purefps$entityWindow = new CullWindow();
+    @Unique
+    private int purefps$skippedEntities = 0;
+
+    @Unique
+    private final ArrayList<TileEntity> purefps$keptTileEntities = new ArrayList<TileEntity>(64);
+    @Unique
+    private final CullWindow purefps$tileWindow = new CullWindow();
+    @Unique
+    private int purefps$skippedTileEntities = 0;
     @Unique
     private final ArrayList<TileEntity> purefps$pass1TileEntities = new ArrayList<TileEntity>(16);
     @Unique
@@ -577,6 +594,10 @@ public class MixinRenderGlobal {
         this.purefps$chunksToUpdateA.clear();
         this.purefps$chunksToUpdateB.clear();
         this.purefps$pass1Entities.clear();
+        this.purefps$keptEntities.clear();
+        this.purefps$entityWindow.invalidate();
+        this.purefps$keptTileEntities.clear();
+        this.purefps$tileWindow.invalidate();
         this.purefps$pass1TileEntities.clear();
         this.purefps$hasPass1Weather = false;
         MenuUnloadManager.onWorldChangeOrUnload();
@@ -1741,11 +1762,28 @@ public class MixinRenderGlobal {
                 int cxCount = this.purefps$renderedCxCount;
                 int cyCount = this.purefps$renderedCyCount;
                 int czCount = this.purefps$renderedCzCount;
-                int loadedCount = loadedEntities.size();
+                int worldCount = loadedEntities.size();
+                long cullNow = System.nanoTime();
+                int cullTick = activeViewEntity.ticksExisted;
+                ArrayList<Entity> kept = this.purefps$keptEntities;
+                boolean reuse = PureFPSConfig.enabled && this.purefps$entityWindow.isFresh(
+                        loadedEntities, worldCount, cullTick, 0, viewX, viewY, viewZ, cullNow);
+                List<Entity> source = loadedEntities;
+                if (reuse) {
+                    source = kept;
+                    PureFPSConfig.frameEntitiesAccumulator += this.purefps$skippedEntities;
+                } else {
+                    kept.clear();
+                    this.purefps$skippedEntities = 0;
+                }
+                int loadedCount = source.size();
                 for (int i = 0; i < loadedCount; i++) {
-                    Entity entity = loadedEntities.get(i);
+                    Entity entity = source.get(i);
                     if (entity == null) {
                         continue;
+                    }
+                    if (!reuse) {
+                        kept.add(entity);
                     }
                     boolean forceCheck = entity.ignoreFrustumCheck || entity.riddenByEntity == player;
                     boolean inLoaded = entity.addedToChunk
@@ -1795,14 +1833,26 @@ public class MixinRenderGlobal {
                             continue;
                         }
                     }
-                    if (entity.shouldRenderInPass(1)) {
+                    boolean inPass1 = entity.shouldRenderInPass(1);
+                    if (inPass1) {
                         this.purefps$pass1Entities.add(entity);
                     }
                     if (!entity.shouldRenderInPass(0)) {
                         continue;
                     }
+                    OcclusionCuller.lastRejectStable = false;
                     this.purefps$renderSingleEntity(entity, rm, world, camera, player, activeViewEntity,
                             viewX, viewY, viewZ, partialTicks, isFirstPerson, isSleeping, false);
+                    if (!reuse && !inPass1 && !forceCheck && OcclusionCuller.lastRejectStable
+                            && !(entity instanceof EntityWitherSkull)) {
+                        // Vient d'être ajoutée : elle est donc en dernière position.
+                        kept.remove(kept.size() - 1);
+                        this.purefps$skippedEntities++;
+                    }
+                }
+                if (!reuse) {
+                    this.purefps$entityWindow.mark(
+                            loadedEntities, worldCount, cullTick, 0, viewX, viewY, viewZ, cullNow);
                 }
             } else {
                 int p1Count = this.purefps$pass1Entities.size();
@@ -1835,29 +1885,54 @@ public class MixinRenderGlobal {
             if (pass == 0) {
                 List<?> infos = this.renderInfos;
                 int infoCount = infos != null ? infos.size() : 0;
-                for (int i = 0; i < infoCount; i++) {
-                    Object infoObj = infos.get(i);
-                    if (infoObj == null) {
-                        continue;
-                    }
-                    RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
-                    CompiledChunk compiled = rc != null ? rc.getCompiledChunk() : null;
-                    if (compiled == null) {
-                        continue;
-                    }
-                    List<TileEntity> tes = compiled.getTileEntities();
-                    int teCount = tes != null ? tes.size() : 0;
-                    for (int j = 0; j < teCount; j++) {
-                        TileEntity te = tes.get(j);
-                        if (te == null) {
+                long cullNow = System.nanoTime();
+                int cullTick = activeViewEntity.ticksExisted;
+                int visStamp = this.purefps$renderedCurrentStamp;
+                ArrayList<TileEntity> kept = this.purefps$keptTileEntities;
+                if (PureFPSConfig.enabled && !this.purefps$layerListsDirty && this.purefps$tileWindow.isFresh(
+                        infos, infoCount, cullTick, visStamp, viewX, viewY, viewZ, cullNow)) {
+                    PureFPSConfig.frameTileEntitiesAccumulator += this.purefps$skippedTileEntities;
+                } else {
+                    kept.clear();
+                    this.purefps$skippedTileEntities = 0;
+                    boolean distanceCulling = PureFPSConfig.enabled && PureFPSConfig.tileEntityDistanceCulling;
+                    double maxDist = (double) PureFPSConfig.maxTileEntityRenderDistance;
+                    double maxDistSq = maxDist * maxDist;
+                    for (int i = 0; i < infoCount; i++) {
+                        Object infoObj = infos.get(i);
+                        if (infoObj == null) {
                             continue;
                         }
-                        if (te.shouldRenderInPass(1)) {
-                            this.purefps$pass1TileEntities.add(te);
+                        RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
+                        CompiledChunk compiled = rc != null ? rc.getCompiledChunk() : null;
+                        if (compiled == null) {
+                            continue;
                         }
-                        if (te.shouldRenderInPass(0) && camera.isBoundingBoxInFrustum(te.getRenderBoundingBox())) {
-                            teDispatcher.renderTileEntity(te, partialTicks, -1);
+                        List<TileEntity> tes = compiled.getTileEntities();
+                        int teCount = tes != null ? tes.size() : 0;
+                        for (int j = 0; j < teCount; j++) {
+                            TileEntity te = tes.get(j);
+                            if (te == null) {
+                                continue;
+                            }
+                            if (distanceCulling && !(te instanceof TileEntityBeacon) && !te.shouldRenderInPass(1)
+                                    && te.getDistanceSq(viewX, viewY, viewZ) > maxDistSq) {
+                                this.purefps$skippedTileEntities++;
+                                PureFPSConfig.frameTileEntitiesAccumulator++;
+                                continue;
+                            }
+                            kept.add(te);
                         }
+                    }
+                    this.purefps$tileWindow.mark(infos, infoCount, cullTick, visStamp, viewX, viewY, viewZ, cullNow);
+                }
+                for (int i = 0, n = kept.size(); i < n; i++) {
+                    TileEntity te = kept.get(i);
+                    if (te.shouldRenderInPass(1)) {
+                        this.purefps$pass1TileEntities.add(te);
+                    }
+                    if (te.shouldRenderInPass(0) && camera.isBoundingBoxInFrustum(te.getRenderBoundingBox())) {
+                        teDispatcher.renderTileEntity(te, partialTicks, -1);
                     }
                 }
 

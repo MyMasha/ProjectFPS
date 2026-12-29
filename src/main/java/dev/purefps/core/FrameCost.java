@@ -24,8 +24,10 @@ public final class FrameCost {
     public static final int ENTITIES = 6;
     public static final int SKY = 7;
     public static final int VISIBILITY = 8;
+    public static final int PARTICLES = 9;
+    public static final int HAND = 10;
     private static final int MAIN_SECTIONS = 4;
-    private static final int SECTIONS = 9;
+    private static final int SECTIONS = 11;
 
     private static final long WINDOW_NS = 500_000_000L;
     /** La carte graphique n'est chronométrée qu'une image sur 16, pour ne pas fausser la mesure. */
@@ -162,12 +164,14 @@ public final class FrameCost {
 
     static String formatWorld(int frameCount, long[] sums, boolean english) {
         double perFrame = 1.0e-6 / Math.max(1, frameCount);
-        long known = sums[TERRAIN] + sums[GLASS] + sums[ENTITIES] + sums[SKY] + sums[VISIBILITY];
+        long known = sums[TERRAIN] + sums[GLASS] + sums[ENTITIES] + sums[SKY] + sums[VISIBILITY]
+                + sums[PARTICLES] + sums[HAND];
         return String.format(Locale.ROOT,
                 english
-                        ? "\u00a7b[World]\u00a7r terrain %.3f + glass/water %.3f + entities %.3f + sky %.3f + visibility %.3f + other %.3f"
-                        : "\u00a7b[Monde]\u00a7r terrain %.3f + vitres/eau %.3f + entités %.3f + ciel %.3f + visibilité %.3f + reste %.3f",
+                        ? "\u00a7b[World]\u00a7r terrain %.3f + glass/water %.3f + entities %.3f + sky %.3f + visibility %.3f + particles %.3f + hand %.3f + other %.3f"
+                        : "\u00a7b[Monde]\u00a7r terrain %.3f + vitres/eau %.3f + entités %.3f + ciel %.3f + visibilité %.3f + particules %.3f + main %.3f + reste %.3f",
                 sums[TERRAIN] * perFrame, sums[GLASS] * perFrame, sums[ENTITIES] * perFrame, sums[SKY] * perFrame,
-                sums[VISIBILITY] * perFrame, Math.max(0L, sums[WORLD] - known) * perFrame);
+                sums[VISIBILITY] * perFrame, sums[PARTICLES] * perFrame, sums[HAND] * perFrame,
+                Math.max(0L, sums[WORLD] - known) * perFrame);
     }
 }

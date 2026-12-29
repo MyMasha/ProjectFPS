@@ -3235,7 +3235,9 @@ public class PureFPSCoreTest {
 
     @Test
     public void testWorldCostLineAddsUp() {
-        long[] sums = new long[9];
+        long[] sums = new long[11];
+        sums[FrameCost.PARTICLES] = 15_000L;
+        sums[FrameCost.HAND] = 25_000L;
         sums[FrameCost.WORLD] = 400_000L;
         sums[FrameCost.TERRAIN] = 100_000L;
         sums[FrameCost.GLASS] = 50_000L;
@@ -3243,7 +3245,25 @@ public class PureFPSCoreTest {
         sums[FrameCost.SKY] = 20_000L;
         sums[FrameCost.VISIBILITY] = 30_000L;
         String line = FrameCost.formatWorld(1, sums, false);
-        assertTrue(line, line.endsWith("terrain 0.100 + vitres/eau 0.050 + entités 0.080 + ciel 0.020 + visibilité 0.030 + reste 0.120"));
+        assertTrue(line, line.endsWith("terrain 0.100 + vitres/eau 0.050 + entités 0.080 + ciel 0.020 + visibilité 0.030 + particules 0.015 + main 0.025 + reste 0.080"));
+    }
+
+    @Test
+    public void testCullWindowReuse() {
+        CullWindow w = new CullWindow();
+        Object world = new Object();
+        assertFalse("Jamais trié", w.isFresh(world, 5, 1, 0, 0, 0, 0, 0L));
+        w.mark(world, 5, 1, 0, 10, 64, 10, 1_000L);
+        assertTrue(w.isFresh(world, 5, 1, 0, 10.2, 64, 10, 2_000L));
+        assertFalse("Caméra déplacée", w.isFresh(world, 5, 1, 0, 10.3, 64, 10, 2_000L));
+        assertFalse("Tick suivant", w.isFresh(world, 5, 2, 0, 10, 64, 10, 2_000L));
+        assertFalse("Entité ajoutée", w.isFresh(world, 6, 1, 0, 10, 64, 10, 2_000L));
+        assertFalse("Zone visible différente", w.isFresh(world, 5, 1, 1, 10, 64, 10, 2_000L));
+        assertFalse("Autre monde", w.isFresh(new Object(), 5, 1, 0, 10, 64, 10, 2_000L));
+        assertFalse("Trop ancien", w.isFresh(world, 5, 1, 0, 10, 64, 10, 1_000L + CullWindow.MAX_AGE_NS));
+        assertFalse("Position invalide", w.isFresh(world, 5, 1, 0, Double.NaN, 64, 10, 2_000L));
+        w.invalidate();
+        assertFalse(w.isFresh(world, 5, 1, 0, 10, 64, 10, 2_000L));
     }
 
     @Test
