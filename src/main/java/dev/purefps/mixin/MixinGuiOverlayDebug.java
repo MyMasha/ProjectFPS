@@ -113,6 +113,7 @@ public class MixinGuiOverlayDebug {
             String costLine = FrameCost.getLine();
             if (!costLine.isEmpty()) {
                 lines.add(costLine);
+                lines.add(FrameCost.getWorldLine());
             }
         }
     }

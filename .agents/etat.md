@@ -8,6 +8,8 @@ Nouveautés de la 1.0.13 :
 
 Nouveauté de la 1.0.14 : cache du HUD (`core/HudCache.java`), avec l'interrupteur `/mashclient hudcache`.
 
+Sur la branche de travail, non publié : vitres et eau dessinées en un seul appel (`core/TranslucentBatch.java`) et ligne `[Monde]` dans F3.
+
 ## Où se trouve quoi
 | Sujet | Fichier (sous `src/main/java/dev/purefps/`) |
 |---|---|

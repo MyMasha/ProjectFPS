@@ -18,7 +18,14 @@ public final class FrameCost {
     public static final int WORLD = 1;
     public static final int HUD = 2;
     public static final int SWAP = 3;
-    private static final int SECTIONS = 4;
+    /** Détail de {@link #WORLD}. */
+    public static final int TERRAIN = 4;
+    public static final int GLASS = 5;
+    public static final int ENTITIES = 6;
+    public static final int SKY = 7;
+    public static final int VISIBILITY = 8;
+    private static final int MAIN_SECTIONS = 4;
+    private static final int SECTIONS = 9;
 
     private static final long WINDOW_NS = 500_000_000L;
     /** La carte graphique n'est chronométrée qu'une image sur 16, pour ne pas fausser la mesure. */
@@ -29,6 +36,7 @@ public final class FrameCost {
     private static int frames;
     private static long windowStart;
     private static String line = "";
+    private static String worldLine = "";
 
     private static int gpuSupport; // 0 = inconnu, 1 = oui, -1 = non
     private static int query;
@@ -65,6 +73,7 @@ public final class FrameCost {
         if (!wanted) {
             active = false;
             line = "";
+            worldLine = "";
             return;
         }
         if (!active) {
@@ -77,12 +86,17 @@ public final class FrameCost {
         long elapsed = now - windowStart;
         if (elapsed >= WINDOW_NS) {
             line = format(elapsed, frames, SUM, gpuSamples > 0 ? gpuSum / gpuSamples : -1L, PureFPSConfig.isEnglish());
+            worldLine = formatWorld(frames, SUM, PureFPSConfig.isEnglish());
             resetWindow(now);
         }
     }
 
     public static String getLine() {
         return line;
+    }
+
+    public static String getWorldLine() {
+        return worldLine;
     }
 
     private static void resetWindow(long now) {
@@ -133,8 +147,8 @@ public final class FrameCost {
         double perFrame = 1.0e-6 / Math.max(1, frameCount);
         double total = elapsedNs * perFrame;
         double known = 0.0D;
-        double[] ms = new double[SECTIONS];
-        for (int i = 0; i < SECTIONS; i++) {
+        double[] ms = new double[MAIN_SECTIONS];
+        for (int i = 0; i < MAIN_SECTIONS; i++) {
             ms[i] = sums[i] * perFrame;
             known += ms[i];
         }
@@ -144,5 +158,16 @@ public final class FrameCost {
                         : "\u00a7b[Image]\u00a7r %.2f ms | GPU %s | monde %.2f + HUD %.2f + tick %.2f + affichage %.2f + reste %.2f",
                 total, gpuNs < 0L ? "?" : String.format(Locale.ROOT, "%.2f ms", gpuNs * 1.0e-6),
                 ms[WORLD], ms[HUD], ms[TICK], ms[SWAP], Math.max(0.0D, total - known));
+    }
+
+    static String formatWorld(int frameCount, long[] sums, boolean english) {
+        double perFrame = 1.0e-6 / Math.max(1, frameCount);
+        long known = sums[TERRAIN] + sums[GLASS] + sums[ENTITIES] + sums[SKY] + sums[VISIBILITY];
+        return String.format(Locale.ROOT,
+                english
+                        ? "\u00a7b[World]\u00a7r terrain %.3f + glass/water %.3f + entities %.3f + sky %.3f + visibility %.3f + other %.3f"
+                        : "\u00a7b[Monde]\u00a7r terrain %.3f + vitres/eau %.3f + entités %.3f + ciel %.3f + visibilité %.3f + reste %.3f",
+                sums[TERRAIN] * perFrame, sums[GLASS] * perFrame, sums[ENTITIES] * perFrame, sums[SKY] * perFrame,
+                sums[VISIBILITY] * perFrame, Math.max(0L, sums[WORLD] - known) * perFrame);
     }
 }

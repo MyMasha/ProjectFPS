@@ -3234,6 +3234,37 @@ public class PureFPSCoreTest {
     }
 
     @Test
+    public void testWorldCostLineAddsUp() {
+        long[] sums = new long[9];
+        sums[FrameCost.WORLD] = 400_000L;
+        sums[FrameCost.TERRAIN] = 100_000L;
+        sums[FrameCost.GLASS] = 50_000L;
+        sums[FrameCost.ENTITIES] = 80_000L;
+        sums[FrameCost.SKY] = 20_000L;
+        sums[FrameCost.VISIBILITY] = 30_000L;
+        String line = FrameCost.formatWorld(1, sums, false);
+        assertTrue(line, line.endsWith("terrain 0.100 + vitres/eau 0.050 + entités 0.080 + ciel 0.020 + visibilité 0.030 + reste 0.120"));
+    }
+
+    @Test
+    public void testTranslucentBatchCommandsAndCapacity() {
+        int[] out = new int[10];
+        TranslucentBatch.writeCommand(out, 1, 12, 128, 7);
+        // 3 faces = 18 index ; le premier index suit les sommets (6 index pour 4 sommets).
+        assertArrayEquals(new int[]{0, 0, 0, 0, 0, 18, 1, 192, 128, 7}, out);
+
+        assertEquals(64, TranslucentBatch.alignVertices(4));
+        assertEquals(64, TranslucentBatch.alignVertices(64));
+        assertEquals(128, TranslucentBatch.alignVertices(65));
+
+        assertEquals(65536, TranslucentBatch.nextCapacity(0, 100));
+        assertEquals(131072, TranslucentBatch.nextCapacity(65536, 100));
+        assertEquals(524288, TranslucentBatch.nextCapacity(65536, 300_000));
+        assertEquals(TranslucentBatch.MAX_VERTICES, TranslucentBatch.nextCapacity(TranslucentBatch.MAX_VERTICES, 100));
+        assertEquals(-1, TranslucentBatch.nextCapacity(65536, TranslucentBatch.MAX_VERTICES + 1));
+    }
+
+    @Test
     public void testHudCacheRefreshAndAlpha() {
         assertFalse(HudCache.isExpired(1_000L, 1_000L));
         assertFalse(HudCache.isExpired(HudCache.refreshNs - 1L, 0L));
