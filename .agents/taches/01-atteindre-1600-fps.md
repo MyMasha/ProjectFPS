@@ -10,7 +10,7 @@ Cache du HUD : l'interface est dessinée 125 fois par seconde dans une texture a
 
 Pièges connus : Forge change la transparence par `OpenGlHelper.glBlendFunc` sans passer par `GlStateManager` ; un texte dessiné sans mélange avec une couleur presque transparente (tableau des scores) doit recevoir une opacité pleine pendant la capture.
 
-Vitres, glace et eau groupées (`core/TranslucentBatch.java`, pas encore publié) : toute la couche transparente part en un appel au lieu d'un par morceau de terrain. Scène d'essai : 97 → 6 appels de dessin au total. Mesuré ici sur processeur seul : 192 → 177 µs par image au premier essai, aucun écart net au second. Le gain sur le PC de référence reste à mesurer. Image comparée au dessin séparé en OpenGL et en Vulkan (Zink), avec pose et casse de vitres : au plus 19 pixels différents sur 922 000. Repli automatique sur l'ancien dessin sans OpenGL 4.3 ou en cas d'erreur.
+Vitres, glace et eau groupées (`core/TranslucentBatch.java`, 1.0.15) : toute la couche transparente part en un appel au lieu d'un par morceau de terrain. Scène d'essai : 97 → 6 appels de dessin au total. Mesuré ici sur processeur seul : 192 → 177 µs par image au premier essai, aucun écart net au second. Le gain sur le PC de référence reste à mesurer. Image comparée au dessin séparé en OpenGL et en Vulkan (Zink), avec pose et casse de vitres : au plus 19 pixels différents sur 922 000. Repli automatique sur l'ancien dessin sans OpenGL 4.3 ou en cas d'erreur.
 
 F3 affiche une deuxième ligne, `[Monde]`, qui détaille terrain, vitres/eau, entités, ciel et visibilité.
 

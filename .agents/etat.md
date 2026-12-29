@@ -1,6 +1,6 @@
 # État du projet (28 décembre 2026)
 
-Dernière version : **1.0.14**. La 1.0.12 contenait l'audit complet corrigé et l'optimisation.
+Dernière version : **1.0.15**. La 1.0.12 contenait l'audit complet corrigé et l'optimisation.
 
 Nouveautés de la 1.0.13 :
 - ligne `[Image]` dans F3, qui montre où part le temps de chaque image (`core/FrameCost.java`) ;
@@ -8,7 +8,7 @@ Nouveautés de la 1.0.13 :
 
 Nouveauté de la 1.0.14 : cache du HUD (`core/HudCache.java`), avec l'interrupteur `/mashclient hudcache`.
 
-Sur la branche de travail, non publié : vitres et eau dessinées en un seul appel (`core/TranslucentBatch.java`) et ligne `[Monde]` dans F3.
+Nouveautés de la 1.0.15 : vitres et eau dessinées en un seul appel (`core/TranslucentBatch.java`) et ligne `[Monde]` dans F3.
 
 ## Où se trouve quoi
 | Sujet | Fichier (sous `src/main/java/dev/purefps/`) |
