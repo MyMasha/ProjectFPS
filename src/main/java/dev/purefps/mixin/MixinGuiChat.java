@@ -1,6 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.client.ui.HypixelChatTabsHelper;
+import dev.purefps.module.MashFlags;
 import net.minecraft.client.gui.GuiChat;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.GuiTextField;
@@ -40,10 +41,18 @@ public abstract class MixinGuiChat extends GuiScreen {
     }
 
     @Inject(method = "keyTyped", at = @At("HEAD"), cancellable = true)
-    private void purefps$ensureEscapeClosesChat(char typedChar, int keyCode, CallbackInfo ci) {
-        if (keyCode == Keyboard.KEY_ESCAPE) {
+    private void purefps$handleChatTabShortcuts(char typedChar, int keyCode, CallbackInfo ci) {
+        if (keyCode == Keyboard.KEY_ESCAPE && ((Object) this).getClass() == GuiChat.class) {
             if (this.mc != null) {
                 this.mc.displayGuiScreen(null);
+            }
+            ci.cancel();
+            return;
+        }
+        if (keyCode == Keyboard.KEY_TAB && GuiScreen.isCtrlKeyDown() && HypixelChatTabsHelper.isModuleActive()) {
+            HypixelChatTabsHelper.cycleChannel(GuiScreen.isShiftKeyDown() ? -1 : 1);
+            if (this.inputField != null) {
+                this.inputField.setFocused(true);
             }
             ci.cancel();
         }
@@ -55,6 +64,10 @@ public abstract class MixinGuiChat extends GuiScreen {
     )
     private void purefps$routeOutgoingChatMessage(GuiChat self, String msg) {
         if (self == null || msg == null) {
+            return;
+        }
+        if (!HypixelChatTabsHelper.isModuleActive() || !MashFlags.hypChatTabsAutoPrefix) {
+            self.sendChatMessage(msg);
             return;
         }
         HypixelChatTabsHelper.sendRoutedChatMessage(self, msg);

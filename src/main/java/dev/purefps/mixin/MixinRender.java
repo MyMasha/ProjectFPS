@@ -1,11 +1,15 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.MixinBridges;
 import dev.purefps.core.EntityShadowBatcher;
+import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.FastNametagRenderer;
+import dev.purefps.core.GlStateCache;
 import dev.purefps.core.LiveFrameProfiler;
+import dev.purefps.core.MixinBridges;
+import dev.purefps.module.MashFlags;
 import net.minecraft.client.gui.FontRenderer;
+import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.client.renderer.entity.Render;
 import net.minecraft.client.renderer.entity.RenderManager;
@@ -18,6 +22,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -89,9 +94,15 @@ public abstract class MixinRender<T extends Entity> {
         if (entity == null) {
             return;
         }
-        if (PureFPSConfig.enabled && PureFPSConfig.nametagDistanceCulling) {
-            double maxDist = PureFPSConfig.maxNametagDistance;
-            if ((x * x + y * y + z * z) > maxDist * maxDist) {
+        if (PureFPSConfig.enabled) {
+            double distSq = x * x + y * y + z * z;
+            if (PureFPSConfig.nametagDistanceCulling) {
+                double maxDist = PureFPSConfig.maxNametagDistance;
+                if (distSq > maxDist * maxDist) {
+                    return;
+                }
+            }
+            if (FastNametagRenderer.isLobbyNpcTagCulled(entity, distSq)) {
                 return;
             }
         }
@@ -178,6 +189,13 @@ public abstract class MixinRender<T extends Entity> {
             CallbackInfo ci
     ) {
         long profT0 = LiveFrameProfiler.ENABLED ? LiveFrameProfiler.enterNametagCpu() : 0L;
+        if (FastNametagRenderer.isLobbyNpcTagCulled(entityIn, x * x + y * y + z * z)) {
+            if (LiveFrameProfiler.ENABLED) {
+                LiveFrameProfiler.exitNametagCpu(profT0);
+            }
+            ci.cancel();
+            return;
+        }
         if (PureFPSConfig.enabled && (PureFPSConfig.fastNametags || PureFPSConfig.transparentNametags)) {
             try {
                 FastNametagRenderer.renderSinglePassLabel(
@@ -202,6 +220,59 @@ public abstract class MixinRender<T extends Entity> {
             this.purefps$profLabelEntered = true;
             this.purefps$profLabelStart = profT0;
         }
+    }
+
+    @Inject(
+            method = "renderLivingLabel",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;pushMatrix()V")
+    )
+    private void purefps$flushBeforeVanillaLabelMatrix(
+            T entityIn, String str, double x, double y, double z, int maxDistance, CallbackInfo ci
+    ) {
+        FastFontBatcher.flushIfPending();
+    }
+
+    @Inject(
+            method = "renderLivingLabel",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;enableDepth()V")
+    )
+    private void purefps$flushBetweenVanillaLabelPasses(
+            T entityIn, String str, double x, double y, double z, int maxDistance, CallbackInfo ci
+    ) {
+        FastFontBatcher.flushIfPending();
+    }
+
+    @Redirect(
+            method = "renderLivingLabel",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/gui/FontRenderer;drawString(Ljava/lang/String;III)I",
+                    ordinal = 1
+            )
+    )
+    private int purefps$vanillaLabelForegroundText(FontRenderer fr, String text, int x, int y, int color) {
+        if (PureFPSConfig.enabled && MashFlags.nametagTextShadow) {
+            GlStateManager.depthMask(false);
+            try {
+                int res = fr.drawStringWithShadow(text, (float) x, (float) y, color);
+                FastFontBatcher.flushIfPending();
+                return res;
+            } finally {
+                GlStateManager.depthMask(true);
+            }
+        }
+        return fr.drawString(text, x, y, color);
+    }
+
+    @Inject(
+            method = "renderLivingLabel",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;enableLighting()V")
+    )
+    private void purefps$flushBeforeVanillaLabelPopMatrix(
+            T entityIn, String str, double x, double y, double z, int maxDistance, CallbackInfo ci
+    ) {
+        FastFontBatcher.flushIfPending();
+        GlStateCache.unbindVertexArray();
     }
 
     @Inject(method = "renderLivingLabel", at = @At("RETURN"))

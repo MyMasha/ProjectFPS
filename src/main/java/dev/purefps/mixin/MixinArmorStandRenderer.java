@@ -135,12 +135,16 @@ public abstract class MixinArmorStandRenderer extends RendererLivingEntity {
     }
 
     @Unique
-    private void purefps$renderArmorStandNametag(EntityLivingBase entity, double x, double y, double z) {
+    private void purefps$renderArmorStandNametag(EntityLivingBase entity, double x, double y, double z, float partialTicks) {
         if (!entity.hasCustomName()) {
             return;
         }
+        double distSq = x * x + y * y + z * z;
         if (PureFPSConfig.nametagDistanceCulling
-                && (x * x + y * y + z * z) > (double) PureFPSConfig.maxNametagDistance * (double) PureFPSConfig.maxNametagDistance) {
+                && distSq > (double) PureFPSConfig.maxNametagDistance * (double) PureFPSConfig.maxNametagDistance) {
+            return;
+        }
+        if (FastNametagRenderer.isLobbyNpcTagCulled(entity, distSq)) {
             return;
         }
         if ((PureFPSConfig.fastNametags || PureFPSConfig.transparentNametags) && !purefps$hasSpecialsListeners()) {
@@ -163,6 +167,14 @@ public abstract class MixinArmorStandRenderer extends RendererLivingEntity {
                 }
             }
             return;
+        }
+        if (!PureFPSConfig.fastNametags && !PureFPSConfig.fullbright) {
+            int light = entity.getBrightnessForRender(partialTicks);
+            OpenGlHelper.setLightmapTextureCoords(
+                    OpenGlHelper.lightmapTexUnit,
+                    (float) (light % 65536),
+                    (float) (light / 65536)
+            );
         }
         this.renderName(entity, x, y, z);
     }
@@ -292,11 +304,14 @@ public abstract class MixinArmorStandRenderer extends RendererLivingEntity {
                 if (mc == null || mc.thePlayer == null || stand.isInvisibleToPlayer(mc.thePlayer)) {
                     if (headStack == null) {
                         // Marqueur invisible vide : 0 pixel à dessiner hors hologramme texte éventuel
-                        this.purefps$renderArmorStandNametag(stand, x, y, z);
+                        this.purefps$renderArmorStandNametag(stand, x, y, z, partialTicks);
                         return;
                     }
-                    // ArmorStand invisible portant uniquement un objet en tête
-                    if (stand.hurtTime <= 0
+                    // ArmorStand invisible portant uniquement un bloc ou un crâne en tête
+                    // (ne pas intercepter les casques ItemArmor qui nécessitent LayerBipedArmor)
+                    Item headItem = headStack.getItem();
+                    if ((headItem instanceof ItemBlock || headItem == Items.skull)
+                            && stand.hurtTime <= 0
                             && stand.deathTime <= 0
                             && !stand.isRiding()
                             && !stand.isBurning()
@@ -306,7 +321,7 @@ public abstract class MixinArmorStandRenderer extends RendererLivingEntity {
                                 : null;
                         if (!"Dinnerbone".equals(dinnerboneCheck) && !"Grumm".equals(dinnerboneCheck)) {
                             this.purefps$renderHeadOnlyArmorStand(stand, headStack, mc, x, y, z, partialTicks);
-                            this.purefps$renderArmorStandNametag(stand, x, y, z);
+                            this.purefps$renderArmorStandNametag(stand, x, y, z, partialTicks);
                             return;
                         }
                     }

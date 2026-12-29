@@ -1,9 +1,11 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.FastFontCaches;
 import dev.purefps.core.FastNametagRenderer;
 import dev.purefps.core.FastScoreboardRenderer;
+import dev.purefps.core.GlStateCache;
 import dev.purefps.core.LiveFrameProfiler;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.module.MashFlags;
@@ -304,7 +306,8 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> exte
             double distSq = entity.getDistanceSqToEntity(this.renderManager.livingPlayer);
             boolean sneaking = entity.isSneaking();
             float maxRange = sneaking ? RendererLivingEntity.NAME_TAG_RANGE_SNEAK : RendererLivingEntity.NAME_TAG_RANGE;
-            if (distSq < (double) (maxRange * maxRange)) {
+            if (distSq < (double) (maxRange * maxRange)
+                    && !FastNametagRenderer.isLobbyNpcTagCulled(entity, distSq)) {
                 String str = (PureFPSConfig.enabled && entity instanceof MixinBridges.DisplayNameCache)
                         ? ((MixinBridges.DisplayNameCache) entity).purefps$getCachedFormattedDisplayName(
                                 FastScoreboardRenderer.getRevisionForTest(),
@@ -329,42 +332,56 @@ public abstract class MixinRendererLivingEntity<T extends EntityLivingBase> exte
                                 true
                         );
                     } else {
-                        GlStateManager.alphaFunc(516, 0.1F);
                         FontRenderer fr = this.getFontRendererFromRenderManager();
-                        GlStateManager.pushMatrix();
-                        try {
-                            GlStateManager.translate((float) x, (float) adjY + entity.height + 0.5F, (float) z);
-                            GL11.glNormal3f(0.0F, 1.0F, 0.0F);
-                            GlStateManager.rotate(-this.renderManager.playerViewY, 0.0F, 1.0F, 0.0F);
-                            GlStateManager.rotate(this.renderManager.playerViewX, 1.0F, 0.0F, 0.0F);
-                            GlStateManager.scale(-0.02666667F, -0.02666667F, 0.02666667F);
-                            GlStateManager.translate(0.0F, 9.374999F, 0.0F);
-                            GlStateManager.disableLighting();
-                            GlStateManager.depthMask(false);
-                            GlStateManager.enableBlend();
-                            GlStateManager.disableTexture2D();
-                            GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
-                            int hw = fr.getStringWidth(str) / 2;
-                            Tessellator tess = Tessellator.getInstance();
-                            WorldRenderer wr = tess.getWorldRenderer();
-                            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
-                            wr.pos((double) (-hw - 1), -1.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
-                            wr.pos((double) (-hw - 1), 8.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
-                            wr.pos((double) (hw + 1), 8.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
-                            wr.pos((double) (hw + 1), -1.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
-                            tess.draw();
-                            GlStateManager.enableTexture2D();
-                            GlStateManager.depthMask(true);
-                            fr.drawString(str, -hw, 0, 553648127);
-                        } finally {
-                            GlStateManager.enableLighting();
-                            GlStateManager.disableBlend();
-                            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-                            GlStateManager.popMatrix();
+                        if (fr != null) {
+                            FastFontBatcher.flushIfPending();
+                            GlStateManager.enableAlpha();
+                            GlStateManager.alphaFunc(516, 0.1F);
+                            GlStateManager.pushMatrix();
+                            try {
+                                GlStateManager.translate((float) x, (float) adjY + entity.height + 0.5F, (float) z);
+                                GL11.glNormal3f(0.0F, 1.0F, 0.0F);
+                                GlStateManager.rotate(-this.renderManager.playerViewY, 0.0F, 1.0F, 0.0F);
+                                GlStateManager.rotate(this.renderManager.playerViewX, 1.0F, 0.0F, 0.0F);
+                                GlStateManager.scale(-0.02666667F, -0.02666667F, 0.02666667F);
+                                GlStateManager.translate(0.0F, 9.374999F, 0.0F);
+                                GlStateManager.disableLighting();
+                                GlStateManager.depthMask(false);
+                                GlStateManager.enableBlend();
+                                GlStateManager.disableTexture2D();
+                                GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+                                int hw = fr.getStringWidth(str) / 2;
+                                Tessellator tess = Tessellator.getInstance();
+                                WorldRenderer wr = tess.getWorldRenderer();
+                                wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
+                                wr.pos((double) (-hw - 1), -1.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                                wr.pos((double) (-hw - 1), 8.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                                wr.pos((double) (hw + 1), 8.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                                wr.pos((double) (hw + 1), -1.0D, 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+                                tess.draw();
+                                GlStateManager.enableTexture2D();
+                                if (PureFPSConfig.enabled && MashFlags.nametagTextShadow) {
+                                    GlStateManager.depthMask(false);
+                                    fr.drawStringWithShadow(str, (float) (-hw), 0.0F, 553648127);
+                                } else {
+                                    GlStateManager.depthMask(true);
+                                    fr.drawString(str, -hw, 0, 553648127);
+                                }
+                            } finally {
+                                FastFontBatcher.flushIfPending();
+                                GlStateCache.unbindVertexArray();
+                                GlStateManager.depthMask(true);
+                                GlStateManager.enableTexture2D();
+                                GlStateManager.enableLighting();
+                                GlStateManager.disableBlend();
+                                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                                GlStateManager.popMatrix();
+                            }
                         }
                     }
                 } else {
                     if (!FastNametagRenderer.isBatchActive()) {
+                        GlStateManager.enableAlpha();
                         GlStateManager.alphaFunc(516, 0.1F);
                     }
                     this.renderOffsetLivingLabel(entity, x, adjY, z, str, 0.02666667F, distSq);

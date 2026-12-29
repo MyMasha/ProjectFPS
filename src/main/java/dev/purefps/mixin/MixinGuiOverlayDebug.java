@@ -3,6 +3,7 @@ package dev.purefps.mixin;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.VulkanBackendHelper;
+import dev.purefps.module.MashModules;
 import net.minecraft.client.gui.GuiOverlayDebug;
 import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.renderer.GlStateManager;
@@ -30,7 +31,47 @@ public class MixinGuiOverlayDebug {
     @Unique
     private long purefps$lastF3BuildMs = 0L;
     @Unique
+    private boolean purefps$cachedColored = true;
+    @Unique
     private boolean purefps$f3BatchActive = false;
+
+    @Unique
+    private void purefps$flushAndRestoreF3Batch() {
+        if (!this.purefps$f3BatchActive) {
+            return;
+        }
+        this.purefps$f3BatchActive = false;
+        try {
+            GlStateManager.enableAlpha();
+            GlStateManager.enableBlend();
+            GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+            GlStateManager.enableTexture2D();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            FastFontBatcher.endOuterBatch();
+        } finally {
+            GlStateManager.disableBlend();
+            GlStateManager.enableAlpha();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        }
+    }
+
+    @Unique
+    private static String purefps$stripColorCodes(String input) {
+        if (input == null || input.indexOf('\u00a7') < 0) {
+            return input != null ? input : "";
+        }
+        int len = input.length();
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char c = input.charAt(i);
+            if (c == '\u00a7' && i + 1 < len) {
+                i++;
+                continue;
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
 
     @Inject(method = "renderDebugInfo", at = @At("HEAD"))
     private void purefps$beginF3Batch(ScaledResolution scaledResolutionIn, CallbackInfo ci) {
@@ -45,24 +86,12 @@ public class MixinGuiOverlayDebug {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;popMatrix()V")
     )
     private void purefps$endF3BatchBeforeLagometer(ScaledResolution scaledResolutionIn, CallbackInfo ci) {
-        if (this.purefps$f3BatchActive) {
-            this.purefps$f3BatchActive = false;
-            GlStateManager.enableBlend();
-            GlStateManager.enableTexture2D();
-            FastFontBatcher.endOuterBatch();
-            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-        }
+        this.purefps$flushAndRestoreF3Batch();
     }
 
     @Inject(method = "renderDebugInfo", at = @At("RETURN"))
     private void purefps$endF3BatchFallback(ScaledResolution scaledResolutionIn, CallbackInfo ci) {
-        if (this.purefps$f3BatchActive) {
-            this.purefps$f3BatchActive = false;
-            GlStateManager.enableBlend();
-            GlStateManager.enableTexture2D();
-            FastFontBatcher.endOuterBatch();
-            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-        }
+        this.purefps$flushAndRestoreF3Batch();
     }
 
     @Inject(method = "call", at = @At("RETURN"))
@@ -74,24 +103,40 @@ public class MixinGuiOverlayDebug {
         if (lines == null) {
             return;
         }
+        boolean colored = MashModules.bool("wld_f3_enhancer", "colored", true);
         if (!PureFPSConfig.enabled) {
-            lines.add(PureFPSConfig.isEnglish()
+            String disabled = PureFPSConfig.isEnglish()
                     ? "\u00a7b[MashClient 1.0.0]\u00a7r Disabled (/mashclient)"
-                    : "\u00a7b[MashClient 1.0.0]\u00a7r Désactivé (/mashclient)");
+                    : "\u00a7b[MashClient 1.0.0]\u00a7r Désactivé (/mashclient)";
+            lines.add(colored ? disabled : purefps$stripColorCodes(disabled));
         } else {
             long now = System.currentTimeMillis();
-            if (now - this.purefps$lastF3BuildMs >= 100L || now < this.purefps$lastF3BuildMs || this.purefps$cachedF3Line.isEmpty()) {
+            if (now - this.purefps$lastF3BuildMs >= 100L
+                    || now < this.purefps$lastF3BuildMs
+                    || this.purefps$cachedF3Line.isEmpty()
+                    || this.purefps$cachedColored != colored) {
                 this.purefps$lastF3BuildMs = now;
+                this.purefps$cachedColored = colored;
                 StringBuilder sb = this.purefps$f3Builder;
                 sb.setLength(0);
                 String profileName = PureFPSConfig.activeProfile != null
                         ? PureFPSConfig.activeProfile.getColoredName()
                         : "\u00a7fCUSTOM";
-                sb.append("\u00a7b[MashClient 1.0.0 | ")
-                        .append(profileName)
-                        .append("\u00a7b | ")
-                        .append(VulkanBackendHelper.getF3BackendBadge())
-                        .append("\u00a7b]\u00a7r MultiDraw: ")
+                String backendBadge = VulkanBackendHelper.getF3BackendBadge();
+                if (colored) {
+                    sb.append("\u00a7b[MashClient 1.0.0 | ")
+                            .append(profileName)
+                            .append("\u00a7b | ")
+                            .append(backendBadge)
+                            .append("\u00a7b]\u00a7r ");
+                } else {
+                    sb.append("[MashClient 1.0.0 | ")
+                            .append(purefps$stripColorCodes(profileName))
+                            .append(" | ")
+                            .append(purefps$stripColorCodes(backendBadge))
+                            .append("] ");
+                }
+                sb.append("MultiDraw: ")
                         .append(PureFPSConfig.chunksBatchedLastFrame)
                         .append("c (")
                         .append(PureFPSConfig.multiDrawsLastFrame)

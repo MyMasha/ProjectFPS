@@ -61,8 +61,23 @@ public final class ImmediateVboUploader {
 
     private static final Map<VertexFormat, Integer> VAO_CACHE = new IdentityHashMap<VertexFormat, Integer>(16);
     private static int cachedQuadEboId = -1;
+    private static int compilingDisplayListDepth = 0;
 
     private ImmediateVboUploader() {
+    }
+
+    public static void beginCompileDisplayList() {
+        compilingDisplayListDepth++;
+    }
+
+    public static void endCompileDisplayList() {
+        if (compilingDisplayListDepth > 0) {
+            compilingDisplayListDepth--;
+        }
+    }
+
+    public static boolean isCompilingDisplayList() {
+        return compilingDisplayListDepth > 0;
     }
 
     /**
@@ -72,7 +87,7 @@ public final class ImmediateVboUploader {
      *         {@code false} pour laisser le chemin vanilla s'exécuter sans modification.
      */
     public static boolean draw(WorldRenderer worldRendererIn) {
-        if (worldRendererIn == null) {
+        if (worldRendererIn == null || isCompilingDisplayList()) {
             return false;
         }
         int vertexCount = worldRendererIn.getVertexCount();
@@ -330,6 +345,7 @@ public final class ImmediateVboUploader {
                 GL11.glDrawArrays(drawMode, baseVert, vertexCount);
             }
         } finally {
+            GlStateCache.unbindVertexArray();
             if (format.hasColor()) {
                 GlStateManager.resetColor();
             }
@@ -458,11 +474,9 @@ public final class ImmediateVboUploader {
                 OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
             } catch (Exception | LinkageError ignored) {
             }
-            if (!ok) {
-                try {
-                    GlStateCache.unbindVertexArray();
-                } catch (Exception | LinkageError ignored) {
-                }
+            try {
+                GlStateCache.unbindVertexArray();
+            } catch (Exception | LinkageError ignored) {
             }
             try {
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
@@ -633,5 +647,6 @@ public final class ImmediateVboUploader {
         writeOffset = 0;
         currentRegion = 0;
         capsState = 0;
+        compilingDisplayListDepth = 0;
     }
 }

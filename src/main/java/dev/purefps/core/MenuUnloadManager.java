@@ -21,6 +21,9 @@ public final class MenuUnloadManager {
         void purefps$invalidateTabCache();
     }
 
+    /** Contexte client-thread dédié au filtrage du glint en boutique/coffre (dissocié de limitDistantGlint). */
+    public static boolean skipShopGlintForCurrentSlot = false;
+
     private MenuUnloadManager() {
     }
 
@@ -43,6 +46,7 @@ public final class MenuUnloadManager {
     }
 
     public static void onWorldChangeOrUnload() {
+        skipShopGlintForCurrentSlot = false;
         BlackHoleEmergenceRenderer.releaseMenuResources();
         FastSkullCache.clear();
         FastItemFrameRenderer.clearMapCache();
@@ -50,6 +54,12 @@ public final class MenuUnloadManager {
         FastBiomeColors.onChunkRebuildStart();
         FastCameraMatrices.invalidate();
         EntityModelBatcher.abortBatch();
+        EntityShadowBatcher.reset();
+        TileEntityBatcher.cleanup();
+        ClientLightQueue.clear();
+        SkyColorCache.invalidate();
+        FastNametagRenderer.clearBatch();
+        TntTimerRenderer.clearBatch();
         MashHudRenderer.clearWorldRefs();
         ChunkRegionManager.clearAll();
         SmartChunkUpdateScheduler.clear();

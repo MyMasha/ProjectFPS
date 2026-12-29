@@ -1,10 +1,12 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.core.FastItemFrameRenderer;
 import dev.purefps.core.FastItemModelCache;
+import dev.purefps.core.MenuUnloadManager;
 import dev.purefps.core.RenderContexts;
+import dev.purefps.core.WorldLookupCaches;
+import dev.purefps.module.MashFlags;
 import net.minecraft.client.renderer.ItemModelMesher;
 import net.minecraft.client.renderer.block.model.ItemCameraTransforms;
 import net.minecraft.client.renderer.entity.RenderItem;
@@ -141,7 +143,16 @@ public abstract class MixinRenderItem {
 
     @Inject(method = "renderEffect", at = @At("HEAD"), cancellable = true)
     private void purefps$skipDistantDroppedItemGlint(IBakedModel model, CallbackInfo ci) {
-        if (RenderContexts.skipGlintForCurrentItem && PureFPSConfig.enabled && PureFPSConfig.limitDistantGlint) {
+        if (!PureFPSConfig.enabled) {
+            return;
+        }
+        if (MenuUnloadManager.skipShopGlintForCurrentSlot
+                && PureFPSConfig.menuWorldUnload
+                && MashFlags.shopGlintOptEnabled) {
+            ci.cancel();
+            return;
+        }
+        if (RenderContexts.skipGlintForCurrentItem && PureFPSConfig.limitDistantGlint) {
             ci.cancel();
         }
     }

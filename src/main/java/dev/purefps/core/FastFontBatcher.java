@@ -419,6 +419,9 @@ public final class FastFontBatcher {
         return lastPackedRgba;
     }
 
+    /**
+     * Flushe immédiatement tout glyphe ou décoration en attente, indépendamment de {@code outerBatchDepth}.
+     */
     public static void flushIfPending() {
         if (hasAnyPendingVertices()) {
             flush();
@@ -603,9 +606,7 @@ public final class FastFontBatcher {
             decorVaoId = configureFontVao(decorVaoId, vboId, eboId, false);
             ok = glyphVaoId > 0 && decorVaoId > 0;
         } finally {
-            if (!ok) {
-                GlStateCache.unbindVertexArray();
-            }
+            GlStateCache.unbindVertexArray();
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
         }
         if (ok) {
@@ -715,6 +716,7 @@ public final class FastFontBatcher {
             GlStateManager.resetColor();
             GlStateManager.color(lastColorR, lastColorG, lastColorB, lastColorA);
         } finally {
+            GlStateCache.unbindVertexArray();
             clearScratchBuffers();
         }
     }

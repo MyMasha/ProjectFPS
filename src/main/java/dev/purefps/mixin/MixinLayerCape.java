@@ -1,7 +1,8 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.config.PureFPSProfile;
+import dev.purefps.core.RenderContexts;
+import dev.purefps.module.MashFlags;
 import net.minecraft.client.entity.AbstractClientPlayer;
 import net.minecraft.client.renderer.entity.layers.LayerCape;
 import org.spongepowered.asm.mixin.Mixin;
@@ -11,8 +12,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * LOD des capes des autres joueurs (LayerCape) :
- * Coupe le calcul trigonométrique + bindTexture + 4 rotations matricielles des capes au-delà de
- * 28 blocs (profil FPS) ou 40 blocs (profil Équilibré) dans les lobbies chargés.
+ * Contrôlé exclusivement par le module {@code vis_cape_physics} ({@link MashFlags#capeCullEnabled}).
  */
 @Mixin(LayerCape.class)
 public class MixinLayerCape {
@@ -33,17 +33,12 @@ public class MixinLayerCape {
             float scale,
             CallbackInfo ci
     ) {
-        if (!PureFPSConfig.enabled || (!PureFPSConfig.fastPlayerRendering && !dev.purefps.module.MashFlags.capeCullEnabled) || player == null) {
+        if (!PureFPSConfig.enabled || !MashFlags.capeCullEnabled || player == null) {
             return;
         }
-        double distSq = dev.purefps.core.RenderContexts.getViewerDistSqForLayer(player);
-        if (distSq >= 0.0D) {
-            double maxDistSq = dev.purefps.module.MashFlags.capeCullEnabled
-                    ? dev.purefps.module.MashFlags.capeMaxDistSq
-                    : ((PureFPSConfig.activeProfile == PureFPSProfile.FPS) ? 784.0D : 1600.0D);
-            if (distSq > maxDistSq) {
-                ci.cancel();
-            }
+        double distSq = RenderContexts.getViewerDistSqForLayer(player);
+        if (distSq >= 0.0D && distSq > MashFlags.capeMaxDistSq) {
+            ci.cancel();
         }
     }
 }

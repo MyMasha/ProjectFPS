@@ -680,6 +680,20 @@ public final class SmoothFontRenderer {
         drawRawScaled(resolved, x, y, 1.0F, argb, false);
     }
 
+    /**
+     * Dessine un texte avec la couleur primaire du thème actif ({@link UiThemePalette#textPrimary}).
+     */
+    public void drawThemePrimary(String text, float x, float y, float alphaFactor) {
+        drawString(text, x, y, NanoUiRenderer.mulAlpha(UiThemePalette.current().textPrimary, alphaFactor));
+    }
+
+    /**
+     * Dessine un texte avec la couleur d'accent du thème actif ({@link UiThemePalette#accent}).
+     */
+    public void drawThemeAccent(String text, float x, float y, float alphaFactor) {
+        drawString(text, x, y, NanoUiRenderer.mulAlpha(UiThemePalette.current().accent, alphaFactor));
+    }
+
     public void drawStringWithShadow(String text, float x, float y, int argb) {
         if (text == null || text.isEmpty() || !Float.isFinite(x) || !Float.isFinite(y)) {
             return;
@@ -779,7 +793,15 @@ public final class SmoothFontRenderer {
                     baseAlpha = 255;
                     argb |= 0xFF000000;
                 }
-                int shadowArgb = NanoUiRenderer.withAlpha(0x05070D, (baseAlpha * 115) / 255);
+                int r = (argb >>> 16) & 0xFF;
+                int g = (argb >>> 8) & 0xFF;
+                int b = argb & 0xFF;
+                int luma = (r * 77 + g * 150 + b * 29) >>> 8;
+                // En thème clair (texte sombre comme Arctic Light), adoucit fortement l'ombre pour garder une netteté parfaite
+                int shadowAlpha = (luma < 110 && UiThemePalette.current().light)
+                        ? (baseAlpha * 28) / 255
+                        : (baseAlpha * 115) / 255;
+                int shadowArgb = NanoUiRenderer.withAlpha(0x05070D, shadowAlpha);
                 float shOff = (1.65F / this.scaleDivisor) * scale;
                 emitVertices(text, x + shOff, y + shOff, scale, shadowArgb, true);
             }

@@ -211,6 +211,70 @@ public final class NanoUiRenderer {
     }
 
     /**
+     * Interpole linéairement deux couleurs ARGB selon {@code t} dans {@code [0, 1]}.
+     */
+    public static int lerpColor(int argbA, int argbB, float t) {
+        float f = clamp01(t);
+        if (f <= 0.001F) {
+            return argbA;
+        }
+        if (f >= 0.999F) {
+            return argbB;
+        }
+        int aA = (argbA >>> 24) & 0xFF;
+        int rA = (argbA >>> 16) & 0xFF;
+        int gA = (argbA >>> 8) & 0xFF;
+        int bA = argbA & 0xFF;
+        int aB = (argbB >>> 24) & 0xFF;
+        int rB = (argbB >>> 16) & 0xFF;
+        int gB = (argbB >>> 8) & 0xFF;
+        int bB = argbB & 0xFF;
+        int a = Math.round(aA + (aB - aA) * f);
+        int r = Math.round(rA + (rB - rA) * f);
+        int g = Math.round(gA + (gB - gA) * f);
+        int b = Math.round(bA + (bB - bA) * f);
+        return (clamp(a, 0, 255) << 24)
+                | (clamp(r, 0, 255) << 16)
+                | (clamp(g, 0, 255) << 8)
+                | clamp(b, 0, 255);
+    }
+
+    /**
+     * Dessine une micro-grille vectorielle discrète 1px (style Opti Client) sur la zone donnée.
+     */
+    public static void drawMicroGrid(float x, float y, float w, float h, float cellSize, int lineArgb) {
+        if (((lineArgb >>> 24) & 0xFF) == 0
+                || !Float.isFinite(x) || !Float.isFinite(y)
+                || !Float.isFinite(w) || !Float.isFinite(h)
+                || !Float.isFinite(cellSize)
+                || w <= 0.0F || h <= 0.0F) {
+            return;
+        }
+        float step = Math.max(12.0F, cellSize);
+        float thickness = Math.max(0.65F, 1.0F / Math.max(1.0F, cachedScaleFactor));
+        int maxLines = 120;
+
+        boolean autoFlush = !batchActive;
+        if (autoFlush) {
+            beginBatch();
+        }
+        try {
+            int count = 0;
+            for (float gx = x + step; gx < x + w - 0.5F && count < maxLines; gx += step, count++) {
+                drawRoundedRect(gx, y, thickness, h, 0.0F, lineArgb, 0, 0.0F);
+            }
+            count = 0;
+            for (float gy = y + step; gy < y + h - 0.5F && count < maxLines; gy += step, count++) {
+                drawRoundedRect(x, gy, w, thickness, 0.0F, lineArgb, 0, 0.0F);
+            }
+        } finally {
+            if (autoFlush) {
+                endBatch();
+            }
+        }
+    }
+
+    /**
      * Teste si le point {@code (mx, my)} se trouve dans le rectangle {@code [x, x + w] x [y, y + h]}.
      * Retourne {@code false} si la largeur/hauteur est négative ou si un paramètre est non fini.
      */
@@ -856,52 +920,90 @@ public final class NanoUiRenderer {
     }
 
     /**
-     * Interrupteur pilule compact style Lunar Client (28x15 px en viewport Bureau).
+     * Interrupteur pilule compact multi-thèmes (28x15 px en viewport Bureau).
      */
     public static void drawCompactSwitch(float x, float y, boolean active, boolean hovered, float alphaFactor) {
-        int trackTop;
-        int trackBot;
-        int border;
-        int knob;
-        if (active) {
-            trackTop = hovered ? 0xFFF7CA77 : 0xFFEBB65B;
-            trackBot = hovered ? 0xFFE29B39 : 0xFFCE8B2E;
-            border = 0x88FFE6B3;
-            knob = 0xFF0B0D12;
-        } else {
-            trackTop = hovered ? 0xFF1A1E28 : 0xFF11141B;
-            trackBot = hovered ? 0xFF141720 : 0xFF0C0E14;
-            border = hovered ? 0x55EAB354 : 0x2CFFFFFF;
-            knob = hovered ? 0xFFD8DEE9 : 0xFF8C95A8;
+        drawPillSwitch(x, y, 28.0F, 15.0F, active ? 1.0F : 0.0F, hovered, UiThemePalette.current(), alphaFactor);
+    }
+
+    /**
+     * Interrupteur pilule net style Opti Client avec thème explicite.
+     */
+    public static void drawPillSwitch(
+            float x,
+            float y,
+            boolean active,
+            boolean hovered,
+            UiThemePalette theme,
+            float alphaFactor
+    ) {
+        drawPillSwitch(x, y, 28.0F, 15.0F, active ? 1.0F : 0.0F, hovered, theme, alphaFactor);
+    }
+
+    /**
+     * Interrupteur pilule animé style Opti Client ({@code animProgress} dans {@code [0, 1]}).
+     */
+    public static void drawPillSwitch(
+            float x,
+            float y,
+            float w,
+            float h,
+            float animProgress,
+            boolean hovered,
+            UiThemePalette theme,
+            float alphaFactor
+    ) {
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w) || !Float.isFinite(h)
+                || w <= 0.0F || h <= 0.0F) {
+            return;
         }
-        float w = 28.0F;
-        float h = 15.0F;
-        drawRoundedGradient(
-                x, y, w, h, h * 0.5F,
-                mulAlpha(trackTop, alphaFactor),
-                mulAlpha(trackBot, alphaFactor),
-                mulAlpha(border, alphaFactor),
+        UiThemePalette pal = theme != null ? theme : UiThemePalette.current();
+        float t = clamp01(animProgress);
+        int offTrack = hovered ? lerpColor(pal.toggleTrackOff, pal.cardBorderHover, 0.35F) : pal.toggleTrackOff;
+        int trackCol = lerpColor(offTrack, pal.toggleTrackOn, t);
+        int offBorder = hovered ? pal.cardBorderHover : pal.cardBorder;
+        int onBorder = withAlpha(pal.toggleTrackOn, 0xCC);
+        int borderCol = lerpColor(offBorder, onBorder, t);
+        int knobCol = lerpColor(pal.toggleKnobOff, pal.toggleKnobOn, t);
+
+        float radius = h * 0.5F;
+        drawRoundedRect(
+                x, y, w, h, radius,
+                mulAlpha(trackCol, alphaFactor),
+                mulAlpha(borderCol, alphaFactor),
                 1.0F
         );
-        float knobCx = active ? (x + w - 7.5F) : (x + 7.5F);
-        drawCircle(knobCx, y + h * 0.5F, 5.1F, mulAlpha(knob, alphaFactor));
+        float knobR = Math.max(2.0F, h * 0.34F);
+        float pad = h * 0.5F;
+        float knobCx = (x + pad) + (w - pad * 2.0F) * t;
+        drawCircle(knobCx, y + h * 0.5F, knobR, mulAlpha(knobCol, alphaFactor));
     }
 
     public static void drawSlider(float x, float y, float w, float fraction, int accentArgb, boolean hovered) {
         if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w) || w <= 0.0F) {
             return;
         }
+        UiThemePalette pal = UiThemePalette.current();
         float clamped = clamp01(fraction);
-        float trackH = 6.0F;
-        drawRoundedRect(x, y, w, trackH, 3.0F, 0xFF12151E, 0x28FFFFFF, 1.0F);
-        float fillW = Math.min(w, Math.max(6.0F, w * clamped));
+        float trackH = 5.0F;
+        int alpha = (accentArgb >>> 24) & 0xFF;
+        float alphaFactor = alpha / 255.0F;
+        drawRoundedRect(
+                x, y, w, trackH, trackH * 0.5F,
+                mulAlpha(pal.toggleTrackOff, alphaFactor),
+                mulAlpha(hovered ? pal.cardBorderHover : pal.cardBorder, alphaFactor),
+                1.0F
+        );
+        float fillW = Math.min(w, Math.max(trackH, w * clamped));
         if (clamped > 0.005F) {
-            drawRoundedRect(x, y, fillW, trackH, 3.0F, accentArgb, 0, 0.0F);
+            drawRoundedRect(x, y, fillW, trackH, trackH * 0.5F, accentArgb, 0, 0.0F);
         }
         float knobX = x + w * clamped;
         float knobY = y + trackH * 0.5F;
-        drawCircle(knobX, knobY, hovered ? 6.8F : 5.8F, 0xFFF7F4EC);
-        drawCircle(knobX, knobY, hovered ? 3.2F : 2.6F, accentArgb);
+        int outerKnob = pal.light ? pal.shellBg : pal.textPrimary;
+        drawCircle(knobX, knobY, hovered ? 6.2F : 5.4F, mulAlpha(outerKnob, alphaFactor));
+        drawRing(knobX, knobY, hovered ? 6.2F : 5.4F, 1.1F, mulAlpha(pal.cardBorderHover, alphaFactor));
+        drawCircle(knobX, knobY, hovered ? 2.8F : 2.3F, accentArgb);
     }
 
     private static final ResourceLocation MASH_MARK_TEX =
@@ -1113,7 +1215,8 @@ public final class NanoUiRenderer {
         drawCircle(cx, cy, size * 0.14F, argb);
         drawLine(cx - size * 0.48F, cy + size * 0.10F, cx + size * 0.48F, cy - size * 0.10F, 1.25F, argb);
         if (!enabled) {
-            drawLine(cx - size * 0.40F, cy - size * 0.40F, cx + size * 0.40F, cy + size * 0.40F, 1.35F, 0xFFF87171);
+            drawLine(cx - size * 0.40F, cy - size * 0.40F, cx + size * 0.40F, cy + size * 0.40F, 1.35F,
+                    withAlpha(UiThemePalette.current().danger, (argb >>> 24) & 0xFF));
         }
     }
 
@@ -1216,6 +1319,160 @@ public final class NanoUiRenderer {
         drawLine(cx + size * 0.15F, cy - p, cx + size * 0.15F, cy - s * 0.5F, 1.1F, argb);
         drawLine(cx - size * 0.15F, cy + s * 0.5F, cx - size * 0.15F, cy + p, 1.1F, argb);
         drawLine(cx + size * 0.15F, cy + s * 0.5F, cx + size * 0.15F, cy + p, 1.1F, argb);
+    }
+
+    /**
+     * Marque géométrique minimaliste style Opti Client (anneau net + cœur central).
+     */
+    public static void drawBrandMark(float cx, float cy, float size, int argb) {
+        if (((argb >>> 24) & 0xFF) == 0 || size <= 0.0F) {
+            return;
+        }
+        float sf = Math.max(1.0F, cachedScaleFactor);
+        drawRing(cx, cy, size * 0.44F, Math.max(1.5F, size * 0.145F) * sf, argb);
+        drawCircle(cx, cy, Math.max(1.2F, size * 0.14F), argb);
+    }
+
+    /**
+     * Icône vectorielle Engrenage (réglages de carte module, 8 dents géométriques nettes).
+     */
+    public static void drawGearIcon(float cx, float cy, float size, int argb) {
+        if (((argb >>> 24) & 0xFF) == 0 || size <= 0.0F) {
+            return;
+        }
+        float sf = Math.max(1.0F, cachedScaleFactor);
+        float innerR = size * 0.25F;
+        float midR = size * 0.34F;
+        float outerR = size * 0.47F;
+        float toothW = Math.max(1.05F, size * 0.12F);
+        drawRing(cx, cy, innerR, Math.max(1.1F, size * 0.115F) * sf, argb);
+        final float diag = 0.70710678F;
+        // 4 dents cardinales
+        drawLine(cx, cy - outerR, cx, cy - midR, toothW, argb);
+        drawLine(cx, cy + midR, cx, cy + outerR, toothW, argb);
+        drawLine(cx - outerR, cy, cx - midR, cy, toothW, argb);
+        drawLine(cx + midR, cy, cx + outerR, cy, toothW, argb);
+        // 4 dents diagonales
+        drawLine(cx - outerR * diag, cy - outerR * diag, cx - midR * diag, cy - midR * diag, toothW, argb);
+        drawLine(cx + midR * diag, cy - midR * diag, cx + outerR * diag, cy - outerR * diag, toothW, argb);
+        drawLine(cx - outerR * diag, cy + outerR * diag, cx - midR * diag, cy + midR * diag, toothW, argb);
+        drawLine(cx + midR * diag, cy + midR * diag, cx + outerR * diag, cy + outerR * diag, toothW, argb);
+    }
+
+    /**
+     * Icône vectorielle Loupe (champ de recherche).
+     */
+    public static void drawSearchIcon(float cx, float cy, float size, int argb) {
+        if (((argb >>> 24) & 0xFF) == 0 || size <= 0.0F) {
+            return;
+        }
+        float sf = Math.max(1.0F, cachedScaleFactor);
+        float r = size * 0.31F;
+        float lx = cx - size * 0.10F;
+        float ly = cy - size * 0.10F;
+        drawRing(lx, ly, r, Math.max(1.15F, size * 0.115F) * sf, argb);
+        drawLine(lx + r * 0.72F, ly + r * 0.72F, cx + size * 0.42F, cy + size * 0.42F, Math.max(1.25F, size * 0.12F), argb);
+    }
+
+    /**
+     * Icône vectorielle Palette / Thème (anneau + 3 pastilles chromatiques).
+     */
+    public static void drawPaletteIcon(float cx, float cy, float size, int argb) {
+        if (((argb >>> 24) & 0xFF) == 0 || size <= 0.0F) {
+            return;
+        }
+        float sf = Math.max(1.0F, cachedScaleFactor);
+        drawRing(cx, cy, size * 0.42F, Math.max(1.15F, size * 0.11F) * sf, argb);
+        float dotR = Math.max(1.1F, size * 0.095F);
+        drawCircle(cx - size * 0.15F, cy - size * 0.10F, dotR, argb);
+        drawCircle(cx + size * 0.03F, cy - size * 0.18F, dotR, argb);
+        drawCircle(cx + size * 0.16F, cy - size * 0.03F, dotR, argb);
+    }
+
+    /**
+     * Icône vectorielle Coche (sélection active dans popover de thème).
+     */
+    public static void drawCheckIcon(float cx, float cy, float size, int argb) {
+        if (((argb >>> 24) & 0xFF) == 0 || size <= 0.0F) {
+            return;
+        }
+        float stroke = Math.max(1.3F, size * 0.145F);
+        drawLine(cx - size * 0.34F, cy + size * 0.02F, cx - size * 0.08F, cy + size * 0.28F, stroke, argb);
+        drawLine(cx - size * 0.08F, cy + size * 0.28F, cx + size * 0.38F, cy - size * 0.26F, stroke, argb);
+    }
+
+    /**
+     * Icône vectorielle Bouclier (armure, protection, hurtcam).
+     */
+    public static void drawShieldIcon(float cx, float cy, float size, int argb) {
+        if (((argb >>> 24) & 0xFF) == 0 || size <= 0.0F) {
+            return;
+        }
+        float stroke = Math.max(1.15F, size * 0.11F);
+        float hw = size * 0.34F;
+        float topY = cy - size * 0.38F;
+        float midY = cy + size * 0.06F;
+        float botY = cy + size * 0.42F;
+        drawLine(cx - hw, topY, cx + hw, topY, stroke, argb);
+        drawLine(cx - hw, topY, cx - hw, midY, stroke, argb);
+        drawLine(cx + hw, topY, cx + hw, midY, stroke, argb);
+        drawLine(cx - hw, midY, cx, botY, stroke, argb);
+        drawLine(cx + hw, midY, cx, botY, stroke, argb);
+    }
+
+    /**
+     * Icône vectorielle Compteur / Horloge (FPS, Ping, Temps).
+     */
+    public static void drawClockIcon(float cx, float cy, float size, int argb) {
+        if (((argb >>> 24) & 0xFF) == 0 || size <= 0.0F) {
+            return;
+        }
+        float sf = Math.max(1.0F, cachedScaleFactor);
+        float stroke = Math.max(1.1F, size * 0.11F);
+        drawRing(cx, cy, size * 0.40F, stroke * sf, argb);
+        drawLine(cx, cy, cx, cy - size * 0.22F, stroke, argb);
+        drawLine(cx, cy, cx + size * 0.18F, cy + size * 0.10F, stroke, argb);
+    }
+
+    /**
+     * Icône vectorielle adaptée à un module précis (repli sur la catégorie si générique).
+     */
+    public static void drawModuleIcon(String moduleId, MashCategory cat, float cx, float cy, float size, int argb) {
+        if (moduleId != null && !moduleId.isEmpty()) {
+            if (moduleId.contains("zoom") || moduleId.contains("search")) {
+                drawSearchIcon(cx, cy, size, argb);
+                return;
+            }
+            if (moduleId.contains("armor") || moduleId.contains("hurtcam") || moduleId.contains("shield") || moduleId.contains("durability")) {
+                drawShieldIcon(cx, cy, size, argb);
+                return;
+            }
+            if (moduleId.contains("fps") || moduleId.contains("clock") || moduleId.contains("time") || moduleId.contains("ping") || moduleId.contains("stopwatch") || moduleId.contains("cooldown")) {
+                drawClockIcon(cx, cy, size, argb);
+                return;
+            }
+            if (moduleId.contains("sprint") || moduleId.contains("combo") || moduleId.contains("speed") || moduleId.contains("fire") || moduleId.contains("autogg")) {
+                drawBoltIcon(cx, cy, size, argb);
+                return;
+            }
+            if (moduleId.contains("freelook") || moduleId.contains("fullbright") || moduleId.contains("sky") || moduleId.contains("fog") || moduleId.contains("nametag")) {
+                drawEyeIcon(cx, cy, size, argb);
+                return;
+            }
+            if (moduleId.contains("crosshair") || moduleId.contains("target") || moduleId.contains("hitbox") || moduleId.contains("hit_color") || moduleId.contains("reach")) {
+                drawCrosshairIcon(cx, cy, size, argb);
+                return;
+            }
+            if (moduleId.contains("sound") || moduleId.contains("mute") || moduleId.contains("vol")) {
+                drawSoundIcon(cx, cy, size, !moduleId.contains("mute"), argb);
+                return;
+            }
+            if (moduleId.contains("keystrokes") || moduleId.contains("wasd") || moduleId.contains("inventory") || moduleId.contains("hotbar")) {
+                drawGridIcon(cx, cy, size, argb);
+                return;
+            }
+        }
+        drawCategoryIcon(cat, cx, cy, size, argb);
     }
 
     /**

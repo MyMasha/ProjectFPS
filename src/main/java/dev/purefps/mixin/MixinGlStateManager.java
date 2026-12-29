@@ -1,6 +1,7 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.FastCameraMatrices;
 import dev.purefps.core.GlStateCache;
 import net.minecraft.client.renderer.GlStateManager;
@@ -9,6 +10,7 @@ import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -26,6 +28,18 @@ public class MixinGlStateManager {
 
     @Shadow
     private static int activeTextureUnit;
+
+    @Unique
+    private static boolean purefps$shouldCaptureModelView() {
+        if (!EntityModelBatcher.isCapturing()) {
+            return false;
+        }
+        if (!GlStateCache.matrixModeKnown) {
+            GlStateCache.matrixMode = GL11.glGetInteger(GL11.GL_MATRIX_MODE);
+            GlStateCache.matrixModeKnown = true;
+        }
+        return GlStateCache.matrixMode == GL11.GL_MODELVIEW;
+    }
 
     /**
      * @author MashClient
@@ -67,10 +81,17 @@ public class MixinGlStateManager {
 
     /**
      * @author MashClient
-     * @reason Miroir matrice caméra zéro-allocation (actif uniquement dans setupCameraTransform)
+     * @reason Miroir matrice caméra zéro-allocation + garde capture matricielle CPU pour EntityModelBatcher
      */
     @Overwrite
     public static void loadIdentity() {
+        if (purefps$shouldCaptureModelView()) {
+            EntityModelBatcher.flush();
+            EntityModelBatcher.onLoadIdentity();
+            if (EntityModelBatcher.getStackDepth() > 0) {
+                return;
+            }
+        }
         if (FastCameraMatrices.recording) {
             FastCameraMatrices.onLoadIdentity();
         }
@@ -83,8 +104,8 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void pushMatrix() {
-        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
-            dev.purefps.core.EntityModelBatcher.onPushMatrix();
+        if (purefps$shouldCaptureModelView()) {
+            EntityModelBatcher.onPushMatrix();
             return;
         }
         if (FastCameraMatrices.recording) {
@@ -99,8 +120,8 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void popMatrix() {
-        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
-            dev.purefps.core.EntityModelBatcher.onPopMatrix();
+        if (purefps$shouldCaptureModelView()) {
+            EntityModelBatcher.onPopMatrix();
             return;
         }
         if (FastCameraMatrices.recording) {
@@ -115,8 +136,8 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void rotate(float angle, float x, float y, float z) {
-        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
-            dev.purefps.core.EntityModelBatcher.onRotateDegrees(angle, x, y, z);
+        if (purefps$shouldCaptureModelView()) {
+            EntityModelBatcher.onRotateDegrees(angle, x, y, z);
             return;
         }
         if (FastCameraMatrices.recording) {
@@ -131,8 +152,8 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void scale(float x, float y, float z) {
-        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
-            dev.purefps.core.EntityModelBatcher.onScale(x, y, z);
+        if (purefps$shouldCaptureModelView()) {
+            EntityModelBatcher.onScale(x, y, z);
             return;
         }
         if (FastCameraMatrices.recording) {
@@ -147,8 +168,8 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void scale(double x, double y, double z) {
-        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
-            dev.purefps.core.EntityModelBatcher.onScale((float) x, (float) y, (float) z);
+        if (purefps$shouldCaptureModelView()) {
+            EntityModelBatcher.onScale((float) x, (float) y, (float) z);
             return;
         }
         if (FastCameraMatrices.recording) {
@@ -163,8 +184,8 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void translate(float x, float y, float z) {
-        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
-            dev.purefps.core.EntityModelBatcher.onTranslate(x, y, z);
+        if (purefps$shouldCaptureModelView()) {
+            EntityModelBatcher.onTranslate(x, y, z);
             return;
         }
         if (FastCameraMatrices.recording) {
@@ -179,8 +200,8 @@ public class MixinGlStateManager {
      */
     @Overwrite
     public static void translate(double x, double y, double z) {
-        if (dev.purefps.core.EntityModelBatcher.capturing && GlStateCache.matrixMode == GL11.GL_MODELVIEW) {
-            dev.purefps.core.EntityModelBatcher.onTranslate((float) x, (float) y, (float) z);
+        if (purefps$shouldCaptureModelView()) {
+            EntityModelBatcher.onTranslate((float) x, (float) y, (float) z);
             return;
         }
         if (FastCameraMatrices.recording) {
@@ -191,10 +212,14 @@ public class MixinGlStateManager {
 
     /**
      * @author MashClient
-     * @reason Miroir matrice caméra zéro-allocation
+     * @reason Miroir matrice caméra zéro-allocation + capture matricielle CPU pour EntityModelBatcher
      */
     @Overwrite
     public static void multMatrix(FloatBuffer matrix) {
+        if (purefps$shouldCaptureModelView()) {
+            EntityModelBatcher.onMultMatrix(matrix);
+            return;
+        }
         if (FastCameraMatrices.recording) {
             FastCameraMatrices.onMultMatrix(matrix);
         }

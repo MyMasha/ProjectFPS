@@ -29,6 +29,9 @@ public abstract class MixinGuiVideoSettings extends GuiScreen {
     private GuiListExtended optionsRowList;
 
     @Unique
+    private String purefps$lastDisplayMode = "borderless";
+
+    @Unique
     private static String purefps$buildDisplayModeLabel() {
         String mode = PureFPSConfig.normalizeDisplayMode(PureFPSConfig.displayMode);
         if (PureFPSConfig.isEnglish()) {
@@ -74,6 +77,7 @@ public abstract class MixinGuiVideoSettings extends GuiScreen {
         if (this.buttonList == null) {
             return;
         }
+        this.purefps$lastDisplayMode = PureFPSConfig.normalizeDisplayMode(PureFPSConfig.displayMode);
         int btnY = this.height - 27;
         boolean hasMashBtn = false;
         boolean hasDisplayBtn = false;
@@ -151,9 +155,10 @@ public abstract class MixinGuiVideoSettings extends GuiScreen {
         if (button.id == DISPLAY_MODE_BUTTON_ID) {
             String nextMode = purefps$nextDisplayMode(PureFPSConfig.displayMode);
             PureFPSConfig.setDisplayMode(nextMode);
+            this.purefps$lastDisplayMode = nextMode;
             PureFPSConfig.save();
             MashModules.syncFromPureConfig();
-            MashModules.markDirty();
+            MashModules.saveNow();
             BorderlessWindowHelper.applyDisplayModeLive(this.mc, nextMode);
             if (this.mc.gameSettings != null) {
                 this.mc.gameSettings.saveOptions();
@@ -166,12 +171,38 @@ public abstract class MixinGuiVideoSettings extends GuiScreen {
             PureFPSConfig.borderlessDwmSafe = !PureFPSConfig.borderlessDwmSafe;
             PureFPSConfig.save();
             MashModules.syncFromPureConfig();
-            MashModules.markDirty();
+            MashModules.saveNow();
             if (PureFPSConfig.isBorderlessMode()) {
                 BorderlessWindowHelper.applyDisplayModeLive(this.mc, "borderless");
             }
             button.displayString = purefps$buildDwmSafeLabel();
             ci.cancel();
+        }
+    }
+
+    @Inject(method = "actionPerformed", at = @At("RETURN"))
+    private void purefps$syncModulesAfterVideoSettingsAction(GuiButton button, CallbackInfo ci) {
+        if (button != null && button.enabled && button.id == 200) {
+            MashModules.syncFromPureConfig();
+            MashModules.saveNow();
+        }
+    }
+
+    @Inject(method = "mouseReleased", at = @At("RETURN"))
+    private void purefps$syncModulesAfterVideoOptionClick(int mouseX, int mouseY, int state, CallbackInfo ci) {
+        String currentMode = PureFPSConfig.normalizeDisplayMode(PureFPSConfig.displayMode);
+        if (!currentMode.equals(this.purefps$lastDisplayMode)) {
+            this.purefps$lastDisplayMode = currentMode;
+            if (this.buttonList != null) {
+                for (GuiButton btn : this.buttonList) {
+                    if (btn != null && btn.id == DISPLAY_MODE_BUTTON_ID) {
+                        btn.displayString = purefps$buildDisplayModeLabel();
+                        break;
+                    }
+                }
+            }
+            MashModules.syncFromPureConfig();
+            MashModules.saveNow();
         }
     }
 }

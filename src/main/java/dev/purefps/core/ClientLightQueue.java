@@ -1,5 +1,6 @@
 package dev.purefps.core;
 
+import net.minecraft.block.Block;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.util.BlockPos;
 import net.minecraft.world.EnumSkyBlock;
@@ -217,20 +218,28 @@ public final class ClientLightQueue {
         if (!world.isBlockLoaded(MUTABLE_POS)) {
             return true;
         }
+        IBlockState state = world.getBlockState(MUTABLE_POS);
+        Block block = state != null ? state.getBlock() : null;
+        if (block == null) {
+            return false;
+        }
+        // Ne jamais abandonner les mises à jour de lumière sur les blocs d'air (torches/glowstone cassées, explosions, toits brisés)
+        if (block.isAir(world, MUTABLE_POS) || block.getLightOpacity() == 0) {
+            return false;
+        }
         if (isSky) {
             return true;
         }
-        IBlockState state = world.getBlockState(MUTABLE_POS);
-        if (state == null || state.getBlock() == null) {
-            return false;
-        }
         // Préserve toujours les sources lumineuses (glowstone, torches, lave, etc.)
-        if (state.getBlock().getLightValue() > 0) {
+        if (block.getLightValue() > 0) {
             return false;
         }
-        // En charge forte (> 128), ignore les voisins transparents immédiats déjà couverts par le BFS
-        // et limite les recalculs de blocs opaques redondants dans le même sous-chunk.
-        return state.getBlock().getLightOpacity() == 0 || drainedCount >= 4;
+        // Préserve tout bloc contenant encore de la lumière résiduelle à purger
+        if (world.getLightFor(EnumSkyBlock.BLOCK, MUTABLE_POS) > 0) {
+            return false;
+        }
+        // En charge forte (> 128), limite uniquement les recalculs de blocs opaques sombres redondants dans le même sous-chunk.
+        return block.getLightOpacity() >= 15 && drainedCount >= 4;
     }
 
     private static long pollLocked(World world) {

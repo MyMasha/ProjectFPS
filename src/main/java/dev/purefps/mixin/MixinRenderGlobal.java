@@ -1,9 +1,9 @@
 package dev.purefps.mixin;
 
+import dev.purefps.client.ZoomController;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.ChunkRegionManager;
 import dev.purefps.core.EntityShadowBatcher;
-import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.FastNametagRenderer;
 import dev.purefps.core.FastVisGraphBFS;
 import dev.purefps.core.LiveFrameProfiler;
@@ -11,19 +11,26 @@ import dev.purefps.core.MenuUnloadManager;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.OcclusionCuller;
 import dev.purefps.core.SkyColorCache;
+import dev.purefps.core.SmartAnimations;
 import dev.purefps.core.SmartChunkUpdateScheduler;
 import dev.purefps.core.TntTimerRenderer;
 import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.module.MashFlags;
+import net.minecraft.block.Block;
+import net.minecraft.block.material.Material;
+import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
+import net.minecraft.client.renderer.ActiveRenderInfo;
 import net.minecraft.client.renderer.ChunkRenderContainer;
 import net.minecraft.client.renderer.DestroyBlockProgress;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.RenderGlobal;
 import net.minecraft.client.renderer.RenderHelper;
+import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.ViewFrustum;
+import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.chunk.ChunkRenderDispatcher;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
 import net.minecraft.client.renderer.chunk.RenderChunk;
@@ -32,6 +39,7 @@ import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher;
+import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.renderer.vertex.VertexBuffer;
 import net.minecraft.client.shader.Framebuffer;
 import net.minecraft.client.shader.ShaderGroup;
@@ -46,10 +54,13 @@ import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.EnumWorldBlockLayer;
 import net.minecraft.util.MathHelper;
+import net.minecraft.util.MovingObjectPosition;
+import net.minecraft.util.Vec3;
 import net.minecraft.util.Vector3d;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 import net.minecraftforge.client.MinecraftForgeClient;
+import org.lwjgl.opengl.GL11;
 import org.lwjgl.util.vector.Vector3f;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -80,7 +91,7 @@ import java.util.Set;
  *    double-buffer LinkedHashSet<RenderChunk> et lookup direct sans BlockPos.
  * 2. renderEntities : collecte pass-1 réutilisable (early-out O(1) en pass 1 si vide),
  *    boucles indexées + MixinClassInheritanceMultiMapAccessor, EntityShadowBatcher,
- *    FastNametagRenderer, TntTimerRenderer et FastFontBatcher intégrés, saut de damagedBlocks vide.
+ *    FastNametagRenderer et TntTimerRenderer intégrés, saut de damagedBlocks vide.
  * 3. Cache de getVisibleFacings(BlockPos) (non muté par setupTerrain !) + court-circuit renderBlockLayer
  *    + garde single-quad (vCount > 4) sur updateTransparencyLater.
  */
@@ -385,6 +396,42 @@ public class MixinRenderGlobal {
     private float purefps$settledPitch = 0.0F;
 
     @Unique
+    private int purefps$lastEyeX = Integer.MIN_VALUE;
+
+    @Unique
+    private int purefps$lastEyeY = Integer.MIN_VALUE;
+
+    @Unique
+    private int purefps$lastEyeZ = Integer.MIN_VALUE;
+
+    @Unique
+    private int purefps$lastEyeSectionY = Integer.MIN_VALUE;
+
+    @Unique
+    private boolean purefps$lastFreelookActive = false;
+
+    @Unique
+    private float purefps$lastFreelookYaw = Float.NaN;
+
+    @Unique
+    private float purefps$lastFreelookPitch = Float.NaN;
+
+    @Unique
+    private boolean purefps$lastSnaplookActive = false;
+
+    @Unique
+    private int purefps$lastThirdPersonView = -1;
+
+    @Unique
+    private float purefps$lastFovSetting = Float.NaN;
+
+    @Unique
+    private float purefps$lastZoomMult = 1.0F;
+
+    @Unique
+    private boolean purefps$lastUsingItem = false;
+
+    @Unique
     private int purefps$visCacheX = Integer.MIN_VALUE;
 
     @Unique
@@ -550,6 +597,18 @@ public class MixinRenderGlobal {
     @Unique
     private void purefps$resetRenderCaches() {
         this.purefps$settledYaw = Float.NaN;
+        this.purefps$lastEyeX = Integer.MIN_VALUE;
+        this.purefps$lastEyeY = Integer.MIN_VALUE;
+        this.purefps$lastEyeZ = Integer.MIN_VALUE;
+        this.purefps$lastEyeSectionY = Integer.MIN_VALUE;
+        this.purefps$lastFreelookActive = false;
+        this.purefps$lastFreelookYaw = Float.NaN;
+        this.purefps$lastFreelookPitch = Float.NaN;
+        this.purefps$lastSnaplookActive = false;
+        this.purefps$lastThirdPersonView = -1;
+        this.purefps$lastFovSetting = Float.NaN;
+        this.purefps$lastZoomMult = 1.0F;
+        this.purefps$lastUsingItem = false;
         this.purefps$visCacheResult = null;
         PUREFPS_RENDER_INFOS.clear();
         PUREFPS_VIS_BITSET.clear();
@@ -729,6 +788,7 @@ public class MixinRenderGlobal {
 
     @Inject(method = "loadRenderers", at = @At("HEAD"))
     private void purefps$clearRegionArenasOnReload(CallbackInfo ci) {
+        WorldLookupCaches.clearOpaqueLut();
         this.purefps$resetRenderCaches();
     }
 
@@ -767,6 +827,7 @@ public class MixinRenderGlobal {
         int rev = SmartChunkUpdateScheduler.getTerrainMutationRevision();
 
         if (PureFPSConfig.enabled
+                && PureFPSConfig.smartChunkUpdates
                 && this.purefps$visCacheResult != null
                 && px == this.purefps$visCacheX
                 && py == this.purefps$visCacheY
@@ -902,6 +963,7 @@ public class MixinRenderGlobal {
             return 0;
         }
 
+        boolean trackAnims = PureFPSConfig.enabled && PureFPSConfig.smartAnimations;
         int visibleCount = 0;
         boolean reverse = (blockLayerIn == EnumWorldBlockLayer.TRANSLUCENT);
         if (layerList != null) {
@@ -911,6 +973,9 @@ public class MixinRenderGlobal {
                     RenderChunk rc = layerList.get(i);
                     CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
                     if (cc != null && !cc.isLayerEmpty(blockLayerIn)) {
+                        if (trackAnims) {
+                            SmartAnimations.markCompiledChunkVisible(cc);
+                        }
                         visibleCount++;
                         container.addRenderChunk(rc, blockLayerIn);
                     }
@@ -920,6 +985,9 @@ public class MixinRenderGlobal {
                     RenderChunk rc = layerList.get(i);
                     CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
                     if (cc != null && !cc.isLayerEmpty(blockLayerIn)) {
+                        if (trackAnims) {
+                            SmartAnimations.markCompiledChunkVisible(cc);
+                        }
                         visibleCount++;
                         container.addRenderChunk(rc, blockLayerIn);
                     }
@@ -934,6 +1002,9 @@ public class MixinRenderGlobal {
                 RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
                 CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
                 if (cc != null && !cc.isLayerEmpty(blockLayerIn)) {
+                    if (trackAnims) {
+                        SmartAnimations.markCompiledChunkVisible(cc);
+                    }
                     visibleCount++;
                     container.addRenderChunk(rc, blockLayerIn);
                 }
@@ -947,6 +1018,9 @@ public class MixinRenderGlobal {
                 RenderChunk rc = ((MixinBridges.RenderInfoAccess) infoObj).purefps$getRenderChunk();
                 CompiledChunk cc = rc != null ? rc.getCompiledChunk() : null;
                 if (cc != null && !cc.isLayerEmpty(blockLayerIn)) {
+                    if (trackAnims) {
+                        SmartAnimations.markCompiledChunkVisible(cc);
+                    }
                     visibleCount++;
                     container.addRenderChunk(rc, blockLayerIn);
                 }
@@ -1093,7 +1167,47 @@ public class MixinRenderGlobal {
         try {
         OcclusionCuller.setActiveCamera(camera);
 
-        if (viewEntity != null && PureFPSConfig.enabled && PureFPSConfig.lazyTerrainSetup) {
+        if (this.mc.gameSettings.renderDistanceChunks != this.renderDistanceChunks) {
+            this.loadRenderers();
+        }
+        if (this.theWorld == null || this.viewFrustum == null || viewEntity == null) {
+            return;
+        }
+
+        double interpX = viewEntity.lastTickPosX + (viewEntity.posX - viewEntity.lastTickPosX) * partialTicks;
+        double interpY = viewEntity.lastTickPosY + (viewEntity.posY - viewEntity.lastTickPosY) * partialTicks;
+        double interpZ = viewEntity.lastTickPosZ + (viewEntity.posZ - viewEntity.lastTickPosZ) * partialTicks;
+
+        int eyeX = MathHelper.floor_double(interpX);
+        int eyeY = MathHelper.floor_double(interpY + (double) viewEntity.getEyeHeight());
+        int eyeZ = MathHelper.floor_double(interpZ);
+        int eyeSectionY = eyeY >> 4;
+
+        boolean freelookActive = MashFlags.freelookActive;
+        float freelookYaw = MashFlags.freelookYaw;
+        float freelookPitch = MashFlags.freelookPitch;
+        boolean snaplookActive = MashFlags.snaplookActive;
+        int thirdPersonView = this.mc.gameSettings.thirdPersonView;
+        float fovSetting = (MashFlags.pvpFovEnabled && MashFlags.pvpFovOverrideBase)
+                ? MashFlags.pvpFovBase
+                : this.mc.gameSettings.fovSetting;
+        float zoomMult = ZoomController.getCurrentMultiplier();
+        boolean usingItem = (viewEntity instanceof EntityPlayer) && ((EntityPlayer) viewEntity).isUsingItem();
+
+        boolean eyeChanged = (eyeX != this.purefps$lastEyeX)
+                || (eyeY != this.purefps$lastEyeY)
+                || (eyeZ != this.purefps$lastEyeZ)
+                || (eyeSectionY != this.purefps$lastEyeSectionY);
+        boolean cameraStateChanged = (freelookActive != this.purefps$lastFreelookActive)
+                || (freelookActive && (freelookYaw != this.purefps$lastFreelookYaw || freelookPitch != this.purefps$lastFreelookPitch))
+                || (snaplookActive != this.purefps$lastSnaplookActive)
+                || (thirdPersonView != this.purefps$lastThirdPersonView)
+                || (fovSetting != this.purefps$lastFovSetting)
+                || (Math.abs(zoomMult - this.purefps$lastZoomMult) > 1.0E-4F)
+                || (usingItem != this.purefps$lastUsingItem);
+
+        if (PureFPSConfig.enabled && PureFPSConfig.lazyTerrainSetup
+                && !eyeChanged && !cameraStateChanged && !freelookActive && !snaplookActive) {
             if (this.displayListEntitiesDirty
                     || this.chunksToUpdate == null
                     || !this.chunksToUpdate.isEmpty()
@@ -1125,13 +1239,6 @@ public class MixinRenderGlobal {
             this.purefps$settledYaw = Float.NaN;
         }
 
-        if (this.mc.gameSettings.renderDistanceChunks != this.renderDistanceChunks) {
-            this.loadRenderers();
-        }
-        if (this.theWorld == null || this.viewFrustum == null || viewEntity == null) {
-            return;
-        }
-
         this.theWorld.theProfiler.startSection("camera");
         double d0 = viewEntity.posX - this.frustumUpdatePosX;
         double d1 = viewEntity.posY - this.frustumUpdatePosY;
@@ -1150,9 +1257,6 @@ public class MixinRenderGlobal {
         }
 
         this.theWorld.theProfiler.endStartSection("renderlistcamera");
-        double interpX = viewEntity.lastTickPosX + (viewEntity.posX - viewEntity.lastTickPosX) * partialTicks;
-        double interpY = viewEntity.lastTickPosY + (viewEntity.posY - viewEntity.lastTickPosY) * partialTicks;
-        double interpZ = viewEntity.lastTickPosZ + (viewEntity.posZ - viewEntity.lastTickPosZ) * partialTicks;
         this.renderContainer.initialize(interpX, interpY, interpZ);
 
         this.theWorld.theProfiler.endStartSection("cull");
@@ -1167,9 +1271,6 @@ public class MixinRenderGlobal {
         }
 
         this.mc.mcProfiler.endStartSection("culling");
-        int eyeX = MathHelper.floor_double(interpX);
-        int eyeY = MathHelper.floor_double(interpY + (double) viewEntity.getEyeHeight());
-        int eyeZ = MathHelper.floor_double(interpZ);
         BlockPos eyePos = WorldLookupCaches.acquirePos(eyeX, eyeY, eyeZ);
 
         MixinBridges.FastViewFrustumAccess fastFrustum = (MixinBridges.FastViewFrustumAccess) this.viewFrustum;
@@ -1180,6 +1281,8 @@ public class MixinRenderGlobal {
         int camChunkZ = MathHelper.floor_double(interpZ / 16.0D) << 4;
 
         this.displayListEntitiesDirty = this.displayListEntitiesDirty
+                || eyeChanged
+                || cameraStateChanged
                 || !this.chunksToUpdate.isEmpty()
                 || viewEntity.posX != this.lastViewEntityX
                 || viewEntity.posY != this.lastViewEntityY
@@ -1191,6 +1294,18 @@ public class MixinRenderGlobal {
         this.lastViewEntityZ = viewEntity.posZ;
         this.lastViewEntityPitch = (double) viewEntity.rotationPitch;
         this.lastViewEntityYaw = (double) viewEntity.rotationYaw;
+        this.purefps$lastEyeX = eyeX;
+        this.purefps$lastEyeY = eyeY;
+        this.purefps$lastEyeZ = eyeZ;
+        this.purefps$lastEyeSectionY = eyeSectionY;
+        this.purefps$lastFreelookActive = freelookActive;
+        this.purefps$lastFreelookYaw = freelookYaw;
+        this.purefps$lastFreelookPitch = freelookPitch;
+        this.purefps$lastSnaplookActive = snaplookActive;
+        this.purefps$lastThirdPersonView = thirdPersonView;
+        this.purefps$lastFovSetting = fovSetting;
+        this.purefps$lastZoomMult = zoomMult;
+        this.purefps$lastUsingItem = usingItem;
 
         boolean hasFixedFrustum = this.debugFixedClippingHelper != null;
         if (!hasFixedFrustum && this.displayListEntitiesDirty) {
@@ -1458,6 +1573,10 @@ public class MixinRenderGlobal {
                         if (neighbor == null) {
                             continue;
                         }
+                        BlockPos np = neighbor.getPosition();
+                        if (np == null || np.getX() != nx || np.getY() != ny || np.getZ() != nz) {
+                            continue;
+                        }
                         visited[nFlat] = stamp;
                         if (!neighbor.setFrameIndex(frameCount)) {
                             continue;
@@ -1606,7 +1725,6 @@ public class MixinRenderGlobal {
             this.purefps$hasPass1Weather = false;
             EntityShadowBatcher.beginFrame();
         }
-        FastFontBatcher.beginOuterBatch();
         long purefps$profEntStart = 0L;
         boolean purefps$profEntRecorded = false;
 
@@ -1666,6 +1784,22 @@ public class MixinRenderGlobal {
             boolean isSleeping = activeViewEntity instanceof EntityLivingBase && ((EntityLivingBase) activeViewEntity).isPlayerSleeping();
             boolean isFirstPerson = minecraft.gameSettings.thirdPersonView == 0;
             Entity player = minecraft.thePlayer;
+
+            // Vraie position caméra (yeux en 1re personne ; position caméra réelle ActiveRenderInfo en F5/Freelook)
+            double camX = viewX;
+            double camY = viewY + (double) renderViewEntity.getEyeHeight();
+            double camZ = viewZ;
+            if (!isFirstPerson || MashFlags.freelookActive || MashFlags.snaplookActive) {
+                Vec3 camOff = ActiveRenderInfo.getPosition();
+                if (camOff != null
+                        && Double.isFinite(camOff.xCoord)
+                        && Double.isFinite(camOff.yCoord)
+                        && Double.isFinite(camOff.zCoord)) {
+                    camX = viewX + camOff.xCoord;
+                    camY = viewY + camOff.yCoord;
+                    camZ = viewZ + camOff.zCoord;
+                }
+            }
 
             if (this.isRenderEntityOutlines()) {
                 GlStateManager.depthFunc(519);
@@ -1736,7 +1870,9 @@ public class MixinRenderGlobal {
                     if (entity == null) {
                         continue;
                     }
-                    boolean forceCheck = entity.ignoreFrustumCheck || entity.riddenByEntity == player;
+                    boolean forceCheck = entity.ignoreFrustumCheck
+                            || entity == activeViewEntity
+                            || entity.riddenByEntity == player;
                     boolean inLoaded = entity.addedToChunk
                             || entity == activeViewEntity
                             || entity.riddenByEntity == player
@@ -1749,38 +1885,81 @@ public class MixinRenderGlobal {
                         if (!hasStampGrid) {
                             continue;
                         }
-                        int ex = MathHelper.floor_double(entity.posX);
-                        int ey = MathHelper.floor_double(entity.posY);
-                        int ez = MathHelper.floor_double(entity.posZ);
-                        int ecx = ex >> 4;
-                        int ecy = ey >> 4;
-                        if (ecy < 0) {
-                            ecy = 0;
-                        } else if (ecy >= cyCount) {
-                            ecy = cyCount - 1;
+                        AxisAlignedBB bb = entity.getEntityBoundingBox();
+                        int minCx;
+                        int maxCx;
+                        int minCy;
+                        int maxCy;
+                        int minCz;
+                        int maxCz;
+                        if (bb != null) {
+                            minCx = MathHelper.floor_double(bb.minX) >> 4;
+                            maxCx = MathHelper.floor_double(bb.maxX) >> 4;
+                            minCy = MathHelper.floor_double(bb.minY) >> 4;
+                            maxCy = MathHelper.floor_double(bb.maxY) >> 4;
+                            minCz = MathHelper.floor_double(bb.minZ) >> 4;
+                            maxCz = MathHelper.floor_double(bb.maxZ) >> 4;
+                        } else {
+                            minCx = MathHelper.floor_double(entity.posX) >> 4;
+                            maxCx = minCx;
+                            minCy = MathHelper.floor_double(entity.posY) >> 4;
+                            maxCy = MathHelper.floor_double(entity.posY + (double) entity.height) >> 4;
+                            minCz = MathHelper.floor_double(entity.posZ) >> 4;
+                            maxCz = minCz;
                         }
-                        int ecz = ez >> 4;
-                        int cx = ecx % cxCount;
-                        if (cx < 0) {
-                            cx += cxCount;
+                        if (minCy < 0) {
+                            minCy = 0;
+                        } else if (minCy >= cyCount) {
+                            minCy = cyCount - 1;
                         }
-                        int cz = ecz % czCount;
-                        if (cz < 0) {
-                            cz += czCount;
+                        if (maxCy < 0) {
+                            maxCy = 0;
+                        } else if (maxCy >= cyCount) {
+                            maxCy = cyCount - 1;
                         }
-                        int flat = (cz * cyCount + ecy) * cxCount + cx;
-                        if (flat < 0 || flat >= renderedStamp.length || renderedStamp[flat] != visStamp) {
-                            continue;
+                        if (maxCy < minCy) {
+                            maxCy = minCy;
                         }
-                        RenderChunk rc = chunks[flat];
-                        if (rc == null) {
-                            continue;
+                        boolean inVisibleSubchunk = false;
+                        if ((maxCx - minCx) > 2 || (maxCz - minCz) > 2 || (maxCy - minCy) > 3) {
+                            inVisibleSubchunk = true;
+                        } else {
+                            outerSubchunk:
+                            for (int ecz = minCz; ecz <= maxCz; ecz++) {
+                                int cz = ecz % czCount;
+                                if (cz < 0) {
+                                    cz += czCount;
+                                }
+                                int czBase = cz * cyCount;
+                                int expectedZ = ecz << 4;
+                                for (int ecx = minCx; ecx <= maxCx; ecx++) {
+                                    int cx = ecx % cxCount;
+                                    if (cx < 0) {
+                                        cx += cxCount;
+                                    }
+                                    int expectedX = ecx << 4;
+                                    for (int ecy = minCy; ecy <= maxCy; ecy++) {
+                                        int flat = (czBase + ecy) * cxCount + cx;
+                                        if (flat < 0 || flat >= renderedStamp.length || renderedStamp[flat] != visStamp) {
+                                            continue;
+                                        }
+                                        RenderChunk rc = chunks[flat];
+                                        if (rc == null) {
+                                            continue;
+                                        }
+                                        BlockPos rcPos = rc.getPosition();
+                                        if (rcPos != null
+                                                && rcPos.getX() == expectedX
+                                                && rcPos.getY() == (ecy << 4)
+                                                && rcPos.getZ() == expectedZ) {
+                                            inVisibleSubchunk = true;
+                                            break outerSubchunk;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        BlockPos rcPos = rc.getPosition();
-                        if (rcPos == null
-                                || rcPos.getX() != (ecx << 4)
-                                || rcPos.getY() != (ecy << 4)
-                                || rcPos.getZ() != (ecz << 4)) {
+                        if (!inVisibleSubchunk) {
                             continue;
                         }
                     }
@@ -1791,7 +1970,7 @@ public class MixinRenderGlobal {
                         continue;
                     }
                     this.purefps$renderSingleEntity(entity, rm, world, camera, player, activeViewEntity,
-                            viewX, viewY, viewZ, partialTicks, isFirstPerson, isSleeping, false);
+                            camX, camY, camZ, partialTicks, isFirstPerson, isSleeping, false);
                 }
             } else {
                 int p1Count = this.purefps$pass1Entities.size();
@@ -1801,7 +1980,7 @@ public class MixinRenderGlobal {
                         continue;
                     }
                     this.purefps$renderSingleEntity(entity, rm, world, camera, player, activeViewEntity,
-                            viewX, viewY, viewZ, partialTicks, isFirstPerson, isSleeping, true);
+                            camX, camY, camZ, partialTicks, isFirstPerson, isSleeping, true);
                 }
             }
             if (LiveFrameProfiler.ENABLED && !purefps$profEntRecorded) {
@@ -1955,8 +2134,127 @@ public class MixinRenderGlobal {
             if (TntTimerRenderer.isBatchActive()) {
                 TntTimerRenderer.clearBatch();
             }
-            FastFontBatcher.endOuterBatch();
         }
+    }
+
+    /**
+     * Câble vis_block_overlay : contour de bloc personnalisé (couleur ARGB, épaisseur, remplissage translucide).
+     */
+    @Inject(method = "drawSelectionBox", at = @At("HEAD"), cancellable = true)
+    private void purefps$drawCustomBlockOverlay(
+            EntityPlayer player,
+            MovingObjectPosition movingObjectPositionIn,
+            int execute,
+            float partialTicks,
+            CallbackInfo ci
+    ) {
+        if (!PureFPSConfig.enabled || !MashFlags.blockOverlayEnabled) {
+            return;
+        }
+        if (execute != 0
+                || movingObjectPositionIn == null
+                || movingObjectPositionIn.typeOfHit != MovingObjectPosition.MovingObjectType.BLOCK
+                || player == null
+                || this.theWorld == null) {
+            return;
+        }
+        BlockPos blockpos = movingObjectPositionIn.getBlockPos();
+        if (blockpos == null) {
+            return;
+        }
+        IBlockState state = this.theWorld.getBlockState(blockpos);
+        Block block = state != null ? state.getBlock() : null;
+        if (block == null
+                || block.getMaterial() == Material.air
+                || !this.theWorld.getWorldBorder().contains(blockpos)) {
+            ci.cancel();
+            return;
+        }
+
+        block.setBlockBoundsBasedOnState(this.theWorld, blockpos);
+        AxisAlignedBB selected = block.getSelectedBoundingBox(this.theWorld, blockpos);
+        if (selected == null) {
+            ci.cancel();
+            return;
+        }
+        double d0 = player.lastTickPosX + (player.posX - player.lastTickPosX) * (double) partialTicks;
+        double d1 = player.lastTickPosY + (player.posY - player.lastTickPosY) * (double) partialTicks;
+        double d2 = player.lastTickPosZ + (player.posZ - player.lastTickPosZ) * (double) partialTicks;
+        AxisAlignedBB box = selected
+                .expand(0.0020000000949949026D, 0.0020000000949949026D, 0.0020000000949949026D)
+                .offset(-d0, -d1, -d2);
+
+        int argb = MashFlags.blockOverlayColorArgb;
+        float a = ((argb >>> 24) & 0xFF) / 255.0F;
+        float r = ((argb >>> 16) & 0xFF) / 255.0F;
+        float g = ((argb >>> 8) & 0xFF) / 255.0F;
+        float b = (argb & 0xFF) / 255.0F;
+        float lineWidth = MashFlags.blockOverlayLineWidth;
+        if (!Float.isFinite(lineWidth) || lineWidth < 0.5F) {
+            lineWidth = 2.0F;
+        } else if (lineWidth > 10.0F) {
+            lineWidth = 10.0F;
+        }
+
+        GlStateManager.enableBlend();
+        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+        GlStateManager.disableTexture2D();
+        GlStateManager.depthMask(false);
+        try {
+            if (MashFlags.blockOverlayFill) {
+                float fillAlpha = Math.min(0.45F, Math.max(0.12F, a * 0.30F));
+                GlStateManager.color(r, g, b, fillAlpha);
+                purefps$drawFilledBoundingBox(box);
+            }
+            GL11.glLineWidth(lineWidth);
+            GlStateManager.color(r, g, b, a > 0.0F ? a : 0.8F);
+            RenderGlobal.drawSelectionBoundingBox(box);
+        } finally {
+            GL11.glLineWidth(2.0F);
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            GlStateManager.depthMask(true);
+            GlStateManager.enableTexture2D();
+            GlStateManager.disableBlend();
+        }
+        ci.cancel();
+    }
+
+    @Unique
+    private static void purefps$drawFilledBoundingBox(AxisAlignedBB bb) {
+        Tessellator tessellator = Tessellator.getInstance();
+        WorldRenderer wr = tessellator.getWorldRenderer();
+        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION);
+        // Down (-Y)
+        wr.pos(bb.minX, bb.minY, bb.minZ).endVertex();
+        wr.pos(bb.maxX, bb.minY, bb.minZ).endVertex();
+        wr.pos(bb.maxX, bb.minY, bb.maxZ).endVertex();
+        wr.pos(bb.minX, bb.minY, bb.maxZ).endVertex();
+        // Up (+Y)
+        wr.pos(bb.minX, bb.maxY, bb.minZ).endVertex();
+        wr.pos(bb.minX, bb.maxY, bb.maxZ).endVertex();
+        wr.pos(bb.maxX, bb.maxY, bb.maxZ).endVertex();
+        wr.pos(bb.maxX, bb.maxY, bb.minZ).endVertex();
+        // North (-Z)
+        wr.pos(bb.minX, bb.minY, bb.minZ).endVertex();
+        wr.pos(bb.minX, bb.maxY, bb.minZ).endVertex();
+        wr.pos(bb.maxX, bb.maxY, bb.minZ).endVertex();
+        wr.pos(bb.maxX, bb.minY, bb.minZ).endVertex();
+        // South (+Z)
+        wr.pos(bb.minX, bb.minY, bb.maxZ).endVertex();
+        wr.pos(bb.maxX, bb.minY, bb.maxZ).endVertex();
+        wr.pos(bb.maxX, bb.maxY, bb.maxZ).endVertex();
+        wr.pos(bb.minX, bb.maxY, bb.maxZ).endVertex();
+        // West (-X)
+        wr.pos(bb.minX, bb.minY, bb.minZ).endVertex();
+        wr.pos(bb.minX, bb.minY, bb.maxZ).endVertex();
+        wr.pos(bb.minX, bb.maxY, bb.maxZ).endVertex();
+        wr.pos(bb.minX, bb.maxY, bb.minZ).endVertex();
+        // East (+X)
+        wr.pos(bb.maxX, bb.minY, bb.minZ).endVertex();
+        wr.pos(bb.maxX, bb.maxY, bb.minZ).endVertex();
+        wr.pos(bb.maxX, bb.maxY, bb.maxZ).endVertex();
+        wr.pos(bb.maxX, bb.minY, bb.maxZ).endVertex();
+        tessellator.draw();
     }
 
     @Unique

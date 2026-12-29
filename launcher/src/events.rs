@@ -210,6 +210,9 @@ pub enum IpcCommand {
     SetLanguage {
         language: String,
     },
+    SetTheme {
+        theme: String,
+    },
     SetDisplayMode {
         mode: String,
     },
@@ -328,6 +331,7 @@ impl IpcCommand {
             Self::SetAutoUpdate { .. } => "set_auto_update",
             Self::SetGithubRepo { .. } => "set_github_repo",
             Self::SetLanguage { .. } => "set_language",
+            Self::SetTheme { .. } => "set_theme",
             Self::SetDisplayMode { .. } => "set_display_mode",
             Self::SetBorderlessDwmSafe { .. } => "set_borderless_dwm_safe",
             Self::LaunchGame => "launch_game",
@@ -377,6 +381,7 @@ impl IpcCommand {
             | Self::SetGameDir { .. }
             | Self::SetLaunchMode { .. }
             | Self::SetLanguage { .. }
+            | Self::SetTheme { .. }
             | Self::SetDisplayMode { .. }
             | Self::SetBorderlessDwmSafe { .. } => IpcCategory::RuntimeSettings,
 
@@ -487,6 +492,16 @@ impl IpcCommand {
             }
             Self::SetGithubRepo { repo } => validate_no_nul_bounded(repo, 256, "repo"),
             Self::SetLanguage { language } => validate_identifier(language, "language", true),
+            Self::SetTheme { theme } => {
+                validate_identifier(theme, "theme", false)?;
+                if crate::config::parse_ui_theme(theme).is_none() {
+                    return Err(format!(
+                        "Invalid UI theme '{theme}' (allowed: {}).",
+                        crate::config::VALID_UI_THEMES.join(", ")
+                    ));
+                }
+                Ok(())
+            }
             Self::SetDisplayMode { mode } => validate_identifier(mode, "mode", false),
             Self::UiReady
             | Self::DragWindow
@@ -572,12 +587,31 @@ mod tests {
         .unwrap();
         assert_eq!(dwm_cmd.name(), "set_borderless_dwm_safe");
         assert_eq!(dwm_cmd.category(), IpcCategory::RuntimeSettings);
+
+        for theme in crate::config::VALID_UI_THEMES {
+            let raw = format!(r#"{{"cmd":"set_theme","theme":"{theme}"}}"#);
+            let theme_cmd = IpcCommand::parse_and_validate(&raw).unwrap();
+            assert_eq!(theme_cmd.name(), "set_theme");
+            assert_eq!(theme_cmd.category(), IpcCategory::RuntimeSettings);
+        }
+        let upper_theme =
+            IpcCommand::parse_and_validate(r#"{"cmd":"set_theme","theme":"OBSIDIAN_GOLD"}"#)
+                .unwrap();
+        assert_eq!(upper_theme.name(), "set_theme");
     }
 
     #[test]
     fn test_ipc_parse_and_validate_rejects_malformed_and_abusive_payloads() {
         // Unknown command
         assert!(IpcCommand::parse_and_validate(r#"{"cmd":"exec_shell"}"#).is_err());
+
+        // Invalid / empty / NUL theme
+        assert!(IpcCommand::parse_and_validate(r#"{"cmd":"set_theme","theme":"rainbow"}"#).is_err());
+        assert!(IpcCommand::parse_and_validate(r#"{"cmd":"set_theme","theme":""}"#).is_err());
+        assert!(
+            IpcCommand::parse_and_validate(r#"{"cmd":"set_theme","theme":"carbon\u0000"}"#)
+                .is_err()
+        );
 
         // Path traversal in third-party mod filename
         assert!(IpcCommand::parse_and_validate(

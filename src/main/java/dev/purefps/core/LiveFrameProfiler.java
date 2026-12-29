@@ -191,12 +191,14 @@ public final class LiveFrameProfiler {
         }
     }
 
-    // État runtime (thread rendu uniquement)
-    private static int state = STATE_WARMUP;
-    private static int frameCount = 0;
+    // État runtime (publié via volatile pour lecture sûre depuis le shutdown hook JVM)
+    private static volatile int state = STATE_WARMUP;
+    private static volatile int frameCount = 0;
+    private static long timeoutStartNs = 0L;
+    private static boolean timeoutAnchoredOnWorld = false;
     private static long warmupStartNs = 0L;
-    private static long captureStartNs = 0L;
-    private static long captureEndNs = 0L;
+    private static volatile long captureStartNs = 0L;
+    private static volatile long captureEndNs = 0L;
     private static long frameStartNs = 0L;
     private static WorldClient lastWorld = null;
     private static GuiScreen lastScreen = null;
@@ -204,14 +206,14 @@ public final class LiveFrameProfiler {
     private static boolean disconnectedHandled = false;
     private static boolean exitRequested = false;
     private static boolean captureDoneLogged = false;
-    private static boolean flushed = false;
-    private static String endReason = "";
-    private static String disconnectReason = "";
-    private static String disconnectMessage = "";
-    private static String glRenderer = "unknown";
-    private static boolean glRendererQueried = false;
-    private static int lastWidth = 0;
-    private static int lastHeight = 0;
+    private static volatile boolean flushed = false;
+    private static volatile String endReason = "";
+    private static volatile String disconnectReason = "";
+    private static volatile String disconnectMessage = "";
+    private static volatile String glRenderer = "unknown";
+    private static volatile boolean glRendererQueried = false;
+    private static volatile int lastWidth = 0;
+    private static volatile int lastHeight = 0;
 
     private static long prevGcCount = 0L;
     private static long prevGcTimeMs = 0L;
@@ -301,17 +303,19 @@ public final class LiveFrameProfiler {
         nametagCpuDepth = 0;
     }
 
-    private static void queryGlRendererOnce() {
-        if (glRendererQueried) {
+    private static void queryGlRendererOnce(Minecraft mc) {
+        if (glRendererQueried || mc == null) {
             return;
         }
         try {
-            if (Display.isCreated()) {
-                String r = GL11.glGetString(GL11.GL_RENDERER);
-                if (r != null && !r.isEmpty()) {
-                    glRenderer = r;
-                    glRendererQueried = true;
-                }
+            // Strictement restreint au thread principal OpenGL (jamais depuis le shutdown hook JVM !)
+            if (!mc.isCallingFromMinecraftThread() || !Display.isCreated()) {
+                return;
+            }
+            String r = GL11.glGetString(GL11.GL_RENDERER);
+            if (r != null && !r.isEmpty()) {
+                glRenderer = r;
+                glRendererQueried = true;
             }
         } catch (Throwable ignored) {
         }
@@ -496,6 +500,9 @@ public final class LiveFrameProfiler {
 
         lastWidth = mc.displayWidth;
         lastHeight = mc.displayHeight;
+        if (!glRendererQueried) {
+            queryGlRendererOnce(mc);
+        }
 
         GuiScreen screen = mc.currentScreen;
         if (!hasLoggedInitialScreen || screen != lastScreen) {
@@ -511,44 +518,51 @@ public final class LiveFrameProfiler {
             }
         }
 
-        if (state == STATE_DONE) {
+        if (state == STATE_DONE || flushed) {
             return;
         }
 
-        if ((nowNs - INIT_NANO_TIME) >= TIMEOUT_NS) {
+        // Démarre l'ancre timeout après le démarrage réel du rendu (et ré-ancre à l'entrée en monde)
+        if (timeoutStartNs == 0L) {
+            timeoutStartNs = nowNs;
+        }
+        WorldClient currentWorld = mc.theWorld;
+        if (!timeoutAnchoredOnWorld && currentWorld != null && mc.thePlayer != null) {
+            timeoutAnchoredOnWorld = true;
+            timeoutStartNs = nowNs;
+        }
+
+        if ((nowNs - timeoutStartNs) >= TIMEOUT_NS) {
             finishCapture(mc, nowNs, "timeout");
             return;
         }
 
         if (state == STATE_WARMUP) {
-            if (!glRendererQueried) {
-                queryGlRendererOnce();
-            }
-            WorldClient world = mc.theWorld;
-            if (world == null || mc.thePlayer == null || screen != null) {
+            if (currentWorld == null || mc.thePlayer == null || screen != null) {
                 warmupStartNs = 0L;
-                lastWorld = world;
+                lastWorld = currentWorld;
                 return;
             }
-            if (world != lastWorld || warmupStartNs == 0L) {
-                lastWorld = world;
+            if (currentWorld != lastWorld || warmupStartNs == 0L) {
+                lastWorld = currentWorld;
                 warmupStartNs = nowNs;
                 return;
             }
             if ((nowNs - warmupStartNs) >= WARMUP_NS) {
-                state = STATE_CAPTURING;
-                captureStartNs = nowNs;
                 frameCount = 0;
+                captureStartNs = nowNs;
                 prevGcCount = pollTotalGcCount();
                 prevGcTimeMs = pollTotalGcTimeMs();
+                state = STATE_CAPTURING;
                 System.out.println("[LiveProf] CAPTURE_START warmupSec=" + WARMUP_SEC + " captureSec=" + CAPTURE_SEC);
             }
             return;
         }
 
-        // STATE_CAPTURING : 0 allocation, 0 I/O
-        if (startNs != 0L && frameCount < CAPACITY) {
-            int idx = frameCount++;
+        // STATE_CAPTURING : 0 allocation, 0 I/O ; ignore les frames menu/GUI afin de ne pas polluer les stats monde
+        int curCount = frameCount;
+        if (startNs != 0L && curCount < CAPACITY && screen == null && currentWorld != null && mc.thePlayer != null) {
+            int idx = curCount;
             long totalNs = nowNs - startNs;
             if (totalNs < 0L) {
                 totalNs = 0L;
@@ -573,10 +587,9 @@ public final class LiveFrameProfiler {
             SWAP_BUFFERS_NS[idx] = curSwapBuffersNs;
 
             ACTIVE_WINDOW[idx] = BorderlessWindowHelper.isCachedDisplayActive() ? (byte) 1 : (byte) 0;
-            WorldClient world = mc.theWorld;
-            LOADED_ENTITIES[idx] = (world != null && world.loadedEntityList != null) ? world.loadedEntityList.size() : 0;
+            LOADED_ENTITIES[idx] = currentWorld.loadedEntityList != null ? currentWorld.loadedEntityList.size() : 0;
             RENDERED_ENTITIES[idx] = curRenderedEntities;
-            LOADED_TILE_ENTITIES[idx] = (world != null && world.loadedTileEntityList != null) ? world.loadedTileEntityList.size() : 0;
+            LOADED_TILE_ENTITIES[idx] = currentWorld.loadedTileEntityList != null ? currentWorld.loadedTileEntityList.size() : 0;
             CHUNKS_RENDERED[idx] = curChunksRendered;
             MULTI_DRAWS[idx] = PureFPSConfig.multiDrawsLastFrame;
             CULLED_ENTITIES[idx] = PureFPSConfig.culledEntitiesLastFrame;
@@ -589,9 +602,13 @@ public final class LiveFrameProfiler {
             GC_TIME_MS_DELTA[idx] = (int) Math.max(0L, gcTimeNow - prevGcTimeMs);
             prevGcCount = gcCountNow;
             prevGcTimeMs = gcTimeNow;
+
+            // Publication volatile APRÈS l'écriture complète de tous les tableaux de la frame idx (happens-before JMM)
+            frameCount = idx + 1;
+            curCount = idx + 1;
         }
 
-        if (frameCount >= CAPACITY) {
+        if (curCount >= CAPACITY) {
             finishCapture(mc, nowNs, "cap");
         } else if ((nowNs - captureStartNs) >= CAPTURE_NS) {
             finishCapture(mc, nowNs, "ok");
@@ -724,11 +741,15 @@ public final class LiveFrameProfiler {
             }
             logCaptureDone();
         }
+        // Ne jamais appeler GL11.glGetString depuis le shutdown hook hors thread OpenGL
         if (!glRendererQueried) {
-            queryGlRendererOnce();
+            try {
+                queryGlRendererOnce(Minecraft.getMinecraft());
+            } catch (Throwable ignored) {
+            }
         }
 
-        int n = frameCount;
+        int n = Math.min(frameCount, CAPACITY);
         try {
             if (n > 0) {
                 writeCsv(n);

@@ -4,6 +4,7 @@ import dev.purefps.PureFPSMod;
 import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.client.ui.SmoothFontRenderer;
+import dev.purefps.client.ui.UiThemePalette;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.BlackHoleEmergenceRenderer;
 import dev.purefps.core.QuickServerLaunchBridge;
@@ -24,10 +25,10 @@ import org.lwjgl.opengl.Display;
 import java.io.IOException;
 
 /**
- * Menu principal MashClient 4.5 :
- * - Colonne compacte style Lunar Client avec icônes vectorielles SDF.
- * - Connexion automatique aux serveurs rapides du Launcher (.purefps_quick_server) et bouton Dernier serveur.
- * - Trou noir 3D dégagé et ambiance sonore gravitationnelle activable/désactivable.
+ * Menu principal MashClient — esthétique minimaliste Opti Client 100 % multi-thèmes :
+ * - Trou noir géodésique de Schwarzschild subtilement teinté par {@link UiThemePalette#current()} + micro-grille discrète.
+ * - Carte de navigation flottante matte à bordure hairline 1px, CTA primaire plein contrasté ({@code accent} / {@code textOnAccent}),
+ *   boutons secondaires sobres et sélecteur de thème interactif en temps réel dans le coin supérieur droit.
  */
 public class GuiPureMainMenu extends GuiScreen {
 
@@ -43,6 +44,7 @@ public class GuiPureMainMenu extends GuiScreen {
     private static final int ACT_QUIT = 8;
     private static final int ACT_BH_SOUND = 9;
     private static final int ACT_LAST_SERVER = 10;
+    private static final int ACT_THEME = 11;
 
     private static final int[] NAV_BASE_ACTIONS = {
             ACT_MULTI, ACT_SOLO, ACT_MODULES, ACT_HYPIXEL, ACT_OPTIONS, ACT_MODS
@@ -51,28 +53,41 @@ public class GuiPureMainMenu extends GuiScreen {
             ACT_MULTI, ACT_SOLO, ACT_MODULES, ACT_HYPIXEL, ACT_OPTIONS, ACT_MODS, ACT_LAST_SERVER
     };
 
-    private static final float STACK_X = 50.0F;
-    private static final float STACK_W = 188.0F;
-    private static final float MULTI_H = 34.0F;
-    private static final float SOLO_H = 30.0F;
-    private static final float MOD_H = 30.0F;
-    private static final float SUB_H = 26.0F;
+    private static final float CARD_X = 44.0F;
+    private static final float CARD_W = 248.0F;
+    private static final float CARD_PAD = 18.0F;
+    private static final float STACK_X = CARD_X + CARD_PAD;
+    private static final float STACK_W = CARD_W - CARD_PAD * 2.0F;
+    private static final float HEADER_BLOCK_H = 54.0F;
+    private static final float MULTI_H = 38.0F;
+    private static final float SOLO_H = 32.0F;
+    private static final float MOD_H = 32.0F;
+    private static final float SUB_H = 28.0F;
     private static final float SUB_GAP = 6.0F;
-    private static final float LAST_SRV_H = 25.0F;
+    private static final float LAST_SRV_H = 27.0F;
 
-    private static final float TOP_Y = 20.0F;
+    private static final float TOP_Y = 18.0F;
     private static final float TOP_BTN_SZ = 26.0F;
     private static final float TOOLTIP_MARGIN = 10.0F;
     private static final float TOOLTIP_H = 22.0F;
 
+    private static final float POPOVER_W = 172.0F;
+    private static final float POPOVER_ROW_H = 26.0F;
+    private static final float POPOVER_PAD = 6.0F;
+
     private float lastUiAlpha = 1.0F;
     private int lastHoveredAction = -1;
     private int keyboardFocusAction = -1;
+    private boolean themePopoverOpen = false;
     private float lastMouseDesktopX = Float.NaN;
     private float lastMouseDesktopY = Float.NaN;
     private String cachedLastSrvRaw = null;
     private boolean cachedLastSrvEn = false;
     private String cachedLastSrvTrimmed = null;
+
+    // Géométrie du bouton de thème haut-droit partagée entre rendu et clics
+    private float topThemeX;
+    private float topThemeW;
 
     public static boolean consumeBypassFlag() {
         if (bypassOnce) {
@@ -92,11 +107,17 @@ public class GuiPureMainMenu extends GuiScreen {
                 : PureFPSConfig.lastServerIp;
     }
 
+    private static int shadowArgb(UiThemePalette theme, float alpha) {
+        int base = theme.light ? 0x2609090B : 0xA8000000;
+        return NanoUiRenderer.mulAlpha(base, alpha);
+    }
+
     @Override
     public void initGui() {
         this.buttonList.clear();
         this.lastHoveredAction = -1;
         this.keyboardFocusAction = -1;
+        this.themePopoverOpen = false;
         this.lastMouseDesktopX = Float.NaN;
         this.lastMouseDesktopY = Float.NaN;
         MashModules.ensureRegistered();
@@ -108,6 +129,7 @@ public class GuiPureMainMenu extends GuiScreen {
 
     @Override
     public void onGuiClosed() {
+        this.themePopoverOpen = false;
         MashAudioEngine.updateMenuAmbientLoop(false);
     }
 
@@ -134,6 +156,7 @@ public class GuiPureMainMenu extends GuiScreen {
             return;
         }
 
+        UiThemePalette theme = UiThemePalette.current();
         float dw = NanoUiRenderer.desktopWidth(this.mc);
         float dh = NanoUiRenderer.desktopHeight(this.mc);
         float mx = NanoUiRenderer.desktopMouseX(this.mc);
@@ -149,8 +172,10 @@ public class GuiPureMainMenu extends GuiScreen {
             this.keyboardFocusAction = -1;
         }
 
+        updateTopThemeGeometry(dw, SmoothFontRenderer.uiSmall(), theme);
+
         if (interactive) {
-            int hov = hitTestDesktopAction(dw, dh, mx, my);
+            int hov = this.themePopoverOpen ? hitTestThemePopoverRow(dw, mx, my) : hitTestDesktopAction(dw, dh, mx, my);
             if (hov != this.lastHoveredAction) {
                 if (hov > 0) {
                     MashAudioEngine.playHover();
@@ -161,7 +186,7 @@ public class GuiPureMainMenu extends GuiScreen {
 
         NanoUiRenderer.beginDesktopViewport(this.mc);
         try {
-            renderCompactMenu(dw, dh, mx, my, interactive, uiAlpha);
+            renderMinimalMenu(dw, dh, mx, my, interactive, uiAlpha, theme);
         } finally {
             NanoUiRenderer.endDesktopViewport();
         }
@@ -176,164 +201,308 @@ public class GuiPureMainMenu extends GuiScreen {
                 : "Player";
     }
 
-    private static float computeStackTopY(float dh) {
-        return Math.max(146.0F, dh * 0.50F - 46.0F);
+    private static float computeCardHeight(boolean showLastSrv) {
+        float content = HEADER_BLOCK_H + MULTI_H + 8.0F + SOLO_H + 7.0F + MOD_H + 8.0F + SUB_H
+                + (showLastSrv ? (7.0F + LAST_SRV_H) : 0.0F);
+        return CARD_PAD * 2.0F + content;
     }
 
-    private void renderCompactMenu(float dw, float dh, float mx, float my, boolean interactive, float uiAlpha) {
-        SmoothFontRenderer heroF = SmoothFontRenderer.uiHero();
+    private static float computeCardTopY(float dh, boolean showLastSrv) {
+        float ch = computeCardHeight(showLastSrv);
+        return Math.max(76.0F, (dh - ch) * 0.50F);
+    }
+
+    private void updateTopThemeGeometry(float dw, SmoothFontRenderer smallF, UiThemePalette theme) {
+        float quitX = dw - 18.0F - TOP_BTN_SZ;
+        float soundX = quitX - 6.0F - TOP_BTN_SZ;
+        float bhSoundX = soundX - 6.0F - TOP_BTN_SZ;
+        this.topThemeW = NanoUiRenderer.clamp(smallF.getStringWidth(theme.displayName) + 28.0F, 82.0F, 122.0F);
+        this.topThemeX = bhSoundX - 6.0F - this.topThemeW;
+    }
+
+    private float getThemePopoverX(float dw) {
+        float ideal = this.topThemeX + this.topThemeW - POPOVER_W;
+        return NanoUiRenderer.clamp(ideal, 14.0F, Math.max(14.0F, dw - POPOVER_W - 14.0F));
+    }
+
+    private float getThemePopoverY() {
+        return TOP_Y + TOP_BTN_SZ + 6.0F;
+    }
+
+    private float getThemePopoverH() {
+        return POPOVER_PAD * 2.0F + UiThemePalette.ALL.length * POPOVER_ROW_H;
+    }
+
+    private int hitTestThemePopoverRow(float dw, float mx, float my) {
+        float popX = getThemePopoverX(dw);
+        float popY = getThemePopoverY();
+        UiThemePalette[] all = UiThemePalette.ALL;
+        for (int i = 0; i < all.length; i++) {
+            float ry = popY + POPOVER_PAD + i * POPOVER_ROW_H;
+            if (NanoUiRenderer.inside(mx, my, popX + POPOVER_PAD, ry, POPOVER_W - POPOVER_PAD * 2.0F, POPOVER_ROW_H - 2.0F)) {
+                return 100 + i;
+            }
+        }
+        return -1;
+    }
+
+    private void renderMinimalMenu(
+            float dw,
+            float dh,
+            float mx,
+            float my,
+            boolean interactive,
+            float uiAlpha,
+            UiThemePalette theme
+    ) {
+        SmoothFontRenderer headerF = SmoothFontRenderer.uiHeader();
         SmoothFontRenderer bodyF = SmoothFontRenderer.uiBody();
         SmoothFontRenderer smallF = SmoothFontRenderer.uiSmall();
         SmoothFontRenderer boldSmallF = SmoothFontRenderer.uiBoldSmall();
 
+        boolean en = PureFPSConfig.isEnglish();
+        boolean vulkanMode = VulkanBackendHelper.isVulkanActive();
+        boolean showLastSrv = hasLastServer();
+        boolean mainInteractive = interactive && !this.themePopoverOpen;
+
         String sessionName = getSessionName();
-        float sessW = Math.max(88.0F, smallF.getStringWidth(sessionName) + 32.0F);
+        float sessW = Math.max(88.0F, smallF.getStringWidth(sessionName) + 30.0F);
+        float quitX = dw - 18.0F - TOP_BTN_SZ;
+        float soundX = quitX - 6.0F - TOP_BTN_SZ;
+        float bhSoundX = soundX - 6.0F - TOP_BTN_SZ;
+        updateTopThemeGeometry(dw, smallF, theme);
+        float sessX = this.topThemeX - 6.0F - sessW;
 
-        float quitX = dw - 48.0F;
-        float soundX = quitX - 32.0F;
-        float bhSoundX = soundX - 32.0F;
-        float sessX = bhSoundX - sessW - 8.0F;
-
-        float stackTopY = computeStackTopY(dh);
-        float multiY = stackTopY;
-        float soloY = multiY + MULTI_H + 7.0F;
+        float cardY = computeCardTopY(dh, showLastSrv);
+        float cardH = computeCardHeight(showLastSrv);
+        float multiY = cardY + CARD_PAD + HEADER_BLOCK_H;
+        float soloY = multiY + MULTI_H + 8.0F;
         float modY = soloY + SOLO_H + 7.0F;
         float subY = modY + MOD_H + 8.0F;
         float subW = (STACK_W - SUB_GAP * 2.0F) / 3.0F;
-        float lastSrvY = subY + SUB_H + 6.0F;
-        boolean showLastSrv = hasLastServer();
-        int kFocus = interactive ? this.keyboardFocusAction : -1;
+        float lastSrvY = subY + SUB_H + 7.0F;
 
-        boolean multiHov = (interactive && NanoUiRenderer.inside(mx, my, STACK_X, multiY, STACK_W, MULTI_H)) || kFocus == ACT_MULTI;
-        boolean soloHov = (interactive && NanoUiRenderer.inside(mx, my, STACK_X, soloY, STACK_W, SOLO_H)) || kFocus == ACT_SOLO;
-        boolean modHov = (interactive && NanoUiRenderer.inside(mx, my, STACK_X, modY, STACK_W, MOD_H)) || kFocus == ACT_MODULES;
-        boolean hypHov = (interactive && NanoUiRenderer.inside(mx, my, STACK_X, subY, subW, SUB_H)) || kFocus == ACT_HYPIXEL;
-        boolean optHov = (interactive && NanoUiRenderer.inside(mx, my, STACK_X + subW + SUB_GAP, subY, subW, SUB_H)) || kFocus == ACT_OPTIONS;
-        boolean fmlHov = (interactive && NanoUiRenderer.inside(mx, my, STACK_X + (subW + SUB_GAP) * 2.0F, subY, subW, SUB_H)) || kFocus == ACT_MODS;
-        boolean lastSrvHov = showLastSrv && ((interactive && NanoUiRenderer.inside(mx, my, STACK_X, lastSrvY, STACK_W, LAST_SRV_H)) || kFocus == ACT_LAST_SERVER);
-        boolean sessHov = interactive && NanoUiRenderer.inside(mx, my, sessX, TOP_Y, sessW, TOP_BTN_SZ);
-        boolean bhSoundHov = interactive && NanoUiRenderer.inside(mx, my, bhSoundX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ);
-        boolean soundHov = interactive && NanoUiRenderer.inside(mx, my, soundX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ);
-        boolean quitHov = interactive && NanoUiRenderer.inside(mx, my, quitX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ);
+        int kFocus = mainInteractive ? this.keyboardFocusAction : -1;
+        boolean multiHov = (mainInteractive && NanoUiRenderer.inside(mx, my, STACK_X, multiY, STACK_W, MULTI_H)) || kFocus == ACT_MULTI;
+        boolean soloHov = (mainInteractive && NanoUiRenderer.inside(mx, my, STACK_X, soloY, STACK_W, SOLO_H)) || kFocus == ACT_SOLO;
+        boolean modHov = (mainInteractive && NanoUiRenderer.inside(mx, my, STACK_X, modY, STACK_W, MOD_H)) || kFocus == ACT_MODULES;
+        boolean hypHov = (mainInteractive && NanoUiRenderer.inside(mx, my, STACK_X, subY, subW, SUB_H)) || kFocus == ACT_HYPIXEL;
+        boolean optHov = (mainInteractive && NanoUiRenderer.inside(mx, my, STACK_X + subW + SUB_GAP, subY, subW, SUB_H)) || kFocus == ACT_OPTIONS;
+        boolean fmlHov = (mainInteractive && NanoUiRenderer.inside(mx, my, STACK_X + (subW + SUB_GAP) * 2.0F, subY, subW, SUB_H)) || kFocus == ACT_MODS;
+        boolean lastSrvHov = showLastSrv && ((mainInteractive && NanoUiRenderer.inside(mx, my, STACK_X, lastSrvY, STACK_W, LAST_SRV_H)) || kFocus == ACT_LAST_SERVER);
 
-        boolean vulkanMode = VulkanBackendHelper.isVulkanActive();
+        boolean sessHov = mainInteractive && NanoUiRenderer.inside(mx, my, sessX, TOP_Y, sessW, TOP_BTN_SZ);
+        boolean themeHov = interactive && NanoUiRenderer.inside(mx, my, this.topThemeX, TOP_Y, this.topThemeW, TOP_BTN_SZ);
+        boolean bhSoundHov = mainInteractive && NanoUiRenderer.inside(mx, my, bhSoundX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ);
+        boolean soundHov = mainInteractive && NanoUiRenderer.inside(mx, my, soundX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ);
+        boolean quitHov = mainInteractive && NanoUiRenderer.inside(mx, my, quitX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ);
 
-        // Logo haut-gauche hors batch SDF pour éviter un flush intermédiaire du lot NanoUiRenderer
-        NanoUiRenderer.drawBrandLogo(this.mc, 40.0F, 33.0F, 22.0F, uiAlpha);
+        String verSubtitle = vulkanMode
+                ? PureFPSMod.VERSION + " \u00B7 1.8.9 \u00B7 VULKAN"
+                : PureFPSMod.VERSION + " \u00B7 1.8.9";
+        float topBrandW = boldSmallF.getStringWidth("MASH CLIENT");
+        float topVerW = smallF.getStringWidth(verSubtitle);
+        float topBadgeW = 34.0F + topBrandW + 10.0F + topVerW + 12.0F;
 
         NanoUiRenderer.beginBatch();
 
-        // Halo sombre discret sous la colonne gauche
-        NanoUiRenderer.drawRoundedGradient(
-                STACK_X - 22.0F, stackTopY - 68.0F, STACK_W + 44.0F, showLastSrv ? 270.0F : 240.0F, 22.0F,
-                NanoUiRenderer.mulAlpha(0x00020306, uiAlpha), NanoUiRenderer.mulAlpha(0x4C020306, uiAlpha), 0, 0.0F
-        );
+        // Micro-grille ultra-subtile sur l'arrière-plan (laisse le Trou Noir respirer)
+        NanoUiRenderer.drawMicroGrid(0.0F, 0.0F, dw, dh, 38.0F,
+                NanoUiRenderer.mulAlpha(theme.gridLine, uiAlpha * (theme.light ? 0.50F : 0.72F)));
 
-        // Pilule pseudo haut-droite
+        // Badge marque discret haut-gauche (parfaitement lisible en thèmes sombres ET Arctic Light)
         NanoUiRenderer.drawRoundedRect(
-                sessX, TOP_Y, sessW, TOP_BTN_SZ, 13.0F,
-                NanoUiRenderer.mulAlpha(sessHov ? 0xD4121722 : 0xB80A0D14, uiAlpha),
-                NanoUiRenderer.mulAlpha(sessHov ? 0x4634D399 : 0x1FFFFFFF, uiAlpha),
+                18.0F, TOP_Y, topBadgeW, TOP_BTN_SZ, 7.0F,
+                NanoUiRenderer.mulAlpha(theme.shellBg, uiAlpha * 0.90F),
+                NanoUiRenderer.mulAlpha(theme.shellBorder, uiAlpha),
                 1.0F
         );
-        NanoUiRenderer.drawCircle(sessX + 12.0F, TOP_Y + 13.0F, 2.7F, NanoUiRenderer.mulAlpha(0xFF34D399, uiAlpha));
+        NanoUiRenderer.drawBrandMark(31.0F, TOP_Y + TOP_BTN_SZ * 0.5F, 12.5F, NanoUiRenderer.mulAlpha(theme.textPrimary, uiAlpha));
 
-        // Bouton Son du Trou Noir ON/OFF
+        // Barre d'outils haut-droite : Compte · Thème · Audio Trou Noir · Audio UI · Quitter
+        NanoUiRenderer.drawRoundedRect(
+                sessX, TOP_Y, sessW, TOP_BTN_SZ, 7.0F,
+                NanoUiRenderer.mulAlpha(sessHov ? theme.cardBgHover : theme.shellBg, uiAlpha * 0.92F),
+                NanoUiRenderer.mulAlpha(sessHov ? theme.cardBorderHover : theme.shellBorder, uiAlpha),
+                1.0F
+        );
+        NanoUiRenderer.drawCircle(sessX + 11.5F, TOP_Y + TOP_BTN_SZ * 0.5F, 2.8F, NanoUiRenderer.mulAlpha(theme.success, uiAlpha));
+
+        // Sélecteur de thème rapide haut-droite
+        NanoUiRenderer.drawRoundedRect(
+                this.topThemeX, TOP_Y, this.topThemeW, TOP_BTN_SZ, 7.0F,
+                NanoUiRenderer.mulAlpha((themeHov || this.themePopoverOpen) ? theme.cardBgHover : theme.shellBg, uiAlpha * 0.92F),
+                NanoUiRenderer.mulAlpha(this.themePopoverOpen ? theme.inputBorderFocus : (themeHov ? theme.cardBorderHover : theme.shellBorder), uiAlpha),
+                1.0F
+        );
+        NanoUiRenderer.drawCircle(this.topThemeX + 12.0F, TOP_Y + TOP_BTN_SZ * 0.5F, 4.3F, NanoUiRenderer.mulAlpha(theme.accent, uiAlpha));
+        NanoUiRenderer.drawRing(this.topThemeX + 12.0F, TOP_Y + TOP_BTN_SZ * 0.5F, 4.5F, 1.0F, NanoUiRenderer.mulAlpha(theme.cardBorderHover, uiAlpha));
+
+        // Son ambiant Trou Noir
         boolean bhOn = PureFPSConfig.blackHoleMenuSound && PureFPSConfig.sfxEnabled;
         NanoUiRenderer.drawRoundedRect(
-                bhSoundX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ, 13.0F,
-                NanoUiRenderer.mulAlpha(bhSoundHov ? 0xDC151A26 : 0xB80A0D14, uiAlpha),
-                NanoUiRenderer.mulAlpha(PureFPSConfig.blackHoleMenuSound ? (bhSoundHov ? 0x72F5B85C : 0x34F5B85C) : 0x22FFFFFF, uiAlpha),
+                bhSoundX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ, 7.0F,
+                NanoUiRenderer.mulAlpha(bhSoundHov ? theme.cardBgHover : theme.shellBg, uiAlpha * 0.92F),
+                NanoUiRenderer.mulAlpha(bhSoundHov ? theme.cardBorderHover : theme.shellBorder, uiAlpha),
                 1.0F
         );
         NanoUiRenderer.drawVortexIcon(
-                bhSoundX + 13.0F, TOP_Y + 13.0F, 12.0F,
+                bhSoundX + 13.0F, TOP_Y + 13.0F, 11.5F,
                 PureFPSConfig.blackHoleMenuSound,
-                NanoUiRenderer.mulAlpha(bhOn ? 0xFFF5C878 : 0xFF6E778C, uiAlpha)
+                NanoUiRenderer.mulAlpha(bhOn ? theme.textPrimary : theme.textMuted, uiAlpha)
         );
 
-        // Bouton Sons UI ON/OFF
+        // Sons UI
         NanoUiRenderer.drawRoundedRect(
-                soundX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ, 13.0F,
-                NanoUiRenderer.mulAlpha(soundHov ? 0xDC151A26 : 0xB80A0D14, uiAlpha),
-                NanoUiRenderer.mulAlpha(PureFPSConfig.sfxEnabled ? (soundHov ? 0x66F5B85C : 0x26FFFFFF) : 0x22FFFFFF, uiAlpha),
+                soundX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ, 7.0F,
+                NanoUiRenderer.mulAlpha(soundHov ? theme.cardBgHover : theme.shellBg, uiAlpha * 0.92F),
+                NanoUiRenderer.mulAlpha(soundHov ? theme.cardBorderHover : theme.shellBorder, uiAlpha),
                 1.0F
         );
         NanoUiRenderer.drawSoundIcon(
-                soundX + 13.0F, TOP_Y + 13.0F, 11.5F,
+                soundX + 13.0F, TOP_Y + 13.0F, 11.0F,
                 PureFPSConfig.sfxEnabled,
-                NanoUiRenderer.mulAlpha(PureFPSConfig.sfxEnabled ? 0xFFECEFF6 : 0xFF6E778C, uiAlpha)
+                NanoUiRenderer.mulAlpha(PureFPSConfig.sfxEnabled ? theme.textPrimary : theme.textMuted, uiAlpha)
         );
 
-        // Bouton Quitter
+        // Quitter
         NanoUiRenderer.drawRoundedRect(
-                quitX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ, 13.0F,
-                NanoUiRenderer.mulAlpha(quitHov ? 0xDD3B1720 : 0xB80A0D14, uiAlpha),
-                NanoUiRenderer.mulAlpha(quitHov ? 0x88F87171 : 0x24FFFFFF, uiAlpha),
+                quitX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ, 7.0F,
+                NanoUiRenderer.mulAlpha(quitHov ? NanoUiRenderer.withAlpha(theme.danger, 0x2E) : theme.shellBg, uiAlpha * 0.92F),
+                NanoUiRenderer.mulAlpha(quitHov ? NanoUiRenderer.withAlpha(theme.danger, 0x88) : theme.shellBorder, uiAlpha),
                 1.0F
         );
         NanoUiRenderer.drawCloseIcon(
-                quitX + 13.0F, TOP_Y + 13.0F, 10.5F,
-                NanoUiRenderer.mulAlpha(quitHov ? 0xFFFF9B9B : 0xFFD4DCEB, uiAlpha)
+                quitX + 13.0F, TOP_Y + 13.0F, 10.0F,
+                NanoUiRenderer.mulAlpha(quitHov ? theme.danger : theme.textSecondary, uiAlpha)
         );
 
-        // 1. MULTIJOUEUR (compact 34px)
-        NanoUiRenderer.drawShadow(STACK_X, multiY, STACK_W, MULTI_H, 8.5F, 12.0F, NanoUiRenderer.mulAlpha(multiHov ? 0x54F5B85C : 0x30F5B85C, uiAlpha));
-        NanoUiRenderer.drawRoundedGradient(
-                STACK_X, multiY, STACK_W, MULTI_H, 8.5F,
-                NanoUiRenderer.mulAlpha(multiHov ? 0xFFFAD38A : 0xFFF2C26D, uiAlpha),
-                NanoUiRenderer.mulAlpha(multiHov ? 0xFFE4A03D : 0xFFD58E2F, uiAlpha),
-                NanoUiRenderer.mulAlpha(0xB8FFE9BE, uiAlpha),
+        // Carte flottante minimaliste à gauche (surface matte + hairline 1px style Opti Client Images 2-3)
+        NanoUiRenderer.drawShadow(CARD_X, cardY, CARD_W, cardH, 11.0F, 22.0F, shadowArgb(theme, uiAlpha * 0.92F));
+        NanoUiRenderer.drawRoundedRect(
+                CARD_X, cardY, CARD_W, cardH, 11.0F,
+                NanoUiRenderer.mulAlpha(theme.shellBg, uiAlpha * 0.94F),
+                NanoUiRenderer.mulAlpha(theme.shellBorder, uiAlpha),
                 1.0F
         );
-        NanoUiRenderer.drawPlayIcon(STACK_X + 18.0F, multiY + MULTI_H * 0.5F, 9.5F, NanoUiRenderer.mulAlpha(0xFF0A0B0E, uiAlpha));
 
-        // 2. SOLO (compact 30px + icône joueur)
-        drawGlassButton(STACK_X, soloY, STACK_W, SOLO_H, 8.0F, soloHov, false, uiAlpha);
-        NanoUiRenderer.drawUserIcon(STACK_X + 18.0F, soloY + SOLO_H * 0.5F, 10.5F, NanoUiRenderer.mulAlpha(soloHov ? 0xFFFFFFFF : 0xFFB8C2D6, uiAlpha));
+        // 1. CTA Primaire MULTIPLAYER : plein accent/blanc très net + texte contrasté textOnAccent
+        int primaryBg = multiHov
+                ? NanoUiRenderer.lerpColor(theme.accent, theme.light ? theme.textSecondary : 0xFFFFFFFF, 0.14F)
+                : theme.accent;
+        NanoUiRenderer.drawRoundedRect(
+                STACK_X, multiY, STACK_W, MULTI_H, 8.0F,
+                NanoUiRenderer.mulAlpha(primaryBg, uiAlpha),
+                0, 0.0F
+        );
+        NanoUiRenderer.drawPlayIcon(
+                STACK_X + 18.0F, multiY + MULTI_H * 0.5F, 9.5F,
+                NanoUiRenderer.mulAlpha(theme.textOnAccent, uiAlpha)
+        );
 
-        // 3. MODULES (compact 30px + icône grille)
-        drawGlassButton(STACK_X, modY, STACK_W, MOD_H, 8.0F, modHov, true, uiAlpha);
-        NanoUiRenderer.drawGridIcon(STACK_X + 18.0F, modY + MOD_H * 0.5F, 10.0F, NanoUiRenderer.mulAlpha(modHov ? 0xFFFFDF9E : 0xFFF2C879, uiAlpha));
+        // 2. Bouton secondaire Singleplayer (hairline 1px)
+        drawSecondaryButton(STACK_X, soloY, STACK_W, SOLO_H, 7.5F, soloHov, false, uiAlpha, theme);
+        NanoUiRenderer.drawUserIcon(
+                STACK_X + 18.0F, soloY + SOLO_H * 0.5F, 10.5F,
+                NanoUiRenderer.mulAlpha(soloHov ? theme.textPrimary : theme.textSecondary, uiAlpha)
+        );
 
-        // 4. Ligne secondaire compacte (26px) : Hypixel · Options · Mods
-        drawGlassButton(STACK_X, subY, subW, SUB_H, 7.0F, hypHov, false, uiAlpha);
-        drawGlassButton(STACK_X + subW + SUB_GAP, subY, subW, SUB_H, 7.0F, optHov, false, uiAlpha);
-        drawGlassButton(STACK_X + (subW + SUB_GAP) * 2.0F, subY, subW, SUB_H, 7.0F, fmlHov, false, uiAlpha);
+        // 3. Bouton secondaire Modules + badge keycap RSHIFT
+        drawSecondaryButton(STACK_X, modY, STACK_W, MOD_H, 7.5F, modHov, true, uiAlpha, theme);
+        NanoUiRenderer.drawGridIcon(
+                STACK_X + 18.0F, modY + MOD_H * 0.5F, 10.0F,
+                NanoUiRenderer.mulAlpha(modHov ? theme.accent : theme.textPrimary, uiAlpha)
+        );
+        float keycapW = 42.0F;
+        NanoUiRenderer.drawRoundedRect(
+                STACK_X + STACK_W - keycapW - 8.0F, modY + 7.0F, keycapW, 18.0F, 4.5F,
+                NanoUiRenderer.mulAlpha(theme.pillBg, uiAlpha),
+                NanoUiRenderer.mulAlpha(theme.cardBorder, uiAlpha),
+                1.0F
+        );
 
-        // 5. Dernier serveur (compact 25px) lorsqu'un serveur récent est mémorisé
+        // 4. Ligne secondaire 3 boutons hairline 1px : Hypixel · Options · Mods
+        drawSecondaryButton(STACK_X, subY, subW, SUB_H, 6.5F, hypHov, false, uiAlpha, theme);
+        drawSecondaryButton(STACK_X + subW + SUB_GAP, subY, subW, SUB_H, 6.5F, optHov, false, uiAlpha, theme);
+        drawSecondaryButton(STACK_X + (subW + SUB_GAP) * 2.0F, subY, subW, SUB_H, 6.5F, fmlHov, false, uiAlpha, theme);
+
+        // 5. Dernier serveur récent (optionnel)
         if (showLastSrv) {
-            drawGlassButton(STACK_X, lastSrvY, STACK_W, LAST_SRV_H, 7.0F, lastSrvHov, true, uiAlpha);
-            NanoUiRenderer.drawBoltIcon(STACK_X + 14.0F, lastSrvY + LAST_SRV_H * 0.5F, 9.5F, NanoUiRenderer.mulAlpha(lastSrvHov ? 0xFFFFDF9E : 0xFFF5B85C, uiAlpha));
+            drawSecondaryButton(STACK_X, lastSrvY, STACK_W, LAST_SRV_H, 6.5F, lastSrvHov, false, uiAlpha, theme);
+            NanoUiRenderer.drawBoltIcon(
+                    STACK_X + 14.0F, lastSrvY + LAST_SRV_H * 0.5F, 9.5F,
+                    NanoUiRenderer.mulAlpha(lastSrvHov ? theme.accent : theme.textSecondary, uiAlpha)
+            );
         }
 
         NanoUiRenderer.endBatch();
 
-        boolean en = PureFPSConfig.isEnglish();
-
-        heroF.drawStringWithShadow("MASHCLIENT", STACK_X - 1.0F, stackTopY - 46.0F, NanoUiRenderer.mulAlpha(0xFFFFFFFF, uiAlpha));
+        // Hiérarchie typographique épurée dans la carte gauche
+        headerF.drawString(
+                "MashClient",
+                STACK_X, cardY + CARD_PAD - 1.0F,
+                NanoUiRenderer.mulAlpha(theme.textPrimary, uiAlpha)
+        );
 
         boldSmallF.beginBatch();
-        boldSmallF.drawString("MASHCLIENT", 56.0F, 28.0F, NanoUiRenderer.mulAlpha(0xFFF5F3EE, uiAlpha));
-        float topBrandW = boldSmallF.getStringWidth("MASHCLIENT");
-        String verSubtitle = vulkanMode
-                ? PureFPSMod.VERSION + (en ? "  \u00B7  1.8.9  \u00B7  VULKAN BETA" : "  \u00B7  1.8.9  \u00B7  VULKAN BÊTA")
-                : PureFPSMod.VERSION + "  \u00B7  1.8.9";
-        boldSmallF.drawString(verSubtitle, 56.0F + topBrandW + 7.0F, 28.0F, NanoUiRenderer.mulAlpha(vulkanMode ? 0xFFE9C46A : 0xFF7D869C, uiAlpha));
-        boldSmallF.drawCentered(en ? "MULTIPLAYER" : "MULTIJOUEUR", STACK_X + STACK_W * 0.5F + 4.0F, multiY + (MULTI_H - boldSmallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(0xFF0A0B0E, uiAlpha), false);
+        boldSmallF.drawString("MASH CLIENT", 42.0F, TOP_Y + (TOP_BTN_SZ - boldSmallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(theme.textPrimary, uiAlpha));
+        boldSmallF.drawCentered(
+                en ? "Multiplayer" : "Multijoueur",
+                STACK_X + STACK_W * 0.5F + 4.0F,
+                multiY + (MULTI_H - boldSmallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(theme.textOnAccent, uiAlpha),
+                false
+        );
         boldSmallF.endBatch();
 
         bodyF.beginBatch();
-        bodyF.drawString(en ? "Singleplayer" : "Solo", STACK_X + 32.0F, soloY + (SOLO_H - bodyF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(soloHov ? 0xFFFFFFFF : 0xFFE6EAF4, uiAlpha));
-        bodyF.drawString("Modules", STACK_X + 32.0F, modY + (MOD_H - bodyF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(modHov ? 0xFFFFDF9E : 0xFFF2C879, uiAlpha));
+        bodyF.drawString(
+                en ? "Singleplayer" : "Solo",
+                STACK_X + 32.0F, soloY + (SOLO_H - bodyF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(soloHov ? theme.textPrimary : theme.textSecondary, uiAlpha)
+        );
+        bodyF.drawString(
+                "Modules",
+                STACK_X + 32.0F, modY + (MOD_H - bodyF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(theme.textPrimary, uiAlpha)
+        );
         bodyF.endBatch();
 
         smallF.beginBatch();
-        smallF.drawString(sessionName, sessX + 21.0F, TOP_Y + 8.0F, NanoUiRenderer.mulAlpha(0xFFECEFF6, uiAlpha));
-        smallF.drawString("RSHIFT", STACK_X + STACK_W - smallF.getStringWidth("RSHIFT") - 10.0F, modY + (MOD_H - smallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(0xFF7D869C, uiAlpha));
-        smallF.drawCentered("Hypixel", STACK_X + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(hypHov ? 0xFFFFDF9E : 0xFFB8C1D4, uiAlpha), false);
-        smallF.drawCentered("Options", STACK_X + subW + SUB_GAP + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(optHov ? 0xFFFFFFFF : 0xFFB8C1D4, uiAlpha), false);
-        smallF.drawCentered("Mods", STACK_X + (subW + SUB_GAP) * 2.0F + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(fmlHov ? 0xFFFFFFFF : 0xFFB8C1D4, uiAlpha), false);
+        smallF.drawString(
+                en ? "Minimal competitive client" : "Client compétitif minimaliste",
+                STACK_X, cardY + CARD_PAD + 25.0F,
+                NanoUiRenderer.mulAlpha(theme.textMuted, uiAlpha)
+        );
+        smallF.drawString(
+                verSubtitle,
+                42.0F + topBrandW + 10.0F, TOP_Y + (TOP_BTN_SZ - smallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(vulkanMode ? theme.accent : theme.textMuted, uiAlpha)
+        );
+        smallF.drawString(
+                sessionName,
+                sessX + 20.0F, TOP_Y + (TOP_BTN_SZ - smallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(theme.textPrimary, uiAlpha)
+        );
+        smallF.drawString(
+                smallF.trimToWidth(theme.displayName, this.topThemeW - 24.0F),
+                this.topThemeX + 21.0F, TOP_Y + (TOP_BTN_SZ - smallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(theme.textPrimary, uiAlpha)
+        );
+        smallF.drawCentered(
+                "RShift",
+                STACK_X + STACK_W - keycapW * 0.5F - 8.0F,
+                modY + 7.0F + (18.0F - smallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(theme.textMuted, uiAlpha),
+                false
+        );
+        smallF.drawCentered("Hypixel", STACK_X + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(hypHov ? theme.textPrimary : theme.textSecondary, uiAlpha), false);
+        smallF.drawCentered("Options", STACK_X + subW + SUB_GAP + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(optHov ? theme.textPrimary : theme.textSecondary, uiAlpha), false);
+        smallF.drawCentered("Mods", STACK_X + (subW + SUB_GAP) * 2.0F + subW * 0.5F, subY + (SUB_H - smallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(fmlHov ? theme.textPrimary : theme.textSecondary, uiAlpha), false);
         if (showLastSrv) {
             String srvLabel = resolveLastServerName();
             if (cachedLastSrvTrimmed == null || cachedLastSrvEn != en || !srvLabel.equals(cachedLastSrvRaw)) {
@@ -341,16 +510,30 @@ public class GuiPureMainMenu extends GuiScreen {
                 cachedLastSrvEn = en;
                 cachedLastSrvTrimmed = smallF.trimToWidth((en ? "Join " : "Rejoindre ") + srvLabel, STACK_W - 34.0F);
             }
-            smallF.drawString(cachedLastSrvTrimmed, STACK_X + 26.0F, lastSrvY + (LAST_SRV_H - smallF.getHeight()) * 0.5F + 0.5F, NanoUiRenderer.mulAlpha(lastSrvHov ? 0xFFFFDF9E : 0xFFD8DFEC, uiAlpha));
+            smallF.drawString(
+                    cachedLastSrvTrimmed,
+                    STACK_X + 26.0F, lastSrvY + (LAST_SRV_H - smallF.getHeight()) * 0.5F + 0.5F,
+                    NanoUiRenderer.mulAlpha(lastSrvHov ? theme.textPrimary : theme.textSecondary, uiAlpha)
+            );
         }
         smallF.endBatch();
 
-        // Infobulle au premier plan au survol des contrôles haut-droite (clampée dans l'écran)
+        // Popover des 6 thèmes au premier plan
+        if (this.themePopoverOpen) {
+            renderThemePopover(dw, mx, my, uiAlpha, theme, smallF);
+            return;
+        }
+
+        // Infobulle au premier plan au survol des contrôles haut-droite
         String topHint = null;
         float hintCenterX = 0.0F;
-        int hintBorderCol = 0x36FFFFFF;
-        int hintTextCol = 0xFFECEFF6;
-        if (bhSoundHov) {
+        int hintBorderCol = theme.shellBorder;
+        int hintTextCol = theme.textPrimary;
+        if (themeHov) {
+            topHint = (en ? "Theme: " : "Thème : ") + theme.displayName;
+            hintCenterX = this.topThemeX + this.topThemeW * 0.5F;
+            hintBorderCol = theme.cardBorderHover;
+        } else if (bhSoundHov) {
             if (PureFPSConfig.blackHoleMenuSound && PureFPSConfig.sfxEnabled) {
                 topHint = en ? "Black Hole Audio: ON" : "Son trou noir : Activé";
             } else if (PureFPSConfig.blackHoleMenuSound) {
@@ -359,27 +542,91 @@ public class GuiPureMainMenu extends GuiScreen {
                 topHint = en ? "Black Hole Audio: OFF" : "Son trou noir : Désactivé";
             }
             hintCenterX = bhSoundX + TOP_BTN_SZ * 0.5F;
-            hintBorderCol = PureFPSConfig.blackHoleMenuSound ? 0x62F5B85C : 0x36FFFFFF;
         } else if (soundHov) {
             topHint = PureFPSConfig.sfxEnabled
                     ? (en ? "UI Sounds: ON" : "Sons interface : Activés")
                     : (en ? "UI Sounds: Muted" : "Sons interface : Coupés");
             hintCenterX = soundX + TOP_BTN_SZ * 0.5F;
-            hintBorderCol = PureFPSConfig.sfxEnabled ? 0x52F5B85C : 0x36FFFFFF;
         } else if (quitHov) {
             topHint = en ? "Quit Game" : "Quitter le jeu";
             hintCenterX = quitX + TOP_BTN_SZ * 0.5F;
-            hintBorderCol = 0x78F87171;
-            hintTextCol = 0xFFFFD6D6;
+            hintBorderCol = NanoUiRenderer.withAlpha(theme.danger, 0x88);
+            hintTextCol = theme.danger;
         } else if (sessHov) {
             topHint = (en ? "Account: " : "Compte : ") + sessionName;
             hintCenterX = sessX + sessW * 0.5F;
-            hintBorderCol = 0x4C34D399;
         }
 
         if (topHint != null) {
-            renderForegroundTooltip(smallF, topHint, hintCenterX, TOP_Y + TOP_BTN_SZ + 7.0F, dw, dh, hintBorderCol, hintTextCol, uiAlpha);
+            renderForegroundTooltip(smallF, topHint, hintCenterX, TOP_Y + TOP_BTN_SZ + 7.0F, dw, dh, hintBorderCol, hintTextCol, uiAlpha, theme);
         }
+    }
+
+    private void renderThemePopover(
+            float dw,
+            float mx,
+            float my,
+            float uiAlpha,
+            UiThemePalette activeTheme,
+            SmoothFontRenderer smallF
+    ) {
+        float popX = getThemePopoverX(dw);
+        float popY = getThemePopoverY();
+        float popH = getThemePopoverH();
+        UiThemePalette[] all = UiThemePalette.ALL;
+        int hoveredRow = -1;
+
+        NanoUiRenderer.beginBatch();
+        NanoUiRenderer.drawShadow(popX, popY, POPOVER_W, popH, 8.0F, 16.0F, shadowArgb(activeTheme, uiAlpha));
+        NanoUiRenderer.drawRoundedRect(
+                popX, popY, POPOVER_W, popH, 8.0F,
+                NanoUiRenderer.mulAlpha(activeTheme.shellBg, uiAlpha),
+                NanoUiRenderer.mulAlpha(activeTheme.shellBorder, uiAlpha),
+                1.0F
+        );
+
+        for (int i = 0; i < all.length; i++) {
+            UiThemePalette opt = all[i];
+            float ry = popY + POPOVER_PAD + i * POPOVER_ROW_H;
+            boolean sel = (opt == activeTheme);
+            boolean hov = NanoUiRenderer.inside(mx, my, popX + POPOVER_PAD, ry, POPOVER_W - POPOVER_PAD * 2.0F, POPOVER_ROW_H - 2.0F);
+            if (hov) {
+                hoveredRow = i;
+            }
+            if (sel || hov) {
+                NanoUiRenderer.drawRoundedRect(
+                        popX + POPOVER_PAD, ry, POPOVER_W - POPOVER_PAD * 2.0F, POPOVER_ROW_H - 2.0F, 5.5F,
+                        NanoUiRenderer.mulAlpha(sel ? activeTheme.accentSoft : activeTheme.cardBgHover, uiAlpha),
+                        NanoUiRenderer.mulAlpha(sel ? activeTheme.cardBorderActive : 0, uiAlpha),
+                        sel ? 1.0F : 0.0F
+                );
+            }
+            float cy = ry + (POPOVER_ROW_H - 2.0F) * 0.5F;
+            NanoUiRenderer.drawCircle(popX + 18.0F, cy, 5.0F, NanoUiRenderer.mulAlpha(opt.shellBg, uiAlpha));
+            NanoUiRenderer.drawRing(popX + 18.0F, cy, 5.1F, 1.0F, NanoUiRenderer.mulAlpha(activeTheme.cardBorderHover, uiAlpha));
+            NanoUiRenderer.drawCircle(popX + 27.0F, cy, 4.0F, NanoUiRenderer.mulAlpha(opt.accent, uiAlpha));
+            NanoUiRenderer.drawRing(popX + 27.0F, cy, 4.1F, 0.9F, NanoUiRenderer.mulAlpha(activeTheme.cardBorder, uiAlpha));
+
+            if (sel) {
+                NanoUiRenderer.drawCheckIcon(popX + POPOVER_W - 18.0F, cy, 9.5F, NanoUiRenderer.mulAlpha(activeTheme.accent, uiAlpha));
+            }
+        }
+        NanoUiRenderer.endBatch();
+
+        smallF.beginBatch();
+        for (int i = 0; i < all.length; i++) {
+            UiThemePalette opt = all[i];
+            float ry = popY + POPOVER_PAD + i * POPOVER_ROW_H;
+            boolean sel = (opt == activeTheme);
+            int txtCol = (sel || hoveredRow == i) ? activeTheme.textPrimary : activeTheme.textSecondary;
+            smallF.drawString(
+                    opt.displayName,
+                    popX + 38.0F,
+                    ry + (POPOVER_ROW_H - 2.0F - smallF.getHeight()) * 0.5F + 0.5F,
+                    NanoUiRenderer.mulAlpha(txtCol, uiAlpha)
+            );
+        }
+        smallF.endBatch();
     }
 
     private static void renderForegroundTooltip(
@@ -391,7 +638,8 @@ public class GuiPureMainMenu extends GuiScreen {
             float dh,
             int borderCol,
             int textCol,
-            float uiAlpha
+            float uiAlpha,
+            UiThemePalette theme
     ) {
         if (text == null || text.isEmpty() || dw <= 0.0F || dh <= 0.0F) {
             return;
@@ -403,10 +651,10 @@ public class GuiPureMainMenu extends GuiScreen {
         float hintY = HudSnapEngine.clampCoordinate(targetY, TOOLTIP_H, dh, TOOLTIP_MARGIN);
 
         NanoUiRenderer.beginBatch();
-        NanoUiRenderer.drawShadow(hintX, hintY, hintW, TOOLTIP_H, 6.5F, 8.0F, NanoUiRenderer.mulAlpha(0x88000000, uiAlpha));
+        NanoUiRenderer.drawShadow(hintX, hintY, hintW, TOOLTIP_H, 6.5F, 8.0F, shadowArgb(theme, uiAlpha * 0.85F));
         NanoUiRenderer.drawRoundedRect(
                 hintX, hintY, hintW, TOOLTIP_H, 6.5F,
-                NanoUiRenderer.mulAlpha(0xF2090C14, uiAlpha),
+                NanoUiRenderer.mulAlpha(theme.shellBg, uiAlpha),
                 NanoUiRenderer.mulAlpha(borderCol, uiAlpha),
                 1.0F
         );
@@ -423,14 +671,22 @@ public class GuiPureMainMenu extends GuiScreen {
         font.endBatch();
     }
 
-    private static void drawGlassButton(float x, float y, float w, float h, float r, boolean hov, boolean goldTint, float uiAlpha) {
-        int top = hov ? (goldTint ? 0xE61D1A18 : 0xE6161B28) : 0xC80B0E16;
-        int bot = hov ? (goldTint ? 0xE6151314 : 0xE610141E) : 0xC8080A10;
-        int brd = hov ? (goldTint ? 0x70F5B85C : 0x44FFFFFF) : (goldTint ? 0x34F5B85C : 0x20FFFFFF);
-        NanoUiRenderer.drawRoundedGradient(
+    private static void drawSecondaryButton(
+            float x,
+            float y,
+            float w,
+            float h,
+            float r,
+            boolean hov,
+            boolean subtleAccentBorder,
+            float uiAlpha,
+            UiThemePalette theme
+    ) {
+        int bg = hov ? theme.cardBgHover : theme.cardBg;
+        int brd = hov ? theme.cardBorderHover : (subtleAccentBorder ? theme.cardBorderActive : theme.cardBorder);
+        NanoUiRenderer.drawRoundedRect(
                 x, y, w, h, r,
-                NanoUiRenderer.mulAlpha(top, uiAlpha),
-                NanoUiRenderer.mulAlpha(bot, uiAlpha),
+                NanoUiRenderer.mulAlpha(bg, uiAlpha),
                 NanoUiRenderer.mulAlpha(brd, uiAlpha),
                 1.0F
         );
@@ -464,8 +720,12 @@ public class GuiPureMainMenu extends GuiScreen {
 
     @Override
     protected void keyTyped(char typedChar, int keyCode) throws IOException {
-        // Ne pas fermer/recréer le menu principal ni quitter le jeu avec Échap (comportement sûr identique à vanilla)
         if (keyCode == Keyboard.KEY_ESCAPE) {
+            if (this.themePopoverOpen) {
+                this.themePopoverOpen = false;
+                MashAudioEngine.playClick();
+                return;
+            }
             this.keyboardFocusAction = -1;
             return;
         }
@@ -534,14 +794,56 @@ public class GuiPureMainMenu extends GuiScreen {
 
     @Override
     protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws IOException {
-        if (this.mc == null || mouseButton != 0 || this.lastUiAlpha < 0.35F) {
+        if (this.mc == null || this.lastUiAlpha < 0.35F) {
             super.mouseClicked(mouseX, mouseY, mouseButton);
             return;
         }
+        UiThemePalette theme = UiThemePalette.current();
         float dw = NanoUiRenderer.desktopWidth(this.mc);
         float dh = NanoUiRenderer.desktopHeight(this.mc);
         float mx = NanoUiRenderer.desktopEventMouseX(this.mc);
         float my = NanoUiRenderer.desktopEventMouseY(this.mc);
+        updateTopThemeGeometry(dw, SmoothFontRenderer.uiSmall(), theme);
+
+        // Gestion prioritaire du popover de thèmes
+        if (this.themePopoverOpen) {
+            float popX = getThemePopoverX(dw);
+            float popY = getThemePopoverY();
+            float popH = getThemePopoverH();
+            if (NanoUiRenderer.inside(mx, my, popX, popY, POPOVER_W, popH)) {
+                if (mouseButton == 0) {
+                    UiThemePalette[] all = UiThemePalette.ALL;
+                    for (int i = 0; i < all.length; i++) {
+                        float ry = popY + POPOVER_PAD + i * POPOVER_ROW_H;
+                        if (NanoUiRenderer.inside(mx, my, popX + POPOVER_PAD, ry, POPOVER_W - POPOVER_PAD * 2.0F, POPOVER_ROW_H)) {
+                            PureFPSConfig.uiTheme = all[i].id;
+                            PureFPSConfig.markDirty();
+                            PureFPSConfig.saveNowIfDirty();
+                            this.themePopoverOpen = false;
+                            MashAudioEngine.playToggle(true);
+                            return;
+                        }
+                    }
+                }
+                return;
+            }
+            this.themePopoverOpen = false;
+            MashAudioEngine.playClick();
+            return;
+        }
+
+        // Clic droit sur le bouton de thème : cycle rapide
+        if (mouseButton == 1 && NanoUiRenderer.inside(mx, my, this.topThemeX, TOP_Y, this.topThemeW, TOP_BTN_SZ)) {
+            UiThemePalette.nextTheme();
+            PureFPSConfig.save();
+            MashAudioEngine.playToggle(true);
+            return;
+        }
+
+        if (mouseButton != 0) {
+            super.mouseClicked(mouseX, mouseY, mouseButton);
+            return;
+        }
 
         int act = hitTestDesktopAction(dw, dh, mx, my);
         if (act < 0) {
@@ -591,6 +893,10 @@ public class GuiPureMainMenu extends GuiScreen {
                 MashAudioEngine.playClick();
                 this.mc.displayGuiScreen(new GuiModList(this));
                 break;
+            case ACT_THEME:
+                this.themePopoverOpen = !this.themePopoverOpen;
+                MashAudioEngine.playClick();
+                break;
             case ACT_BH_SOUND:
                 PureFPSConfig.blackHoleMenuSound = !PureFPSConfig.blackHoleMenuSound;
                 MashModules.syncFromPureConfig();
@@ -619,19 +925,21 @@ public class GuiPureMainMenu extends GuiScreen {
         }
     }
 
-    private static int hitTestDesktopAction(float dw, float dh, float mx, float my) {
-        float quitX = dw - 48.0F;
-        float soundX = quitX - 32.0F;
-        float bhSoundX = soundX - 32.0F;
+    private int hitTestDesktopAction(float dw, float dh, float mx, float my) {
+        float quitX = dw - 18.0F - TOP_BTN_SZ;
+        float soundX = quitX - 6.0F - TOP_BTN_SZ;
+        float bhSoundX = soundX - 6.0F - TOP_BTN_SZ;
         if (NanoUiRenderer.inside(mx, my, quitX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ)) return ACT_QUIT;
         if (NanoUiRenderer.inside(mx, my, soundX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ)) return ACT_SOUND;
         if (NanoUiRenderer.inside(mx, my, bhSoundX, TOP_Y, TOP_BTN_SZ, TOP_BTN_SZ)) return ACT_BH_SOUND;
+        if (NanoUiRenderer.inside(mx, my, this.topThemeX, TOP_Y, this.topThemeW, TOP_BTN_SZ)) return ACT_THEME;
 
-        float stackTopY = computeStackTopY(dh);
-        float multiY = stackTopY;
+        boolean showLastSrv = hasLastServer();
+        float cardY = computeCardTopY(dh, showLastSrv);
+        float multiY = cardY + CARD_PAD + HEADER_BLOCK_H;
         if (NanoUiRenderer.inside(mx, my, STACK_X, multiY, STACK_W, MULTI_H)) return ACT_MULTI;
 
-        float soloY = multiY + MULTI_H + 7.0F;
+        float soloY = multiY + MULTI_H + 8.0F;
         if (NanoUiRenderer.inside(mx, my, STACK_X, soloY, STACK_W, SOLO_H)) return ACT_SOLO;
 
         float modY = soloY + SOLO_H + 7.0F;
@@ -643,8 +951,8 @@ public class GuiPureMainMenu extends GuiScreen {
         if (NanoUiRenderer.inside(mx, my, STACK_X + subW + SUB_GAP, subY, subW, SUB_H)) return ACT_OPTIONS;
         if (NanoUiRenderer.inside(mx, my, STACK_X + (subW + SUB_GAP) * 2.0F, subY, subW, SUB_H)) return ACT_MODS;
 
-        if (hasLastServer()) {
-            float lastSrvY = subY + SUB_H + 6.0F;
+        if (showLastSrv) {
+            float lastSrvY = subY + SUB_H + 7.0F;
             if (NanoUiRenderer.inside(mx, my, STACK_X, lastSrvY, STACK_W, LAST_SRV_H)) return ACT_LAST_SERVER;
         }
 

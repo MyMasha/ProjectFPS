@@ -21,10 +21,12 @@ import java.util.List;
  */
 public final class SmartAnimations {
 
-    private static final int UV_GRID_DIM = 128;
+    private static final int UV_GRID_DIM = 256;
+    private static final int UV_GRID_SHIFT = 8;
     private static final int UV_GRID_MASK = UV_GRID_DIM - 1;
     private static final int MAX_BITS = 128;
     private static final int OVERFLOW_BIT = 127;
+    private static final Object MASK_LOCK = new Object();
 
     private static final class BuildState {
         boolean building;
@@ -44,15 +46,16 @@ public final class SmartAnimations {
 
     private static int indexedCount = -1;
     private static TextureAtlasSprite indexedFirst = null;
+    private static float indexedFirstMinU = Float.NaN;
+    private static float indexedFirstMaxU = Float.NaN;
 
-    // État mis à jour sur le thread de rendu / tick client
-    private static long accumulatedMask0 = 0L;
-    private static long accumulatedMask1 = 0L;
-    private static boolean hasFreshFrameData = false;
+    // État synchronisé (lecture lock-free sur le hot path, verrou uniquement lors de la découverte d'un nouveau bit)
+    private static volatile long accumulatedMask0 = 0L;
+    private static volatile long accumulatedMask1 = 0L;
+    private static volatile boolean hasFreshFrameData = false;
 
     private static long activeMask0 = 0L;
     private static long activeMask1 = 0L;
-    private static int animationTick = 0;
     private static boolean skipAllThisTick = false;
 
     private SmartAnimations() {
@@ -69,11 +72,18 @@ public final class SmartAnimations {
                 hasSpecialDynamicSprites = false;
                 indexedCount = 0;
                 indexedFirst = null;
+                indexedFirstMinU = Float.NaN;
+                indexedFirstMaxU = Float.NaN;
             }
             return;
         }
         TextureAtlasSprite first = sprites.get(0);
-        if (sprites.size() == indexedCount && first == indexedFirst) {
+        float firstMinU = first != null ? first.getMinU() : Float.NaN;
+        float firstMaxU = first != null ? first.getMaxU() : Float.NaN;
+        if (sprites.size() == indexedCount
+                && first == indexedFirst
+                && Float.floatToRawIntBits(firstMinU) == Float.floatToRawIntBits(indexedFirstMinU)
+                && Float.floatToRawIntBits(firstMaxU) == Float.floatToRawIntBits(indexedFirstMaxU)) {
             return;
         }
 
@@ -122,7 +132,7 @@ public final class SmartAnimations {
             int y0 = PureFPSMath.clampInt((int) Math.floor(minV * UV_GRID_DIM), 0, UV_GRID_MASK);
             int y1 = PureFPSMath.clampInt((int) Math.floor(Math.max(minV, maxV - 1e-5F) * UV_GRID_DIM), 0, UV_GRID_MASK);
             for (int gy = y0; gy <= y1; gy++) {
-                int row = gy << 7;
+                int row = gy << UV_GRID_SHIFT;
                 for (int gx = x0; gx <= x1; gx++) {
                     grid[row | gx] = encoded;
                 }
@@ -137,6 +147,8 @@ public final class SmartAnimations {
         hasSpecialDynamicSprites = special;
         indexedCount = sprites.size();
         indexedFirst = first;
+        indexedFirstMinU = firstMinU;
+        indexedFirstMaxU = firstMaxU;
     }
 
     public static void beginChunkBuild() {
@@ -173,9 +185,7 @@ public final class SmartAnimations {
             st.mask0 |= m0;
             st.mask1 |= m1;
         } else {
-            accumulatedMask0 |= m0;
-            accumulatedMask1 |= m1;
-            hasFreshFrameData = true;
+            recordVisibleMasks(m0, m1);
         }
     }
 
@@ -219,14 +229,22 @@ public final class SmartAnimations {
             }
             int[] vd = q.getVertexData();
             if (vd != null && vd.length >= 26) {
-                float u = 0.5F * (Float.intBitsToFloat(vd[4]) + Float.intBitsToFloat(vd[18]));
-                float v = 0.5F * (Float.intBitsToFloat(vd[5]) + Float.intBitsToFloat(vd[19]));
+                int stride = vd.length >> 2;
+                if (stride < 7) {
+                    continue;
+                }
+                int oppBase = stride << 1;
+                if (oppBase + 5 >= vd.length) {
+                    continue;
+                }
+                float u = 0.5F * (Float.intBitsToFloat(vd[4]) + Float.intBitsToFloat(vd[oppBase + 4]));
+                float v = 0.5F * (Float.intBitsToFloat(vd[5]) + Float.intBitsToFloat(vd[oppBase + 5]));
                 if (!Float.isFinite(u) || !Float.isFinite(v)) {
                     continue;
                 }
                 int gx = PureFPSMath.clampInt((int) Math.floor(u * UV_GRID_DIM), 0, UV_GRID_MASK);
                 int gy = PureFPSMath.clampInt((int) Math.floor(v * UV_GRID_DIM), 0, UV_GRID_MASK);
-                int encoded = grid[(gy << 7) | gx] & 0xFF;
+                int encoded = grid[(gy << UV_GRID_SHIFT) | gx] & 0xFF;
                 if (encoded != 0) {
                     int bitIdx = encoded - 1;
                     if (bitIdx < 64) {
@@ -243,9 +261,13 @@ public final class SmartAnimations {
 
     public static void recordVisibleMasks(long mask0, long mask1) {
         if ((mask0 | mask1) != 0L) {
-            accumulatedMask0 |= mask0;
-            accumulatedMask1 |= mask1;
-            hasFreshFrameData = true;
+            if (((mask0 & ~accumulatedMask0) | (mask1 & ~accumulatedMask1)) != 0L || !hasFreshFrameData) {
+                synchronized (MASK_LOCK) {
+                    accumulatedMask0 |= mask0;
+                    accumulatedMask1 |= mask1;
+                    hasFreshFrameData = true;
+                }
+            }
         }
     }
 
@@ -255,8 +277,13 @@ public final class SmartAnimations {
             long m0 = acc.purefps$getAnimMask0();
             long m1 = acc.purefps$getAnimMask1();
             if ((m0 | m1) != 0L) {
-                accumulatedMask0 |= m0;
-                accumulatedMask1 |= m1;
+                if (((m0 & ~accumulatedMask0) | (m1 & ~accumulatedMask1)) != 0L || !hasFreshFrameData) {
+                    synchronized (MASK_LOCK) {
+                        accumulatedMask0 |= m0;
+                        accumulatedMask1 |= m1;
+                        hasFreshFrameData = true;
+                    }
+                }
             }
         }
     }
@@ -267,25 +294,29 @@ public final class SmartAnimations {
 
     public static void beginTick() {
         Minecraft mc = Minecraft.getMinecraft();
-        boolean displayInactive = false;
+        boolean displayHidden = false;
         try {
-            displayInactive = Display.isCreated() && !Display.isActive();
+            // Utiliser !Display.isVisible() (et non !Display.isActive()) pour ne pas figer les animations sur un 2e écran
+            displayHidden = Display.isCreated() && !Display.isVisible();
         } catch (Exception | LinkageError ignored) {
         }
-        beginTickForTest(mc == null || mc.theWorld == null || mc.isGamePaused() || displayInactive);
+        beginTickForTest(mc == null || mc.theWorld == null || mc.isGamePaused() || displayHidden);
     }
 
     /**
      * Méthode pure testable sans Minecraft/Display : avance d'un tick avec le bitmask courant.
      */
     static void beginTickForTest(boolean pausedOrInactive) {
-        animationTick++;
         if (hasFreshFrameData) {
-            activeMask0 = accumulatedMask0;
-            activeMask1 = accumulatedMask1;
-            accumulatedMask0 = 0L;
-            accumulatedMask1 = 0L;
-            hasFreshFrameData = false;
+            synchronized (MASK_LOCK) {
+                if (hasFreshFrameData) {
+                    activeMask0 = accumulatedMask0;
+                    activeMask1 = accumulatedMask1;
+                    accumulatedMask0 = 0L;
+                    accumulatedMask1 = 0L;
+                    hasFreshFrameData = false;
+                }
+            }
         }
         skipAllThisTick = pausedOrInactive;
     }
@@ -301,12 +332,13 @@ public final class SmartAnimations {
     }
 
     static void resetForTest() {
-        accumulatedMask0 = 0L;
-        accumulatedMask1 = 0L;
+        synchronized (MASK_LOCK) {
+            accumulatedMask0 = 0L;
+            accumulatedMask1 = 0L;
+            hasFreshFrameData = false;
+        }
         activeMask0 = 0L;
         activeMask1 = 0L;
-        hasFreshFrameData = false;
-        animationTick = 0;
         skipAllThisTick = false;
         hasSpecialDynamicSprites = false;
     }
@@ -329,6 +361,6 @@ public final class SmartAnimations {
                 return false;
             }
         }
-        return (animationTick & 1) == 0 || (sprite.getIconWidth() < 64 && sprite.getIconHeight() < 64);
+        return true;
     }
 }

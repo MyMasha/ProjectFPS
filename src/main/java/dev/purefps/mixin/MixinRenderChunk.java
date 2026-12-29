@@ -230,16 +230,16 @@ public abstract class MixinRenderChunk {
             return;
         }
 
-        if (PureFPSConfig.enabled && PureFPSConfig.fastBiomeColors) {
-            FastBiomeColors.onChunkRebuildStart(bx0, bz0);
-        }
-
-        RegionRenderCache regionCache = null;
+        boolean biomeGridActive = PureFPSConfig.enabled && PureFPSConfig.fastBiomeColors;
         boolean pooledActive = PureFPSConfig.enabled;
-        if (pooledActive) {
-            RegionCachePool.beginPooledBuild();
-        }
+        RegionRenderCache regionCache = null;
         try {
+            if (biomeGridActive) {
+                FastBiomeColors.onChunkRebuildStart(bx0, bz0);
+            }
+            if (pooledActive) {
+                RegionCachePool.beginPooledBuild();
+            }
             generator.getLock().lock();
             try {
                 if (generator.getStatus() != ChunkCompileTaskGenerator.Status.COMPILING) {
@@ -413,6 +413,10 @@ public abstract class MixinRenderChunk {
 
             this.purefps$syncGlobalTileEntities(globalTileEntities);
         } finally {
+            if (biomeGridActive) {
+                // Nettoie FastBiomeColors.chunkGridActive = false et libère la grille 18x18 hors rebuildChunk
+                FastBiomeColors.onChunkRebuildStart();
+            }
             if (pooledActive) {
                 RegionCachePool.endPooledBuild();
             }

@@ -6,8 +6,6 @@ import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.EnumWorldBlockLayer;
 
-import java.util.Arrays;
-
 /**
  * Caches de lookup monde zéro-allocation partagés entre les Mixins de rendu et les workers de chunks :
  * 1. Tableaux d'enums constants (EnumFacing / EnumWorldBlockLayer) évitant les clones .values().
@@ -62,11 +60,15 @@ public final class WorldLookupCaches {
     private static final byte OPAQUE_ONLY = 2;
     private static final byte OPAQUE_FULL_CUBE = 3;
 
-    private static final byte[] OPAQUE_FLAGS = new byte[4096];
+    // Publication volatile d'un nouveau tableau à l'invalidation (resource pack / Fast-Fancy leaves)
+    // afin que tous les threads workers voient immédiatement la LUT purgée sans course mémoire.
+    private static volatile byte[] opaqueFlags = createEmptyOpaqueFlags();
 
-    static {
+    private static byte[] createEmptyOpaqueFlags() {
+        byte[] flags = new byte[4096];
         // ID 0 = Blocks.air : toujours non-opaque
-        OPAQUE_FLAGS[0] = OPAQUE_NO;
+        flags[0] = OPAQUE_NO;
+        return flags;
     }
 
     private WorldLookupCaches() {
@@ -88,9 +90,10 @@ public final class WorldLookupCaches {
             return false;
         }
         int blockId = (rawState >>> 4) & 4095;
-        byte f = OPAQUE_FLAGS[blockId];
+        byte[] table = opaqueFlags;
+        byte f = table[blockId];
         if (f == OPAQUE_UNKNOWN) {
-            f = populateOpaqueFlag(blockId, rawState);
+            f = populateOpaqueFlag(table, blockId, rawState);
         }
         return f >= OPAQUE_ONLY;
     }
@@ -100,21 +103,22 @@ public final class WorldLookupCaches {
             return false;
         }
         int blockId = (rawState >>> 4) & 4095;
-        byte f = OPAQUE_FLAGS[blockId];
+        byte[] table = opaqueFlags;
+        byte f = table[blockId];
         if (f == OPAQUE_UNKNOWN) {
-            f = populateOpaqueFlag(blockId, rawState);
+            f = populateOpaqueFlag(table, blockId, rawState);
         }
         return f == OPAQUE_FULL_CUBE;
     }
 
-    private static byte populateOpaqueFlag(int blockId, char rawState) {
+    private static byte populateOpaqueFlag(byte[] table, int blockId, char rawState) {
         Block block = Block.getBlockById(blockId);
         if (block == null && Block.BLOCK_STATE_IDS != null) {
             IBlockState state = (IBlockState) Block.BLOCK_STATE_IDS.getByValue(rawState);
             block = (state != null) ? state.getBlock() : null;
         }
         if (block == null) {
-            OPAQUE_FLAGS[blockId] = OPAQUE_NO;
+            table[blockId] = OPAQUE_NO;
             return OPAQUE_NO;
         }
         byte f;
@@ -125,12 +129,11 @@ public final class WorldLookupCaches {
         } else {
             f = OPAQUE_ONLY;
         }
-        OPAQUE_FLAGS[blockId] = f;
+        table[blockId] = f;
         return f;
     }
 
     public static void clearOpaqueLut() {
-        Arrays.fill(OPAQUE_FLAGS, OPAQUE_UNKNOWN);
-        OPAQUE_FLAGS[0] = OPAQUE_NO;
+        opaqueFlags = createEmptyOpaqueFlags();
     }
 }

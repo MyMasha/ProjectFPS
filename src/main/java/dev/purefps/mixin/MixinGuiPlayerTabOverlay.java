@@ -130,6 +130,14 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
     @Unique
     private static boolean purefps$cachedHasFooter = false;
     @Unique
+    private static boolean purefps$cachedShowHeader = true;
+    @Unique
+    private static boolean purefps$cachedShowFooter = true;
+    @Unique
+    private static boolean purefps$cachedTabPingNumbers = true;
+    @Unique
+    private static boolean purefps$cachedUnicodeFlag = false;
+    @Unique
     private static WeakReference<World> purefps$cachedWorldRef = null;
     @Unique
     private static WeakReference<Scoreboard> purefps$cachedScoreboardRef = null;
@@ -230,6 +238,10 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
         purefps$cachedHasObjective = false;
         purefps$cachedHasHeader = false;
         purefps$cachedHasFooter = false;
+        purefps$cachedShowHeader = true;
+        purefps$cachedShowFooter = true;
+        purefps$cachedTabPingNumbers = true;
+        purefps$cachedUnicodeFlag = false;
         purefps$cachedWorldRef = null;
         purefps$cachedScoreboardRef = null;
         purefps$cachedObjectiveRef = null;
@@ -326,6 +338,10 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
         int sbRev = FastScoreboardRenderer.getRevisionForTest();
         boolean nickOn = MashFlags.nickHiderEnabled;
         String nickName = nickOn ? MashFlags.nickReplacement : null;
+        boolean showHeader = MashFlags.tabShowHeader;
+        boolean showFooter = MashFlags.tabShowFooter;
+        boolean tabPingNumbers = MashFlags.tabPingNumbers;
+        boolean unicodeFlag = font.getUnicodeFlag();
         World world = this.mc.theWorld;
         long nowNs = System.nanoTime();
 
@@ -337,16 +353,20 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
                 && sbRev == purefps$cachedScoreboardRev
                 && drawHeads == purefps$cachedDrawHeads
                 && nickOn == purefps$cachedNickEnabled
+                && showHeader == purefps$cachedShowHeader
+                && showFooter == purefps$cachedShowFooter
+                && tabPingNumbers == purefps$cachedTabPingNumbers
+                && unicodeFlag == purefps$cachedUnicodeFlag
                 && Objects.equals(nickName, purefps$cachedNickReplacement)
                 && purefps$matchesWeak(purefps$cachedWorldRef, purefps$cachedHasWorld, world)
                 && purefps$matchesWeak(purefps$cachedScoreboardRef, purefps$cachedHasScoreboard, scoreboardIn)
                 && purefps$matchesWeak(purefps$cachedObjectiveRef, purefps$cachedHasObjective, scoreObjectiveIn)
-                && purefps$matchesWeak(purefps$cachedHeaderRef, purefps$cachedHasHeader, this.header)
-                && purefps$matchesWeak(purefps$cachedFooterRef, purefps$cachedHasFooter, this.footer)
+                && purefps$matchesWeak(purefps$cachedHeaderRef, purefps$cachedHasHeader, showHeader ? this.header : null)
+                && purefps$matchesWeak(purefps$cachedFooterRef, purefps$cachedHasFooter, showFooter ? this.footer : null)
                 && purefps$matchesWeak(purefps$cachedFontRef, true, font);
 
         if (!cacheHit) {
-            this.purefps$rebuildTabCache(width, scoreboardIn, scoreObjectiveIn, infoMap, infoSize, drawHeads, sbRev, nickOn, nickName, world, font, nowNs);
+            this.purefps$rebuildTabCache(width, scoreboardIn, scoreObjectiveIn, infoMap, infoSize, drawHeads, sbRev, nickOn, nickName, showHeader, showFooter, tabPingNumbers, unicodeFlag, world, font, nowNs);
         }
 
         int count = purefps$cachedCount;
@@ -464,6 +484,11 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
         }
 
         // PASS 3 : 1 seul outer batch FastFontBatcher pour tous les textes
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        GlStateManager.enableAlpha();
+        GlStateManager.enableBlend();
+        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+        GlStateManager.enableTexture2D();
         if (useBatch) {
             FastFontBatcher.beginOuterBatch();
             this.purefps$tabBatchActive = true;
@@ -548,11 +573,19 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
             }
         } finally {
             purefps$deferredPingCount = 0;
-            if (useBatch && this.purefps$tabBatchActive) {
-                this.purefps$tabBatchActive = false;
-                GlStateManager.enableBlend();
-                GlStateManager.enableTexture2D();
-                FastFontBatcher.endOuterBatch();
+            try {
+                if (useBatch && this.purefps$tabBatchActive) {
+                    this.purefps$tabBatchActive = false;
+                    GlStateManager.enableAlpha();
+                    GlStateManager.enableBlend();
+                    GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+                    GlStateManager.enableTexture2D();
+                    GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                    FastFontBatcher.endOuterBatch();
+                }
+            } finally {
+                GlStateManager.disableBlend();
+                GlStateManager.enableAlpha();
                 GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
             }
         }
@@ -569,10 +602,17 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
             int sbRev,
             boolean nickOn,
             String nickName,
+            boolean showHeader,
+            boolean showFooter,
+            boolean tabPingNumbers,
+            boolean unicodeFlag,
             World world,
             FontRenderer font,
             long nowNs
     ) {
+        IChatComponent effectiveHeader = showHeader ? this.header : null;
+        IChatComponent effectiveFooter = showFooter ? this.footer : null;
+
         purefps$cacheTimestampNs = nowNs;
         purefps$cachedWidth = width;
         purefps$cachedInfoSize = infoSize;
@@ -580,16 +620,20 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
         purefps$cachedDrawHeads = drawHeads;
         purefps$cachedNickEnabled = nickOn;
         purefps$cachedNickReplacement = nickName;
+        purefps$cachedShowHeader = showHeader;
+        purefps$cachedShowFooter = showFooter;
+        purefps$cachedTabPingNumbers = tabPingNumbers;
+        purefps$cachedUnicodeFlag = unicodeFlag;
         purefps$cachedHasWorld = (world != null);
         purefps$cachedHasScoreboard = (scoreboardIn != null);
         purefps$cachedHasObjective = (scoreObjectiveIn != null);
-        purefps$cachedHasHeader = (this.header != null);
-        purefps$cachedHasFooter = (this.footer != null);
+        purefps$cachedHasHeader = (effectiveHeader != null);
+        purefps$cachedHasFooter = (effectiveFooter != null);
         purefps$cachedWorldRef = (world != null) ? new WeakReference<World>(world) : null;
         purefps$cachedScoreboardRef = (scoreboardIn != null) ? new WeakReference<Scoreboard>(scoreboardIn) : null;
         purefps$cachedObjectiveRef = (scoreObjectiveIn != null) ? new WeakReference<ScoreObjective>(scoreObjectiveIn) : null;
-        purefps$cachedHeaderRef = (this.header != null) ? new WeakReference<IChatComponent>(this.header) : null;
-        purefps$cachedFooterRef = (this.footer != null) ? new WeakReference<IChatComponent>(this.footer) : null;
+        purefps$cachedHeaderRef = (effectiveHeader != null) ? new WeakReference<IChatComponent>(effectiveHeader) : null;
+        purefps$cachedFooterRef = (effectiveFooter != null) ? new WeakReference<IChatComponent>(effectiveFooter) : null;
         purefps$cachedFontRef = new WeakReference<FontRenderer>(font);
 
         if (infoMap == null || infoMap.isEmpty()) {
@@ -658,7 +702,7 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
                     Score sc = scoreboardIn.getValueFromObjective(profile.getName(), scoreObjectiveIn);
                     int pts = sc != null ? sc.getScorePoints() : 0;
                     String scoreStr = PUREFPS_YELLOW + pts;
-                    int rawScoreW = font.getStringWidth(Integer.toString(pts));
+                    int rawScoreW = font.getStringWidth(" " + pts);
                     if (rawScoreW > maxScoreWidth) {
                         maxScoreWidth = rawScoreW;
                     }
@@ -706,15 +750,16 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
         }
 
         int scoreColWidth = (scoreObjectiveIn != null) ? (isHearts ? 90 : maxScoreWidth) : 0;
+        int pingPad = tabPingNumbers ? 16 : 13;
         int maxAllowed = Math.max(cols, width - 50);
-        int slotWidth = Math.min(cols * ((drawHeads ? 9 : 0) + maxNameWidth + scoreColWidth + 13), maxAllowed) / cols;
+        int slotWidth = Math.min(cols * ((drawHeads ? 9 : 0) + maxNameWidth + scoreColWidth + pingPad), maxAllowed) / cols;
         int panelWidth = slotWidth * cols + (cols - 1) * 5;
         int startX = width / 2 - panelWidth / 2;
 
         String[] hLines = null;
         int[] hWidths = null;
-        if (this.header != null) {
-            List<String> list = font.listFormattedStringToWidth(this.header.getFormattedText(), Math.max(10, width - 50));
+        if (effectiveHeader != null) {
+            List<String> list = font.listFormattedStringToWidth(effectiveHeader.getFormattedText(), Math.max(10, width - 50));
             if (list != null && !list.isEmpty()) {
                 hLines = new String[list.size()];
                 hWidths = new int[list.size()];
@@ -732,8 +777,8 @@ public abstract class MixinGuiPlayerTabOverlay extends Gui implements MenuUnload
 
         String[] fLines = null;
         int[] fWidths = null;
-        if (this.footer != null) {
-            List<String> list = font.listFormattedStringToWidth(this.footer.getFormattedText(), Math.max(10, width - 50));
+        if (effectiveFooter != null) {
+            List<String> list = font.listFormattedStringToWidth(effectiveFooter.getFormattedText(), Math.max(10, width - 50));
             if (list != null && !list.isEmpty()) {
                 fLines = new String[list.size()];
                 fWidths = new int[list.size()];

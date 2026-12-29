@@ -2,6 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.AsyncScreenshotManager;
+import dev.purefps.module.MashFlags;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.shader.Framebuffer;
@@ -50,7 +51,7 @@ public class MixinScreenShotHelper {
             Framebuffer buffer,
             CallbackInfoReturnable<IChatComponent> cir
     ) {
-        if (!PureFPSConfig.enabled) {
+        if (!PureFPSConfig.enabled || !MashFlags.asyncScreenshotsEnabled) {
             return;
         }
         try {
@@ -96,12 +97,8 @@ public class MixinScreenShotHelper {
             }
 
             File screenshotsDir = new File(gameDirectory, "screenshots");
-            File targetFile = AsyncScreenshotManager.allocateScreenshotFile(screenshotsDir, screenshotName);
-            if (targetFile == null) {
-                return;
-            }
-            IChatComponent msg = AsyncScreenshotManager.submitAsyncEncode(
-                    targetFile, rawCopy, texW, texH, viewW, viewH, fboMode
+            IChatComponent msg = AsyncScreenshotManager.allocateAndSubmitAsyncEncode(
+                    screenshotsDir, screenshotName, rawCopy, texW, texH, viewW, viewH, fboMode
             );
             cir.setReturnValue(msg);
         } catch (Exception | LinkageError | OutOfMemoryError t) {

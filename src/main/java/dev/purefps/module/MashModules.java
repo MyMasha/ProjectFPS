@@ -25,13 +25,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Registre central des 203 modules MashClient 4.4 (65 HUD + 30 PvP + 35 Visuel + 25 Hypixel + 20 Monde + 28 Performance).
+ * Registre central des 165 modules MashClient (65 HUD + 22 PvP + 24 Visuel + 12 Hypixel + 14 Monde + 28 Performance).
  * Synchronisation directe O(1) avec PureFPSConfig et MashFlags.
  */
 public final class MashModules {
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final List<MashModule> ALL_MODULES = new ArrayList<>(208);
+    private static final List<MashModule> ALL_MODULES = new ArrayList<>(176);
     private static final List<MashModule> HUD_MODULES = new ArrayList<>(72);
     private static final List<MashModule> UNMODIFIABLE_ALL = Collections.unmodifiableList(ALL_MODULES);
     private static final List<MashModule> UNMODIFIABLE_HUD = Collections.unmodifiableList(HUD_MODULES);
@@ -316,23 +316,43 @@ public final class MashModules {
     }
 
     public static void saveAsyncIfDirty() {
-        if (!dirty || modulesFile == null) {
+        boolean modulesDirty = dirty;
+        boolean configDirty = PureFPSConfig.consumeDirty();
+        if (!modulesDirty && !configDirty) {
             return;
         }
-        dirty = false;
-        final File target = modulesFile;
-        // Déporter la sérialisation Gson (203 modules) sur le thread IO : 0 ms de stall sur le thread de rendu
-        IO_EXECUTOR.execute(() -> {
-            try {
-                writeStringToFile(target, serializeToJsonString());
-            } catch (Exception | LinkageError ignored) {
-            }
-        });
-        PureFPSConfig.saveIfDirty();
+        if (modulesDirty && modulesFile != null) {
+            dirty = false;
+            final File target = modulesFile;
+            // Sérialiser le JSON sur le thread appelant (thread-safe) avant écriture asynchrone,
+            // et sauvegarder purefps.properties AVANT mashclient_modules.json pour ne jamais inverser mtime.
+            final String jsonSnapshot = serializeToJsonString();
+            final boolean savePropsFirst = configDirty;
+            IO_EXECUTOR.execute(() -> {
+                try {
+                    if (savePropsFirst) {
+                        PureFPSConfig.save();
+                    }
+                    writeStringToFile(target, jsonSnapshot);
+                } catch (Exception | LinkageError ignored) {
+                }
+            });
+        } else if (configDirty) {
+            IO_EXECUTOR.execute(() -> {
+                try {
+                    PureFPSConfig.save();
+                } catch (Exception | LinkageError ignored) {
+                }
+            });
+        }
     }
 
     public static void saveNow() {
+        boolean savePropsFirst = PureFPSConfig.consumeDirty();
         dirty = false;
+        if (savePropsFirst) {
+            PureFPSConfig.save();
+        }
         if (modulesFile != null) {
             writeStringToFile(modulesFile, serializeToJsonString());
         }
@@ -503,22 +523,39 @@ public final class MashModules {
             setSilent("eng_world_gc_guard", PureFPSConfig.disableWorldLoadGC);
             setSilent("eng_unfocused_saver", PureFPSConfig.unfocusedFpsLimiter);
 
-            setSilent("pvp_toggle_sprint", PureFPSConfig.toggleSprint);
+            // FIX G6 : découpler pvp_toggle_sprint (ne jamais désactiver si mode Toggle Sneak seul)
+            if (PureFPSConfig.toggleSprint) {
+                setSilent("pvp_toggle_sprint", true);
+            } else if (!(isOn("pvp_toggle_sprint")
+                    && !bool("pvp_toggle_sprint", "sprint_on", true)
+                    && bool("pvp_toggle_sprint", "sneak_on", false))) {
+                setSilent("pvp_toggle_sprint", false);
+            }
             setSilent("pvp_zoom", PureFPSConfig.zoomEnabled);
             setSilent("pvp_low_fire", PureFPSConfig.lowFire);
-            setSilent("pvp_no_hurtcam", PureFPSConfig.noHurtCam);
+            // FIX G6 : découpler pvp_no_hurtcam (ne jamais désactiver quand shake_pct > 1%)
+            if (PureFPSConfig.noHurtCam) {
+                setSilent("pvp_no_hurtcam", true);
+            } else if (!(isOn("pvp_no_hurtcam") && num("pvp_no_hurtcam", "shake_pct", 0.0F) > 1.0F)) {
+                setSilent("pvp_no_hurtcam", false);
+            }
             setSilent("vis_fullbright", PureFPSConfig.fullbright);
             setSilent("vis_tnt_timer", PureFPSConfig.tntTimer);
+            setSilent("vis_vignette_ctrl", PureFPSConfig.disableVignette);
             setSilent("vis_gui_font_hd", PureFPSConfig.smoothClientFont);
             setSilent("wld_borderless", PureFPSConfig.isBorderlessMode());
             setSilent("wld_custom_main_menu", PureFPSConfig.customMainMenu);
+            setSilent("wld_f3_enhancer", PureFPSConfig.showF3Stats);
             setSilent("hud_fps", PureFPSConfig.hudFpsCps);
             setSilent("hud_ping", PureFPSConfig.hudPing);
+            setSilent("hud_sprint", PureFPSConfig.hudSprintStatus);
             setSilent("hud_keystrokes", PureFPSConfig.hudKeystrokes);
             setSilent("hud_armor", PureFPSConfig.hudArmor);
 
             setNumSilent("eng_entity_culling", "max_dist", PureFPSConfig.maxEntityRenderDistance);
-            setBoolSilent("eng_entity_culling", "occlusion", PureFPSConfig.entityOcclusionCulling);
+            if (PureFPSConfig.entityDistanceCulling) {
+                setBoolSilent("eng_entity_culling", "occlusion", PureFPSConfig.entityOcclusionCulling);
+            }
             setNumSilent("eng_item_frame_opt", "max_dist", PureFPSConfig.maxItemFrameDistance);
             setNumSilent("eng_tile_culling", "max_dist", PureFPSConfig.maxTileEntityRenderDistance);
             setNumSilent("eng_particle_engine", "max_particles", PureFPSConfig.maxParticlesPerLayer);
@@ -526,6 +563,9 @@ public final class MashModules {
             setNumSilent("eng_unfocused_saver", "fps_cap", PureFPSConfig.unfocusedFpsLimit);
             setBoolSilent("wld_borderless", "dwm_safe_plus1", PureFPSConfig.borderlessDwmSafe);
             setBoolSilent("wld_custom_main_menu", "black_hole_sound", PureFPSConfig.blackHoleMenuSound);
+            setBoolSilent("pvp_zoom", "cinematic_cam", PureFPSConfig.zoomSmoothCamera);
+            setBoolSilent("hyp_chat_pro", "transparent_bg", PureFPSConfig.transparentChat);
+            setBoolSilent("vis_nametags", "transparent_bg", PureFPSConfig.transparentNametags);
         } finally {
             suppressCallbacks = false;
         }
@@ -565,19 +605,35 @@ public final class MashModules {
         }
         String id = m.getId();
         boolean en = m.isEnabled();
+        boolean mapped = true;
+        boolean profileField = false;
         switch (id) {
             case "hud_fps": PureFPSConfig.hudFpsCps = en; break;
             case "hud_ping": PureFPSConfig.hudPing = en; break;
+            case "hud_sprint": PureFPSConfig.hudSprintStatus = en; break;
             case "hud_keystrokes": PureFPSConfig.hudKeystrokes = en; break;
             case "hud_armor": PureFPSConfig.hudArmor = en; break;
-            case "pvp_toggle_sprint": PureFPSConfig.toggleSprint = en; break;
+            case "pvp_toggle_sprint":
+                PureFPSConfig.toggleSprint = en && bool("pvp_toggle_sprint", "sprint_on", true);
+                break;
             case "pvp_zoom": PureFPSConfig.zoomEnabled = en; break;
             case "pvp_low_fire": PureFPSConfig.lowFire = en; break;
-            case "pvp_no_hurtcam": PureFPSConfig.noHurtCam = en; break;
+            case "pvp_no_hurtcam":
+                PureFPSConfig.noHurtCam = en && num("pvp_no_hurtcam", "shake_pct", 0.0F) <= 1.0F;
+                break;
             case "vis_fullbright": PureFPSConfig.fullbright = en; break;
             case "vis_tnt_timer": PureFPSConfig.tntTimer = en; break;
-            case "vis_vignette_ctrl": PureFPSConfig.disableVignette = en; break;
+            case "vis_vignette_ctrl":
+                PureFPSConfig.disableVignette = en;
+                profileField = true;
+                break;
             case "vis_gui_font_hd": PureFPSConfig.smoothClientFont = en; break;
+            case "vis_nametags":
+                PureFPSConfig.transparentNametags = en && bool("vis_nametags", "transparent_bg", false);
+                break;
+            case "hyp_chat_pro":
+                PureFPSConfig.transparentChat = en && bool("hyp_chat_pro", "transparent_bg", false);
+                break;
             case "wld_borderless": {
                 String targetMode = en ? "borderless" : (PureFPSConfig.isExclusiveFullscreenMode() ? "fullscreen" : "windowed");
                 boolean modeChanged = !targetMode.equals(PureFPSConfig.normalizeDisplayMode(PureFPSConfig.displayMode));
@@ -592,75 +648,185 @@ public final class MashModules {
             case "eng_region_multidraw":
                 PureFPSConfig.regionMultiDraw = en;
                 PureFPSConfig.hardwareRegionVao = en;
+                profileField = true;
                 reloadRenderersIfInWorld();
                 break;
             case "eng_island_core_cull":
                 PureFPSConfig.islandCoreCulling = en;
+                profileField = true;
                 reloadRenderersIfInWorld();
                 break;
             case "eng_smart_chunk_updates":
                 PureFPSConfig.smartChunkUpdates = en;
+                profileField = true;
                 break;
             case "eng_menu_world_unload":
                 PureFPSConfig.menuWorldUnload = en;
+                profileField = true;
                 break;
-            case "eng_lazy_terrain_bfs": PureFPSConfig.lazyTerrainSetup = en; break;
-            case "eng_frustum_pvertex": PureFPSConfig.fastFrustumPVertex = en; break;
-            case "eng_fbo_blit_gl30": PureFPSConfig.fastFboBlit = en; break;
-            case "eng_no_gl_error": PureFPSConfig.disableGlErrorChecks = en; break;
-            case "eng_smart_animations": PureFPSConfig.smartAnimations = en; break;
+            case "eng_lazy_terrain_bfs": PureFPSConfig.lazyTerrainSetup = en; profileField = true; break;
+            case "eng_frustum_pvertex": PureFPSConfig.fastFrustumPVertex = en; profileField = true; break;
+            case "eng_fbo_blit_gl30": PureFPSConfig.fastFboBlit = en; profileField = true; break;
+            case "eng_no_gl_error": PureFPSConfig.disableGlErrorChecks = en; profileField = true; break;
+            case "eng_smart_animations": PureFPSConfig.smartAnimations = en; profileField = true; break;
             case "eng_entity_culling":
                 PureFPSConfig.entityDistanceCulling = en;
-                PureFPSConfig.entityOcclusionCulling = en;
+                PureFPSConfig.entityOcclusionCulling = en && bool("eng_entity_culling", "occlusion", true);
+                profileField = true;
                 break;
-            case "eng_item_frame_opt": PureFPSConfig.fastItemFrames = en; break;
-            case "eng_player_opt": PureFPSConfig.fastPlayerRendering = en; break;
+            case "eng_item_frame_opt": PureFPSConfig.fastItemFrames = en; profileField = true; break;
+            case "eng_player_opt": PureFPSConfig.fastPlayerRendering = en; profileField = true; break;
             case "eng_baked_items":
                 PureFPSConfig.fastBakedItemModels = en;
                 PureFPSConfig.fastItemRender = en;
+                profileField = true;
                 break;
             case "eng_tile_culling":
                 PureFPSConfig.tileEntityFrustumCulling = en;
                 PureFPSConfig.tileEntityDistanceCulling = en;
+                profileField = true;
                 break;
-            case "eng_skull_cache": PureFPSConfig.fastSkullRendering = en; break;
-            case "eng_fast_font": PureFPSConfig.fastFontRenderer = en; break;
-            case "eng_fast_scoreboard_gpu": PureFPSConfig.fastScoreboard = en; break;
+            case "eng_skull_cache": PureFPSConfig.fastSkullRendering = en; profileField = true; break;
+            case "eng_fast_font": PureFPSConfig.fastFontRenderer = en; profileField = true; break;
+            case "eng_fast_scoreboard_gpu": PureFPSConfig.fastScoreboard = en; profileField = true; break;
             case "eng_particle_engine":
                 PureFPSConfig.particleFrustumCulling = en;
                 PureFPSConfig.fastParticlePhysics = en;
                 PureFPSConfig.fastBlockBreakParticles = en;
+                profileField = true;
                 break;
-            case "eng_armor_stand_opt": PureFPSConfig.fastArmorStands = en; break;
-            case "eng_biome_cache": PureFPSConfig.fastBiomeColors = en; break;
-            case "eng_smooth_lighting_zero": PureFPSConfig.zeroAllocSmoothLighting = en; break;
-            case "eng_quad_radix_sort": PureFPSConfig.fastWorldVertexSort = en; break;
-            case "eng_chunk_threads": PureFPSConfig.multiThreadedChunkBuild = en; break;
-            case "eng_skin_pacing": PureFPSConfig.asyncSkinUploadPacing = en; break;
-            case "eng_distant_glint": PureFPSConfig.limitDistantGlint = en; break;
-            case "eng_void_fog_skip": PureFPSConfig.skipVoidFogLoop = en; break;
-            case "eng_world_gc_guard": PureFPSConfig.disableWorldLoadGC = en; break;
-            case "eng_unfocused_saver": PureFPSConfig.unfocusedFpsLimiter = en; break;
-            default: break;
+            case "eng_armor_stand_opt": PureFPSConfig.fastArmorStands = en; profileField = true; break;
+            case "eng_biome_cache": PureFPSConfig.fastBiomeColors = en; profileField = true; break;
+            case "eng_smooth_lighting_zero": PureFPSConfig.zeroAllocSmoothLighting = en; profileField = true; break;
+            case "eng_quad_radix_sort": PureFPSConfig.fastWorldVertexSort = en; profileField = true; break;
+            case "eng_chunk_threads": PureFPSConfig.multiThreadedChunkBuild = en; profileField = true; break;
+            case "eng_skin_pacing": PureFPSConfig.asyncSkinUploadPacing = en; profileField = true; break;
+            case "eng_distant_glint": PureFPSConfig.limitDistantGlint = en; profileField = true; break;
+            case "eng_void_fog_skip": PureFPSConfig.skipVoidFogLoop = en; profileField = true; break;
+            case "eng_world_gc_guard": PureFPSConfig.disableWorldLoadGC = en; profileField = true; break;
+            case "eng_unfocused_saver": PureFPSConfig.unfocusedFpsLimiter = en; profileField = true; break;
+            default:
+                mapped = false;
+                break;
         }
-        PureFPSConfig.markDirty();
+        if (mapped) {
+            if (profileField && !loadingConfig) {
+                PureFPSConfig.refreshProfileAfterManualEdit();
+            }
+            PureFPSConfig.markDirty();
+        }
     }
 
     private static void pushEngineSettingsToPureConfig() {
-        PureFPSConfig.maxEntityRenderDistance = Math.round(num("eng_entity_culling", "max_dist", PureFPSConfig.maxEntityRenderDistance));
-        PureFPSConfig.entityOcclusionCulling = bool("eng_entity_culling", "occlusion", PureFPSConfig.entityOcclusionCulling);
-        PureFPSConfig.maxItemFrameDistance = Math.round(num("eng_item_frame_opt", "max_dist", PureFPSConfig.maxItemFrameDistance));
-        PureFPSConfig.maxTileEntityRenderDistance = Math.round(num("eng_tile_culling", "max_dist", PureFPSConfig.maxTileEntityRenderDistance));
-        PureFPSConfig.maxParticlesPerLayer = Math.round(num("eng_particle_engine", "max_particles", PureFPSConfig.maxParticlesPerLayer));
-        PureFPSConfig.chunkWorkerThreads = Math.round(num("eng_chunk_threads", "threads", PureFPSConfig.chunkWorkerThreads));
-        PureFPSConfig.unfocusedFpsLimit = Math.round(num("eng_unfocused_saver", "fps_cap", PureFPSConfig.unfocusedFpsLimit));
-        boolean prevDwmSafe = PureFPSConfig.borderlessDwmSafe;
-        PureFPSConfig.borderlessDwmSafe = bool("wld_borderless", "dwm_safe_plus1", PureFPSConfig.borderlessDwmSafe);
-        if (!loadingConfig && prevDwmSafe != PureFPSConfig.borderlessDwmSafe && PureFPSConfig.isBorderlessMode()) {
-            applyDisplayModeLiveIfCreated("borderless");
+        boolean changed = false;
+        boolean profileChanged = false;
+
+        int nextMaxEnt = Math.round(num("eng_entity_culling", "max_dist", PureFPSConfig.maxEntityRenderDistance));
+        if (PureFPSConfig.maxEntityRenderDistance != nextMaxEnt) {
+            PureFPSConfig.maxEntityRenderDistance = nextMaxEnt;
+            changed = true;
+            profileChanged = true;
         }
-        PureFPSConfig.blackHoleMenuSound = bool("wld_custom_main_menu", "black_hole_sound", PureFPSConfig.blackHoleMenuSound);
-        PureFPSConfig.markDirty();
+        // FIX G2 : ne jamais réactiver entityOcclusionCulling quand eng_entity_culling est OFF
+        boolean nextEntOcc = isOn("eng_entity_culling") && bool("eng_entity_culling", "occlusion", true);
+        if (PureFPSConfig.entityOcclusionCulling != nextEntOcc) {
+            PureFPSConfig.entityOcclusionCulling = nextEntOcc;
+            changed = true;
+            profileChanged = true;
+        }
+        int nextItemFrameDist = Math.round(num("eng_item_frame_opt", "max_dist", PureFPSConfig.maxItemFrameDistance));
+        if (PureFPSConfig.maxItemFrameDistance != nextItemFrameDist) {
+            PureFPSConfig.maxItemFrameDistance = nextItemFrameDist;
+            changed = true;
+            profileChanged = true;
+        }
+        int nextTileDist = Math.round(num("eng_tile_culling", "max_dist", PureFPSConfig.maxTileEntityRenderDistance));
+        if (PureFPSConfig.maxTileEntityRenderDistance != nextTileDist) {
+            PureFPSConfig.maxTileEntityRenderDistance = nextTileDist;
+            changed = true;
+            profileChanged = true;
+        }
+        int nextMaxPart = Math.round(num("eng_particle_engine", "max_particles", PureFPSConfig.maxParticlesPerLayer));
+        if (PureFPSConfig.maxParticlesPerLayer != nextMaxPart) {
+            PureFPSConfig.maxParticlesPerLayer = nextMaxPart;
+            changed = true;
+            profileChanged = true;
+        }
+        int nextChunkThreads = Math.round(num("eng_chunk_threads", "threads", PureFPSConfig.chunkWorkerThreads));
+        if (PureFPSConfig.chunkWorkerThreads != nextChunkThreads) {
+            PureFPSConfig.chunkWorkerThreads = nextChunkThreads;
+            changed = true;
+            profileChanged = true;
+        }
+        int nextUnfocusedCap = Math.round(num("eng_unfocused_saver", "fps_cap", PureFPSConfig.unfocusedFpsLimit));
+        if (PureFPSConfig.unfocusedFpsLimit != nextUnfocusedCap) {
+            PureFPSConfig.unfocusedFpsLimit = nextUnfocusedCap;
+            changed = true;
+            profileChanged = true;
+        }
+        boolean nextDwmSafe = bool("wld_borderless", "dwm_safe_plus1", PureFPSConfig.borderlessDwmSafe);
+        if (PureFPSConfig.borderlessDwmSafe != nextDwmSafe) {
+            PureFPSConfig.borderlessDwmSafe = nextDwmSafe;
+            changed = true;
+            if (!loadingConfig && PureFPSConfig.isBorderlessMode()) {
+                applyDisplayModeLiveIfCreated("borderless");
+            }
+        }
+        boolean nextBhSound = bool("wld_custom_main_menu", "black_hole_sound", PureFPSConfig.blackHoleMenuSound);
+        if (PureFPSConfig.blackHoleMenuSound != nextBhSound) {
+            PureFPSConfig.blackHoleMenuSound = nextBhSound;
+            changed = true;
+        }
+        boolean nextZoomSmooth = bool("pvp_zoom", "cinematic_cam", PureFPSConfig.zoomSmoothCamera);
+        if (PureFPSConfig.zoomSmoothCamera != nextZoomSmooth) {
+            PureFPSConfig.zoomSmoothCamera = nextZoomSmooth;
+            changed = true;
+        }
+        boolean nextToggleSprint = isOn("pvp_toggle_sprint") && bool("pvp_toggle_sprint", "sprint_on", true);
+        if (PureFPSConfig.toggleSprint != nextToggleSprint) {
+            PureFPSConfig.toggleSprint = nextToggleSprint;
+            changed = true;
+        }
+        boolean nextNoHurtCam = isOn("pvp_no_hurtcam") && num("pvp_no_hurtcam", "shake_pct", 0.0F) <= 1.0F;
+        if (PureFPSConfig.noHurtCam != nextNoHurtCam) {
+            PureFPSConfig.noHurtCam = nextNoHurtCam;
+            changed = true;
+        }
+        boolean nextTransparentChat = isOn("hyp_chat_pro") && bool("hyp_chat_pro", "transparent_bg", false);
+        if (PureFPSConfig.transparentChat != nextTransparentChat) {
+            PureFPSConfig.transparentChat = nextTransparentChat;
+            changed = true;
+        }
+        boolean nextTransparentTags = isOn("vis_nametags") && bool("vis_nametags", "transparent_bg", false);
+        if (PureFPSConfig.transparentNametags != nextTransparentTags) {
+            PureFPSConfig.transparentNametags = nextTransparentTags;
+            changed = true;
+        }
+
+        if (profileChanged && !loadingConfig) {
+            PureFPSConfig.refreshProfileAfterManualEdit();
+        }
+        if (changed) {
+            PureFPSConfig.markDirty();
+        }
+    }
+
+    private static void resetFreelookStateImmediate() {
+        if (MashFlags.freelookActive) {
+            try {
+                Minecraft mc = Minecraft.getMinecraft();
+                if (mc != null && mc.gameSettings != null && MashFlags.freelookSavedThirdPerson >= 0) {
+                    mc.gameSettings.thirdPersonView = MashFlags.freelookSavedThirdPerson;
+                }
+            } catch (Exception | LinkageError ignored) {
+            }
+        }
+        MashFlags.freelookActive = false;
+        MashFlags.freelookYaw = 0.0F;
+        MashFlags.freelookPitch = 0.0F;
+        MashFlags.prevFreelookYaw = 0.0F;
+        MashFlags.prevFreelookPitch = 0.0F;
+        MashFlags.freelookSavedThirdPerson = -1;
     }
 
     private static void applyDisplayModeLiveIfCreated(String mode) {
@@ -699,7 +865,9 @@ public final class MashModules {
         MashFlags.crosshairColor = rawCol("pvp_crosshair", "color", 0xFFFFFFFF);
         MashFlags.crosshairChroma = isChroma("pvp_crosshair", "color");
         MashFlags.crosshairHighlightEntity = bool("pvp_crosshair", "target_highlight", true);
-        MashFlags.crosshairTargetColor = col("pvp_crosshair", "target_col", now, 0xFFF87171);
+        MashFlags.crosshairTargetColor = rawCol("pvp_crosshair", "target_col", 0xFFF87171);
+        MashFlags.crosshairTargetChroma = isChroma("pvp_crosshair", "target_col");
+        MashFlags.crosshairF3Axes = isOn("vis_crosshair_f3");
         MashFlags.crosshairDynamicSpread = bool("pvp_crosshair", "dynamic_spread", true);
         MashFlags.crosshairShowInThirdPerson = bool("pvp_crosshair", "show_f5", false);
 
@@ -732,11 +900,16 @@ public final class MashModules {
         // Toggle Sprint & Sneak
         MashFlags.toggleSprintEnabled = isOn("pvp_toggle_sprint") && bool("pvp_toggle_sprint", "sprint_on", true);
         MashFlags.toggleSneakEnabled = isOn("pvp_toggle_sprint") && bool("pvp_toggle_sprint", "sneak_on", false);
+        MashFlags.toggleSprintFlyKeep = bool("pvp_toggle_sprint", "fly_keep", true);
+        if (!MashFlags.toggleSneakEnabled) {
+            MashFlags.sneakerActive = false;
+        }
         PureFPSConfig.toggleSprint = MashFlags.toggleSprintEnabled;
 
-        // Low Fire, HurtCam, Viewmodel, HitColor
+        // Low Fire, HurtCam, Viewmodel, HitColor & Gameplay PvP
         MashFlags.lowFireEnabled = isOn("pvp_low_fire");
         MashFlags.lowFireOffset = num("pvp_low_fire", "fire_height", -0.26F);
+        MashFlags.lowFireHideCreative = isOn("pvp_low_fire") && bool("pvp_low_fire", "hide_creative", true);
         PureFPSConfig.lowFire = MashFlags.lowFireEnabled;
 
         MashFlags.hurtCamCustom = isOn("pvp_no_hurtcam");
@@ -752,16 +925,37 @@ public final class MashModules {
         MashFlags.hitColorEnabled = isOn("pvp_hit_color");
         MashFlags.hitColorArgb = rawCol("pvp_hit_color", "tint_col", 0x66FF2A2A);
         MashFlags.hitColorChroma = isChroma("pvp_hit_color", "tint_col");
+        MashFlags.hitColorTintArmor = bool("pvp_hit_color", "tint_armor", true);
         MashFlags.bowChargeIndicator = isOn("pvp_bow_charge_tint");
         MashFlags.criticalHealthVignette = isOn("pvp_damage_tint");
         MashFlags.criticalHealthThreshold = num("pvp_damage_tint", "hearts_thresh", 3.5F) * 2.0F;
 
+        MashFlags.oldAnimationsEnabled = isOn("pvp_old_animations");
+        MashFlags.hitboxEnabled = isOn("pvp_hitbox");
+        MashFlags.hitboxColorArgb = col("pvp_hitbox", "box_col", now, 0xFFFFFFFF);
+        MashFlags.hitboxEyeLine = bool("pvp_hitbox", "eye_line", true);
+        MashFlags.particlesMultEnabled = isOn("pvp_particles_mult");
+        MashFlags.particlesMultFactor = Math.max(1, Math.round(num("pvp_particles_mult", "mult", 2.0F)));
+        MashFlags.minimalBobbingEnabled = isOn("pvp_minimal_bobbing");
+        MashFlags.minimalBobbingScale = bool("pvp_minimal_bobbing", "keep_hand", true) ? 0.35F : 0.0F;
+        MashFlags.cleanWaterOverlayEnabled = isOn("pvp_clean_water_overlay");
+        MashFlags.sprintParticlesDisabled = isOn("pvp_sprint_particles");
+        MashFlags.bowFovEnabled = isOn("pvp_bow_trajectory_fov");
+
+        boolean prevFreelookEnabled = MashFlags.freelookEnabled;
         MashFlags.freelookEnabled = isOn("pvp_freelook");
         MashFlags.freelookKeyCode = key("pvp_freelook", "keybind", Keyboard.KEY_LMENU);
+        MashFlags.freelookToggleMode = modeIdx("pvp_freelook", "mode", 0) == 1;
         MashFlags.freelookInvertY = bool("pvp_freelook", "invert_y", false);
+        if (!MashFlags.freelookEnabled && (MashFlags.freelookActive || prevFreelookEnabled)) {
+            resetFreelookStateImmediate();
+        }
 
         MashFlags.snaplookEnabled = isOn("pvp_snaplook");
         MashFlags.snaplookKeyCode = key("pvp_snaplook", "keybind", Keyboard.KEY_V);
+        if (!MashFlags.snaplookEnabled && MashFlags.snaplookActive) {
+            MashFlags.snaplookActive = false;
+        }
 
         MashFlags.autoSprintResume = isOn("wld_auto_sprint_resume") && bool("wld_auto_sprint_resume", "sync_movement", true);
         MashFlags.cursorLockFix = isOn("pvp_cursor_lock_fix");
@@ -770,6 +964,35 @@ public final class MashModules {
         MashFlags.fullbrightEnabled = isOn("vis_fullbright");
         MashFlags.fullbrightStrength = num("vis_fullbright", "brightness", 100.0F);
         PureFPSConfig.fullbright = MashFlags.fullbrightEnabled;
+
+        MashFlags.blockOverlayEnabled = isOn("vis_block_overlay");
+        MashFlags.blockOverlayColorArgb = col("vis_block_overlay", "line_col", now, 0xCCF5B85C);
+        MashFlags.blockOverlayLineWidth = num("vis_block_overlay", "line_width", 2.0F);
+        MashFlags.blockOverlayFill = bool("vis_block_overlay", "fill_faces", false);
+
+        boolean bossbarOn = isOn("vis_bossbar");
+        int bossbarMode = modeIdx("vis_bossbar", "mode", 0);
+        MashFlags.bossbarEnabled = bossbarOn && bossbarMode != 2;
+        MashFlags.bossbarScale = bossbarOn ? num("vis_bossbar", "scale", 1.0F) : 1.0F;
+
+        boolean fogOn = isOn("vis_fog_customizer");
+        float fogDensity = num("vis_fog_customizer", "density", 65.0F);
+        MashFlags.fogCustomizerEnabled = fogOn;
+        MashFlags.fogDisable = fogOn && fogDensity <= 0.5F;
+        MashFlags.fogStartScale = fogOn ? NanoUiRenderer.clamp(100.0F / Math.max(10.0F, fogDensity), 0.5F, 4.0F) : 1.0F;
+
+        MashFlags.skyColorEnabled = isOn("vis_sky_color");
+        MashFlags.skyColorArgb = col("vis_sky_color", "zenith", now, 0xFF78A7FF);
+
+        MashFlags.cloudHeightEnabled = isOn("vis_cloud_height");
+        MashFlags.cloudHeightValue = 128.0F + num("vis_cloud_height", "offset", 48.0F);
+
+        MashFlags.rainSplashDisabled = isOn("vis_rain_splash");
+        MashFlags.fireworksReduced = isOn("vis_fireworks_ctrl");
+        MashFlags.invShiftFixEnabled = isOn("vis_inv_shift_fix");
+        MashFlags.titlesScaleEnabled = isOn("vis_titles_scale");
+        MashFlags.titlesScaleFactor = num("vis_titles_scale", "scale", 0.75F);
+        MashFlags.hudSmoothFont = isOn("vis_gui_font_hd") && bool("vis_gui_font_hd", "hud_smooth", true);
 
         MashFlags.tntTimerEnabled = isOn("vis_tnt_timer");
         MashFlags.tntTimerDynamicColor = bool("vis_tnt_timer", "color_code", true);
@@ -784,14 +1007,25 @@ public final class MashModules {
         MashFlags.weatherChangerEnabled = isOn("vis_weather_changer");
         MashFlags.weatherMode = modeIdx("vis_weather_changer", "mode", 0);
 
-        MashFlags.tabPingNumbers = isOn("vis_tab_list") && bool("vis_tab_list", "numeric_ping", true);
+        boolean tabOn = isOn("vis_tab_list");
+        MashFlags.tabPingNumbers = tabOn && bool("vis_tab_list", "numeric_ping", true);
+        boolean tabHdr = !tabOn || bool("vis_tab_list", "show_header", true);
+        MashFlags.tabShowHeader = tabHdr;
+        MashFlags.tabShowFooter = tabHdr;
+
         MashFlags.scoreboardHidden = isOn("vis_scoreboard") && bool("vis_scoreboard", "hide_all", false);
         MashFlags.scoreboardHideNumbers = isOn("vis_scoreboard") && bool("vis_scoreboard", "hide_red_nums", true);
         MashFlags.scoreboardOffsetY = isOn("vis_scoreboard") ? Math.round(num("vis_scoreboard", "offset_y", 0.0F)) : 0;
 
-        MashFlags.chatTransparent = isOn("hyp_chat_pro") && bool("hyp_chat_pro", "transparent_bg", true);
-        MashFlags.chatTimestamps = isOn("hyp_chat_pro") && bool("hyp_chat_pro", "timestamps", false);
+        boolean chatOn = isOn("hyp_chat_pro");
+        MashFlags.chatTransparent = chatOn && bool("hyp_chat_pro", "transparent_bg", false);
+        MashFlags.chatTimestamps = chatOn && bool("hyp_chat_pro", "timestamps", false);
+        MashFlags.chatTextShadow = !chatOn || bool("hyp_chat_pro", "text_shadow", true);
         PureFPSConfig.transparentChat = MashFlags.chatTransparent;
+
+        MashFlags.compactJoinKeepFriends = bool("hyp_compact_join_leave", "keep_friends", true);
+        MashFlags.hypGgFilterEnabled = isOn("hyp_gg_filter");
+        MashFlags.hypGuildMotdCleanEnabled = isOn("hyp_guild_motd_clean");
 
         MashFlags.nickHiderEnabled = isOn("hyp_nick_hider");
         int nickIdx = modeIdx("hyp_nick_hider", "alias", 0);
@@ -833,11 +1067,24 @@ public final class MashModules {
         MashFlags.playerDetailDistSq = playerDetail * playerDetail;
 
         MashFlags.nametagShowOwnInF5 = isOn("vis_nametags") && bool("vis_nametags", "own_tag_f5", true);
+        MashFlags.nametagTextShadow = isOn("vis_nametags") && bool("vis_nametags", "text_shadow", true);
         PureFPSConfig.transparentNametags = isOn("vis_nametags") && bool("vis_nametags", "transparent_bg", false);
+
+        MashFlags.hideLobbyNpcTagsEnabled = isOn("hyp_hide_lobby_npcs_tags");
+        float holoDist = num("hyp_hide_lobby_npcs_tags", "max_dist", 24.0F);
+        MashFlags.hideLobbyNpcTagsMaxDistSq = holoDist * holoDist;
 
         MashFlags.hypChatTabs = isOn("hyp_chat_tabs");
         MashFlags.hypChatTabsAutoPrefix = bool("hyp_chat_tabs", "auto_prefix", true);
         MashFlags.hypChatTabsFilter = bool("hyp_chat_tabs", "filter_chat", true);
+
+        // World & Engine hot-path flags
+        MashFlags.asyncScreenshotsEnabled = isOn("wld_async_screenshots");
+        MashFlags.chunkBordersEnabled = isOn("wld_chunk_borders");
+        MashFlags.memoryCleanerEnabled = isOn("wld_memory_cleaner");
+        MashFlags.memoryCleanerThresholdPct = 82;
+        MashFlags.shopGlintOptEnabled = isOn("eng_menu_world_unload") && bool("eng_menu_world_unload", "shop_glint_opt", true);
+        MashFlags.fboLinearScale = bool("eng_fbo_blit_gl30", "linear_scale", true);
 
         // Flags audio & HUD hot-path (O(1) dans LowLatencyAudioConfigurator & MashHudRenderer)
         MashFlags.soundLimiterEnabled = isOn("wld_sound_limiter");
@@ -1190,6 +1437,7 @@ public final class MashModules {
 
         MOD_FREELOOK = regMod("pvp_freelook", "Freelook", "Rotation libre à 360° autour du joueur sans changer de cap", "freelook perspective 360 alt camera", MashCategory.PVP, true);
         MOD_FREELOOK.addSetting(new MashSetting.KeybindSetting("keybind", "Touche", "Maintenir pour activer la vue libre", Keyboard.KEY_LMENU));
+        MOD_FREELOOK.addSetting(new MashSetting.ModeSetting("mode", "Mode", "Maintenir la touche ou basculer ON/OFF", 0, "Maintenir", "Basculer"));
         MOD_FREELOOK.addSetting(new MashSetting.BooleanSetting("invert_y", "Inverser l'axe Y", "Inverse le mouvement vertical", false));
 
         m = regMod("pvp_snaplook", "Vue arrière", "Regarde derrière soi tant que la touche est maintenue", "snaplook rear view arriere", MashCategory.PVP, false);
@@ -1198,33 +1446,14 @@ public final class MashModules {
         MOD_BOW_CHARGE = regMod("pvp_bow_charge_tint", "Jauge d'arc", "Indicateur de tension sous le viseur en bandant un arc", "bow charge arc tension", MashCategory.PVP, true);
         MOD_BOW_CHARGE.addSetting(new MashSetting.NumberSetting("radius", "Rayon", "Écart autour du viseur", 10.0F, 5.0F, 24.0F, 1.0F, "px"));
 
-        m = regMod("pvp_shield_sword_pos", "Hauteur de parade", "Abaisse légèrement l'épée lors du clic droit", "sword block parade angle", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.NumberSetting("lower", "Abaissement", "Décalage vers le bas", 0.10F, 0.00F, 0.35F, 0.05F, ""));
-
         MOD_DAMAGE_TINT = regMod("pvp_damage_tint", "Alerte PV bas", "Vignette rouge discrète sous un seuil de vie", "damage tint low health vie critique", MashCategory.PVP, false);
         MOD_DAMAGE_TINT.addSetting(new MashSetting.NumberSetting("hearts_thresh", "Seuil", "Nombre de cœurs déclenchant l'alerte", 3.5F, 1.0F, 8.0F, 0.5F, " cœurs"));
-
-        m = regMod("pvp_rod_tracer_vis", "Flotteur de canne", "Ajuste la taille du bouchon de canne à pêche", "fishing rod canne flotteur", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.NumberSetting("scale", "Taille", "Échelle du flotteur", 1.15F, 0.8F, 1.6F, 0.05F, "x"));
-
-        m = regMod("pvp_potion_glint_col", "Reflet d'enchantement", "Couleur et intensité du reflet sur les objets enchantés", "glint color enchantement reflet", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.ColorSetting("col", "Couleur", "Teinte du reflet", 0xFFA855F7, false));
-        m.addSetting(new MashSetting.NumberSetting("strength", "Opacité", "Intensité du reflet", 75.0F, 10.0F, 100.0F, 5.0F, "%"));
 
         m = regMod("pvp_minimal_bobbing", "Mouvement de marche réduit", "Garde le mouvement du bras sans secouer le viseur", "minimal bobbing tremblement marche", MashCategory.PVP, true);
         m.addSetting(new MashSetting.BooleanSetting("keep_hand", "Animer la main", "Conserve le balancement du bras", true));
 
-        m = regMod("pvp_tall_grass_clear", "Contour herbes atténué", "Estompe la sélection des herbes hautes l'épée en main", "tall grass herbes fleurs", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.BooleanSetting("only_sword", "Épée uniquement", "Actif seulement avec une épée", true));
-
         m = regMod("pvp_sound_hit_confirm", "Son d'impact", "Ajuste la hauteur sonore des coups reçus et portés", "hit sound audio impact", MashCategory.PVP, false);
         m.addSetting(new MashSetting.NumberSetting("pitch", "Tonalité", "Hauteur du son", 1.0F, 0.7F, 1.4F, 0.05F, "x"));
-
-        m = regMod("pvp_team_marker", "Repère d'équipe", "Colore les indicateurs selon le cuir équipé", "team color equipe allie", MashCategory.PVP, true);
-        m.addSetting(new MashSetting.BooleanSetting("match_armor", "Lire l'armure cuir", "Détecte la teinte BedWars", true));
-
-        m = regMod("pvp_respawn_fast_ui", "Écran de mort atténué", "Réduit l'opacité rouge de l'écran de défaite", "death screen mort respawn", MashCategory.PVP, true);
-        m.addSetting(new MashSetting.NumberSetting("opacity", "Opacité", "Intensité du filtre rouge", 45.0F, 0.0F, 100.0F, 5.0F, "%"));
 
         m = regMod("pvp_cursor_lock_fix", "Recentrage souris", "Évite les à-coups caméra en fermant un inventaire", "raw mouse cursor jump fix", MashCategory.PVP, true);
         m.addSetting(new MashSetting.BooleanSetting("center_exact", "Centrage strict", "Replace le curseur au centre exact", true));
@@ -1235,17 +1464,11 @@ public final class MashModules {
         m = regMod("pvp_bow_trajectory_fov", "Sensibilité à l'arc", "Adoucit la vitesse de souris quand l'arc est tendu", "bow aim sensibilite arc", MashCategory.PVP, true);
         m.addSetting(new MashSetting.NumberSetting("damp", "Sensibilité", "Facteur appliqué en visée", 85.0F, 50.0F, 100.0F, 5.0F, "%"));
 
-        m = regMod("pvp_hotbar_lock", "Anti-drop d'arme", "Demande un double appui avant de jeter une épée", "slot lock drop sword protection", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.NumberSetting("delay_ms", "Délai double appui", "Fenêtre de confirmation", 450.0F, 200.0F, 1000.0F, 50.0F, "ms"));
-
         m = regMod("pvp_clean_water_overlay", "Eau claire", "Allège le filtre bleu sous l'eau", "clear water eau claire", MashCategory.PVP, true);
         m.addSetting(new MashSetting.NumberSetting("clarity", "Clarté", "Réduction de l'opacité sous-marine", 70.0F, 10.0F, 100.0F, 5.0F, "%"));
 
         m = regMod("pvp_clean_pumpkin", "Masque citrouille", "Masque ou atténue la texture de citrouille équipée", "pumpkin overlay citrouille", MashCategory.PVP, true);
         m.addSetting(new MashSetting.NumberSetting("opacity", "Opacité", "0% rend le masque invisible", 0.0F, 0.0F, 100.0F, 10.0F, "%"));
-
-        m = regMod("pvp_low_shield_fire_ext", "Fin de brûlure", "Bref repère visuel lorsque le feu s'éteint", "fire extinguish brulure", MashCategory.PVP, false);
-        m.addSetting(new MashSetting.BooleanSetting("flash_cool", "Repère bleu", "Affiche un léger contour bleu", true));
     }
 
     // =========================================================================
@@ -1295,21 +1518,9 @@ public final class MashModules {
         m = regMod("vis_item_physics", "Objets au sol", "Règle la rotation des objets jetés au sol", "item physics drops objets sol", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.NumberSetting("spin_speed", "Vitesse de rotation", "Facteur de rotation", 1.0F, 0.0F, 2.0F, 0.1F, "x"));
 
-        // 11..35 Visuel
-        m = regMod("vis_motion_blur", "Motion Blur", "Flou de mouvement léger lors des rotations rapides", "motion blur flou fluidite", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.NumberSetting("amount", "Intensité", "Force du flou", 25.0F, 5.0F, 70.0F, 5.0F, "%"));
-
-        m = regMod("vis_menu_blur", "Fond des menus", "Assombrit l'arrière-plan dans les coffres et inventaires", "menu background blur inventaire", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("darkness", "Opacité", "Niveau d'assombrissement", 70.0F, 0.0F, 100.0F, 5.0F, "%"));
-
+        // 11..24 Visuel
         m = regMod("vis_inv_shift_fix", "Inventaire centré", "Empêche les effets de potion de décaler l'inventaire", "inventory shift potion centre", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.BooleanSetting("keep_badges", "Afficher les effets", "Garde la liste des potions à gauche", true));
-
-        m = regMod("vis_scrollable_tooltips", "Infobulles défilantes", "Fait défiler les longues descriptions d'objets à la molette", "scrollable tooltips descriptions skyblock", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("speed", "Vitesse", "Pixels par cran de molette", 14.0F, 6.0F, 32.0F, 2.0F, "px"));
-
-        m = regMod("vis_clear_glass", "Verre net", "Améliore la netteté des vitres à distance", "clear glass verre vitres", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.BooleanSetting("tinted", "Verres teintés", "Inclut les vitres colorées", true));
 
         m = regMod("vis_sky_color", "Couleur du ciel", "Personnalise la teinte supérieure du ciel", "sky color couleur ciel", MashCategory.VISUAL, false);
         m.addSetting(new MashSetting.ColorSetting("zenith", "Couleur", "Teinte au zénith", 0xFF78A7FF, false));
@@ -1317,29 +1528,11 @@ public final class MashModules {
         m = regMod("vis_fog_customizer", "Brouillard", "Recule ou réduit le brouillard de distance", "fog brouillard distance", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.NumberSetting("density", "Densité", "0% supprime le brouillard", 65.0F, 0.0F, 120.0F, 5.0F, "%"));
 
-        m = regMod("vis_hurt_flash_sky", "Sans flash d'orage", "Coupe les éclairs blancs plein écran pendant l'orage", "lightning flash foudre orage", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.BooleanSetting("keep_bolt", "Garder l'éclair", "Affiche toujours l'éclair 3D", true));
-
-        m = regMod("vis_void_tint", "Horizon du vide", "Supprime la bande noire sous Y=60 en SkyWars et BedWars", "void sky horizon vide noir", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.BooleanSetting("smooth_horizon", "Ciel continu", "Unifie la couleur de l'horizon", true));
-
-        m = regMod("vis_glint_particles", "Particules ambiantes", "Réduit les particules de portails et tables d'enchantement", "enchant portal particles", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.NumberSetting("rate", "Quantité", "Particules conservées", 50.0F, 10.0F, 100.0F, 10.0F, "%"));
-
-        m = regMod("vis_saturation_color", "Contraste UI", "Ajuste la netteté des textes d'interface", "vibrance contrast eclat", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.NumberSetting("contrast", "Contraste", "Niveau de contraste", 100.0F, 80.0F, 120.0F, 5.0F, "%"));
-
         m = regMod("vis_vignette_ctrl", "Sans vignette", "Désactive l'assombrissement des coins d'écran", "vignette coins sombres fps", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.BooleanSetting("keep_border_warn", "Alerte bordure", "Garde l'indicateur rouge WorldBorder", true));
 
         m = regMod("vis_titles_scale", "Taille des titres", "Réduit les annonces centrales du serveur", "titles scale sous-titres annonces", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.NumberSetting("scale", "Échelle", "Facteur de taille", 0.75F, 0.30F, 1.10F, 0.05F, "x"));
-
-        m = regMod("vis_hotbar_style", "Numéros de slots", "Affiche les raccourcis 1 à 9 sur la hotbar", "hotbar style slots", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.BooleanSetting("slot_numbers", "Numéros 1-9", "Affiche le chiffre dans chaque case", true));
-
-        m = regMod("vis_xp_bar_clean", "Couleur niveau XP", "Personnalise la couleur du numéro d'expérience", "xp bar experience", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.ColorSetting("num_col", "Couleur", "Couleur du chiffre", 0xFF80FF20, false));
 
         m = regMod("vis_crosshair_f3", "Axes F3 réduits", "Réduit la taille du repère XYZ en mode F3", "f3 crosshair axes", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.NumberSetting("scale", "Échelle", "Taille des axes", 0.70F, 0.30F, 1.00F, 0.05F, "x"));
@@ -1359,12 +1552,6 @@ public final class MashModules {
         m = regMod("vis_bed_hide_plates", "Portée des panneaux", "Affiche le texte des pancartes uniquement de près", "signs text panneaux pancartes", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.NumberSetting("read_dist", "Distance de lecture", "Portée du texte", 24.0F, 8.0F, 64.0F, 2.0F, "m"));
 
-        m = regMod("vis_beacon_beam", "Faisceau de balise", "Permet de masquer le rayon vertical des balises", "beacon beam balise rayon", MashCategory.VISUAL, false);
-        m.addSetting(new MashSetting.BooleanSetting("hide_beam", "Masquer le rayon", "Cache uniquement le faisceau", false));
-
-        m = regMod("vis_falling_blocks", "Blocs en chute", "Allège le rendu du sable et du gravier en chute", "falling sand gravel blocs", MashCategory.VISUAL, true);
-        m.addSetting(new MashSetting.BooleanSetting("fast_light", "Lumière directe", "Évite le recalcul par tick", true));
-
         m = regMod("vis_fireworks_ctrl", "Feux d'artifice limités", "Plafonne les particules de feux d'artifice", "fireworks victoire lag particules", MashCategory.VISUAL, true);
         m.addSetting(new MashSetting.NumberSetting("cap_pct", "Plafond", "Particules affichées", 40.0F, 10.0F, 100.0F, 10.0F, "%"));
 
@@ -1381,7 +1568,7 @@ public final class MashModules {
     }
 
     // =========================================================================
-    // 4. 25 MODULES HYPIXEL & CHAT
+    // 4. 12 MODULES HYPIXEL & CHAT
     // =========================================================================
     private static void registerAll25HypixelModules() {
         MashModule m;
@@ -1399,65 +1586,23 @@ public final class MashModules {
         m.addSetting(new MashSetting.ModeSetting("phrase", "Message", "Formule affichée", 0, "gg", "gf", "Good Game"));
         m.addSetting(new MashSetting.NumberSetting("delay_s", "Délai", "Attente après la fin de partie", 1.2F, 0.5F, 3.0F, 0.1F, "s"));
 
-        m = regMod("hyp_autotip_reminder", "Rappel Karma", "Notification périodique discrète en session longue", "autotip karma hypixel", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.NumberSetting("interval_min", "Intervalle", "Minutes entre deux rappels", 15.0F, 5.0F, 60.0F, 5.0F, "m"));
-
         MOD_NICK_HIDER = regMod("hyp_nick_hider", "Nick Hider", "Remplace votre pseudo à l'écran", "nick hider streamer pseudo cache", MashCategory.HYPIXEL, false);
         MOD_NICK_HIDER.addSetting(new MashSetting.ModeSetting("alias", "Alias", "Nom affiché localement", 0, "MashPlayer", "Vous", "Mash", "Joueur"));
 
         m = regMod("hyp_levelhead_tab", "Couleur Ping Tab", "Colore le ping des joueurs selon leur latence", "ping color tablist latence", MashCategory.HYPIXEL, true);
         m.addSetting(new MashSetting.NumberSetting("good_ms", "Seuil vert", "Latence affichée en vert", 55.0F, 20.0F, 100.0F, 5.0F, "ms"));
 
-        m = regMod("hyp_bedwars_team_color", "Couleur d'équipe BedWars", "Aligne les repères HUD sur la couleur de votre équipe", "bedwars team sync couleur lit", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.BooleanSetting("auto_detect", "Détection auto", "Lit la couleur de l'armure équipée", true));
-
         MOD_UHC_OVERLAY = regMod("hyp_uhc_overlay", "UHC Overlay", "Agrandit légèrement les pommes d'or et lingots au sol", "uhc overlay golden apple or", MashCategory.HYPIXEL, false);
         MOD_UHC_OVERLAY.addSetting(new MashSetting.NumberSetting("scale", "Échelle", "Taille au sol", 1.35F, 1.05F, 1.80F, 0.05F, "x"));
-
-        m = regMod("hyp_skywars_perk_timer", "Minuteur Force", "Met en valeur l'effet Force après une élimination", "skywars bulldozer strength force", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.NumberSetting("warn_s", "Durée", "Secondes suivies", 5.0F, 2.0F, 10.0F, 1.0F, "s"));
-
-        m = regMod("hyp_bridge_goal_alert", "Limite de hauteur", "Avertit à l'approche de la hauteur maximale de blocs", "build height limit bridge bedwars", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.NumberSetting("warn_margin", "Marge", "Blocs avant le plafond", 5.0F, 2.0F, 15.0F, 1.0F, "m"));
-
-        m = regMod("hyp_chat_copy", "Copie du chat", "Copie proprement un message dans le presse-papiers", "chat copy copier presse-papiers", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.BooleanSetting("strip_colors", "Sans codes couleur", "Retire les préfixes de formatage", true));
 
         m = regMod("hyp_compact_join_leave", "Filtre connexions lobby", "Masque les annonces d'entrée dans les lobbys", "lobby join spam filtre", MashCategory.HYPIXEL, false);
         m.addSetting(new MashSetting.BooleanSetting("keep_friends", "Garder amis et groupe", "Affiche toujours vos coéquipiers", true));
 
-        m = regMod("hyp_friend_highlight", "Mention du pseudo", "Surligne les messages contenant votre nom", "mention highlight ping pseudo", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.ColorSetting("col", "Couleur", "Couleur de mise en valeur", 0xFFF5B85C, false));
-
-        m = regMod("hyp_party_chat_badge", "Canaux Groupe & Guilde", "Distingue les messages d'équipe du chat global", "party guild chat canal", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.BooleanSetting("bold_tag", "Préfixe marqué", "Accentue le nom du canal", true));
-
         m = regMod("hyp_mystery_dust_mute", "Sons de lobby réduits", "Baisse le volume des effets cosmétiques dans les lobbys", "lobby sounds mute coffres", MashCategory.HYPIXEL, false);
         m.addSetting(new MashSetting.NumberSetting("vol", "Volume", "Niveau sonore en lobby", 25.0F, 0.0F, 100.0F, 5.0F, "%"));
 
-        m = regMod("hyp_bed_destroy_alert", "Alerte lit détruit", "Décale l'annonce de lit détruit hors du viseur", "bed destroyed lit detruit", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.NumberSetting("y_shift", "Décalage Y", "Position au-dessus du centre", -28.0F, -60.0F, 0.0F, 4.0F, "px"));
-
-        m = regMod("hyp_sumo_border_warn", "Bordure d'arène", "Repère visuel près du bord en Sumo et Bridge", "sumo edge border vide", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.NumberSetting("dist", "Distance", "Blocs avant le vide", 1.5F, 0.5F, 3.0F, 0.25F, "m"));
-
-        m = regMod("hyp_quick_play_menu", "Commandes rapides", "Raccourci vers les commandes fréquentes hors combat", "quickplay lobby hub commande", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.ModeSetting("default_cmd", "Commande", "Action sélectionnée", 0, "/lobby", "/rejoin", "/who"));
-
         m = regMod("hyp_hide_lobby_npcs_tags", "Portée hologrammes", "Limite la distance d'affichage des textes flottants en lobby", "holograms armorstand lobby fps", MashCategory.HYPIXEL, true);
         m.addSetting(new MashSetting.NumberSetting("max_dist", "Portée max", "Distance en blocs", 24.0F, 8.0F, 48.0F, 2.0F, "m"));
-
-        m = regMod("hyp_kill_counter", "Compteur de kills", "Suit vos éliminations durant la session", "kills counter eliminations stats", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.BooleanSetting("reset_world", "Par partie", "Remet à zéro au changement de carte", false));
-
-        m = regMod("hyp_winstreak_tracker", "Série de victoires", "Suit votre série de parties gagnées en local", "winstreak serie victoires", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.BooleanSetting("toast_milestone", "Palier tous les 5", "Affiche un repère tous les 5 gains", true));
-
-        m = regMod("hyp_chat_search", "Filtre mot-clé", "Met en couleur les messages ciblés dans le chat", "chat filter search mot cle", MashCategory.HYPIXEL, false);
-        m.addSetting(new MashSetting.ColorSetting("hl_col", "Couleur", "Teinte du mot-clé", 0xFF38BDF8, false));
-
-        m = regMod("hyp_anti_portal_trap_ui", "Chat dans les portails", "Garde le chat et l'inventaire utilisables dans un portail", "portal chat gui nether", MashCategory.HYPIXEL, true);
-        m.addSetting(new MashSetting.BooleanSetting("reduce_wobble", "Réduire la distorsion", "Atténue l'ondulation violette", true));
 
         m = regMod("hyp_tablist_ping_sort_col", "Seuil ping élevé", "Règle la limite au-delà de laquelle le ping passe en rouge", "ping thresholds seuils ms", MashCategory.HYPIXEL, true);
         m.addSetting(new MashSetting.NumberSetting("red_ms", "Seuil rouge", "Latence haute en ms", 150.0F, 80.0F, 300.0F, 10.0F, "ms"));
@@ -1470,7 +1615,7 @@ public final class MashModules {
     }
 
     // =========================================================================
-    // 5. 20 MODULES MONDE, FENÊTRE & AUDIO
+    // 5. 14 MODULES MONDE, FENÊTRE & AUDIO
     // =========================================================================
     private static void registerAll20WorldModules() {
         MashModule m;
@@ -1500,26 +1645,8 @@ public final class MashModules {
         m = regMod("wld_f3_enhancer", "Infos GPU dans F3", "Ajoute les compteurs de lots et de culling à l'écran F3", "f3 debug stats mash", MashCategory.WORLD, true);
         m.addSetting(new MashSetting.BooleanSetting("colored", "Couleurs", "Colore les valeurs clés", true));
 
-        m = regMod("wld_waypoints_local", "Coordonnées de mort", "Mémorise la position XYZ du dernier décès en Survie", "death coords waypoint mort", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.BooleanSetting("chat_print", "Noter dans le chat", "Affiche les coordonnées localement", true));
-
         m = regMod("wld_chunk_borders", "Bordures de chunks", "Affiche les limites 16x16 autour du joueur", "chunk borders grille 16x16", MashCategory.WORLD, false);
         m.addSetting(new MashSetting.ColorSetting("grid_col", "Couleur", "Couleur des lignes", 0xAA38BDF8, false));
-
-        m = regMod("wld_lighting_debug", "Seuil d'apparition mobs", "Indique les blocs assez sombres pour faire apparaître des monstres", "light spawn mobs survie", MashCategory.WORLD, false);
-        m.addSetting(new MashSetting.NumberSetting("thresh", "Seuil lumière", "Niveau maximal signalé", 7.0F, 0.0F, 11.0F, 1.0F, ""));
-
-        m = regMod("wld_horse_stats", "Stats des chevaux", "Affiche la vitesse et la hauteur de saut des montures", "horse stats cheval vitesse", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.NumberSetting("decimals", "Décimales", "Précision des nombres", 2.0F, 1.0F, 2.0F, 1.0F, ""));
-
-        m = regMod("wld_book_page_num", "Navigation livres", "Tourne les pages d'un livre avec les flèches du clavier", "book pages livre", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.BooleanSetting("arrow_nav", "Touches fléchées", "Gauche et droite changent de page", true));
-
-        m = regMod("wld_sign_search", "Fermeture rapide panneaux", "Valide un panneau directement avec Échap", "sign edit panneau", MashCategory.WORLD, true);
-        m.addSetting(new MashSetting.BooleanSetting("fast_close", "Validation Échap", "Ferme et enregistre d'un coup", true));
-
-        m = regMod("wld_disconnect_confirm", "Confirmation déconnexion", "Évite de quitter un serveur par erreur depuis Échap", "disconnect confirm securite", MashCategory.WORLD, false);
-        m.addSetting(new MashSetting.BooleanSetting("pvp_only", "Multijoueur seul", "Désactivé en Solo", true));
 
         m = regMod("wld_server_reconnect", "Bouton Reconnecter", "Permet de rejoindre à nouveau le dernier serveur", "reconnect serveur deconnecte", MashCategory.WORLD, true);
         m.addSetting(new MashSetting.NumberSetting("cooldown_s", "Délai", "Attente minimale avant reconnexion", 2.0F, 1.0F, 10.0F, 1.0F, "s"));

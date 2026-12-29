@@ -1,11 +1,14 @@
 package dev.purefps.core;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.module.MashFlags;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.item.EntityArmorStand;
+import net.minecraft.entity.player.EntityPlayer;
 import org.lwjgl.opengl.ContextCapabilities;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL15;
@@ -15,6 +18,7 @@ import org.lwjgl.opengl.GLContext;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.UUID;
 
 /**
  * Rendu ultra-rapide 1-passe et batchable des hologrammes / pseudos :
@@ -27,6 +31,8 @@ import java.nio.ByteOrder;
 public final class FastNametagRenderer {
 
     static final float NAMETAG_SCALE = 0.02666667F;
+    // Dans le repère billboard (V * M = diag(+s, -s, -s)), un décalage Z négatif rapproche le texte de la caméra devant le fond.
+    static final float TEXT_Z_OFFSET = -0.04F;
     private static final float DEG_TO_RAD = (float) (Math.PI / 180.0D);
     private static final boolean IS_LITTLE_ENDIAN = (ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN);
 
@@ -180,6 +186,29 @@ public final class FastNametagRenderer {
         labelQueueCount = 0;
     }
 
+    /**
+     * Retourne true si l'étiquette d'un hologramme (ArmorStand) ou d'un PNJ de lobby (UUID v2)
+     * dépasse la portée configurée par le module hyp_hide_lobby_npcs_tags.
+     */
+    public static boolean isLobbyNpcTagCulled(Entity entity, double distSq) {
+        if (!PureFPSConfig.enabled || !MashFlags.hideLobbyNpcTagsEnabled || entity == null) {
+            return false;
+        }
+        float maxDistSq = MashFlags.hideLobbyNpcTagsMaxDistSq;
+        if (!Float.isFinite(maxDistSq) || maxDistSq < 0.0F
+                || !Double.isFinite(distSq) || distSq <= (double) maxDistSq) {
+            return false;
+        }
+        if (entity instanceof EntityArmorStand) {
+            return entity.isInvisible() || entity.getAlwaysRenderNameTag();
+        }
+        if (entity instanceof EntityPlayer) {
+            UUID id = entity.getUniqueID();
+            return id != null && id.version() == 2;
+        }
+        return false;
+    }
+
     public static void renderSinglePassLabel(
             Entity entity,
             String str,
@@ -215,6 +244,9 @@ public final class FastNametagRenderer {
         }
         double distSq = entity.getDistanceSqToEntity(renderManager.livingPlayer);
         if (!Double.isFinite(distSq) || distSq > (double) maxDistance * (double) maxDistance) {
+            return;
+        }
+        if (isLobbyNpcTagCulled(entity, distSq)) {
             return;
         }
 
@@ -300,9 +332,13 @@ public final class FastNametagRenderer {
         float viewY = Float.isFinite(first.viewY) ? first.viewY : 0.0F;
         float viewX = Float.isFinite(first.viewX) ? first.viewX : 0.0F;
         boolean drawBg = !PureFPSConfig.transparentNametags;
+        boolean drawShadow = MashFlags.nametagTextShadow;
         boolean useCpuTransform = PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer;
 
         BASIS.update(viewY, viewX, NAMETAG_SCALE);
+
+        // Barrière défensive : vider tout texte 2D/3D en attente avant d'empiler la matrice billboard
+        FastFontBatcher.flushIfPending();
 
         GlStateManager.pushMatrix();
         try {
@@ -310,6 +346,8 @@ public final class FastNametagRenderer {
             GlStateManager.rotate(viewX, 1.0F, 0.0F, 0.0F);
             GlStateManager.scale(-NAMETAG_SCALE, -NAMETAG_SCALE, NAMETAG_SCALE);
             GlStateManager.disableLighting();
+            GlStateManager.enableAlpha();
+            GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
             GlStateManager.enableBlend();
             GlStateManager.tryBlendFuncSeparate(770, 771, 1, 771);
             GlStateManager.enableDepth();
@@ -336,8 +374,9 @@ public final class FastNametagRenderer {
             }
 
             // Passe 2 : tout le texte groupé via FastFontBatcher (1 seul draw ASCII pour tous les labels)
+            // Avec ombre activée, depthMask(false) évite tout Z-fighting 3D entre passe ombre et avant-plan
             GlStateManager.enableDepth();
-            GlStateManager.depthMask(true);
+            GlStateManager.depthMask(!drawShadow);
             if (useCpuTransform) {
                 FastFontBatcher.beginOuterBatch();
                 try {
@@ -346,13 +385,19 @@ public final class FastNametagRenderer {
                         float sneakYOff = e.sneaking ? 9.374999F : 0.0F;
                         float lx = BASIS.projectX(e.ox, e.oy, e.oz);
                         float ly = BASIS.projectY(e.ox, e.oy, e.oz) + sneakYOff;
-                        float lz = BASIS.projectZ(e.ox, e.oy, e.oz);
+                        float lz = BASIS.projectZ(e.ox, e.oy, e.oz) + TEXT_Z_OFFSET;
+                        int textColor = e.sneaking ? 0x20FFFFFF : -1;
                         FastFontBatcher.setCpuTransform(lx, ly, lz, 1.0F);
-                        fr.drawString(e.text, -e.halfWidth, e.yOffset, e.sneaking ? 0x20FFFFFF : -1);
+                        if (drawShadow) {
+                            fr.drawStringWithShadow(e.text, (float) (-e.halfWidth), (float) e.yOffset, textColor);
+                        } else {
+                            fr.drawString(e.text, -e.halfWidth, e.yOffset, textColor);
+                        }
                     }
                 } finally {
                     FastFontBatcher.clearCpuTransform();
                     FastFontBatcher.endOuterBatch();
+                    FastFontBatcher.flushIfPending();
                 }
             } else {
                 for (int i = start; i < end; i++) {
@@ -360,17 +405,26 @@ public final class FastNametagRenderer {
                     float sneakYOff = e.sneaking ? 9.374999F : 0.0F;
                     float lx = BASIS.projectX(e.ox, e.oy, e.oz);
                     float ly = BASIS.projectY(e.ox, e.oy, e.oz) + sneakYOff;
-                    float lz = BASIS.projectZ(e.ox, e.oy, e.oz);
+                    float lz = BASIS.projectZ(e.ox, e.oy, e.oz) + TEXT_Z_OFFSET;
+                    int textColor = e.sneaking ? 0x20FFFFFF : -1;
                     GlStateManager.pushMatrix();
                     try {
                         GlStateManager.translate(lx, ly, lz);
-                        fr.drawString(e.text, -e.halfWidth, e.yOffset, e.sneaking ? 0x20FFFFFF : -1);
+                        if (drawShadow) {
+                            fr.drawStringWithShadow(e.text, (float) (-e.halfWidth), (float) e.yOffset, textColor);
+                        } else {
+                            fr.drawString(e.text, -e.halfWidth, e.yOffset, textColor);
+                        }
+                        FastFontBatcher.flushIfPending();
                     } finally {
                         GlStateManager.popMatrix();
                     }
                 }
             }
         } finally {
+            FastFontBatcher.clearCpuTransform();
+            FastFontBatcher.flushIfPending();
+            GlStateCache.unbindVertexArray();
             bgBatchedVerts = 0;
             GlStateManager.enableDepth();
             GlStateManager.depthMask(true);
@@ -463,6 +517,7 @@ public final class FastNametagRenderer {
             }
             drawBgClientArrays(buf, verts, byteLen);
         } finally {
+            GlStateCache.unbindVertexArray();
             buf.clear();
         }
     }

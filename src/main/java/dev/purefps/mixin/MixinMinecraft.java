@@ -14,6 +14,7 @@ import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.renderer.EntityRenderer;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.client.settings.GameSettings;
+import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.client.stream.IStream;
 import net.minecraft.util.Session;
 import org.apache.logging.log4j.Logger;
@@ -81,6 +82,9 @@ public abstract class MixinMinecraft {
 
     @Unique
     private long purefps$profTickStart = 0L;
+
+    @Unique
+    private boolean purefps$gpuPacerWasActive = false;
 
     /**
      * Élimine le point de synchronisation bloquant glGetError() appelé 2 fois par frame ("Pre render" / "Post render")
@@ -227,6 +231,8 @@ public abstract class MixinMinecraft {
             this.gameSettings.fullScreen = false;
         }
         PureFPSConfig.save();
+        dev.purefps.module.MashModules.syncFromPureConfig();
+        dev.purefps.module.MashModules.saveNow();
         ci.cancel();
     }
 
@@ -282,6 +288,22 @@ public abstract class MixinMinecraft {
                 LiveFrameProfiler.addRunTickNs(System.nanoTime() - start);
             }
         }
+    }
+
+    @Redirect(
+            method = "runTick",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/settings/KeyBinding;isPressed()Z")
+    )
+    private boolean purefps$blockPerspectiveToggleDuringFreelook(KeyBinding keyBinding) {
+        boolean pressed = keyBinding.isPressed();
+        if (pressed
+                && this.gameSettings != null
+                && keyBinding == this.gameSettings.keyBindTogglePerspective
+                && PureFPSConfig.enabled
+                && (dev.purefps.module.MashFlags.freelookActive || dev.purefps.module.MashFlags.snaplookActive)) {
+            return false;
+        }
+        return pressed;
     }
 
     @Inject(method = "displayGuiScreen", at = @At("RETURN"))
@@ -384,8 +406,10 @@ public abstract class MixinMinecraft {
         }
         try { dev.purefps.core.SkyColorCache.invalidate(); } catch (Throwable ignored) {}
         try { dev.purefps.core.RenderHelperCache.reset(); } catch (Throwable ignored) {}
-        dev.purefps.module.MashModules.saveNow();
+        try { dev.purefps.client.ClientEventBridge.restoreTransientCameraPerspectives((Minecraft) (Object) this); } catch (Throwable ignored) {}
+        try { dev.purefps.client.ZoomController.reset((Minecraft) (Object) this); } catch (Throwable ignored) {}
         PureFPSConfig.save();
+        dev.purefps.module.MashModules.saveNow();
     }
 
     @Redirect(
@@ -457,21 +481,24 @@ public abstract class MixinMinecraft {
             at = @At("HEAD")
     )
     private void purefps$clearCachesOnWorldChange(WorldClient worldClientIn, String loadingMessage, CallbackInfo ci) {
+        dev.purefps.client.ClientEventBridge.restoreTransientCameraPerspectives((Minecraft) (Object) this);
+        dev.purefps.client.ZoomController.reset((Minecraft) (Object) this);
         if (worldClientIn != null) {
             dev.purefps.client.audio.MashAudioEngine.updateMenuAmbientLoop(false);
-        } else {
-            dev.purefps.module.MashFlags.freelookActive = false;
         }
         dev.purefps.core.GlStateCache.invalidateAll();
         MenuUnloadManager.onWorldChangeOrUnload();
         dev.purefps.module.MashModules.saveAsyncIfDirty();
-        PureFPSConfig.saveIfDirty();
     }
 
     @Inject(method = "runGameLoop", at = @At("RETURN"))
     private void purefps$endFrameTelemetry(CallbackInfo ci) {
         if (PureFPSConfig.enabled && PureFPSConfig.gpuFramePacer) {
+            this.purefps$gpuPacerWasActive = true;
             GpuFramePacer.onFramePresented();
+        } else if (this.purefps$gpuPacerWasActive) {
+            this.purefps$gpuPacerWasActive = false;
+            GpuFramePacer.release();
         }
         PureFPSConfig.endFrameStats();
         if (LiveFrameProfiler.ENABLED) {

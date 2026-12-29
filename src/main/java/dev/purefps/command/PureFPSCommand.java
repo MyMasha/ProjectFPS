@@ -350,6 +350,8 @@ public class PureFPSCommand extends CommandBase {
                 PureFPSConfig.enabled = !PureFPSConfig.enabled;
                 PureFPSConfig.refreshProfileAfterManualEdit();
                 PureFPSConfig.save();
+                MashModules.syncFromPureConfig();
+                MashModules.saveNow();
                 reloadRenderersSafe();
                 boolean en = PureFPSConfig.isEnglish();
                 send(sender, "\u00a7f" + (en ? "Client & Optimizations: " : "Client & Optimisations : ")
@@ -607,8 +609,8 @@ public class PureFPSCommand extends CommandBase {
         }
 
         PureFPSConfig.refreshProfileAfterManualEdit();
+        PureFPSConfig.save();
         MashModules.saveNow();
-        PureFPSConfig.saveIfDirty();
 
         send(sender, "\u00a7f" + mod.getDisplayName() + " \u00a78(" + mod.getId() + ")\u00a77: "
                 + formatStateBadge(mod.isEnabled(), en));
@@ -620,8 +622,8 @@ public class PureFPSCommand extends CommandBase {
             all.get(i).resetDefaults();
         }
         PureFPSConfig.resetToDefaults(true);
-        MashModules.syncFromPureConfig();
         PureFPSConfig.save();
+        MashModules.syncFromPureConfig();
         MashModules.saveNow();
         reloadRenderersSafe();
 
@@ -726,8 +728,9 @@ public class PureFPSCommand extends CommandBase {
 
     private static void applyAndNotify(ICommandSender sender, PureFPSProfile profile) {
         PureFPSConfig.applyProfile(profile, true);
-        MashModules.syncFromPureConfig();
         PureFPSConfig.save();
+        MashModules.syncFromPureConfig();
+        MashModules.saveNow();
         send(sender, "\u00a77" + (PureFPSConfig.isEnglish() ? "Applied profile: " : "Profil appliqu\u00e9 : ")
                 + profile.getColoredName() + " \u00a78(\u00a77" + profile.getDescription() + "\u00a78)");
     }

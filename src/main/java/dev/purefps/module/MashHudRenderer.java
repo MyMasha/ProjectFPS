@@ -1,8 +1,11 @@
 package dev.purefps.module;
 
+import dev.purefps.client.ClientEventBridge;
 import dev.purefps.client.CpsTracker;
+import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.client.ui.SmoothFontRenderer;
+import dev.purefps.client.ui.UiThemePalette;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.RealPingEstimator;
 import net.minecraft.client.Minecraft;
@@ -18,6 +21,7 @@ import net.minecraft.client.resources.ResourcePackRepository;
 import net.minecraft.client.settings.GameSettings;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.item.EntityArmorStand;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.init.Blocks;
 import net.minecraft.init.Items;
@@ -66,9 +70,12 @@ public final class MashHudRenderer {
     private static EntityLivingBase lastTargetEntity = null;
     private static long lastTargetSeenMs = 0L;
 
-    // Cooldowns automatiques (Perle & Pomme d'Or)
+    // Cooldowns automatiques (Perle & Pomme d'Or) avec garde anti-inventaire / drop Q / mort
     private static long lastPearlThrowMs = 0L;
     private static long lastGappleEatMs = 0L;
+    private static long lastHeldPearlMs = 0L;
+    private static long lastHeldGappleMs = 0L;
+    private static long lastDropKeyMs = 0L;
     private static int prevPearlCount = -1;
     private static int prevGappleCount = -1;
 
@@ -77,12 +84,19 @@ public final class MashHudRenderer {
     private static long stopwatchAccumulatedMs = 0L;
     private static long stopwatchLastStartMs = 0L;
 
-    // Vitesse, TPS serveur & Souris
+    // Vitesse, TPS serveur, cadence client réelle (anneau monotone 1s) & Souris
     private static float currentSpeedBps = 0.0F;
     private static float currentSpeed3DBps = 0.0F;
     private static float estimatedServerTps = 20.0F;
     private static long lastWorldTimeSample = -1L;
     private static long lastWorldWallMs = 0L;
+    private static final int CLIENT_TICK_RING_SIZE = 64;
+    private static final long[] CLIENT_TICK_TIMES_NS = new long[CLIENT_TICK_RING_SIZE];
+    private static int clientTickRingHead = 0;
+    private static int clientTickRingCount = 0;
+    private static float measuredClientTps = 20.0F;
+    private static int cachedClientTpsTenths = Integer.MIN_VALUE;
+    private static String cachedClientTpsText = "20.0 TPS";
     private static float mouseRadarX = 0.0F;
     private static float mouseRadarY = 0.0F;
 
@@ -106,6 +120,7 @@ public final class MashHudRenderer {
     private static String cachedClock24 = "12:00";
     private static String cachedClock24Sec = "12:00:00";
     private static String cachedClock12 = "12:00 PM";
+    private static String cachedClock12Sec = "12:00:00 PM";
     private static String cachedBiomeName = "Plains";
     private static String cachedPackName = "Default";
     private static int cachedLightLevel = 15;
@@ -259,6 +274,8 @@ public final class MashHudRenderer {
 
     private static String cachedTargetNameRaw = null;
     private static String cachedTargetNameClean = "";
+    private static boolean cachedTargetNickOn = false;
+    private static String cachedTargetNickRep = null;
     private static int cachedTargetHpTenths = Integer.MIN_VALUE;
     private static int cachedTargetDistTenths = Integer.MIN_VALUE;
     private static boolean cachedTargetShowDist = true;
@@ -271,6 +288,11 @@ public final class MashHudRenderer {
     private static int cachedGappleCdTenths = Integer.MIN_VALUE;
     private static boolean cachedGappleCdEn = false;
     private static String cachedGappleCdText = "";
+
+    // Couleurs par défaut de MashModule (permet d'appliquer automatiquement le thème Opti Client actif tant que l'utilisateur n'a pas surchargé manuellement)
+    private static final int DEFAULT_HUD_TEXT_ARGB = 0xFFF2F4F8;
+    private static final int DEFAULT_HUD_ACCENT_ARGB = 0xFFF5B85C;
+    private static final int DEFAULT_KEYSTROKE_PRESSED_ARGB = 0xE6F5B85C;
 
     /**
      * Références MashSetting typées et cache de chaîne formatée attachés à chaque MashModule HUD
@@ -453,6 +475,7 @@ public final class MashHudRenderer {
     private static int cachedPingLabelVal = Integer.MIN_VALUE;
     private static boolean cachedPingPrefix = true;
     private static boolean cachedPingBrackets = false;
+    private static boolean cachedPingEn = false;
     private static String cachedPingLabel = "Ping: Solo";
 
     private static long cachedCoordQx = Long.MIN_VALUE;
@@ -469,7 +492,7 @@ public final class MashHudRenderer {
     private static final StringBuilder BADGE_FMT_SB = new StringBuilder(64);
     private static final Date REUSABLE_DATE = new Date();
     private static final BlockPos.MutableBlockPos SLOW_POS_SCRATCH = new BlockPos.MutableBlockPos();
-    private static final String[] POTION_LINES = new String[6];
+    private static final String[] POTION_LINES = new String[16];
     private static final int[] KEYSTROKE_CACHED_CODES = {Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
     private static final String[] KEYSTROKE_CACHED_LABELS = new String[4];
     private static int cachedKeyCpsL = Integer.MIN_VALUE;
@@ -482,6 +505,7 @@ public final class MashHudRenderer {
     private static int cachedGraphCps = Integer.MIN_VALUE;
     private static String cachedGraphCpsText = "0 CPS";
     private static int cachedGraphPing = Integer.MIN_VALUE;
+    private static boolean cachedGraphPingEn = false;
     private static String cachedGraphPingText = "Solo";
 
     // Compteurs inventaire mis en cache (ticks)
@@ -497,9 +521,10 @@ public final class MashHudRenderer {
     private static int invDiamond = 0;
     private static int invEmerald = 0;
 
-    // Sourdine automatique hors focus
+    // Sourdine automatique hors focus (Minecraft MASTER + MashAudioEngine)
     private static boolean mutedByFocusLoss = false;
     private static float savedMasterVolume = 1.0F;
+    private static float savedAudioEngineVolume = 1.0F;
 
     // File d'attente de texte différé pour le lot SmoothFontRenderer
     private static final class QueuedText {
@@ -530,6 +555,7 @@ public final class MashHudRenderer {
     private static final SimpleDateFormat FMT_24 = new SimpleDateFormat("HH:mm", Locale.ROOT);
     private static final SimpleDateFormat FMT_24_SEC = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
     private static final SimpleDateFormat FMT_12 = new SimpleDateFormat("hh:mm a", Locale.US);
+    private static final SimpleDateFormat FMT_12_SEC = new SimpleDateFormat("hh:mm:ss a", Locale.US);
 
     private static ItemStack sampleSword;
     private static ItemStack[] sampleArmor;
@@ -569,6 +595,9 @@ public final class MashHudRenderer {
         prevGappleCount = -1;
         lastPearlThrowMs = 0L;
         lastGappleEatMs = 0L;
+        lastHeldPearlMs = 0L;
+        lastHeldGappleMs = 0L;
+        lastDropKeyMs = 0L;
         lastWorldTimeSample = -1L;
         lastFastFormatMs = 0L;
         lastDiscordRefCheckMs = 0L;
@@ -576,6 +605,8 @@ public final class MashHudRenderer {
         cachedDiscordHideIp = null;
         cachedTargetNameRaw = null;
         cachedTargetNameClean = "";
+        cachedTargetNickOn = false;
+        cachedTargetNickRep = null;
         cachedTargetHpTenths = Integer.MIN_VALUE;
         cachedHeldRawName = null;
         cachedHeldCleanName = "";
@@ -610,6 +641,9 @@ public final class MashHudRenderer {
         if (mc == null || attacker != mc.thePlayer) {
             return;
         }
+        if (target instanceof EntityArmorStand) {
+            return;
+        }
         long now = System.currentTimeMillis();
         if (mc.objectMouseOver != null && mc.objectMouseOver.hitVec != null) {
             double dist = attacker.getPositionEyes(1.0F).distanceTo(mc.objectMouseOver.hitVec);
@@ -619,8 +653,12 @@ public final class MashHudRenderer {
             lastReachBlocks = NanoUiRenderer.clamp(raw, 0.0F, 6.0F);
         }
         lastHitTimeMs = now;
-        currentCombo++;
-        sessionHitCount++;
+        boolean countHit = !(target instanceof EntityLivingBase)
+                || ((EntityLivingBase) target).hurtResistantTime <= 10;
+        if (countHit) {
+            currentCombo++;
+            sessionHitCount++;
+        }
         if (target instanceof EntityLivingBase) {
             lastTargetEntity = (EntityLivingBase) target;
             lastTargetSeenMs = now;
@@ -644,31 +682,81 @@ public final class MashHudRenderer {
         stopwatchLastStartMs = System.currentTimeMillis();
     }
 
+    private static void recordClientTickTimestamp(long nowNs) {
+        CLIENT_TICK_TIMES_NS[clientTickRingHead] = nowNs;
+        clientTickRingHead = (clientTickRingHead + 1) & (CLIENT_TICK_RING_SIZE - 1);
+        if (clientTickRingCount < CLIENT_TICK_RING_SIZE) {
+            clientTickRingCount++;
+        }
+    }
+
+    private static float computeMeasuredClientTps(long nowNs) {
+        int count = clientTickRingCount;
+        if (count <= 0) {
+            return measuredClientTps;
+        }
+        int inWindow = 0;
+        long oldestInWindow = 0L;
+        long newestInWindow = 0L;
+        for (int i = 1; i <= count; i++) {
+            int idx = (clientTickRingHead - i) & (CLIENT_TICK_RING_SIZE - 1);
+            long ts = CLIENT_TICK_TIMES_NS[idx];
+            long age = nowNs - ts;
+            if (age < 0L) {
+                continue;
+            }
+            if (age > 1_000_000_000L) {
+                break;
+            }
+            if (inWindow == 0) {
+                newestInWindow = ts;
+            }
+            oldestInWindow = ts;
+            inWindow++;
+        }
+        float instant;
+        if (inWindow <= 0) {
+            instant = 0.0F;
+        } else if ((nowNs - newestInWindow) <= 120_000_000L && inWindow >= 2) {
+            long spanNs = Math.max(50_000_000L, newestInWindow - oldestInWindow);
+            instant = ((float) (inWindow - 1) * 1.0e9F) / (float) spanNs;
+        } else {
+            instant = (float) inWindow;
+        }
+        float clamped = NanoUiRenderer.clamp(instant, 0.0F, 20.0F);
+        measuredClientTps = measuredClientTps * 0.72F + clamped * 0.28F;
+        return measuredClientTps;
+    }
+
     public static void onClientTick(Minecraft mc) {
         if (mc == null) {
             return;
         }
+        recordClientTickTimestamp(System.nanoTime());
 
-        // Sourdine automatique hors focus (wld_mute_unfocused) + arrêt son du Trou Noir hors menu principal
+        // Sourdine automatique hors focus (wld_mute_unfocused) synchronisée Minecraft MASTER + MashAudioEngine
         if (mc.gameSettings != null && Display.isCreated()) {
             boolean active = Display.isActive();
             if (PureFPSConfig.enabled && MashFlags.muteUnfocusedAudio && !active) {
-                dev.purefps.client.audio.MashAudioEngine.updateMenuAmbientLoop(false);
+                MashAudioEngine.updateMenuAmbientLoop(false);
+                float targetBgVol = MashFlags.muteUnfocusedBgVol;
                 if (!mutedByFocusLoss) {
                     savedMasterVolume = mc.gameSettings.getSoundLevel(SoundCategory.MASTER);
-                    float targetBgVol = MashFlags.muteUnfocusedBgVol;
+                    savedAudioEngineVolume = MashAudioEngine.getMasterVolume();
                     if (savedMasterVolume > targetBgVol + 0.001F) {
                         mc.gameSettings.setSoundLevel(SoundCategory.MASTER, targetBgVol);
-                        mutedByFocusLoss = true;
                     }
+                    MashAudioEngine.setMasterVolume(Math.min(savedAudioEngineVolume, targetBgVol));
+                    mutedByFocusLoss = true;
                 }
             } else if (mutedByFocusLoss) {
                 mc.gameSettings.setSoundLevel(SoundCategory.MASTER, savedMasterVolume);
+                MashAudioEngine.setMasterVolume(savedAudioEngineVolume);
                 mutedByFocusLoss = false;
             }
         }
         if (!(mc.currentScreen instanceof dev.purefps.gui.GuiPureMainMenu)) {
-            dev.purefps.client.audio.MashAudioEngine.updateMenuAmbientLoop(false);
+            MashAudioEngine.updateMenuAmbientLoop(false);
         }
 
         long now = System.currentTimeMillis();
@@ -681,13 +769,30 @@ public final class MashHudRenderer {
             currentSpeedBps = (float) (Math.sqrt(dx * dx + dz * dz) * 20.0D);
             currentSpeed3DBps = (float) (Math.sqrt(dx * dx + dy * dy + dz * dz) * 20.0D);
 
-            // Détection de dégâts reçus -> reset combo + dernier impact
-            float hp = p.getHealth() + p.getAbsorptionAmount();
-            if (p.hurtTime > prevHurtTime && p.hurtTime >= 8) {
-                currentCombo = 0;
-                if (prevPlayerHealth > hp) {
-                    lastDamageHearts = (prevPlayerHealth - hp) * 0.5F;
+            // Suivi main active & touche Drop (Q) pour éviter tout faux cooldown Perle/Gapple
+            if (mc.currentScreen == null && !p.isDead) {
+                ItemStack held = p.getHeldItem();
+                if (held != null) {
+                    Item heldItem = held.getItem();
+                    if (heldItem == Items.ender_pearl) {
+                        lastHeldPearlMs = now;
+                    } else if (heldItem == Items.golden_apple) {
+                        lastHeldGappleMs = now;
+                    }
                 }
+                if (mc.gameSettings != null && mc.gameSettings.keyBindDrop != null
+                        && ClientEventBridge.isKeybindPhysicallyDown(mc.gameSettings.keyBindDrop.getKeyCode())) {
+                    lastDropKeyMs = now;
+                }
+            }
+
+            // Détection de dégâts reçus -> reset combo + dernier impact (tolérant au décalage réseau 1 tick)
+            float hp = p.getHealth() + p.getAbsorptionAmount();
+            if (p.hurtTime > 0 && prevPlayerHealth > hp + 0.01F) {
+                lastDamageHearts = (prevPlayerHealth - hp) * 0.5F;
+                currentCombo = 0;
+            } else if (p.hurtTime > prevHurtTime && p.hurtTime >= 8) {
+                currentCombo = 0;
             }
             prevHurtTime = p.hurtTime;
             prevPlayerHealth = hp;
@@ -697,22 +802,24 @@ public final class MashHudRenderer {
                 currentCombo = 0;
             }
 
-            // Cible sous le viseur
-            if (mc.objectMouseOver != null && mc.objectMouseOver.entityHit instanceof EntityLivingBase) {
+            // Cible sous le viseur (exclut strictement les hologrammes EntityArmorStand)
+            if (mc.objectMouseOver != null
+                    && mc.objectMouseOver.entityHit instanceof EntityLivingBase
+                    && !(mc.objectMouseOver.entityHit instanceof EntityArmorStand)) {
                 lastTargetEntity = (EntityLivingBase) mc.objectMouseOver.entityHit;
                 lastTargetSeenMs = now;
             }
 
-            // Estimation TPS serveur
+            // Estimation TPS serveur (protégée contre recul NTP)
             long wt = mc.theWorld.getTotalWorldTime();
-            if (lastWorldTimeSample >= 0L && wt >= lastWorldTimeSample && now - lastWorldWallMs >= 1000L) {
+            if (lastWorldTimeSample >= 0L && wt >= lastWorldTimeSample && now >= lastWorldWallMs && now - lastWorldWallMs >= 1000L) {
                 float dtSec = (now - lastWorldWallMs) * 0.001F;
                 float rawTps = (wt - lastWorldTimeSample) / Math.max(0.05F, dtSec);
                 float clamped = NanoUiRenderer.clamp(rawTps, 0.0F, 20.0F);
                 estimatedServerTps = estimatedServerTps * 0.7F + clamped * 0.3F;
                 lastWorldTimeSample = wt;
                 lastWorldWallMs = now;
-            } else if (lastWorldTimeSample < 0L || wt < lastWorldTimeSample) {
+            } else if (lastWorldTimeSample < 0L || wt < lastWorldTimeSample || now < lastWorldWallMs) {
                 lastWorldTimeSample = wt;
                 lastWorldWallMs = now;
                 estimatedServerTps = 20.0F;
@@ -724,7 +831,7 @@ public final class MashHudRenderer {
         }
 
         // Mise à jour 4 Hz (toutes les 250 ms) uniquement pour les widgets HUD réellement activés
-        if (now - lastSlowCacheMs >= 250L) {
+        if (now - lastSlowCacheMs >= 250L || now < lastSlowCacheMs) {
             lastSlowCacheMs = now;
             updateSlowCaches(mc, now);
         }
@@ -794,6 +901,7 @@ public final class MashHudRenderer {
             cachedClock24 = FMT_24.format(REUSABLE_DATE);
             cachedClock24Sec = FMT_24_SEC.format(REUSABLE_DATE);
             cachedClock12 = FMT_12.format(REUSABLE_DATE);
+            cachedClock12Sec = FMT_12_SEC.format(REUSABLE_DATE);
         }
 
         if (needPack && mc.getResourcePackRepository() != null) {
@@ -826,12 +934,12 @@ public final class MashHudRenderer {
                 }
             }
             if (needInventory) {
-                scanPlayerInventory(mc.thePlayer, now);
+                scanPlayerInventory(mc, mc.thePlayer, now);
             }
         }
     }
 
-    private static void scanPlayerInventory(EntityPlayer player, long now) {
+    private static void scanPlayerInventory(Minecraft mc, EntityPlayer player, long now) {
         if (player == null || player.inventory == null || player.inventory.mainInventory == null) {
             return;
         }
@@ -880,11 +988,25 @@ public final class MashHudRenderer {
             }
         }
 
-        if (prevPearlCount > pearls && pearls >= 0) {
-            lastPearlThrowMs = now;
-        }
-        if (prevGappleCount > gapples && gapples >= 0) {
-            lastGappleEatMs = now;
+        boolean inGuiOrCursor = (mc != null && mc.currentScreen != null)
+                || player.isDead
+                || player.getHealth() <= 0.0F
+                || player.inventory.getItemStack() != null;
+        boolean droppedRecently = (lastDropKeyMs > 0L && now >= lastDropKeyMs && (now - lastDropKeyMs) <= 450L)
+                || (mc != null && mc.gameSettings != null && mc.gameSettings.keyBindDrop != null
+                && ClientEventBridge.isKeybindPhysicallyDown(mc.gameSettings.keyBindDrop.getKeyCode()));
+        if (!inGuiOrCursor && !droppedRecently) {
+            ItemStack held = player.getHeldItem();
+            boolean holdingPearl = (held != null && held.getItem() == Items.ender_pearl)
+                    || (lastHeldPearlMs > 0L && now >= lastHeldPearlMs && (now - lastHeldPearlMs) <= 450L);
+            boolean holdingGapple = (held != null && held.getItem() == Items.golden_apple)
+                    || (lastHeldGappleMs > 0L && now >= lastHeldGappleMs && (now - lastHeldGappleMs) <= 450L);
+            if (prevPearlCount > pearls && pearls >= 0 && holdingPearl) {
+                lastPearlThrowMs = now;
+            }
+            if (prevGappleCount > gapples && gapples >= 0 && holdingGapple) {
+                lastGappleEatMs = now;
+            }
         }
         prevPearlCount = pearls;
         prevGappleCount = gapples;
@@ -916,7 +1038,7 @@ public final class MashHudRenderer {
             if (!PureFPSConfig.enabled || !PureFPSConfig.hudEnabled) {
                 return;
             }
-            if (mc.gameSettings != null && mc.gameSettings.showDebugInfo) {
+            if (mc.gameSettings != null && (mc.gameSettings.hideGUI || mc.gameSettings.showDebugInfo)) {
                 return;
             }
         }
@@ -950,10 +1072,10 @@ public final class MashHudRenderer {
             lastFastFormatMs = nowMs;
         }
         int fps = Minecraft.getDebugFPS();
-        int lCps = CpsTracker.getLeftCps(nowMs);
-        int rCps = CpsTracker.getRightCps(nowMs);
+        int lCps = CpsTracker.getLeftCps();
+        int rCps = CpsTracker.getRightCps();
 
-        if (nowMs - lastGraphSampleMs >= 100L) {
+        if (nowMs - lastGraphSampleMs >= 100L || nowMs < lastGraphSampleMs) {
             lastGraphSampleMs = nowMs;
             FPS_HISTORY[graphCursor] = fps;
             CPS_HISTORY[graphCursor] = lCps + rCps;
@@ -988,7 +1110,10 @@ public final class MashHudRenderer {
                     renderCriticalHealthVignette(mc.thePlayer, sr, nowMs);
                 }
                 if (MashFlags.customCrosshair && mc.currentScreen == null && mc.gameSettings != null) {
-                    if (mc.gameSettings.thirdPersonView == 0 || MashFlags.crosshairShowInThirdPerson) {
+                    boolean spectatorBlocked = mc.playerController != null
+                            && mc.playerController.isSpectator()
+                            && mc.pointedEntity == null;
+                    if (!spectatorBlocked && (mc.gameSettings.thirdPersonView == 0 || MashFlags.crosshairShowInThirdPerson)) {
                         renderCustomCrosshair(mc, sr, nowMs);
                     }
                 }
@@ -1016,7 +1141,7 @@ public final class MashHudRenderer {
         // =========================================================================
         if (textQueueUsed > 0) {
             try {
-                if (PureFPSConfig.smoothClientFont) {
+                if (useHudSmoothFont()) {
                     SmoothFontRenderer smallF = SmoothFontRenderer.small();
                     smallF.beginBatch();
                     try {
@@ -1095,6 +1220,39 @@ public final class MashHudRenderer {
         GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
     }
 
+    private static boolean useHudSmoothFont() {
+        return PureFPSConfig.smoothClientFont && MashFlags.hudSmoothFont;
+    }
+
+    private static int resolveHudTextColor(MashModule mod, UiThemePalette theme, long nowMs, int phaseOffset, float alphaMul) {
+        int raw;
+        if (!mod.hudTextColor.isChroma() && mod.hudTextColor.getRawArgb() == DEFAULT_HUD_TEXT_ARGB) {
+            raw = theme.hudText;
+        } else {
+            raw = mod.hudTextColor.resolveArgb(nowMs, phaseOffset);
+        }
+        return NanoUiRenderer.mulAlpha(raw, alphaMul);
+    }
+
+    private static int resolveHudAccentColor(MashModule mod, UiThemePalette theme, long nowMs, float alphaMul) {
+        int raw;
+        if (!mod.hudAccentColor.isChroma() && mod.hudAccentColor.getRawArgb() == DEFAULT_HUD_ACCENT_ARGB) {
+            raw = theme.accent;
+        } else {
+            raw = mod.hudAccentColor.resolveArgb(nowMs, 180);
+        }
+        return NanoUiRenderer.mulAlpha(raw, alphaMul);
+    }
+
+    private static float resolveHudCornerRadius(MashModule mod) {
+        if (mod == null || mod.hudCornerRadius == null || !Float.isFinite(mod.hudCornerRadius.get())) {
+            return 4.0F;
+        }
+        float r = Math.max(0.0F, mod.hudCornerRadius.get());
+        // Style Opti Client : pilules nettes (4.0 px par défaut si l'utilisateur n'a pas modifié le réglage)
+        return Math.abs(r - 5.5F) < 0.01F ? 4.0F : r;
+    }
+
     private static void emitHudWidget(
             Minecraft mc,
             MashModule mod,
@@ -1114,9 +1272,12 @@ public final class MashHudRenderer {
         float y = mod.getHudY();
         float s = HudSnapEngine.sanitizeScale(mod.getScale());
         alphaMul = Float.isFinite(alphaMul) ? NanoUiRenderer.clamp01(alphaMul) : 1.0F;
-        int textCol = NanoUiRenderer.mulAlpha(mod.hudTextColor.resolveArgb(nowMs, id.hashCode() & 0x3FF), alphaMul);
-        int accentCol = NanoUiRenderer.mulAlpha(mod.hudAccentColor.resolveArgb(nowMs, 180), alphaMul);
-        boolean shadow = mod.hudTextShadow.get();
+        UiThemePalette theme = UiThemePalette.current();
+        int textCol = resolveHudTextColor(mod, theme, nowMs, id.hashCode() & 0x3FF, alphaMul);
+        int accentCol = resolveHudAccentColor(mod, theme, nowMs, alphaMul);
+        boolean usingDefaultLightText = theme.light && !mod.hudTextColor.isChroma()
+                && mod.hudTextColor.getRawArgb() == DEFAULT_HUD_TEXT_ARGB;
+        boolean shadow = mod.hudTextShadow.get() && !usingDefaultLightText;
         boolean en = PureFPSConfig.isEnglish();
         WidgetSettings ws = getWidgetSettings(mod);
 
@@ -1144,7 +1305,7 @@ public final class MashHudRenderer {
             }
             case "hud_fps": {
                 int col = wsBool(ws.flag1, false)
-                        ? NanoUiRenderer.mulAlpha(fps >= 144 ? 0xFF34D399 : (fps >= 60 ? 0xFFF5B85C : 0xFFF87171), alphaMul)
+                        ? NanoUiRenderer.mulAlpha(fps >= 144 ? theme.success : (fps >= 60 ? theme.warning : theme.danger), alphaMul)
                         : textCol;
                 boolean showPrefix = wsBool(ws.showPrefix, true);
                 boolean brackets = wsBool(ws.brackets, false);
@@ -1167,7 +1328,7 @@ public final class MashHudRenderer {
                     HUD_FMT_SB.setLength(0);
                     HUD_FMT_SB.append(lCps);
                     if (right) {
-                        HUD_FMT_SB.append(" \u2022 ").append(rCps);
+                        HUD_FMT_SB.append(" | ").append(rCps);
                     }
                     cachedCpsLabel = formatBadgeTextDirect("CPS", HUD_FMT_SB.toString(), true, showPrefix, brackets);
                     cachedCpsL = lCps;
@@ -1182,35 +1343,39 @@ public final class MashHudRenderer {
             case "hud_ping": {
                 int p = cachedPingMs;
                 float warn = wsNum(ws.num1, 120.0F);
-                int dot = NanoUiRenderer.mulAlpha(p < 0 ? 0xFF60A5FA : (p >= warn ? 0xFFFBBF24 : 0xFF34D399), alphaMul);
+                int dot = NanoUiRenderer.mulAlpha(p < 0 ? theme.hudSubtext : (p == 0 ? theme.hudSubtext : (p >= warn ? theme.warning : theme.success)), alphaMul);
+                int valCol = (p > 0 && p >= warn) ? NanoUiRenderer.mulAlpha(theme.warning, alphaMul) : textCol;
                 boolean showPrefix = wsBool(ws.showPrefix, true);
                 boolean brackets = wsBool(ws.brackets, false);
-                if (p != cachedPingLabelVal || showPrefix != cachedPingPrefix || brackets != cachedPingBrackets) {
-                    String val = p >= 0 ? (p + " ms") : "Solo";
+                if (p != cachedPingLabelVal || showPrefix != cachedPingPrefix || brackets != cachedPingBrackets || en != cachedPingEn) {
+                    String val = p > 0 ? (p + " ms") : (p == 0 ? "--" : (en ? "Singleplayer" : "Solo"));
                     cachedPingLabel = formatBadgeTextDirect("Ping", val, false, showPrefix, brackets);
                     cachedPingLabelVal = p;
                     cachedPingPrefix = showPrefix;
                     cachedPingBrackets = brackets;
+                    cachedPingEn = en;
                 }
-                drawStandardBadge(mc, mod, x, y, s, cachedPingLabel, dot, textCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
+                drawStandardBadge(mc, mod, x, y, s, cachedPingLabel, dot, valCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
                 return;
             }
             case "hud_sprint": {
-                boolean sneaking = MashFlags.toggleSneakEnabled && MashFlags.sneakerActive;
-                boolean sprinting = PureFPSConfig.sprintToggledActive;
+                boolean flying = mc.thePlayer != null && mc.thePlayer.capabilities != null && mc.thePlayer.capabilities.isFlying;
+                boolean sneaking = MashFlags.toggleSneakEnabled && MashFlags.sneakerActive && !flying;
+                boolean sprinting = MashFlags.toggleSprintEnabled && PureFPSConfig.sprintToggledActive
+                        && (!flying || MashFlags.toggleSprintFlyKeep);
                 if (!preview && wsBool(ws.flag1, false) && !sprinting && !sneaking) {
                     return;
                 }
                 int fmt = wsMode(ws.mode1, 0);
                 String txt;
                 if (sneaking) {
-                    txt = fmt == 1 ? "[Sneaking (Toggled)]" : (en ? "Sneak \u2022 Active" : "Accroupi \u2022 Actif");
+                    txt = fmt == 1 ? "[Sneaking (Toggled)]" : (fmt == 2 ? "SNEAK" : (en ? "Sneak \u2022 Active" : "Accroupi \u2022 Actif"));
                 } else if (sprinting) {
                     txt = fmt == 1 ? "[Sprinting (Toggled)]" : (fmt == 2 ? "SPRINT" : (en ? "Sprint \u2022 Active" : "Sprint \u2022 Actif"));
                 } else {
                     txt = fmt == 1 ? "[Walking]" : (fmt == 2 ? (en ? "MANUAL" : "MANUEL") : (en ? "Sprint \u2022 Manual" : "Sprint \u2022 Manuel"));
                 }
-                int dot = (sprinting || sneaking) ? accentCol : NanoUiRenderer.mulAlpha(0xFF64748B, alphaMul);
+                int dot = (sprinting || sneaking) ? accentCol : NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul);
                 drawStandardBadge(mc, mod, x, y, s, txt, dot, textCol, shadow, true, alphaMul);
                 return;
             }
@@ -1284,9 +1449,11 @@ public final class MashHudRenderer {
                 return;
             }
             case "hud_clock": {
-                String val = wsBool(ws.flag1, true)
-                        ? (wsBool(ws.flag2, false) ? cachedClock24Sec : cachedClock24)
-                        : cachedClock12;
+                boolean is24h = wsBool(ws.flag1, true);
+                boolean showSec = wsBool(ws.flag2, false);
+                String val = is24h
+                        ? (showSec ? cachedClock24Sec : cachedClock24)
+                        : (showSec ? cachedClock12Sec : cachedClock12);
                 drawStandardBadge(mc, mod, x, y, s, val, accentCol, textCol, shadow, true, alphaMul);
                 return;
             }
@@ -1336,9 +1503,10 @@ public final class MashHudRenderer {
                 return;
             }
             case "hud_ping_graph": {
-                if (cachedPingMs != cachedGraphPing) {
+                if (cachedPingMs != cachedGraphPing || en != cachedGraphPingEn) {
                     cachedGraphPing = cachedPingMs;
-                    cachedGraphPingText = cachedPingMs >= 0 ? (cachedPingMs + " ms") : "Solo";
+                    cachedGraphPingEn = en;
+                    cachedGraphPingText = cachedPingMs > 0 ? (cachedPingMs + " ms") : (cachedPingMs == 0 ? "--" : (en ? "Singleplayer" : "Solo"));
                 }
                 renderGraphWidget(mc, mod, x, y, s, "Ping", cachedGraphPingText, PING_HISTORY, wsNum(ws.num1, 200.0F), accentCol, textCol, shadow, alphaMul);
                 return;
@@ -1488,7 +1656,7 @@ public final class MashHudRenderer {
                     HUD_FMT_SB.append('.').append(tenth);
                     cachedSwText = HUD_FMT_SB.toString();
                 }
-                drawStandardBadge(mc, mod, x, y, s, cachedSwText, stopwatchRunning ? accentCol : NanoUiRenderer.mulAlpha(0xFF64748B, alphaMul), textCol, shadow, true, alphaMul);
+                drawStandardBadge(mc, mod, x, y, s, cachedSwText, stopwatchRunning ? accentCol : NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul), textCol, shadow, true, alphaMul);
                 return;
             }
             case "hud_pitch_yaw": {
@@ -1536,14 +1704,17 @@ public final class MashHudRenderer {
                     cachedXpPct = pct;
                     cachedXpEn = en;
                     HUD_FMT_SB.setLength(0);
-                    HUD_FMT_SB.append(en ? "XP Lv." : "XP Niv.").append(lvl).append(" (").append(pct).append("%)");
+                    HUD_FMT_SB.append(en ? "Lv." : "Niv.").append(lvl).append(" (").append(pct).append("%)");
                     cachedXpText = HUD_FMT_SB.toString();
                 }
-                drawStandardBadge(mc, mod, x, y, s, cachedXpText, accentCol, textCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "XP", cachedXpText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_day_counter": {
-                long day = mc.theWorld != null ? Math.max(0L, mc.theWorld.getWorldTime() / 24000L) : 0L;
+                long rawWorldTime = (mc.theWorld != null && mc.theWorld.getWorldInfo() != null)
+                        ? mc.theWorld.getWorldInfo().getWorldTime()
+                        : (mc.theWorld != null ? mc.theWorld.getWorldTime() : 0L);
+                long day = Math.max(0L, rawWorldTime / 24000L);
                 if (day != cachedDayVal) {
                     cachedDayVal = day;
                     cachedDayText = day < SMALL_INT_LUT.length ? SMALL_INT_LUT[(int) day] : Long.toString(day);
@@ -1572,10 +1743,10 @@ public final class MashHudRenderer {
                     cachedEntCulled = culled;
                     cachedEntEn = en;
                     HUD_FMT_SB.setLength(0);
-                    HUD_FMT_SB.append(en ? "Entities: " : "Entités: ").append(total).append(" (-").append(culled).append(')');
+                    HUD_FMT_SB.append(total).append(" (-").append(culled).append(')');
                     cachedEntText = HUD_FMT_SB.toString();
                 }
-                drawStandardBadge(mc, mod, x, y, s, cachedEntText, accentCol, textCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Entities" : "Entités", cachedEntText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_vbo_stats": {
@@ -1632,7 +1803,7 @@ public final class MashHudRenderer {
                 drawHudCard(mod, x, y, bw, bh, s, alphaMul);
                 float cx = x + bw * 0.5F * s;
                 float cy = y + bh * 0.5F * s;
-                int cross = NanoUiRenderer.mulAlpha(0x28FFFFFF, alphaMul);
+                int cross = NanoUiRenderer.mulAlpha(theme.hudBorder, alphaMul);
                 NanoUiRenderer.drawLine(x + 6.0F * s, cy, x + (bw - 6.0F) * s, cy, 0.7F * s, cross);
                 NanoUiRenderer.drawLine(cx, y + 6.0F * s, cx, y + (bh - 6.0F) * s, 0.7F * s, cross);
                 float amp = wsNum(ws.num1, 1.0F);
@@ -1648,18 +1819,46 @@ public final class MashHudRenderer {
                 syncPreviewPosIfNeeded(mod, x, y);
                 drawHudCard(mod, x, y, 44.0F, 30.0F, s, alphaMul);
                 GameSettings gs = mc.gameSettings;
-                int off = NanoUiRenderer.mulAlpha(0x44949CB0, alphaMul);
+                boolean showLetters = wsBool(ws.showPrefix, false);
+                boolean showBrackets = wsBool(ws.brackets, false);
+                boolean showDot = wsBool(ws.dotIndicator, true);
+                int offBg = NanoUiRenderer.mulAlpha(NanoUiRenderer.withAlpha(theme.hudSubtext, 0x38), alphaMul);
+                int onBg = NanoUiRenderer.mulAlpha(theme.hudKeyActiveBg, alphaMul);
+                int onTxt = NanoUiRenderer.mulAlpha(theme.hudKeyActiveText, alphaMul);
+                int tileBorder = showBrackets ? NanoUiRenderer.mulAlpha(theme.hudBorder, alphaMul) : 0;
+                float tileBorderPx = showBrackets ? 1.0F : 0.0F;
                 float ksz = 10.0F * s;
-                float kr = 2.5F * s;
-                NanoUiRenderer.drawRoundedRect(x + 17.0F * s, y + 4.0F * s, ksz, ksz, kr, (gs != null && isKeyBindDownRealtime(mc, gs.keyBindForward)) ? accentCol : off, 0, 0.0F);
-                NanoUiRenderer.drawRoundedRect(x + 5.0F * s, y + 16.0F * s, ksz, ksz, kr, (gs != null && isKeyBindDownRealtime(mc, gs.keyBindLeft)) ? accentCol : off, 0, 0.0F);
-                NanoUiRenderer.drawRoundedRect(x + 17.0F * s, y + 16.0F * s, ksz, ksz, kr, (gs != null && isKeyBindDownRealtime(mc, gs.keyBindBack)) ? accentCol : off, 0, 0.0F);
-                NanoUiRenderer.drawRoundedRect(x + 29.0F * s, y + 16.0F * s, ksz, ksz, kr, (gs != null && isKeyBindDownRealtime(mc, gs.keyBindRight)) ? accentCol : off, 0, 0.0F);
+                float kr = 2.0F * s;
+                boolean kw = gs != null && isKeyBindDownRealtime(mc, gs.keyBindForward);
+                boolean ka = gs != null && isKeyBindDownRealtime(mc, gs.keyBindLeft);
+                boolean ks = gs != null && isKeyBindDownRealtime(mc, gs.keyBindBack);
+                boolean kd = gs != null && isKeyBindDownRealtime(mc, gs.keyBindRight);
+                NanoUiRenderer.drawRoundedRect(x + 17.0F * s, y + 4.0F * s, ksz, ksz, kr, kw ? onBg : offBg, tileBorder, tileBorderPx);
+                NanoUiRenderer.drawRoundedRect(x + 5.0F * s, y + 16.0F * s, ksz, ksz, kr, ka ? onBg : offBg, tileBorder, tileBorderPx);
+                NanoUiRenderer.drawRoundedRect(x + 17.0F * s, y + 16.0F * s, ksz, ksz, kr, ks ? onBg : offBg, tileBorder, tileBorderPx);
+                NanoUiRenderer.drawRoundedRect(x + 29.0F * s, y + 16.0F * s, ksz, ksz, kr, kd ? onBg : offBg, tileBorder, tileBorderPx);
+                if (showDot) {
+                    NanoUiRenderer.drawCircle(x + 7.0F * s, y + 7.0F * s, 1.6F * s, (kw || ka || ks || kd) ? accentCol : NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul));
+                }
+                if (showLetters && gs != null) {
+                    float ls = s * 0.72F;
+                    queueText(cachedKeyLabel(0, gs.keyBindForward.getKeyCode(), "W"), x + 22.0F * s, y + 6.0F * s, ls, kw ? onTxt : textCol, false, true);
+                    queueText(cachedKeyLabel(1, gs.keyBindLeft.getKeyCode(), "A"), x + 10.0F * s, y + 18.0F * s, ls, ka ? onTxt : textCol, false, true);
+                    queueText(cachedKeyLabel(2, gs.keyBindBack.getKeyCode(), "S"), x + 22.0F * s, y + 18.0F * s, ls, ks ? onTxt : textCol, false, true);
+                    queueText(cachedKeyLabel(3, gs.keyBindRight.getKeyCode(), "D"), x + 34.0F * s, y + 18.0F * s, ls, kd ? onTxt : textCol, false, true);
+                }
+                if (showBrackets) {
+                    int bCol = NanoUiRenderer.mulAlpha(theme.accent, alphaMul * 0.65F);
+                    NanoUiRenderer.drawRoundedRect(x + 1.5F * s, y + 5.0F * s, 1.2F * s, 20.0F * s, 0.5F * s, bCol, 0, 0.0F);
+                    NanoUiRenderer.drawRoundedRect(x + 41.3F * s, y + 5.0F * s, 1.2F * s, 20.0F * s, 0.5F * s, bCol, 0, 0.0F);
+                }
                 return;
             }
             case "hud_sneak_badge": {
-                boolean snk = (mc.thePlayer != null && mc.thePlayer.isSneaking()) || (MashFlags.toggleSneakEnabled && MashFlags.sneakerActive);
-                drawStandardBadge(mc, mod, x, y, s, snk ? (en ? "Sneaking \u2022 Bridge" : "Accroupi \u2022 Pont") : (en ? "Standing" : "Debout"), snk ? accentCol : NanoUiRenderer.mulAlpha(0xFF64748B, alphaMul), textCol, shadow, true, alphaMul);
+                boolean flying = mc.thePlayer != null && mc.thePlayer.capabilities != null && mc.thePlayer.capabilities.isFlying;
+                boolean snk = (mc.thePlayer != null && mc.thePlayer.isSneaking()) || (MashFlags.toggleSneakEnabled && MashFlags.sneakerActive && !flying);
+                String val = snk ? (en ? "Active" : "Actif") : (en ? "Standing" : "Debout");
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Sneak" : "Accroupi", val, snk ? accentCol : NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul), textCol, shadow, alphaMul);
                 return;
             }
             case "hud_fly_speed": {
@@ -1673,9 +1872,16 @@ public final class MashHudRenderer {
                 drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Fly" : "Vol", cachedFlyText, accentCol, textCol, shadow, alphaMul);
                 return;
             }
-            case "hud_packet_rate":
-                drawPrefixedBadge(mc, mod, ws, x, y, s, "Client", "20.0 TPS", accentCol, textCol, shadow, alphaMul);
+            case "hud_packet_rate": {
+                float clientTps = computeMeasuredClientTps(System.nanoTime());
+                int tenths = Math.round(clientTps * 10.0F);
+                if (cachedClientTpsTenths == Integer.MIN_VALUE || (activeFastFormatTick && tenths != cachedClientTpsTenths)) {
+                    cachedClientTpsText = formatFixed1(clientTps, null, " TPS");
+                    cachedClientTpsTenths = tenths;
+                }
+                drawPrefixedBadge(mc, mod, ws, x, y, s, "Client", cachedClientTpsText, accentCol, textCol, shadow, alphaMul);
                 return;
+            }
             case "hud_weather_badge": {
                 String w = en ? "Clear" : "Clair";
                 if (MashFlags.weatherChangerEnabled) {
@@ -1689,7 +1895,7 @@ public final class MashHudRenderer {
             }
             case "hud_moon_phase": {
                 int phase = mc.theWorld != null ? mc.theWorld.getMoonPhase() : 0;
-                drawStandardBadge(mc, mod, x, y, s, (en ? MOON_PHASES_EN : MOON_PHASES_FR)[phase & 7], accentCol, textCol, shadow, wsBool(ws.dotIndicator, true), alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Moon" : "Lune", (en ? MOON_PHASES_EN : MOON_PHASES_FR)[phase & 7], accentCol, textCol, shadow, alphaMul);
                 return;
             }
             case "hud_durability_helmet":
@@ -1724,7 +1930,7 @@ public final class MashHudRenderer {
                 int sel = (mc.thePlayer != null && mc.thePlayer.inventory != null)
                         ? NanoUiRenderer.clamp(mc.thePlayer.inventory.currentItem, 0, 8) : 0;
                 if (wsBool(ws.flag1, true)) {
-                    NanoUiRenderer.drawRoundedRect(x + (3.0F + sel * 20.0F) * s, y + 2.0F * s, 18.0F * s, 18.0F * s, 4.0F * s, NanoUiRenderer.mulAlpha(0x28F5B85C, alphaMul), accentCol, 1.2F);
+                    NanoUiRenderer.drawRoundedRect(x + (3.0F + sel * 20.0F) * s, y + 2.0F * s, 18.0F * s, 18.0F * s, 3.5F * s, NanoUiRenderer.mulAlpha(theme.accentSoft, alphaMul), accentCol, 1.0F);
                 }
                 if (mc.thePlayer != null && mc.thePlayer.inventory != null && mc.thePlayer.inventory.mainInventory != null) {
                     ItemStack[] main = mc.thePlayer.inventory.mainInventory;
@@ -1894,16 +2100,34 @@ public final class MashHudRenderer {
         boolean ml = btnCount > 0 && mc.currentScreen == null && Mouse.isButtonDown(0);
         boolean mr = btnCount > 1 && mc.currentScreen == null && Mouse.isButtonDown(1);
 
-        int pressedArgb = NanoUiRenderer.mulAlpha(wsColor(ws.color1, nowMs, 0xE6F5B85C), alphaMul);
+        UiThemePalette theme = UiThemePalette.current();
+        boolean useThemePressed = (ws.color1 == null)
+                || (!ws.color1.isChroma() && ws.color1.getRawArgb() == DEFAULT_KEYSTROKE_PRESSED_ARGB);
+        int pressedArgb = useThemePressed
+                ? NanoUiRenderer.mulAlpha(theme.hudKeyActiveBg, alphaMul)
+                : NanoUiRenderer.mulAlpha(wsColor(ws.color1, nowMs, theme.hudKeyActiveBg), alphaMul);
+        int pressedTextArgb;
+        if (useThemePressed) {
+            pressedTextArgb = NanoUiRenderer.mulAlpha(theme.hudKeyActiveText, alphaMul);
+        } else {
+            int pr = (pressedArgb >>> 16) & 0xFF;
+            int pg = (pressedArgb >>> 8) & 0xFF;
+            int pb = pressedArgb & 0xFF;
+            int lum = (pr * 299 + pg * 587 + pb * 114) / 1000;
+            pressedTextArgb = NanoUiRenderer.mulAlpha(lum >= 140 ? 0xFF09090B : 0xFFFAFAFA, alphaMul);
+        }
+        int pressedBorderArgb = NanoUiRenderer.mulAlpha(theme.hudBorder, alphaMul);
+        float keyRadius = resolveHudCornerRadius(mod);
+
         String nw = cachedKeyLabel(0, gs.keyBindForward.getKeyCode(), "W");
         String na = cachedKeyLabel(1, gs.keyBindLeft.getKeyCode(), "A");
         String ns = cachedKeyLabel(2, gs.keyBindBack.getKeyCode(), "S");
         String nd = cachedKeyLabel(3, gs.keyBindRight.getKeyCode(), "D");
 
-        drawKeyCap(mod, x + 27.0F * s, y, 24.0F, 22.0F, s, kw, pressedArgb, nw, textCol, shadow, alphaMul);
-        drawKeyCap(mod, x, y + 24.0F * s, 25.0F, 22.0F, s, ka, pressedArgb, na, textCol, shadow, alphaMul);
-        drawKeyCap(mod, x + 27.0F * s, y + 24.0F * s, 24.0F, 22.0F, s, ks, pressedArgb, ns, textCol, shadow, alphaMul);
-        drawKeyCap(mod, x + 53.0F * s, y + 24.0F * s, 25.0F, 22.0F, s, kd, pressedArgb, nd, textCol, shadow, alphaMul);
+        drawKeyCap(mod, x + 27.0F * s, y, 24.0F, 22.0F, s, keyRadius, kw, pressedArgb, pressedTextArgb, pressedBorderArgb, nw, textCol, shadow, alphaMul);
+        drawKeyCap(mod, x, y + 24.0F * s, 25.0F, 22.0F, s, keyRadius, ka, pressedArgb, pressedTextArgb, pressedBorderArgb, na, textCol, shadow, alphaMul);
+        drawKeyCap(mod, x + 27.0F * s, y + 24.0F * s, 24.0F, 22.0F, s, keyRadius, ks, pressedArgb, pressedTextArgb, pressedBorderArgb, ns, textCol, shadow, alphaMul);
+        drawKeyCap(mod, x + 53.0F * s, y + 24.0F * s, 25.0F, 22.0F, s, keyRadius, kd, pressedArgb, pressedTextArgb, pressedBorderArgb, nd, textCol, shadow, alphaMul);
 
         float curY = 48.0F;
         if (showMouse) {
@@ -1919,28 +2143,29 @@ public final class MashHudRenderer {
                     cachedKeyCpsRLabel = HUD_FMT_SB.append(rCps).append(" CPS").toString();
                 }
             }
-            drawKeyCap(mod, x, y + curY * s, 38.0F, 18.0F, s, ml, pressedArgb, cpsOnMouse ? cachedKeyCpsLLabel : "LMB", textCol, shadow, alphaMul);
-            drawKeyCap(mod, x + 40.0F * s, y + curY * s, 38.0F, 18.0F, s, mr, pressedArgb, cpsOnMouse ? cachedKeyCpsRLabel : "RMB", textCol, shadow, alphaMul);
+            drawKeyCap(mod, x, y + curY * s, 38.0F, 18.0F, s, keyRadius, ml, pressedArgb, pressedTextArgb, pressedBorderArgb, cpsOnMouse ? cachedKeyCpsLLabel : "LMB", textCol, shadow, alphaMul);
+            drawKeyCap(mod, x + 40.0F * s, y + curY * s, 38.0F, 18.0F, s, keyRadius, mr, pressedArgb, pressedTextArgb, pressedBorderArgb, cpsOnMouse ? cachedKeyCpsRLabel : "RMB", textCol, shadow, alphaMul);
             curY += 20.0F;
         }
         if (showSpace) {
             if (kj) {
-                NanoUiRenderer.drawRoundedRect(x, y + curY * s, 78.0F * s, 15.0F * s, 4.5F * s, pressedArgb, NanoUiRenderer.mulAlpha(0x66FFFFFF, alphaMul), 1.0F);
+                NanoUiRenderer.drawRoundedRect(x, y + curY * s, 78.0F * s, 15.0F * s, keyRadius * s, pressedArgb, pressedBorderArgb, 1.0F);
             } else {
                 drawHudCard(mod, x, y + curY * s, 78.0F, 15.0F, s, alphaMul);
             }
-            int barCol = kj ? NanoUiRenderer.mulAlpha(0xFF0A0B0E, alphaMul) : textCol;
+            int barCol = kj ? pressedTextArgb : textCol;
             NanoUiRenderer.drawRoundedRect(x + 20.0F * s, y + (curY + 6.5F) * s, 38.0F * s, 2.0F * s, 1.0F * s, barCol, 0, 0.0F);
         }
     }
 
     private static void drawKeyCap(
-            MashModule mod, float x, float y, float w, float h, float s,
-            boolean down, int pressedArgb, String label, int textCol, boolean shadow, float alphaMul
+            MashModule mod, float x, float y, float w, float h, float s, float keyRadius,
+            boolean down, int pressedArgb, int pressedTextArgb, int pressedBorderArgb,
+            String label, int textCol, boolean shadow, float alphaMul
     ) {
         if (down) {
-            NanoUiRenderer.drawRoundedRect(x, y, w * s, h * s, mod.hudCornerRadius.get() * s, pressedArgb, NanoUiRenderer.mulAlpha(0x66FFFFFF, alphaMul), 1.0F);
-            queueText(label, x + w * 0.5F * s, y + (h - 8.0F) * 0.5F * s, s, NanoUiRenderer.mulAlpha(0xFF0A0B0E, alphaMul), false, true);
+            NanoUiRenderer.drawRoundedRect(x, y, w * s, h * s, keyRadius * s, pressedArgb, pressedBorderArgb, 1.0F);
+            queueText(label, x + w * 0.5F * s, y + (h - 8.0F) * 0.5F * s, s, pressedTextArgb, false, true);
         } else {
             drawHudCard(mod, x, y, w, h, s, alphaMul);
             queueText(label, x + w * 0.5F * s, y + (h - 8.0F) * 0.5F * s, s, textCol, shadow, true);
@@ -1967,6 +2192,7 @@ public final class MashHudRenderer {
 
         ItemStack[] armor = (mc.thePlayer != null && mc.thePlayer.inventory != null)
                 ? mc.thePlayer.inventory.armorInventory : null;
+        ItemStack heldItem = mc.thePlayer != null ? mc.thePlayer.getHeldItem() : null;
         boolean hasAny = false;
         if (armor != null && armor.length >= 4) {
             for (int i = 0; i < 4; i++) {
@@ -1976,11 +2202,14 @@ public final class MashHudRenderer {
                 }
             }
         }
+        if (!hasAny && incHand && heldItem != null) {
+            hasAny = true;
+        }
         if (!hasAny && preview) {
             armor = getSampleArmor();
             hasAny = true;
         }
-        if (!hasAny || armor == null || armor.length < 4) {
+        if (!hasAny) {
             mod.setBaseHudSize(vertical ? 54.0F : 86.0F, vertical ? 78.0F : 22.0F);
             return;
         }
@@ -1996,8 +2225,8 @@ public final class MashHudRenderer {
 
         for (int idx = 0; idx < slots; idx++) {
             ItemStack st = idx < 4
-                    ? armor[3 - idx]
-                    : (mc.thePlayer != null ? mc.thePlayer.getHeldItem() : (preview ? getSampleSword() : null));
+                    ? ((armor != null && armor.length >= 4) ? armor[3 - idx] : null)
+                    : (heldItem != null ? heldItem : (preview ? getSampleSword() : null));
             if (st == null) {
                 continue;
             }
@@ -2128,9 +2357,9 @@ public final class MashHudRenderer {
         boolean showY = wsBool(ws.flag1, true);
         int layout = wsMode(ws.mode1, 0);
         double qScale = dec <= 0 ? 1.0D : (dec == 1 ? 10.0D : 100.0D);
-        long qx = Math.round(px * qScale);
-        long qy = Math.round(py * qScale);
-        long qz = Math.round(pz * qScale);
+        long qx = dec <= 0 ? MathHelper.floor_double(px) : Math.round(px * qScale);
+        long qy = dec <= 0 ? MathHelper.floor_double(py) : Math.round(py * qScale);
+        long qz = dec <= 0 ? MathHelper.floor_double(pz) : Math.round(pz * qScale);
 
         boolean cfgChanged = (dec != cachedCoordDec || showY != cachedCoordShowY || layout != cachedCoordLayout || cachedCoordQx == Long.MIN_VALUE);
         boolean posChanged = (qx != cachedCoordQx || qy != cachedCoordQy || qz != cachedCoordQz);
@@ -2204,7 +2433,7 @@ public final class MashHudRenderer {
         boolean en = PureFPSConfig.isEnglish();
         String[] dirs = en ? DIRECTIONS_EN : DIRECTIONS_FR;
         int idx = Math.round(deg360 / 45.0F) & 7;
-        int degInt = Math.round(deg360);
+        int degInt = Math.round(deg360) % 360;
         boolean showDeg = wsBool(ws.flag1, true);
         int style = wsMode(ws.mode1, 0);
 
@@ -2236,7 +2465,7 @@ public final class MashHudRenderer {
         y = clampHudY(y, bh * s);
         syncPreviewPosIfNeeded(mod, x, y);
         drawHudCard(mod, x, y, bw, bh, s, alphaMul);
-        int sideCol = NanoUiRenderer.mulAlpha(0xFF7D8599, alphaMul);
+        int sideCol = NanoUiRenderer.mulAlpha(UiThemePalette.current().hudSubtext, alphaMul);
         queueText(dirs[(idx + 7) & 7], x + 16.0F * s, y + 6.0F * s, s, sideCol, shadow, true);
         queueText(cachedDirText, x + bw * 0.5F * s, y + 6.0F * s, s, accentCol, shadow, true);
         queueText(dirs[(idx + 1) & 7], x + (bw - 16.0F) * s, y + 6.0F * s, s, sideCol, shadow, true);
@@ -2255,7 +2484,7 @@ public final class MashHudRenderer {
         y = clampHudY(y, bh * s);
         syncPreviewPosIfNeeded(mod, x, y);
         drawHudCard(mod, x, y, bw, bh, s, alphaMul);
-        queueText(title, x + 6.5F * s, y + 4.0F * s, s, NanoUiRenderer.mulAlpha(0xFF8E96AA, alphaMul), shadow, false);
+        queueText(title, x + 6.5F * s, y + 4.0F * s, s, NanoUiRenderer.mulAlpha(UiThemePalette.current().hudSubtext, alphaMul), shadow, false);
         queueText(valueText, x + (bw - 6.0F) * s - measureText(mc, valueText) * s, y + 4.0F * s, s, textCol, shadow, false);
 
         float gx0 = x + 6.0F * s;
@@ -2297,12 +2526,19 @@ public final class MashHudRenderer {
         } else {
             rawName = en ? "PvP Opponent" : "Adversaire PvP";
         }
-        if (rawName == null ? cachedTargetNameRaw != null : !rawName.equals(cachedTargetNameRaw)) {
+        boolean nickOn = MashFlags.nickHiderEnabled;
+        String nickRep = nickOn ? MashFlags.nickReplacement : null;
+        boolean nameChanged = (rawName == null ? cachedTargetNameRaw != null : !rawName.equals(cachedTargetNameRaw))
+                || nickOn != cachedTargetNickOn
+                || (nickRep == null ? cachedTargetNickRep != null : !nickRep.equals(cachedTargetNickRep));
+        if (nameChanged) {
             cachedTargetNameRaw = rawName;
+            cachedTargetNickOn = nickOn;
+            cachedTargetNickRep = nickRep;
             String clean = stripFormatting(rawName);
             String playerName = mc.thePlayer != null ? mc.thePlayer.getName() : null;
-            if (MashFlags.nickHiderEnabled && playerName != null && !playerName.isEmpty() && clean.contains(playerName)) {
-                clean = clean.replace(playerName, MashFlags.nickReplacement);
+            if (nickOn && playerName != null && !playerName.isEmpty() && clean.contains(playerName) && nickRep != null) {
+                clean = clean.replace(playerName, nickRep);
             }
             cachedTargetNameClean = clean;
         }
@@ -2311,6 +2547,7 @@ public final class MashHudRenderer {
         float maxHp = target != null ? Math.max(1.0F, target.getMaxHealth()) : 20.0F;
         float dist = (target != null && mc.thePlayer != null) ? mc.thePlayer.getDistanceToEntity(target) : 2.84F;
 
+        UiThemePalette theme = UiThemePalette.current();
         float bw = Math.max(132.0F, Math.min(220.0F, measureText(mc, name) + 16.0F));
         float bh = 34.0F;
         mod.setBaseHudSize(bw, bh);
@@ -2339,14 +2576,15 @@ public final class MashHudRenderer {
             }
             cachedTargetSubText = HUD_FMT_SB.toString();
         }
-        queueText(cachedTargetSubText, x + 8.0F * s, y + 15.0F * s, s, NanoUiRenderer.mulAlpha(0xFF949CB0, alphaMul), shadow, false);
+        queueText(cachedTargetSubText, x + 8.0F * s, y + 15.0F * s, s, NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul), shadow, false);
 
         if (wsBool(ws.flag2, true)) {
             float barW = (bw - 16.0F) * s;
             float frac = NanoUiRenderer.clamp01(hp / maxHp);
-            NanoUiRenderer.drawRoundedRect(x + 8.0F * s, y + 26.0F * s, barW, 4.0F * s, 2.0F * s, NanoUiRenderer.mulAlpha(0x88141822, alphaMul), 0, 0.0F);
+            int trackBg = NanoUiRenderer.mulAlpha(NanoUiRenderer.withAlpha(theme.hudBorder, theme.light ? 0x38 : 0x55), alphaMul);
+            NanoUiRenderer.drawRoundedRect(x + 8.0F * s, y + 26.0F * s, barW, 3.5F * s, 1.75F * s, trackBg, 0, 0.0F);
             if (frac > 0.01F) {
-                NanoUiRenderer.drawRoundedRect(x + 8.0F * s, y + 26.0F * s, Math.max(4.0F * s, barW * frac), 4.0F * s, 2.0F * s, accentCol, 0, 0.0F);
+                NanoUiRenderer.drawRoundedRect(x + 8.0F * s, y + 26.0F * s, Math.max(3.5F * s, barW * frac), 3.5F * s, 1.75F * s, accentCol, 0, 0.0F);
             }
         }
     }
@@ -2356,9 +2594,9 @@ public final class MashHudRenderer {
             String text, int dotArgb, int textArgb, boolean shadow, boolean showDot, float alphaMul
     ) {
         float textW = measureText(mc, text);
-        float leftPad = showDot ? 15.5F : 7.5F;
-        float bw = Math.max(46.0F, leftPad + textW + 7.5F);
-        float bh = 19.0F;
+        float leftPad = showDot ? 14.0F : 7.0F;
+        float bw = Math.max(44.0F, leftPad + textW + 7.0F);
+        float bh = 18.0F;
         mod.setBaseHudSize(bw, bh);
         x = clampHudX(x, bw * s);
         y = clampHudY(y, bh * s);
@@ -2366,28 +2604,27 @@ public final class MashHudRenderer {
 
         drawHudCard(mod, x, y, bw, bh, s, alphaMul);
         if (showDot) {
-            NanoUiRenderer.drawCircle(x + 8.0F * s, y + bh * 0.5F * s, 2.1F * s, dotArgb);
+            NanoUiRenderer.drawCircle(x + 7.2F * s, y + bh * 0.5F * s, 1.8F * s, dotArgb);
         }
-        queueText(text, x + leftPad * s, y + 5.5F * s, s, textArgb, shadow, false);
+        queueText(text, x + leftPad * s, y + 5.0F * s, s, textArgb, shadow, false);
     }
 
     private static void drawHudCard(MashModule mod, float x, float y, float bw, float bh, float s, float alphaMul) {
         if (mod == null || mod.hudShowBg == null || !mod.hudShowBg.get()) {
             return;
         }
+        UiThemePalette theme = UiThemePalette.current();
         float opacity = mod.hudBgOpacity != null ? mod.hudBgOpacity.get() : 80.0F;
-        int baseAlpha = NanoUiRenderer.clamp(Math.round(opacity * 2.55F * alphaMul), 0, 255);
-        int topAlpha = Math.min(255, Math.round(baseAlpha * 1.04F));
+        int themeAlpha = (theme.hudBg >>> 24) & 0xFF;
+        float opacityScale = NanoUiRenderer.clamp(opacity / 80.0F, 0.0F, 1.35F);
+        int baseAlpha = NanoUiRenderer.clamp(Math.round(themeAlpha * opacityScale * alphaMul), 0, 255);
         boolean border = mod.hudShowBorder != null && mod.hudShowBorder.get();
-        float radius = (mod.hudCornerRadius != null && Float.isFinite(mod.hudCornerRadius.get()))
-                ? Math.max(0.0F, mod.hudCornerRadius.get())
-                : 5.5F;
-        NanoUiRenderer.drawRoundedGradient(
+        float radius = resolveHudCornerRadius(mod);
+        NanoUiRenderer.drawRoundedRect(
                 x, y, bw * s, bh * s, radius * s,
-                NanoUiRenderer.withAlpha(0x10141F, topAlpha),
-                NanoUiRenderer.withAlpha(0x090B12, baseAlpha),
-                border ? NanoUiRenderer.mulAlpha(0x28FFFFFF, alphaMul) : 0,
-                border ? 1.1F : 0.0F
+                NanoUiRenderer.withAlpha(theme.hudBg, baseAlpha),
+                border ? NanoUiRenderer.mulAlpha(theme.hudBorder, alphaMul) : 0,
+                border ? 1.0F : 0.0F
         );
     }
 
@@ -2400,16 +2637,22 @@ public final class MashHudRenderer {
             float h = Math.floorMod(nowMs, 3200L) / 3200.0F;
             col = (col & 0xFF000000) | (Color.HSBtoRGB(h, 0.80F, 1.0F) & 0x00FFFFFF);
         }
-        if (MashFlags.crosshairHighlightEntity && mc.objectMouseOver != null && mc.objectMouseOver.entityHit instanceof EntityLivingBase) {
+        if (MashFlags.crosshairHighlightEntity && mc.objectMouseOver != null
+                && mc.objectMouseOver.entityHit instanceof EntityLivingBase
+                && !(mc.objectMouseOver.entityHit instanceof EntityArmorStand)) {
             col = MashFlags.crosshairTargetColor;
+            if (MashFlags.crosshairTargetChroma) {
+                float th = Math.floorMod(nowMs + 800L, 3200L) / 3200.0F;
+                col = (col & 0xFF000000) | (Color.HSBtoRGB(th, 0.85F, 1.0F) & 0x00FFFFFF);
+            }
         }
 
-        float size = MashFlags.crosshairSize;
-        float gap = MashFlags.crosshairGap;
-        float thick = MashFlags.crosshairThickness;
+        float size = Math.max(0.5F, MashFlags.crosshairSize);
+        float gap = Math.max(0.0F, MashFlags.crosshairGap);
+        float thick = Math.max(0.5F, MashFlags.crosshairThickness);
         boolean outline = MashFlags.crosshairOutline;
         float sf = NanoUiRenderer.getScaleFactor();
-        float outPx = outline ? MashFlags.crosshairOutlinePx * sf : 0.0F;
+        float outGui = outline ? Math.max(0.25F, MashFlags.crosshairOutlinePx) : 0.0F;
         int outCol = outline ? 0xDC050608 : 0;
 
         if (MashFlags.crosshairDynamicSpread && mc.thePlayer != null) {
@@ -2428,45 +2671,66 @@ public final class MashHudRenderer {
         switch (shape) {
             case 0: // Croix
             case 1: { // Croix + Point
-                float r = thick * 0.4F;
+                float r = thick * 0.35F;
                 float ht = thick * 0.5F;
-                NanoUiRenderer.drawRoundedRect(cx - gap - size, cy - ht, size, thick, r, col, outCol, outPx);
-                NanoUiRenderer.drawRoundedRect(cx + gap, cy - ht, size, thick, r, col, outCol, outPx);
-                NanoUiRenderer.drawRoundedRect(cx - ht, cy - gap - size, thick, size, r, col, outCol, outPx);
-                NanoUiRenderer.drawRoundedRect(cx - ht, cy + gap, thick, size, r, col, outCol, outPx);
+                float dr = Math.max(1.0F, thick * 0.7F);
+                if (outline) {
+                    // Fond contour élargi de +2*outGui derrière les traits blancs (ne mange jamais le trait intérieur !)
+                    float oLen = size + outGui * 2.0F;
+                    float oThick = thick + outGui * 2.0F;
+                    float oRad = r + outGui * 0.5F;
+                    NanoUiRenderer.drawRoundedRect(cx - gap - size - outGui, cy - ht - outGui, oLen, oThick, oRad, outCol, 0, 0.0F);
+                    NanoUiRenderer.drawRoundedRect(cx + gap - outGui, cy - ht - outGui, oLen, oThick, oRad, outCol, 0, 0.0F);
+                    NanoUiRenderer.drawRoundedRect(cx - ht - outGui, cy - gap - size - outGui, oThick, oLen, oRad, outCol, 0, 0.0F);
+                    NanoUiRenderer.drawRoundedRect(cx - ht - outGui, cy + gap - outGui, oThick, oLen, oRad, outCol, 0, 0.0F);
+                    if (shape == 1) {
+                        float odr = dr + outGui;
+                        NanoUiRenderer.drawRoundedRect(cx - odr, cy - odr, odr * 2.0F, odr * 2.0F, odr, outCol, 0, 0.0F);
+                    }
+                }
+                NanoUiRenderer.drawRoundedRect(cx - gap - size, cy - ht, size, thick, r, col, 0, 0.0F);
+                NanoUiRenderer.drawRoundedRect(cx + gap, cy - ht, size, thick, r, col, 0, 0.0F);
+                NanoUiRenderer.drawRoundedRect(cx - ht, cy - gap - size, thick, size, r, col, 0, 0.0F);
+                NanoUiRenderer.drawRoundedRect(cx - ht, cy + gap, thick, size, r, col, 0, 0.0F);
                 if (shape == 1) {
-                    float dr = Math.max(1.0F, thick * 0.7F);
-                    NanoUiRenderer.drawRoundedRect(cx - dr, cy - dr, dr * 2.0F, dr * 2.0F, dr, col, outCol, outPx);
+                    NanoUiRenderer.drawRoundedRect(cx - dr, cy - dr, dr * 2.0F, dr * 2.0F, dr, col, 0, 0.0F);
                 }
                 break;
             }
             case 2: { // Point seul
                 float r = Math.max(1.2F, size * 0.45F);
-                NanoUiRenderer.drawRoundedRect(cx - r, cy - r, r * 2.0F, r * 2.0F, r, col, outCol, outPx);
+                if (outline) {
+                    float or = r + outGui;
+                    NanoUiRenderer.drawRoundedRect(cx - or, cy - or, or * 2.0F, or * 2.0F, or, outCol, 0, 0.0F);
+                }
+                NanoUiRenderer.drawRoundedRect(cx - r, cy - r, r * 2.0F, r * 2.0F, r, col, 0, 0.0F);
                 break;
             }
             case 3: { // Cercle
                 float r = Math.max(2.0F, size + gap * 0.5F);
                 if (outline) {
-                    NanoUiRenderer.drawRing(cx, cy, r, (thick + MashFlags.crosshairOutlinePx * 1.4F) * sf, outCol);
+                    NanoUiRenderer.drawRing(cx, cy, r + outGui, (thick + outGui * 2.0F) * sf, outCol);
                 }
                 NanoUiRenderer.drawRing(cx, cy, r, thick * sf, col);
                 break;
             }
             case 4: { // Chevron ^
+                float gOff = gap * 0.35F;
                 if (outline) {
-                    NanoUiRenderer.drawLine(cx, cy, cx - size, cy + size, thick + 1.2F, outCol);
-                    NanoUiRenderer.drawLine(cx, cy, cx + size, cy + size, thick + 1.2F, outCol);
+                    float oThick = thick + outGui * 2.0F;
+                    NanoUiRenderer.drawLine(cx - gOff, cy + gOff, cx - gOff - size, cy + gOff + size, oThick, outCol);
+                    NanoUiRenderer.drawLine(cx + gOff, cy + gOff, cx + gOff + size, cy + gOff + size, oThick, outCol);
                 }
-                NanoUiRenderer.drawLine(cx, cy, cx - size, cy + size, thick, col);
-                NanoUiRenderer.drawLine(cx, cy, cx + size, cy + size, thick, col);
+                NanoUiRenderer.drawLine(cx - gOff, cy + gOff, cx - gOff - size, cy + gOff + size, thick, col);
+                NanoUiRenderer.drawLine(cx + gOff, cy + gOff, cx + gOff + size, cy + gOff + size, thick, col);
                 break;
             }
             case 5: // Carré
             default: {
                 float half = Math.max(2.0F, gap + size * 0.5F);
                 if (outline) {
-                    NanoUiRenderer.drawRoundedRect(cx - half, cy - half, half * 2.0F, half * 2.0F, 1.0F, 0x00000000, outCol, (thick + 1.2F) * sf);
+                    float oHalf = half + outGui;
+                    NanoUiRenderer.drawRoundedRect(cx - oHalf, cy - oHalf, oHalf * 2.0F, oHalf * 2.0F, 1.0F + outGui * 0.5F, 0x00000000, outCol, (thick + outGui * 2.0F) * sf);
                 }
                 NanoUiRenderer.drawRoundedRect(cx - half, cy - half, half * 2.0F, half * 2.0F, 1.0F, 0x00000000, col, thick * sf);
                 break;
@@ -2553,7 +2817,7 @@ public final class MashHudRenderer {
         if (text == null || text.isEmpty()) {
             return 0.0F;
         }
-        if (PureFPSConfig.smoothClientFont) {
+        if (useHudSmoothFont()) {
             return SmoothFontRenderer.small().getStringWidth(text);
         }
         return mc != null && mc.fontRendererObj != null ? mc.fontRendererObj.getStringWidth(text) : text.length() * 5.5F;
@@ -2625,8 +2889,31 @@ public final class MashHudRenderer {
         String resolved = fallback;
         try {
             String raw = GameSettings.getKeyDisplayString(keyCode);
-            if (raw != null && raw.length() <= 3) {
-                resolved = raw.toUpperCase(Locale.ROOT);
+            if (raw != null && !raw.isEmpty()) {
+                String up = raw.trim().toUpperCase(Locale.ROOT);
+                if (up.length() <= 3) {
+                    resolved = up;
+                } else if ("LEFT".equals(up)) {
+                    resolved = "L";
+                } else if ("RIGHT".equals(up)) {
+                    resolved = "R";
+                } else if ("UP".equals(up)) {
+                    resolved = "U";
+                } else if ("DOWN".equals(up)) {
+                    resolved = "D";
+                } else if ("SPACE".equals(up)) {
+                    resolved = "SPC";
+                } else if (up.startsWith("BUTTON ")) {
+                    resolved = "M" + up.substring(7).trim();
+                } else if (up.startsWith("MOUSE ")) {
+                    resolved = "M" + up.substring(6).trim();
+                } else if (up.contains("SHIFT")) {
+                    resolved = "SHF";
+                } else if (up.contains("CONTROL") || up.contains("CTRL")) {
+                    resolved = "CTL";
+                } else {
+                    resolved = up.substring(0, 3);
+                }
             }
         } catch (Exception | LinkageError ignored) {
         }
@@ -2706,7 +2993,7 @@ public final class MashHudRenderer {
 
     private static void appendCoord(StringBuilder sb, double val, int decimals) {
         if (decimals <= 0) {
-            sb.append(Math.round(val));
+            sb.append(MathHelper.floor_double(val));
         } else if (decimals == 1) {
             appendFixed1(sb, val);
         } else {

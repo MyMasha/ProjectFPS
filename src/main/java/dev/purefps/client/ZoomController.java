@@ -2,6 +2,7 @@ package dev.purefps.client;
 
 import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.BorderlessWindowHelper;
 import dev.purefps.module.MashFlags;
 import net.minecraft.client.Minecraft;
 
@@ -10,7 +11,8 @@ import net.minecraft.client.Minecraft;
  * - Touche ou bouton souris configurable (MashFlags.zoomKeyCode)
  * - Choix explicite d'utiliser la molette pour zoomer (MashFlags.zoomScrollEnabled = true)
  *   OU de laisser la molette changer de slot dans la barre rapide normalement (= false) !
- * - Facteur initial, zoom max, vitesse d'animation, caméra cinématique et sensibilité souris dédiée.
+ * - Facteur initial, zoom max, vitesse d'animation, caméra cinématique synchronisée en direct
+ *   et sensibilité souris dédiée.
  * - Protégé contre NaN/Infinity/division par zéro avec réinitialisation propre ({@link #reset()}) à la déconnexion.
  */
 public final class ZoomController {
@@ -24,6 +26,7 @@ public final class ZoomController {
     private static final float MAX_SCROLL_STEP = 4.0F;
     private static final float MIN_TRANSITION_SPEED = 4.0F;
     private static final float MAX_TRANSITION_SPEED = 120.0F;
+    private static final long FOCUS_DEBOUNCE_NS = 250_000_000L;
 
     private static volatile boolean zooming = false;
     private static boolean savedSmoothCamera = false;
@@ -48,7 +51,7 @@ public final class ZoomController {
 
     /**
      * Réinitialise immédiatement l'état du zoom et restaure la caméra cinématique et la sensibilité souris
-     * (appelé lors de la déconnexion serveur ou du déchargement de monde).
+     * (appelé lors de la déconnexion serveur, ouverture de GUI, fermeture client ou déchargement de monde).
      */
     public static void reset() {
         Minecraft mc = null;
@@ -83,6 +86,50 @@ public final class ZoomController {
         }
     }
 
+    /**
+     * Synchronise proprement {@code smoothCamera} (cinematic_cam) et la sensibilité souris
+     * avec {@code MashFlags.zoomSmoothCamera} / {@code PureFPSConfig.zoomSmoothCamera} pendant le zoom actif.
+     */
+    public static void syncZoomCameraModifiers(Minecraft mc) {
+        if (mc == null || mc.gameSettings == null) {
+            return;
+        }
+        if (!zooming) {
+            if (appliedSmoothCamera || appliedSensitivity) {
+                restoreCameraSettings(mc);
+            }
+            return;
+        }
+
+        boolean wantSmooth = MashFlags.zoomSmoothCamera;
+        if (PureFPSConfig.zoomSmoothCamera != wantSmooth) {
+            PureFPSConfig.zoomSmoothCamera = wantSmooth;
+        }
+        if (wantSmooth) {
+            if (!appliedSmoothCamera) {
+                savedSmoothCamera = mc.gameSettings.smoothCamera;
+                appliedSmoothCamera = true;
+            }
+            mc.gameSettings.smoothCamera = true;
+        } else if (appliedSmoothCamera) {
+            mc.gameSettings.smoothCamera = savedSmoothCamera;
+            appliedSmoothCamera = false;
+        }
+
+        float sensPct = sanitizeRange(MashFlags.zoomSensitivityPct, 1.0F, 100.0F, 65.0F);
+        if (sensPct < 99.0F) {
+            if (!appliedSensitivity) {
+                savedMouseSensitivity = sanitizeFinite(mc.gameSettings.mouseSensitivity, 0.5F);
+                appliedSensitivity = true;
+            }
+            float scaled = savedMouseSensitivity * (sensPct * 0.01F);
+            mc.gameSettings.mouseSensitivity = sanitizeFinite(scaled, savedMouseSensitivity);
+        } else if (appliedSensitivity) {
+            mc.gameSettings.mouseSensitivity = sanitizeFinite(savedMouseSensitivity, 0.5F);
+            appliedSensitivity = false;
+        }
+    }
+
     public static void onMouseScroll(int dwheel) {
         if (!zooming || !MashFlags.zoomScrollEnabled || dwheel == 0) {
             return;
@@ -96,10 +143,15 @@ public final class ZoomController {
 
     public static float applyFov(Minecraft mc, float baseFov) {
         float safeBaseFov = sanitizeFinite(baseFov, DEFAULT_FOV);
+        boolean displayFocused = !BorderlessWindowHelper.isCachedDisplayCreated()
+                || BorderlessWindowHelper.isCachedDisplayActive()
+                || !BorderlessWindowHelper.isUnfocusedGraceElapsed(FOCUS_DEBOUNCE_NS);
         boolean holdZoom = PureFPSConfig.enabled
                 && MashFlags.zoomEnabled
                 && mc != null
                 && mc.currentScreen == null
+                && mc.inGameHasFocus
+                && displayFocused
                 && ClientEventBridge.isKeybindPhysicallyDown(MashFlags.zoomKeyCode);
 
         float mult = currentMultiplier;
@@ -119,24 +171,13 @@ public final class ZoomController {
             zooming = true;
             float maxDiv = sanitizeRange(MashFlags.zoomMaxDivisor, 2.0F, MAX_DIVISOR_CAP, 18.0F);
             targetDivisor = sanitizeRange(MashFlags.zoomInitialDivisor, MIN_DIVISOR, maxDiv, DEFAULT_DIVISOR);
-            if (mc.gameSettings != null) {
-                if (MashFlags.zoomSmoothCamera && !appliedSmoothCamera) {
-                    savedSmoothCamera = mc.gameSettings.smoothCamera;
-                    mc.gameSettings.smoothCamera = true;
-                    appliedSmoothCamera = true;
-                }
-                float sensPct = sanitizeRange(MashFlags.zoomSensitivityPct, 1.0F, 100.0F, 65.0F);
-                if (sensPct < 99.0F && !appliedSensitivity) {
-                    savedMouseSensitivity = sanitizeFinite(mc.gameSettings.mouseSensitivity, 0.5F);
-                    float scaled = savedMouseSensitivity * (sensPct * 0.01F);
-                    mc.gameSettings.mouseSensitivity = sanitizeFinite(scaled, savedMouseSensitivity);
-                    appliedSensitivity = true;
-                }
-            }
-        } else if (!holdZoom && zooming) {
+            syncZoomCameraModifiers(mc);
+        } else if (holdZoom) {
+            syncZoomCameraModifiers(mc);
+        } else if (zooming) {
             zooming = false;
             restoreCameraSettings(mc);
-        } else if (!zooming && (appliedSmoothCamera || appliedSensitivity)) {
+        } else if (appliedSmoothCamera || appliedSensitivity) {
             restoreCameraSettings(mc);
         }
 

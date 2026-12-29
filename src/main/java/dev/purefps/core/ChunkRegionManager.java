@@ -1,6 +1,7 @@
 package dev.purefps.core;
 
 import dev.purefps.config.PureFPSConfig;
+import net.minecraft.client.renderer.ActiveRenderInfo;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.WorldRenderer;
@@ -9,6 +10,7 @@ import net.minecraft.client.renderer.chunk.RenderChunk;
 import net.minecraft.client.renderer.vertex.VertexBuffer;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumWorldBlockLayer;
+import net.minecraft.util.Vec3;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.ARBMultiDrawIndirect;
 import org.lwjgl.opengl.ContextCapabilities;
@@ -99,6 +101,7 @@ public final class ChunkRegionManager {
     private static final long EMPTY_ARENA_GRACE_MS = 500L;
     private static final long EMPTY_ARENA_RECYCLE_TTL_MS = 5_000L;
     private static final int DENSE_FACE_CULL_THRESHOLD_QUADS = 256;
+    public static final double FACE_CULL_MARGIN = 2.05D;
 
     // État du tri alpha index-only (EBO 16-bit + VAO par chunk TRANSLUCENT)
     private static final int TRANSLUCENT_INDEX_POOL_CAP = 32;
@@ -164,6 +167,25 @@ public final class ChunkRegionManager {
     public static final int FACE_EAST = 5;
     public static final int FACE_UNASSIGNED = 6;
     public static final int FACE_BUCKET_COUNT = 7;
+
+    /**
+     * Calcule le masque 7 bits des seaux de faces visibles d'un sous-chunk [min, min+16] depuis la position
+     * réelle de la caméra monde (camX, camY, camZ), avec une marge conservatrice de 2.05 blocs couvrant
+     * zNear (0.05) et les modèles 3D JSON débordant hors [0..1] ([-16..32]/16).
+     */
+    public static int computeVisibleFaceMask(double camX, double camY, double camZ, int minX, int minY, int minZ) {
+        if (!Double.isFinite(camX) || !Double.isFinite(camY) || !Double.isFinite(camZ)) {
+            return 0x7F;
+        }
+        int mask = 1 << FACE_UNASSIGNED;
+        if (camY < (double) (minY + 16) + FACE_CULL_MARGIN) mask |= (1 << FACE_DOWN);
+        if (camY > (double) minY - FACE_CULL_MARGIN)        mask |= (1 << FACE_UP);
+        if (camZ < (double) (minZ + 16) + FACE_CULL_MARGIN) mask |= (1 << FACE_NORTH);
+        if (camZ > (double) minZ - FACE_CULL_MARGIN)        mask |= (1 << FACE_SOUTH);
+        if (camX < (double) (minX + 16) + FACE_CULL_MARGIN) mask |= (1 << FACE_WEST);
+        if (camX > (double) minX - FACE_CULL_MARGIN)        mask |= (1 << FACE_EAST);
+        return mask;
+    }
 
     private static final class WorkerScratch {
         byte[] buckets = new byte[4096];
@@ -2285,6 +2307,29 @@ public final class ChunkRegionManager {
         boolean hasFallbackChunks = false;
 
         if (useMultiDraw) {
+            // viewX/viewY/viewZ sont les coordonnées interpolées des pieds (utilisées pour uRegionOrigin/glTranslatef).
+            // Pour le culling directionnel des 6 faces, on reconstruit la vraie position caméra monde via ActiveRenderInfo.
+            boolean canFaceCull = false;
+            double camX = viewX;
+            double camY = viewY;
+            double camZ = viewZ;
+            Vec3 camOff = ActiveRenderInfo.getPosition();
+            if (camOff != null
+                    && Double.isFinite(viewX) && Double.isFinite(viewY) && Double.isFinite(viewZ)
+                    && Double.isFinite(camOff.xCoord)
+                    && Double.isFinite(camOff.yCoord)
+                    && Double.isFinite(camOff.zCoord)) {
+                double resolvedCamX = viewX + camOff.xCoord;
+                double resolvedCamY = viewY + camOff.yCoord;
+                double resolvedCamZ = viewZ + camOff.zCoord;
+                if (Double.isFinite(resolvedCamX) && Double.isFinite(resolvedCamY) && Double.isFinite(resolvedCamZ)) {
+                    camX = resolvedCamX;
+                    camY = resolvedCamY;
+                    camZ = resolvedCamZ;
+                    canFaceCull = true;
+                }
+            }
+
             ACTIVE_BATCH_ARENAS.clear();
             for (int i = 0; i < count; i++) {
                 RenderChunk rc = renderChunks.get(i);
@@ -2315,20 +2360,20 @@ public final class ChunkRegionManager {
                     int[] faceStarts = fvb.purefps$getFaceStarts();
                     int[] faceCounts = fvb.purefps$getFaceCounts();
                     BlockPos bp = rc.getPosition();
-                    if (vCount > denseThresholdVerts
+                    if (canFaceCull && vCount > denseThresholdVerts
                             && faceStarts != null && faceCounts != null
                             && faceStarts.length >= FACE_BUCKET_COUNT
                             && faceCounts.length >= FACE_BUCKET_COUNT
                             && bp != null) {
                         int minX = bp.getX(), minY = bp.getY(), minZ = bp.getZ();
-                        // Marge 0.05D pour compenser l'échelle anti-couture 1.0005 autour du centre de section
-                        if (faceCounts[0] > 0 && viewY < (double) (minY + 16) + 0.05D) arena.addDrawCommand(firstVert + faceStarts[0], faceCounts[0]);
-                        if (faceCounts[1] > 0 && viewY > (double) minY - 0.05D)        arena.addDrawCommand(firstVert + faceStarts[1], faceCounts[1]);
-                        if (faceCounts[2] > 0 && viewZ < (double) (minZ + 16) + 0.05D) arena.addDrawCommand(firstVert + faceStarts[2], faceCounts[2]);
-                        if (faceCounts[3] > 0 && viewZ > (double) minZ - 0.05D)        arena.addDrawCommand(firstVert + faceStarts[3], faceCounts[3]);
-                        if (faceCounts[4] > 0 && viewX < (double) (minX + 16) + 0.05D) arena.addDrawCommand(firstVert + faceStarts[4], faceCounts[4]);
-                        if (faceCounts[5] > 0 && viewX > (double) minX - 0.05D)        arena.addDrawCommand(firstVert + faceStarts[5], faceCounts[5]);
-                        if (faceCounts[6] > 0)                                         arena.addDrawCommand(firstVert + faceStarts[6], faceCounts[6]);
+                        int visibleMask = computeVisibleFaceMask(camX, camY, camZ, minX, minY, minZ);
+                        if (faceCounts[0] > 0 && (visibleMask & (1 << FACE_DOWN)) != 0)  arena.addDrawCommand(firstVert + faceStarts[0], faceCounts[0]);
+                        if (faceCounts[1] > 0 && (visibleMask & (1 << FACE_UP)) != 0)    arena.addDrawCommand(firstVert + faceStarts[1], faceCounts[1]);
+                        if (faceCounts[2] > 0 && (visibleMask & (1 << FACE_NORTH)) != 0) arena.addDrawCommand(firstVert + faceStarts[2], faceCounts[2]);
+                        if (faceCounts[3] > 0 && (visibleMask & (1 << FACE_SOUTH)) != 0) arena.addDrawCommand(firstVert + faceStarts[3], faceCounts[3]);
+                        if (faceCounts[4] > 0 && (visibleMask & (1 << FACE_WEST)) != 0)  arena.addDrawCommand(firstVert + faceStarts[4], faceCounts[4]);
+                        if (faceCounts[5] > 0 && (visibleMask & (1 << FACE_EAST)) != 0)  arena.addDrawCommand(firstVert + faceStarts[5], faceCounts[5]);
+                        if (faceCounts[6] > 0)                                           arena.addDrawCommand(firstVert + faceStarts[6], faceCounts[6]);
                     } else {
                         arena.addDrawCommand(firstVert, vCount);
                     }

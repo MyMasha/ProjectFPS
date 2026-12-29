@@ -13,9 +13,11 @@ public final class GpuUploadBudget {
     private static final int MAX_IN_WORLD_SKIN_UPLOADS_PER_FRAME = 1;
     private static final int MAX_MENU_SKIN_UPLOADS_PER_FRAME = 4;
     private static final int MAX_RAYMARCHES_PER_FRAME = 16;
+    private static final int MAX_PRIORITY_RAYMARCHES_PER_FRAME = 32;
 
     private static final AtomicInteger SKIN_UPLOADS_THIS_FRAME = new AtomicInteger(0);
     private static final AtomicInteger RAYMARCHES_THIS_FRAME = new AtomicInteger(0);
+    private static final AtomicInteger PRIORITY_RAYMARCHES_THIS_FRAME = new AtomicInteger(0);
 
     private GpuUploadBudget() {
     }
@@ -23,6 +25,7 @@ public final class GpuUploadBudget {
     public static void resetFrame() {
         SKIN_UPLOADS_THIS_FRAME.set(0);
         RAYMARCHES_THIS_FRAME.set(0);
+        PRIORITY_RAYMARCHES_THIS_FRAME.set(0);
     }
 
     private static boolean tryAcquire(AtomicInteger counter, int limit) {
@@ -46,5 +49,13 @@ public final class GpuUploadBudget {
 
     public static boolean tryAcquireRaymarch() {
         return tryAcquire(RAYMARCHES_THIS_FRAME, MAX_RAYMARCHES_PER_FRAME);
+    }
+
+    /**
+     * Budget additionnel réservé à la revalidation des entités précédemment occultées.
+     * En cas de saturation des deux budgets, l'appelant DOIT basculer en fail-open (visible).
+     */
+    public static boolean tryAcquirePriorityRaymarch() {
+        return tryAcquire(PRIORITY_RAYMARCHES_THIS_FRAME, MAX_PRIORITY_RAYMARCHES_PER_FRAME);
     }
 }

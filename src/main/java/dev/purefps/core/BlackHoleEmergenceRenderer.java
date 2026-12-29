@@ -1,6 +1,7 @@
 package dev.purefps.core;
 
 import dev.purefps.client.audio.MashAudioEngine;
+import dev.purefps.client.ui.UiThemePalette;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.renderer.GlStateManager;
@@ -51,6 +52,7 @@ public final class BlackHoleEmergenceRenderer {
             + "uniform float uEmergence;\n"
             + "uniform vec2 uMouse;\n"
             + "uniform float uOffsetX;\n"
+            + "uniform vec3 uThemeTint;\n"
             + "uniform sampler2D uNoiseTex;\n"
             + "\n"
             + "// Hash Without Sine (hash33) by David Hoskins — MIT License\n"
@@ -95,7 +97,19 @@ public final class BlackHoleEmergenceRenderer {
             + "    return (-1.5 * h2 / (r2 * r2 * r)) * p;\n"
             + "}\n"
             + "\n"
-            + "vec4 evaluateAccretionDisk(vec3 hit, vec3 rayDir, float spinPhase) {\n"
+            + "vec3 computeThemeChroma(vec3 tint) {\n"
+            + "    vec3 clamped = clamp(tint, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));\n"
+            + "    float maxC = max(max(clamped.r, clamped.g), clamped.b);\n"
+            + "    if (maxC < 0.05) {\n"
+            + "        return vec3(1.0, 0.82, 0.52);\n"
+            + "    }\n"
+            + "    vec3 chroma = clamped / maxC;\n"
+            + "    vec3 subtle = mix(vec3(0.92, 0.90, 0.88), chroma, 0.72);\n"
+            + "    float luma = max(dot(subtle, vec3(0.299, 0.587, 0.114)), 0.20);\n"
+            + "    return clamp(subtle / luma, vec3(0.32, 0.32, 0.32), vec3(1.75, 1.75, 1.75));\n"
+            + "}\n"
+            + "\n"
+            + "vec4 evaluateAccretionDisk(vec3 hit, vec3 rayDir, float spinPhase, vec3 themeCol) {\n"
             + "    float r = length(hit.xz);\n"
             + "    float rIn = 1.82;\n"
             + "    float rOut = 9.60;\n"
@@ -122,13 +136,13 @@ public final class BlackHoleEmergenceRenderer {
             + "    float gamma = inversesqrt(max(1.0 - beta * beta, 0.12));\n"
             + "    float doppler = 1.0 / max(gamma * (1.0 - beta * cosTheta), 0.24);\n"
             + "    float beaming = pow(clamp(doppler, 0.28, 2.35), 2.50);\n"
-            + "    vec3 cHot = vec3(1.44, 1.28, 0.98);\n"
-            + "    vec3 cGold = vec3(1.08, 0.65, 0.22);\n"
-            + "    vec3 cCopper = vec3(0.58, 0.18, 0.04);\n"
-            + "    vec3 baseCol = mix(cHot, cGold, smoothstep(0.0, 0.35, normR));\n"
-            + "    baseCol = mix(baseCol, cCopper, smoothstep(0.33, 0.94, normR));\n"
+            + "    vec3 cHot = mix(vec3(1.38, 1.36, 1.32), themeCol * 1.24, 0.34);\n"
+            + "    vec3 cMid = themeCol * 0.78;\n"
+            + "    vec3 cOuter = mix(themeCol * 0.28, themeCol * themeCol * 0.24, 0.55);\n"
+            + "    vec3 baseCol = mix(cHot, cMid, smoothstep(0.0, 0.35, normR));\n"
+            + "    baseCol = mix(baseCol, cOuter, smoothstep(0.33, 0.94, normR));\n"
             + "    float shiftT = clamp((doppler - 0.74) * 0.64, 0.0, 1.0);\n"
-            + "    vec3 beamedCol = mix(baseCol * vec3(1.10, 0.50, 0.22), mix(baseCol, vec3(1.14, 1.18, 1.26), 0.36), shiftT);\n"
+            + "    vec3 beamedCol = mix(baseCol * vec3(0.92, 0.62, 0.48), mix(baseCol, vec3(1.16, 1.20, 1.26), 0.34), shiftT);\n"
             + "    float alpha = clamp(density * clamp(0.42 + 0.50 * beaming, 0.22, 1.55), 0.0, 0.96);\n"
             + "    return vec4(beamedCol * density * beaming * 1.10, alpha);\n"
             + "}\n"
@@ -172,6 +186,7 @@ public final class BlackHoleEmergenceRenderer {
             + "    float captured = 0.0;\n"
             + "    float closestR = 100.0;\n"
             + "    float spinPhase = uTime * 0.56 + (1.0 - easeOut) * 1.95;\n"
+            + "    vec3 themeCol = computeThemeChroma(uThemeTint);\n"
             + "\n"
             + "    for (int i = 0; i < 44; i++) {\n"
             + "        float r = length(pos);\n"
@@ -195,7 +210,7 @@ public final class BlackHoleEmergenceRenderer {
             + "            float frac = abs(prevPos.y) / (abs(prevPos.y) + abs(pos.y) + 0.000001);\n"
             + "            vec3 hit = mix(prevPos, pos, frac);\n"
             + "            if (length(hit) > 1.03) {\n"
-            + "                vec4 disk = evaluateAccretionDisk(hit, vel, spinPhase);\n"
+            + "                vec4 disk = evaluateAccretionDisk(hit, vel, spinPhase, themeCol);\n"
             + "                accumColor += disk.rgb * transmittance;\n"
             + "                transmittance *= (1.0 - disk.a);\n"
             + "                if (transmittance < 0.028) {\n"
@@ -206,7 +221,8 @@ public final class BlackHoleEmergenceRenderer {
             + "    }\n"
             + "\n"
             + "    float photonGlow = exp(-max(closestR - 1.50, 0.0) * 8.4) * (1.0 - captured);\n"
-            + "    accumColor += vec3(1.18, 0.88, 0.52) * photonGlow * 0.42 * transmittance;\n"
+            + "    vec3 photonCol = mix(vec3(1.05, 1.02, 0.98), themeCol * 0.96, 0.65);\n"
+            + "    accumColor += photonCol * photonGlow * 0.42 * transmittance;\n"
             + "\n"
             + "    if (captured < 0.5 && transmittance > 0.01) {\n"
             + "        accumColor += renderStarfield(vel, easeOut) * transmittance;\n"
@@ -232,6 +248,7 @@ public final class BlackHoleEmergenceRenderer {
         int uEmergence = -1;
         int uMouse = -1;
         int uOffsetX = -1;
+        int uThemeTint = -1;
         int uNoise = -1;
 
         boolean init() {
@@ -257,6 +274,7 @@ public final class BlackHoleEmergenceRenderer {
                 this.uEmergence = GL20.glGetUniformLocation(p, "uEmergence");
                 this.uMouse = GL20.glGetUniformLocation(p, "uMouse");
                 this.uOffsetX = GL20.glGetUniformLocation(p, "uOffsetX");
+                this.uThemeTint = GL20.glGetUniformLocation(p, "uThemeTint");
                 this.uNoise = GL20.glGetUniformLocation(p, "uNoiseTex");
                 return true;
             } catch (Exception | LinkageError t) {
@@ -334,7 +352,8 @@ public final class BlackHoleEmergenceRenderer {
             return this.geomState;
         }
 
-        void draw(int w, int h, float timeSec, float emergence, float mx, float my, float offsetX) {
+        void draw(int w, int h, float timeSec, float emergence, float mx, float my, float offsetX,
+                  float tintR, float tintG, float tintB) {
             if (this.prog <= 0) {
                 return;
             }
@@ -345,6 +364,9 @@ public final class BlackHoleEmergenceRenderer {
             float safeMx = Float.isFinite(mx) ? mx : 0.0F;
             float safeMy = Float.isFinite(my) ? my : 0.0F;
             float safeOffX = Float.isFinite(offsetX) ? offsetX : 0.0F;
+            float safeTintR = sanitizeTintChannel(tintR, 0.92F);
+            float safeTintG = sanitizeTintChannel(tintG, 0.92F);
+            float safeTintB = sanitizeTintChannel(tintB, 0.96F);
 
             int geomMode = ensureTriGeometry();
 
@@ -366,6 +388,9 @@ public final class BlackHoleEmergenceRenderer {
                     GL20.glUniform1f(this.uEmergence, safeEmergence);
                     GL20.glUniform2f(this.uMouse, safeMx, safeMy);
                     GL20.glUniform1f(this.uOffsetX, safeOffX);
+                    if (this.uThemeTint >= 0) {
+                        GL20.glUniform3f(this.uThemeTint, safeTintR, safeTintG, safeTintB);
+                    }
                     GL20.glUniform1i(this.uNoise, 0);
 
                     if (geomMode == 1 && this.triVaoId > 0) {
@@ -433,8 +458,16 @@ public final class BlackHoleEmergenceRenderer {
             this.uEmergence = -1;
             this.uMouse = -1;
             this.uOffsetX = -1;
+            this.uThemeTint = -1;
             this.uNoise = -1;
         }
+    }
+
+    private static float sanitizeTintChannel(float v, float fallback) {
+        if (!Float.isFinite(v)) {
+            return fallback;
+        }
+        return PureFPSMath.clamp01(v);
     }
 
     private static int deleteGl15BufferSafe(int bufferId) {
@@ -470,6 +503,10 @@ public final class BlackHoleEmergenceRenderer {
     private static boolean bootEmergenceCompleted = false;
     private static float smoothMouseX = 0.0F;
     private static float smoothMouseY = 0.0F;
+    private static boolean hasSmoothTint = false;
+    private static float smoothTintR = 0.92F;
+    private static float smoothTintG = 0.92F;
+    private static float smoothTintB = 0.96F;
     private static long lastMenuFboRenderNs = 0L;
 
     private static ByteBuffer cachedNoisePixels = null;
@@ -485,6 +522,7 @@ public final class BlackHoleEmergenceRenderer {
         bootWarmupFrames = 0;
         handoffWaitStartMs = -1L;
         bootEmergenceCompleted = false;
+        hasSmoothTint = false;
         lastMenuFboRenderNs = 0L;
         MashAudioEngine.resetBootState();
     }
@@ -532,9 +570,6 @@ public final class BlackHoleEmergenceRenderer {
             MashAudioEngine.ensurePrewarmed();
         }
         float timeSec = Math.max(0.0F, (float) ((System.nanoTime() - bootOriginNs) * 1.0E-9D));
-        if (timeSec >= 0.04F) {
-            MashAudioEngine.playBlackHoleEmergenceOnce();
-        }
 
         float safeBarRatio = PureFPSMath.clamp01(forgeBarRatio);
         float timeCurve = 1.0F - (float) Math.exp(-timeSec * 0.42D);
@@ -555,7 +590,11 @@ public final class BlackHoleEmergenceRenderer {
         GL11.glDisable(GL11.GL_BLEND);
 
         if (ensureSplashShader()) {
-            SPLASH_SHADER.draw(fbW, fbH, timeSec, latestEmergence, 0.0F, 0.0F, 0.0F);
+            UiThemePalette palette = UiThemePalette.current();
+            float tr = palette != null ? sanitizeTintChannel(palette.shaderTintR, 0.92F) : 0.92F;
+            float tg = palette != null ? sanitizeTintChannel(palette.shaderTintG, 0.92F) : 0.92F;
+            float tb = palette != null ? sanitizeTintChannel(palette.shaderTintB, 0.96F) : 0.96F;
+            SPLASH_SHADER.draw(fbW, fbH, timeSec, latestEmergence, 0.0F, 0.0F, 0.0F, tr, tg, tb);
         } else {
             GL11.glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
             GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
@@ -661,9 +700,27 @@ public final class BlackHoleEmergenceRenderer {
                         || (nowNs - lastMenuFboRenderNs) >= minIntervalNs;
                 if (shouldRenderShader) {
                     lastMenuFboRenderNs = nowNs;
+                    UiThemePalette palette = UiThemePalette.current();
+                    float targetTintR = palette != null ? sanitizeTintChannel(palette.shaderTintR, 0.92F) : 0.92F;
+                    float targetTintG = palette != null ? sanitizeTintChannel(palette.shaderTintG, 0.92F) : 0.92F;
+                    float targetTintB = palette != null ? sanitizeTintChannel(palette.shaderTintB, 0.96F) : 0.96F;
+                    if (!hasSmoothTint) {
+                        smoothTintR = targetTintR;
+                        smoothTintG = targetTintG;
+                        smoothTintB = targetTintB;
+                        hasSmoothTint = true;
+                    } else {
+                        smoothTintR += (targetTintR - smoothTintR) * 0.18F;
+                        smoothTintG += (targetTintG - smoothTintG) * 0.18F;
+                        smoothTintB += (targetTintB - smoothTintB) * 0.18F;
+                    }
                     menuFbo.bindFramebuffer(true);
                     try {
-                        MAIN_SHADER.draw(fboW, fboH, timeSec, emergence, smoothMouseX, -smoothMouseY, 0.14F);
+                        MAIN_SHADER.draw(
+                                fboW, fboH, timeSec, emergence,
+                                smoothMouseX, -smoothMouseY, 0.14F,
+                                smoothTintR, smoothTintG, smoothTintB
+                        );
                     } finally {
                         GlStateManager.bindTexture(0);
                         GlStateCache.invalidateViewportAndMatrixMode();

@@ -8,6 +8,81 @@
 //!    (`Local\MashClient_SingleInstance_Mutex`), avec menu contextuel natif et nettoyage garanti `NIM_DELETE`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static UI_LANGUAGE_FR: AtomicBool = AtomicBool::new(false);
+
+/// Définit la langue active (`"fr"` ou `"en"`) pour les dialogues fichiers natifs et le System Tray.
+pub fn set_ui_language(language: &str) {
+    let is_fr = crate::config::normalize_language(language) == "fr";
+    UI_LANGUAGE_FR.store(is_fr, Ordering::Release);
+}
+
+/// Retourne `true` si la langue active de l'interface native est le français (`"fr"`).
+pub fn is_ui_language_fr() -> bool {
+    UI_LANGUAGE_FR.load(Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialogLabels {
+    pub jar_title: &'static str,
+    pub jar_filter_label: &'static str,
+    pub all_files_label: &'static str,
+    pub open_profile_title: &'static str,
+    pub save_profile_title: &'static str,
+    pub profile_filter_label: &'static str,
+    pub default_profile_filename: &'static str,
+}
+
+pub fn dialog_labels(is_fr: bool) -> DialogLabels {
+    if is_fr {
+        DialogLabels {
+            jar_title: "Importer des mods Minecraft 1.8.9 (.jar)",
+            jar_filter_label: "Mods Minecraft 1.8.9 (*.jar)",
+            all_files_label: "Tous les fichiers (*.*)",
+            open_profile_title: "Importer un profil MashClient (.json)",
+            save_profile_title: "Exporter le profil MashClient (.json)",
+            profile_filter_label: "Profil MashClient (*.json)",
+            default_profile_filename: "MashClient_Profil.json",
+        }
+    } else {
+        DialogLabels {
+            jar_title: "Import Minecraft 1.8.9 mods (.jar)",
+            jar_filter_label: "Minecraft 1.8.9 Mods (*.jar)",
+            all_files_label: "All files (*.*)",
+            open_profile_title: "Import MashClient profile (.json)",
+            save_profile_title: "Export MashClient profile (.json)",
+            profile_filter_label: "MashClient Profile (*.json)",
+            default_profile_filename: "MashClient_Profile.json",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayLabels {
+    pub tip_idle: &'static str,
+    pub tip_running: &'static str,
+    pub menu_open: &'static str,
+    pub menu_quit: &'static str,
+}
+
+pub fn tray_labels(is_fr: bool) -> TrayLabels {
+    if is_fr {
+        TrayLabels {
+            tip_idle: "MashClient",
+            tip_running: "MashClient — En jeu (clic pour ouvrir)",
+            menu_open: "Ouvrir MashClient",
+            menu_quit: "Quitter MashClient",
+        }
+    } else {
+        TrayLabels {
+            tip_idle: "MashClient",
+            tip_running: "MashClient — In game (click to open)",
+            menu_open: "Open MashClient",
+            menu_quit: "Quit MashClient",
+        }
+    }
+}
 
 /// Contrat extensible pour les boîtes de dialogue fichiers natives de la plateforme.
 pub trait PlatformUiBackend: Send + Sync {
@@ -19,6 +94,7 @@ pub trait PlatformUiBackend: Send + Sync {
 /// Contrat extensible pour le contrôle de l'icône de zone de notification (System Tray).
 pub trait TrayController {
     fn set_game_running_mode(&self, running: bool);
+    fn set_language(&self, _language: &str) {}
     fn shutdown(&mut self);
 }
 
@@ -163,7 +239,10 @@ pub fn select_ico_entry(ico: &[u8], preferred_dim: u8) -> Option<(usize, usize)>
 #[cfg(windows)]
 #[allow(clippy::upper_case_acronyms)]
 mod win32_dlg {
-    use super::{parse_ofn_multiselect_buffer, parse_ofn_single_buffer, sanitize_dialog_filename};
+    use super::{
+        dialog_labels, is_ui_language_fr, parse_ofn_multiselect_buffer, parse_ofn_single_buffer,
+        sanitize_dialog_filename,
+    };
     use crate::platform::{copy_utf16_bounded, encode_wide_filter, encode_wide_null};
     use core::ffi::c_void;
     use std::path::PathBuf;
@@ -292,13 +371,14 @@ mod win32_dlg {
     }
 
     pub fn open_jar_files() -> Vec<PathBuf> {
+        let labels = dialog_labels(is_ui_language_fr());
         run_file_dialog(
             false,
             &[
-                ("Mods Minecraft 1.8.9 (*.jar)", "*.jar"),
-                ("Tous les fichiers (*.*)", "*.*"),
+                (labels.jar_filter_label, "*.jar"),
+                (labels.all_files_label, "*.*"),
             ],
-            "Importer des mods Minecraft 1.8.9 (.jar)",
+            labels.jar_title,
             None,
             None,
             32_768,
@@ -313,13 +393,14 @@ mod win32_dlg {
     }
 
     pub fn open_json_profile() -> Option<PathBuf> {
+        let labels = dialog_labels(is_ui_language_fr());
         run_file_dialog(
             false,
             &[
-                ("Profil MashClient (*.json)", "*.json"),
-                ("Tous les fichiers (*.*)", "*.*"),
+                (labels.profile_filter_label, "*.json"),
+                (labels.all_files_label, "*.*"),
             ],
-            "Importer un profil MashClient (.json)",
+            labels.open_profile_title,
             None,
             None,
             4096,
@@ -329,11 +410,12 @@ mod win32_dlg {
     }
 
     pub fn save_json_profile(default_name: &str) -> Option<PathBuf> {
-        let safe_name = sanitize_dialog_filename(default_name, "MashClient_Profil.json");
+        let labels = dialog_labels(is_ui_language_fr());
+        let safe_name = sanitize_dialog_filename(default_name, labels.default_profile_filename);
         run_file_dialog(
             true,
-            &[("Profil MashClient (*.json)", "*.json")],
-            "Exporter le profil MashClient (.json)",
+            &[(labels.profile_filter_label, "*.json")],
+            labels.save_profile_title,
             Some("json"),
             Some(&safe_name),
             4096,
@@ -346,7 +428,8 @@ mod win32_dlg {
 #[cfg(not(windows))]
 mod unix_dlg {
     use super::{
-        parse_line_delimited_paths, parse_single_dialog_path, sanitize_dialog_filename,
+        dialog_labels, is_ui_language_fr, parse_line_delimited_paths, parse_single_dialog_path,
+        sanitize_dialog_filename,
     };
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
@@ -382,15 +465,19 @@ mod unix_dlg {
         if !has_graphical_session() {
             return Vec::new();
         }
+        let labels = dialog_labels(is_ui_language_fr());
+        let title_arg = format!("--title={}", labels.jar_title);
+        let jar_filter_arg = format!("--file-filter={} | *.jar", labels.jar_filter_label);
+        let all_filter_arg = format!("--file-filter={} | *", labels.all_files_label);
         match run_dialog_tool(
             "zenity",
             &[
                 "--file-selection",
                 "--multiple",
                 "--separator=\n",
-                "--title=Importer des mods Minecraft 1.8.9 (.jar)",
-                "--file-filter=Mods Minecraft 1.8.9 (*.jar) | *.jar",
-                "--file-filter=Tous les fichiers (*.*) | *",
+                &title_arg,
+                &jar_filter_arg,
+                &all_filter_arg,
             ],
         ) {
             DialogExec::Selected(out) => return parse_line_delimited_paths(&out),
@@ -398,16 +485,17 @@ mod unix_dlg {
             DialogExec::Unavailable => {}
         }
 
+        let kdialog_filter = format!("*.jar|{}", labels.jar_filter_label);
         match run_dialog_tool(
             "kdialog",
             &[
-                "--title=Importer des mods Minecraft 1.8.9 (.jar)",
+                &title_arg,
                 "--getopenfilename",
                 "--multiple",
                 "--separate-output",
                 "--",
                 ".",
-                "*.jar|Mods Minecraft 1.8.9 (*.jar)",
+                &kdialog_filter,
             ],
         ) {
             DialogExec::Selected(out) => parse_line_delimited_paths(&out),
@@ -419,13 +507,17 @@ mod unix_dlg {
         if !has_graphical_session() {
             return None;
         }
+        let labels = dialog_labels(is_ui_language_fr());
+        let title_arg = format!("--title={}", labels.open_profile_title);
+        let json_filter_arg = format!("--file-filter={} | *.json", labels.profile_filter_label);
+        let all_filter_arg = format!("--file-filter={} | *", labels.all_files_label);
         match run_dialog_tool(
             "zenity",
             &[
                 "--file-selection",
-                "--title=Importer un profil MashClient (.json)",
-                "--file-filter=Profil MashClient (*.json) | *.json",
-                "--file-filter=Tous les fichiers (*.*) | *",
+                &title_arg,
+                &json_filter_arg,
+                &all_filter_arg,
             ],
         ) {
             DialogExec::Selected(out) => return parse_single_dialog_path(&out),
@@ -433,14 +525,15 @@ mod unix_dlg {
             DialogExec::Unavailable => {}
         }
 
+        let kdialog_filter = format!("*.json|{}", labels.profile_filter_label);
         match run_dialog_tool(
             "kdialog",
             &[
-                "--title=Importer un profil MashClient (.json)",
+                &title_arg,
                 "--getopenfilename",
                 "--",
                 ".",
-                "*.json|Profil MashClient (*.json)",
+                &kdialog_filter,
             ],
         ) {
             DialogExec::Selected(out) => parse_single_dialog_path(&out),
@@ -452,17 +545,20 @@ mod unix_dlg {
         if !has_graphical_session() {
             return None;
         }
-        let safe_name = sanitize_dialog_filename(default_name, "MashClient_Profil.json");
+        let labels = dialog_labels(is_ui_language_fr());
+        let safe_name = sanitize_dialog_filename(default_name, labels.default_profile_filename);
+        let title_arg = format!("--title={}", labels.save_profile_title);
         let filename_arg = format!("--filename={safe_name}");
+        let json_filter_arg = format!("--file-filter={} | *.json", labels.profile_filter_label);
         match run_dialog_tool(
             "zenity",
             &[
                 "--file-selection",
                 "--save",
                 "--confirm-overwrite",
-                "--title=Exporter le profil MashClient (.json)",
+                &title_arg,
                 &filename_arg,
-                "--file-filter=Profil MashClient (*.json) | *.json",
+                &json_filter_arg,
             ],
         ) {
             DialogExec::Selected(out) => return parse_single_dialog_path(&out),
@@ -471,14 +567,15 @@ mod unix_dlg {
         }
 
         let start_path = format!("./{safe_name}");
+        let kdialog_filter = format!("*.json|{}", labels.profile_filter_label);
         match run_dialog_tool(
             "kdialog",
             &[
-                "--title=Exporter le profil MashClient (.json)",
+                &title_arg,
                 "--getsavefilename",
                 "--",
                 &start_path,
-                "*.json|Profil MashClient (*.json)",
+                &kdialog_filter,
             ],
         ) {
             DialogExec::Selected(out) => parse_single_dialog_path(&out),
@@ -537,7 +634,10 @@ pub fn pick_save_json_dialog(default_name: &str) -> Option<PathBuf> {
 #[cfg(windows)]
 #[allow(clippy::upper_case_acronyms)]
 mod tray_imp {
-    use super::{select_ico_entry, InstanceLock, TrayController};
+    use super::{
+        is_ui_language_fr, select_ico_entry, set_ui_language, tray_labels, InstanceLock,
+        TrayController,
+    };
     use crate::platform::{copy_utf16_bounded, encode_wide_null};
     use crate::AppEvent;
     use core::ffi::c_void;
@@ -570,6 +670,8 @@ mod tray_imp {
     const WM_TRAY_SET_GAME_RUNNING: u32 = WM_APP + 1;
     const WM_TRAY_SET_IDLE: u32 = WM_APP + 2;
     const WM_TRAY_WAKE_EXISTING: u32 = WM_APP + 3;
+    const WM_TRAY_SET_LANG_EN: u32 = WM_APP + 4;
+    const WM_TRAY_SET_LANG_FR: u32 = WM_APP + 5;
     const WM_TRAY_SHUTDOWN: u32 = WM_APP + 9;
     const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 
@@ -748,18 +850,27 @@ mod tray_imp {
     const GWLP_USERDATA: i32 = -21;
     const WM_CANCELMODE: u32 = 0x001F;
 
-    const TIP_IDLE: &str = "MashClient";
-    const TIP_RUNNING: &str = "MashClient — En jeu (clic pour ouvrir)";
-
     struct TrayWndState {
         proxy: EventLoopProxy<AppEvent>,
         h_icon: HICON,
         owns_icon: bool,
         taskbar_created_msg: u32,
-        current_tip: &'static str,
+        game_running: bool,
+        is_fr: bool,
         menu_open: bool,
         pending_destroy: bool,
         shutting_down: bool,
+    }
+
+    impl TrayWndState {
+        fn current_tip(&self) -> &'static str {
+            let labels = tray_labels(self.is_fr);
+            if self.game_running {
+                labels.tip_running
+            } else {
+                labels.tip_idle
+            }
+        }
     }
 
     fn write_tip(dst: &mut [u16; 128], text: &str) {
@@ -903,13 +1014,14 @@ mod tray_imp {
         let _ = Shell_NotifyIconW(action, &mut nid);
     }
 
-    unsafe fn show_tray_context_menu(hwnd: HWND, proxy: &EventLoopProxy<AppEvent>) {
+    unsafe fn show_tray_context_menu(hwnd: HWND, proxy: &EventLoopProxy<AppEvent>, is_fr: bool) {
         let h_menu = CreatePopupMenu();
         if h_menu.is_null() {
             return;
         }
-        let open_lbl = encode_wide_null("Ouvrir MashClient");
-        let quit_lbl = encode_wide_null("Quitter MashClient");
+        let labels = tray_labels(is_fr);
+        let open_lbl = encode_wide_null(labels.menu_open);
+        let quit_lbl = encode_wide_null(labels.menu_quit);
         let _ = AppendMenuW(h_menu, MF_STRING, CMD_RESTORE, open_lbl.as_ptr());
         let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, null());
         let _ = AppendMenuW(h_menu, MF_STRING, CMD_QUIT, quit_lbl.as_ptr());
@@ -958,17 +1070,17 @@ mod tray_imp {
                             }
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
-                            let proxy = {
+                            let (proxy, is_fr) = {
                                 let st = &mut *state_ptr;
                                 if st.menu_open || st.shutting_down {
                                     return 0;
                                 }
                                 st.menu_open = true;
-                                st.proxy.clone()
+                                (st.proxy.clone(), st.is_fr)
                             };
                             // Emprunt de `TrayWndState` entièrement relâché avant la boucle modale TrackPopupMenu
                             // afin d'éviter tout aliasing `&mut` si Windows ré-entre dans `tray_wnd_proc`.
-                            show_tray_context_menu(hwnd, &proxy);
+                            show_tray_context_menu(hwnd, &proxy, is_fr);
                             let post_ptr =
                                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWndState;
                             if !post_ptr.is_null() {
@@ -996,12 +1108,16 @@ mod tray_imp {
                 WM_TRAY_SET_GAME_RUNNING | WM_TRAY_SET_IDLE => {
                     let st = &mut *state_ptr;
                     if !st.shutting_down {
-                        st.current_tip = if msg == WM_TRAY_SET_GAME_RUNNING {
-                            TIP_RUNNING
-                        } else {
-                            TIP_IDLE
-                        };
-                        notify_tray(NIM_MODIFY, hwnd, st.h_icon, st.current_tip);
+                        st.game_running = msg == WM_TRAY_SET_GAME_RUNNING;
+                        notify_tray(NIM_MODIFY, hwnd, st.h_icon, st.current_tip());
+                    }
+                    return 0;
+                }
+                WM_TRAY_SET_LANG_FR | WM_TRAY_SET_LANG_EN => {
+                    let st = &mut *state_ptr;
+                    if !st.shutting_down {
+                        st.is_fr = msg == WM_TRAY_SET_LANG_FR;
+                        notify_tray(NIM_MODIFY, hwnd, st.h_icon, st.current_tip());
                     }
                     return 0;
                 }
@@ -1037,7 +1153,7 @@ mod tray_imp {
                     let st = &*state_ptr;
                     if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
                         if !st.shutting_down {
-                            notify_tray(NIM_ADD, hwnd, st.h_icon, st.current_tip);
+                            notify_tray(NIM_ADD, hwnd, st.h_icon, st.current_tip());
                         }
                         return 0;
                     }
@@ -1091,20 +1207,23 @@ mod tray_imp {
                 }
 
                 let (h_icon, owns_icon) = load_mash_tray_icon(h_instance);
+                let initial_is_fr = is_ui_language_fr();
                 let state = Box::new(TrayWndState {
                     proxy,
                     h_icon,
                     owns_icon,
                     taskbar_created_msg,
-                    current_tip: TIP_IDLE,
+                    game_running: false,
+                    is_fr: initial_is_fr,
                     menu_open: false,
                     pending_destroy: false,
                     shutting_down: false,
                 });
+                let initial_tip = state.current_tip();
                 let state_raw = Box::into_raw(state);
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize);
 
-                notify_tray(NIM_ADD, hwnd, h_icon, TIP_IDLE);
+                notify_tray(NIM_ADD, hwnd, h_icon, initial_tip);
                 let _ = tx.send(hwnd as usize);
 
                 let mut msg: MSG = core::mem::zeroed();
@@ -1152,6 +1271,10 @@ mod tray_imp {
             <Self as TrayController>::set_game_running_mode(self, running);
         }
 
+        pub fn set_language(&self, language: &str) {
+            <Self as TrayController>::set_language(self, language);
+        }
+
         /// Retire immédiatement l'icône de la zone de notification et ferme le thread Win32 associé.
         /// Idempotent : peut être appelé depuis `Event::LoopDestroyed` puis `Drop`.
         pub fn shutdown(&mut self) {
@@ -1166,6 +1289,20 @@ mod tray_imp {
                     WM_TRAY_SET_GAME_RUNNING
                 } else {
                     WM_TRAY_SET_IDLE
+                };
+                unsafe {
+                    let _ = PostMessageW(self.hwnd_bits as HWND, msg, 0, 0);
+                }
+            }
+        }
+
+        fn set_language(&self, language: &str) {
+            set_ui_language(language);
+            if self.hwnd_bits != 0 {
+                let msg = if is_ui_language_fr() {
+                    WM_TRAY_SET_LANG_FR
+                } else {
+                    WM_TRAY_SET_LANG_EN
                 };
                 unsafe {
                     let _ = PostMessageW(self.hwnd_bits as HWND, msg, 0, 0);
@@ -1195,7 +1332,7 @@ mod tray_imp {
 
 #[cfg(not(windows))]
 mod tray_imp {
-    use super::{InstanceLock, TrayController};
+    use super::{set_ui_language, InstanceLock, TrayController};
     use crate::AppEvent;
     use tao::event_loop::EventLoopProxy;
 
@@ -1226,6 +1363,10 @@ mod tray_imp {
             <Self as TrayController>::set_game_running_mode(self, running);
         }
 
+        pub fn set_language(&self, language: &str) {
+            <Self as TrayController>::set_language(self, language);
+        }
+
         pub fn shutdown(&mut self) {
             <Self as TrayController>::shutdown(self);
         }
@@ -1233,6 +1374,10 @@ mod tray_imp {
 
     impl TrayController for SystemTray {
         fn set_game_running_mode(&self, _running: bool) {}
+
+        fn set_language(&self, language: &str) {
+            set_ui_language(language);
+        }
 
         fn shutdown(&mut self) {}
     }
@@ -1399,5 +1544,41 @@ mod tests {
             backend.pick_save_json_dialog("--bad.json"),
             Some(PathBuf::from("bad.json"))
         );
+    }
+
+    #[test]
+    fn test_dialog_and_tray_labels_respect_active_language() {
+        let en_dlg = dialog_labels(false);
+        assert_eq!(en_dlg.jar_title, "Import Minecraft 1.8.9 mods (.jar)");
+        assert_eq!(en_dlg.open_profile_title, "Import MashClient profile (.json)");
+        assert_eq!(en_dlg.save_profile_title, "Export MashClient profile (.json)");
+        assert_eq!(en_dlg.default_profile_filename, "MashClient_Profile.json");
+
+        let fr_dlg = dialog_labels(true);
+        assert_eq!(fr_dlg.jar_title, "Importer des mods Minecraft 1.8.9 (.jar)");
+        assert_eq!(fr_dlg.open_profile_title, "Importer un profil MashClient (.json)");
+        assert_eq!(fr_dlg.save_profile_title, "Exporter le profil MashClient (.json)");
+        assert_eq!(fr_dlg.default_profile_filename, "MashClient_Profil.json");
+
+        let en_tray = tray_labels(false);
+        assert_eq!(en_tray.tip_idle, "MashClient");
+        assert_eq!(en_tray.tip_running, "MashClient — In game (click to open)");
+        assert_eq!(en_tray.menu_open, "Open MashClient");
+        assert_eq!(en_tray.menu_quit, "Quit MashClient");
+
+        let fr_tray = tray_labels(true);
+        assert_eq!(fr_tray.tip_idle, "MashClient");
+        assert_eq!(fr_tray.tip_running, "MashClient — En jeu (clic pour ouvrir)");
+        assert_eq!(fr_tray.menu_open, "Ouvrir MashClient");
+        assert_eq!(fr_tray.menu_quit, "Quitter MashClient");
+
+        set_ui_language("fr");
+        assert!(is_ui_language_fr());
+        set_ui_language("FR_CA");
+        assert!(is_ui_language_fr());
+        set_ui_language("en");
+        assert!(!is_ui_language_fr());
+        set_ui_language("unknown");
+        assert!(!is_ui_language_fr());
     }
 }

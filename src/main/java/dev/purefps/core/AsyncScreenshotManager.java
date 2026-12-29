@@ -80,6 +80,7 @@ public final class AsyncScreenshotManager {
         final File file;
         final CountDownLatch ready = new CountDownLatch(1);
         volatile SoftReference<BufferedImage> cachedImage;
+        volatile boolean failed = false;
 
         Record(File file) {
             this.file = file;
@@ -152,7 +153,16 @@ public final class AsyncScreenshotManager {
             //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
         }
-        String safeCustom = sanitizeScreenshotFileName(customName);
+        String normalizedCustom = null;
+        if (customName != null) {
+            String trimmed = customName.trim();
+            if (!trimmed.isEmpty()) {
+                normalizedCustom = trimmed.toLowerCase(Locale.ROOT).endsWith(".png")
+                        ? trimmed
+                        : (trimmed + ".png");
+            }
+        }
+        String safeCustom = sanitizeScreenshotFileName(normalizedCustom);
         if (safeCustom != null) {
             File candidate = new File(dir, safeCustom);
             if (isConfinedInDirectory(dir, candidate)) {
@@ -169,6 +179,30 @@ public final class AsyncScreenshotManager {
         return new File(dir, base + "_" + System.nanoTime() + ".png");
     }
 
+    public static IChatComponent allocateAndSubmitAsyncEncode(
+            final File screenshotsDir,
+            final String customName,
+            final int[] rawPixels,
+            final int texWidth,
+            final int texHeight,
+            final int viewWidth,
+            final int viewHeight,
+            final boolean fboMode
+    ) {
+        final File targetFile;
+        final Record rec;
+        synchronized (AsyncScreenshotManager.class) {
+            targetFile = allocateScreenshotFile(screenshotsDir, customName);
+            if (targetFile == null) {
+                boolean en = PureFPSConfig.isEnglish();
+                return new ChatComponentText(CHAT_PREFIX + (en ? "\u00a7cScreenshot failed" : "\u00a7c\u00c9chec de la capture"));
+            }
+            rec = new Record(targetFile);
+            RECENT_RECORDS.put(targetFile.getName(), rec);
+        }
+        return submitRecordEncode(targetFile, rec, rawPixels, texWidth, texHeight, viewWidth, viewHeight, fboMode);
+    }
+
     public static IChatComponent submitAsyncEncode(
             final File targetFile,
             final int[] rawPixels,
@@ -180,13 +214,26 @@ public final class AsyncScreenshotManager {
     ) {
         if (targetFile == null) {
             boolean en = PureFPSConfig.isEnglish();
-            return new ChatComponentText(CHAT_PREFIX + (en ? "\u00a7cScreenshot failed" : "\u00a7cÉchec de la capture"));
+            return new ChatComponentText(CHAT_PREFIX + (en ? "\u00a7cScreenshot failed" : "\u00a7c\u00c9chec de la capture"));
         }
         final Record rec = new Record(targetFile);
         synchronized (AsyncScreenshotManager.class) {
             RECENT_RECORDS.put(targetFile.getName(), rec);
         }
+        return submitRecordEncode(targetFile, rec, rawPixels, texWidth, texHeight, viewWidth, viewHeight, fboMode);
+    }
 
+    private static IChatComponent submitRecordEncode(
+            final File targetFile,
+            final Record rec,
+            final int[] rawPixels,
+            final int texWidth,
+            final int texHeight,
+            final int viewWidth,
+            final int viewHeight,
+            final boolean fboMode
+    ) {
+        final String recordKey = targetFile.getName();
         try {
             SCREENSHOT_IO.execute(new Runnable() {
                 @Override
@@ -194,7 +241,7 @@ public final class AsyncScreenshotManager {
                     try {
                         Path targetPath = targetFile.toPath();
                         if (Files.isSymbolicLink(targetPath)) {
-                            return;
+                            throw new IOException("Refusing to overwrite symbolic link");
                         }
                         final BufferedImage img = buildFlippedRgbImage(
                                 rawPixels, texWidth, texHeight, viewWidth, viewHeight, fboMode
@@ -208,21 +255,43 @@ public final class AsyncScreenshotManager {
                                 }
                             }
                         }, true);
-                    } catch (Exception | LinkageError ignored) {
+                    } catch (Exception | LinkageError ex) {
+                        rec.failed = true;
+                        removeRecordIfSame(recordKey, rec);
+                        boolean en = PureFPSConfig.isEnglish();
+                        String detail = (ex.getMessage() != null && !ex.getMessage().trim().isEmpty())
+                                ? ex.getMessage().trim()
+                                : ex.getClass().getSimpleName();
+                        postClientChat(CHAT_PREFIX + (en
+                                ? "\u00a7cFailed to save screenshot (" + recordKey + "): "
+                                : "\u00a7c\u00c9chec d'enregistrement de la capture (" + recordKey + ") : ") + detail);
                     } finally {
                         rec.ready.countDown();
                     }
                 }
             });
         } catch (RuntimeException rejected) {
+            rec.failed = true;
+            removeRecordIfSame(recordKey, rec);
             rec.ready.countDown();
             boolean en = PureFPSConfig.isEnglish();
             return new ChatComponentText(CHAT_PREFIX + (en
                     ? "\u00a7eScreenshot queue busy, please wait..."
-                    : "\u00a7eFile de captures saturée, patientez..."));
+                    : "\u00a7eFile de captures satur\u00e9e, patientez..."));
         }
 
         return buildInteractiveChatMessage(targetFile);
+    }
+
+    private static void removeRecordIfSame(String key, Record rec) {
+        if (key == null || rec == null) {
+            return;
+        }
+        synchronized (AsyncScreenshotManager.class) {
+            if (RECENT_RECORDS.get(key) == rec) {
+                RECENT_RECORDS.remove(key);
+            }
+        }
     }
 
     public static BufferedImage buildFlippedRgbImage(
@@ -317,9 +386,11 @@ public final class AsyncScreenshotManager {
                         File diskFile = null;
                         if (rec != null) {
                             rec.ready.await(3, TimeUnit.SECONDS);
-                            SoftReference<BufferedImage> ref = rec.cachedImage;
-                            img = (ref != null) ? ref.get() : null;
-                            diskFile = rec.file;
+                            if (!rec.failed) {
+                                SoftReference<BufferedImage> ref = rec.cachedImage;
+                                img = (ref != null) ? ref.get() : null;
+                                diskFile = rec.file;
+                            }
                         }
                         if (img == null) {
                             Minecraft mc = Minecraft.getMinecraft();

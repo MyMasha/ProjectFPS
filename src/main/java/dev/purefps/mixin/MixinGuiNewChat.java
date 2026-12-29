@@ -47,8 +47,21 @@ public abstract class MixinGuiNewChat extends Gui {
     @Shadow
     public abstract void deleteChatLine(int id);
 
+    @Shadow
+    public abstract void refreshChat();
+
     @Unique
     private long purefps$lastAutoGgMs = 0L;
+    @Unique
+    private long purefps$lastGgClusterMs = 0L;
+    @Unique
+    private boolean purefps$lastLineWasBlankOrDivider = false;
+    @Unique
+    private boolean purefps$tabsStateInitialized = false;
+    @Unique
+    private boolean purefps$lastTabsActive = false;
+    @Unique
+    private boolean purefps$lastTabsFilter = false;
 
     @Unique
     private static String purefps$stripLeadingTimestamp(String text) {
@@ -93,7 +106,8 @@ public abstract class MixinGuiNewChat extends Gui {
                 || low.contains(" > ")) {
             return false;
         }
-        if (low.startsWith("winner:") || low.startsWith("winners:")) {
+        if (low.startsWith("winner:") || low.startsWith("winners:")
+                || low.startsWith("winner -") || low.startsWith("winners -")) {
             return true;
         }
         // Tout autre message contenant ": " provient généralement d'un joueur ("Pseudo: texte")
@@ -236,6 +250,73 @@ public abstract class MixinGuiNewChat extends Gui {
     }
 
     @Unique
+    private static boolean purefps$isMotdDividerLine(String unformatted) {
+        if (unformatted == null) {
+            return false;
+        }
+        String trimmed = unformatted.trim();
+        int len = trimmed.length();
+        if (len < 12) {
+            return false;
+        }
+        int dividerChars = 0;
+        for (int i = 0; i < len; i++) {
+            char c = trimmed.charAt(i);
+            if (c == '-' || c == '=' || c == '_' || c == '*' || c == '~'
+                    || c == '\u25ac' || c == '\u2500' || c == '\u2501' || c == '\u2550') {
+                dividerChars++;
+            } else if (c != ' ') {
+                return false;
+            }
+        }
+        return dividerChars >= 12;
+    }
+
+    @Unique
+    private static boolean purefps$isShortGgPlayerMessage(String low) {
+        if (low == null || low.isEmpty()) {
+            return false;
+        }
+        int sep = low.indexOf(": ");
+        int sepLen = 2;
+        if (sep < 0) {
+            sep = low.indexOf(" \u00bb ");
+            sepLen = 3;
+        }
+        if (sep <= 0 || sep + sepLen >= low.length()) {
+            return false;
+        }
+        String payload = low.substring(sep + sepLen).trim();
+        return "gg".equals(payload)
+                || "gg!".equals(payload)
+                || "gg.".equals(payload)
+                || "gf".equals(payload)
+                || "gf!".equals(payload)
+                || "good game".equals(payload)
+                || "good game!".equals(payload)
+                || "gg wp".equals(payload)
+                || "ggwp".equals(payload)
+                || "glhf".equals(payload)
+                || "gl hf".equals(payload)
+                || "wp".equals(payload);
+    }
+
+    @Inject(method = "drawChat", at = @At("HEAD"))
+    private void purefps$refreshChatOnTabConfigToggle(int updateCounter, CallbackInfo ci) {
+        boolean tabsActive = HypixelChatTabsHelper.isModuleActive();
+        boolean tabsFilter = tabsActive && MashFlags.hypChatTabsFilter;
+        if (!this.purefps$tabsStateInitialized) {
+            this.purefps$tabsStateInitialized = true;
+            this.purefps$lastTabsActive = tabsActive;
+            this.purefps$lastTabsFilter = tabsFilter;
+        } else if (tabsActive != this.purefps$lastTabsActive || tabsFilter != this.purefps$lastTabsFilter) {
+            this.purefps$lastTabsActive = tabsActive;
+            this.purefps$lastTabsFilter = tabsFilter;
+            this.refreshChat();
+        }
+    }
+
+    @Unique
     private void purefps$flushDeferredChatText() {
         int count = this.purefps$deferredTextCount;
         if (count <= 0) {
@@ -247,20 +328,22 @@ public abstract class MixinGuiNewChat extends Gui {
             java.util.Arrays.fill(this.purefps$deferredText, 0, count, null);
             return;
         }
+        boolean useShadow = !PureFPSConfig.enabled || MashFlags.chatTextShadow;
+        GlStateManager.enableAlpha();
         GlStateManager.enableBlend();
+        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
         GlStateManager.enableTexture2D();
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         try {
             for (int i = 0; i < count; i++) {
                 String text = this.purefps$deferredText[i];
                 this.purefps$deferredText[i] = null;
                 if (text != null) {
-                    font.drawStringWithShadow(text, this.purefps$deferredX[i], this.purefps$deferredY[i], this.purefps$deferredColor[i]);
+                    font.drawString(text, this.purefps$deferredX[i], this.purefps$deferredY[i], this.purefps$deferredColor[i], useShadow);
                 }
             }
         } finally {
             java.util.Arrays.fill(this.purefps$deferredText, 0, count, null);
-            GlStateManager.disableAlpha();
-            GlStateManager.disableBlend();
         }
     }
 
@@ -295,7 +378,8 @@ public abstract class MixinGuiNewChat extends Gui {
             this.purefps$queueDeferredChatText(text, x, y, color);
             return 0;
         }
-        return fontRenderer.drawStringWithShadow(text, x, y, color);
+        boolean useShadow = !PureFPSConfig.enabled || MashFlags.chatTextShadow;
+        return fontRenderer.drawString(text, x, y, color, useShadow);
     }
 
     @Redirect(
@@ -319,14 +403,47 @@ public abstract class MixinGuiNewChat extends Gui {
     )
     private void purefps$flushChatTextBeforeScrollbar(float x, float y, float z) {
         if (this.purefps$chatBatchActive) {
-            this.purefps$flushChatBackgroundRects();
-            this.purefps$flushDeferredChatText();
-            GlStateManager.enableBlend();
-            GlStateManager.enableTexture2D();
-            dev.purefps.core.FastFontBatcher.flushIfPending();
-            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            try {
+                this.purefps$flushChatBackgroundRects();
+                this.purefps$flushDeferredChatText();
+                GlStateManager.enableAlpha();
+                GlStateManager.enableBlend();
+                GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+                GlStateManager.enableTexture2D();
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                dev.purefps.core.FastFontBatcher.flushIfPending();
+            } finally {
+                GlStateManager.disableAlpha();
+                GlStateManager.disableBlend();
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            }
         }
         GlStateManager.translate(x, y, z);
+    }
+
+    @Unique
+    private void purefps$finishChatTextBatch() {
+        this.purefps$currentChatLine = null;
+        if (this.purefps$chatBatchActive) {
+            this.purefps$chatBatchActive = false;
+            try {
+                this.purefps$flushChatBackgroundRects();
+                this.purefps$flushDeferredChatText();
+                GlStateManager.enableAlpha();
+                GlStateManager.enableBlend();
+                GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+                GlStateManager.enableTexture2D();
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            } finally {
+                try {
+                    dev.purefps.core.FastFontBatcher.endOuterBatch();
+                } finally {
+                    GlStateManager.disableAlpha();
+                    GlStateManager.disableBlend();
+                    GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                }
+            }
+        }
     }
 
     @Redirect(
@@ -334,37 +451,13 @@ public abstract class MixinGuiNewChat extends Gui {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;popMatrix()V", ordinal = 0)
     )
     private void purefps$endChatTextBatch() {
-        this.purefps$currentChatLine = null;
-        if (this.purefps$chatBatchActive) {
-            this.purefps$chatBatchActive = false;
-            try {
-                this.purefps$flushChatBackgroundRects();
-                this.purefps$flushDeferredChatText();
-                GlStateManager.enableBlend();
-                GlStateManager.enableTexture2D();
-            } finally {
-                dev.purefps.core.FastFontBatcher.endOuterBatch();
-                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-            }
-        }
+        this.purefps$finishChatTextBatch();
         GlStateManager.popMatrix();
     }
 
     @Inject(method = "drawChat", at = @At("RETURN"))
     private void purefps$endChatTextBatchFallback(int updateCounter, CallbackInfo ci) {
-        this.purefps$currentChatLine = null;
-        if (this.purefps$chatBatchActive) {
-            this.purefps$chatBatchActive = false;
-            try {
-                this.purefps$flushChatBackgroundRects();
-                this.purefps$flushDeferredChatText();
-                GlStateManager.enableBlend();
-                GlStateManager.enableTexture2D();
-            } finally {
-                dev.purefps.core.FastFontBatcher.endOuterBatch();
-                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-            }
-        }
+        this.purefps$finishChatTextBatch();
     }
 
     @ModifyVariable(method = "printChatMessageWithOptionalDeletion", at = @At("HEAD"), argsOnly = true)
@@ -393,14 +486,55 @@ public abstract class MixinGuiNewChat extends Gui {
         String unformatted = purefps$stripLeadingTimestamp(rawUnformatted);
         String low = unformatted.toLowerCase(Locale.ROOT);
 
-        // Filtre connexions lobby (hyp_compact_join_leave)
+        // Messages d'accueil compacts (hyp_guild_motd_clean) : fusionne les lignes vides / séparateurs consécutifs
+        if (MashFlags.hypGuildMotdCleanEnabled) {
+            boolean isBlank = unformatted.trim().isEmpty();
+            boolean isDivider = !isBlank && purefps$isMotdDividerLine(unformatted);
+            if (isBlank || isDivider) {
+                if (this.purefps$lastLineWasBlankOrDivider
+                        && (!isBlank || MashModules.bool("hyp_guild_motd_clean", "trim_blank", true))) {
+                    ci.cancel();
+                    return;
+                }
+                this.purefps$lastLineWasBlankOrDivider = true;
+            } else {
+                this.purefps$lastLineWasBlankOrDivider = false;
+            }
+        } else {
+            this.purefps$lastLineWasBlankOrDivider = false;
+        }
+
+        // Filtre connexions lobby (hyp_compact_join_leave) avec conservation amis/groupe/guilde (keep_friends)
         if (MashModules.isOn("hyp_compact_join_leave")) {
-            if (low.contains(" joined the lobby!") || low.contains(" a rejoint le lobby !")
+            boolean keepSocial = MashFlags.compactJoinKeepFriends && (
+                    low.startsWith("friend >")
+                    || low.startsWith("friends >")
+                    || low.startsWith("ami >")
+                    || low.startsWith("party >")
+                    || low.startsWith("groupe >")
+                    || low.startsWith("guild >")
+                    || low.startsWith("[friend]")
+                    || low.startsWith("[party]")
+                    || low.startsWith("[guild]")
+            );
+            if (!keepSocial && (low.contains(" joined the lobby!") || low.contains(" a rejoint le lobby !")
                     || (low.startsWith(">>> ") && low.endsWith("!"))
-                    || (low.startsWith("[+] ") && low.length() < 36)) {
+                    || (low.startsWith("[+] ") && low.length() < 36))) {
                 ci.cancel();
                 return;
             }
+        }
+
+        // Anti-flood GG en fin de manche (hyp_gg_filter)
+        if (MashFlags.hypGgFilterEnabled && purefps$isShortGgPlayerMessage(low)) {
+            long now = System.currentTimeMillis();
+            long windowMs = Math.max(1000L, Math.round(MashModules.num("hyp_gg_filter", "window_s", 4.0F) * 1000.0F));
+            if (this.purefps$lastGgClusterMs > 0L && now >= this.purefps$lastGgClusterMs
+                    && (now - this.purefps$lastGgClusterMs) <= windowMs) {
+                ci.cancel();
+                return;
+            }
+            this.purefps$lastGgClusterMs = now;
         }
 
         // AutoGG (hyp_autogg) — uniquement sur Hypixel (*.hypixel.net) et sur bannière système authentique, avec délai respecté
@@ -434,6 +568,9 @@ public abstract class MixinGuiNewChat extends Gui {
             return;
         }
         String unformatted = chatComponent.getUnformattedText();
+        if (!displayOnly) {
+            HypixelChatTabsHelper.recordIncomingMessage(unformatted);
+        }
         if (!HypixelChatTabsHelper.shouldDisplayChatLine(unformatted)) {
             if (!displayOnly && this.chatLines != null) {
                 if (chatLineId != 0) {

@@ -1,12 +1,11 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.core.MixinBridges;
-import dev.purefps.module.MashFlags;
+import dev.purefps.core.SmartChunkUpdateScheduler;
+import dev.purefps.core.WorldLookupCaches;
 import net.minecraft.block.Block;
 import net.minecraft.block.state.IBlockState;
-import net.minecraft.client.Minecraft;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.item.EntityArmorStand;
@@ -80,6 +79,9 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
     private long purefps$lastCullEntPos = Long.MIN_VALUE;
 
     @Unique
+    private int purefps$lastCullTerrainRev = Integer.MIN_VALUE;
+
+    @Unique
     private boolean purefps$cachedOccluded = false;
 
     @Unique
@@ -109,30 +111,24 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
         if (age < 0) {
             return -1;
         }
+        if (this.purefps$lastCullTerrainRev != SmartChunkUpdateScheduler.getTerrainMutationRevision()) {
+            return -1;
+        }
         if (packedCamPos != this.purefps$lastCullCamPos || packedEntPos != this.purefps$lastCullEntPos) {
             return -1;
         }
         if (this.purefps$cachedOccluded) {
-            if (age < 2) {
-                return 1;
-            }
-            if (age < 4 && ((currentTick + this.getEntityId()) & 1) != 0) {
-                return 1;
-            }
-            return -1;
+            // TTL strict <= 1 tick (tick courant uniquement), sans stagger : 0 latence au contournement d'angle
+            return (age < 1) ? 1 : -1;
         }
-        if (age < 4) {
-            return 0;
-        }
-        if (age < 8 && ((currentTick + this.getEntityId()) & 3) != 0) {
-            return 0;
-        }
-        return -1;
+        return (age < 2) ? 0 : -1;
     }
 
     @Override
     public boolean purefps$getLastKnownOccluded() {
-        return this.purefps$lastCullCheckTick >= 0 && this.purefps$cachedOccluded;
+        return this.purefps$lastCullCheckTick >= 0
+                && this.purefps$cachedOccluded
+                && this.purefps$lastCullTerrainRev == SmartChunkUpdateScheduler.getTerrainMutationRevision();
     }
 
     @Override
@@ -140,6 +136,7 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
         this.purefps$lastCullCheckTick = currentTick;
         this.purefps$lastCullCamPos = packedCamPos;
         this.purefps$lastCullEntPos = packedEntPos;
+        this.purefps$lastCullTerrainRev = SmartChunkUpdateScheduler.getTerrainMutationRevision();
         this.purefps$cachedOccluded = occluded;
     }
 
@@ -184,9 +181,6 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
         World world = this.worldObj;
         if (world == null) {
             return 0;
-        }
-        if (PureFPSConfig.enabled && world.isRemote && purefps$isFullbrightMax()) {
-            return 0x00F000F0;
         }
         int bx = MathHelper.floor_double(this.posX);
         int by = MathHelper.floor_double(this.posY + (double) this.getEyeHeight());
@@ -241,19 +235,7 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
     }
 
     @Unique
-    private static boolean purefps$isFullbrightMax() {
-        if (PureFPSConfig.fullbright && MashFlags.fullbrightStrength >= 99.0F) {
-            return true;
-        }
-        Minecraft mc = Minecraft.getMinecraft();
-        return mc != null && mc.gameSettings != null && mc.gameSettings.gammaSetting >= 15.0F;
-    }
-
-    @Unique
     private static int purefps$readCombinedLightFast(World world, int bx, int by, int bz) {
-        if (purefps$isFullbrightMax()) {
-            return 0x00F000F0;
-        }
         if (world == null || world.provider == null) {
             return 0;
         }

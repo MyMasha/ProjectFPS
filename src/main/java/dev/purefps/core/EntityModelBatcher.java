@@ -8,6 +8,7 @@ import net.minecraft.client.model.ModelBox;
 import net.minecraft.client.model.ModelDragon;
 import net.minecraft.client.model.PositionTextureVertex;
 import net.minecraft.client.model.TexturedQuad;
+import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.util.Vec3;
 import org.lwjgl.opengl.ContextCapabilities;
@@ -19,6 +20,7 @@ import org.lwjgl.opengl.GLContext;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.util.Arrays;
 import java.util.List;
 
@@ -155,8 +157,16 @@ public final class EntityModelBatcher {
         return batchDepth > 0;
     }
 
+    public static boolean isCapturing() {
+        return capturing;
+    }
+
     public static int getBatchDepth() {
         return batchDepth;
+    }
+
+    public static int getStackDepth() {
+        return stackTop + stackOverflowDepth;
     }
 
     public static boolean hasPendingVerts() {
@@ -173,6 +183,7 @@ public final class EntityModelBatcher {
         if (!isSupported()) {
             return;
         }
+        GlStateManager.matrixMode(GL11.GL_MODELVIEW);
         if (batchDepth == 0) {
             resetStack();
             queuedVerts = 0;
@@ -315,10 +326,14 @@ public final class EntityModelBatcher {
                 && vaoIndexed == lastSliceIndexed
                 && (!lastSliceIndexed || vaoEboId == lastSliceEboId)) {
             GlStateCache.bindVertexArray(ringVaoId);
-            if (lastSliceIndexed) {
-                drawIndexedBaseVertexSlices(lastSliceFirstVert, lastSliceVertCount);
-            } else {
-                GL11.glDrawArrays(GL11.GL_TRIANGLES, lastSliceFirstVert, lastSliceVertCount);
+            try {
+                if (lastSliceIndexed) {
+                    drawIndexedBaseVertexSlices(lastSliceFirstVert, lastSliceVertCount);
+                } else {
+                    GL11.glDrawArrays(GL11.GL_TRIANGLES, lastSliceFirstVert, lastSliceVertCount);
+                }
+            } finally {
+                GlStateCache.unbindVertexArray();
             }
         } else if (lastSliceIndexed) {
             drawIndexedNonVao(lastSliceVboId, lastSliceEboId, lastSliceFirstVert, lastSliceVertCount, false);
@@ -358,6 +373,35 @@ public final class EntityModelBatcher {
         if (stackTop > 0) {
             stackTop--;
         }
+    }
+
+    public static void onLoadIdentity() {
+        setIdentity(stackTop * 16);
+    }
+
+    public static void onMultMatrix(FloatBuffer buf) {
+        if (buf == null || buf.remaining() < 16) {
+            return;
+        }
+        int pos = buf.position();
+        int o = stackTop * 16;
+        for (int col = 0; col < 4; col++) {
+            float b0 = buf.get(pos + col * 4);
+            float b1 = buf.get(pos + col * 4 + 1);
+            float b2 = buf.get(pos + col * 4 + 2);
+            float b3 = buf.get(pos + col * 4 + 3);
+            if (!Float.isFinite(b0) || !Float.isFinite(b1) || !Float.isFinite(b2) || !Float.isFinite(b3)) {
+                return;
+            }
+            for (int row = 0; row < 4; row++) {
+                TMP_MAT[col * 4 + row] =
+                        STACK[o + row] * b0
+                                + STACK[o + 4 + row] * b1
+                                + STACK[o + 8 + row] * b2
+                                + STACK[o + 12 + row] * b3;
+            }
+        }
+        System.arraycopy(TMP_MAT, 0, STACK, o, 16);
     }
 
     public static void onTranslate(float x, float y, float z) {
@@ -968,6 +1012,7 @@ public final class EntityModelBatcher {
             return true;
         }
         boolean vaoBound = false;
+        boolean arrayBound = false;
         try {
             if (ringVaoId <= 0) {
                 ringVaoId = GL30.glGenVertexArrays();
@@ -978,14 +1023,13 @@ public final class EntityModelBatcher {
             GlStateCache.bindVertexArray(ringVaoId);
             vaoBound = true;
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, vboId);
+            arrayBound = true;
             if (indexed) {
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
             } else {
                 GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
             }
             enableClientPointers(0L);
-            vaoBound = false;
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             vaoRingGeneration = generation;
             vaoEboId = indexed ? eboId : -1;
             vaoIndexed = indexed;
@@ -996,10 +1040,7 @@ public final class EntityModelBatcher {
                     GlStateCache.unbindVertexArray();
                 } catch (Exception | LinkageError ignored2) {
                 }
-            }
-            try {
-                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
-            } catch (Exception | LinkageError ignored2) {
+                vaoBound = false;
             }
             GlStateCache.onVaoDeleted(ringVaoId);
             ringVaoId = GlStateCache.deleteVaoSafe(ringVaoId);
@@ -1010,6 +1051,19 @@ public final class EntityModelBatcher {
                 throw (VirtualMachineError) ignored;
             }
             return false;
+        } finally {
+            if (vaoBound) {
+                try {
+                    GlStateCache.unbindVertexArray();
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
+            if (arrayBound) {
+                try {
+                    OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+                } catch (Exception | LinkageError ignored2) {
+                }
+            }
         }
     }
 
@@ -1151,10 +1205,14 @@ public final class EntityModelBatcher {
 
             if (wantVao && syncRingVao(RING.getBufferId(), RING.getGeneration(), eboId, useIndexed)) {
                 GlStateCache.bindVertexArray(ringVaoId);
-                if (useIndexed) {
-                    drawIndexedBaseVertexSlices(firstVert, count);
-                } else {
-                    GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, count);
+                try {
+                    if (useIndexed) {
+                        drawIndexedBaseVertexSlices(firstVert, count);
+                    } else {
+                        GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, count);
+                    }
+                } finally {
+                    GlStateCache.unbindVertexArray();
                 }
             } else if (useIndexed) {
                 drawIndexedNonVao(RING.getBufferId(), eboId, firstVert, count, keepBound);

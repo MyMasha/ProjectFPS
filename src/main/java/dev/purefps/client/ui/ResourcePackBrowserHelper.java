@@ -1,5 +1,6 @@
 package dev.purefps.client.ui;
 
+import dev.purefps.config.PureFPSConfig;
 import dev.purefps.module.MashModule;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiScreenResourcePacks;
@@ -50,18 +51,18 @@ public final class ResourcePackBrowserHelper {
             //noinspection ResultOfMethodCallIgnored
             rootDir.mkdirs();
         }
-        List<File> collected = new ArrayList<>();
-        Set<String> seenNames = new HashSet<>();
-        Set<Path> visitedDirs = new HashSet<>();
+        List<File> collected = new ArrayList<File>();
+        Set<Path> seenPackPaths = new HashSet<Path>();
+        Set<Path> visitedDirs = new HashSet<Path>();
         Path canonicalRoot = resolveRealDirectory(rootDir);
         if (canonicalRoot != null) {
-            scanDirectory(canonicalRoot, canonicalRoot, vanillaPackFilter, 0, collected, seenNames, visitedDirs);
+            scanDirectory(canonicalRoot, canonicalRoot, vanillaPackFilter, 0, collected, seenPackPaths, visitedDirs);
         }
         if (includeDefaultFallback) {
             File fallbackRoot = resolveDefaultMinecraftResourcePacksDir();
             Path canonicalFallback = resolveRealDirectory(fallbackRoot);
             if (canonicalFallback != null && (canonicalRoot == null || !canonicalRoot.equals(canonicalFallback))) {
-                scanDirectory(canonicalFallback, canonicalFallback, vanillaPackFilter, 0, collected, seenNames, visitedDirs);
+                scanDirectory(canonicalFallback, canonicalFallback, vanillaPackFilter, 0, collected, seenPackPaths, visitedDirs);
             }
         }
         return collected.toArray(new File[0]);
@@ -126,7 +127,7 @@ public final class ResourcePackBrowserHelper {
             FileFilter packFilter,
             int depth,
             List<File> out,
-            Set<String> seenNames,
+            Set<Path> seenPackPaths,
             Set<Path> visitedDirs
     ) {
         if (dir == null || canonicalRoot == null || depth > MAX_SUBFOLDER_DEPTH) {
@@ -156,15 +157,15 @@ public final class ResourcePackBrowserHelper {
                 continue;
             }
             if (packFilter != null && packFilter.accept(child)) {
-                String key = child.getName().toLowerCase(Locale.ROOT);
-                if (seenNames.add(key)) {
+                // Déduplique par chemin canonique réel afin de conserver les packs homonymes dans des sous-dossiers distincts
+                if (seenPackPaths.add(realChild)) {
                     out.add(child);
                 }
             } else if (depth < MAX_SUBFOLDER_DEPTH
                     && Files.isDirectory(realChild)
                     && !visitedDirs.contains(realChild)
                     && isNavigableSubfolderNameAndContent(child, realChild)) {
-                scanDirectory(realChild, canonicalRoot, packFilter, depth + 1, out, seenNames, visitedDirs);
+                scanDirectory(realChild, canonicalRoot, packFilter, depth + 1, out, seenPackPaths, visitedDirs);
             }
         }
     }
@@ -655,8 +656,12 @@ public final class ResourcePackBrowserHelper {
 
         @Override
         protected String func_148311_a() {
+            boolean en = PureFPSConfig.isEnglish();
             if (parentLink) {
-                return "Retour au dossier supérieur";
+                return en ? "Return to parent folder" : "Retour au dossier sup\u00e9rieur";
+            }
+            if (en) {
+                return packCount + (packCount == 1 ? " pack available" : " packs available");
             }
             return packCount + (packCount > 1 ? " packs disponibles" : " pack disponible");
         }
@@ -664,7 +669,9 @@ public final class ResourcePackBrowserHelper {
         @Override
         protected String func_148312_b() {
             if (parentLink) {
-                return "\u00a7e.. \u00a77(Dossier parent)";
+                return PureFPSConfig.isEnglish()
+                        ? "\u00a7e.. \u00a77(Parent folder)"
+                        : "\u00a7e.. \u00a77(Dossier parent)";
             }
             return targetFolder != null ? targetFolder.getName() : "";
         }

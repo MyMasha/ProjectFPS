@@ -21,6 +21,7 @@ import java.util.Locale;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Configuration unifiée PureClient 3.5 en champs statiques directs (zéro indirection dans les boucles de rendu).
@@ -31,7 +32,42 @@ public final class PureFPSConfig {
     public static PureFPSProfile activeProfile = PureFPSProfile.BALANCED;
     public static boolean enabled = true;
     public static String language = "en";
+    public static volatile String uiTheme = "carbon";
     public static String audioOutputDevice = "";
+
+    public static String normalizeUiTheme(String raw) {
+        if (raw == null) {
+            return "carbon";
+        }
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        switch (trimmed) {
+            case "carbon":
+                return "carbon";
+            case "obsidian_gold":
+            case "obsidian-gold":
+            case "gold":
+                return "obsidian_gold";
+            case "nord_slate":
+            case "nord-slate":
+            case "nord":
+                return "nord_slate";
+            case "crimson_noir":
+            case "crimson-noir":
+            case "crimson":
+                return "crimson_noir";
+            case "emerald_matte":
+            case "emerald-matte":
+            case "emerald":
+                return "emerald_matte";
+            case "arctic_light":
+            case "arctic-light":
+            case "arctic":
+            case "light":
+                return "arctic_light";
+            default:
+                return "carbon";
+        }
+    }
 
     public static boolean isEnglish() {
         String lang = language;
@@ -156,7 +192,7 @@ public final class PureFPSConfig {
     // Modules MashClient (synchronisés avec MashModules)
     public static boolean customMainMenu = true;
     public static boolean smoothClientFont = true;
-    public static boolean sfxEnabled = true;
+    public static volatile boolean sfxEnabled = true;
     public static boolean blackHoleMenuSound = true;
     public static boolean tntTimer = true;
     public static boolean hudEnabled = true;
@@ -232,7 +268,7 @@ public final class PureFPSConfig {
     private static volatile boolean initialized = false;
     private static File configFile;
     private static long loadedFileLastModified = 0L;
-    private static volatile boolean dirty = false;
+    private static final AtomicBoolean DIRTY = new AtomicBoolean(false);
     private static final Object SAVE_LOCK = new Object();
     private static final ExecutorService SAVE_EXECUTOR =
             Executors.newSingleThreadExecutor(r -> {
@@ -313,13 +349,26 @@ public final class PureFPSConfig {
     }
 
     public static void markDirty() {
-        dirty = true;
+        DIRTY.set(true);
+    }
+
+    public static boolean isDirty() {
+        return DIRTY.get();
+    }
+
+    public static boolean consumeDirty() {
+        return DIRTY.getAndSet(false);
     }
 
     public static void saveIfDirty() {
-        if (dirty) {
-            dirty = false;
+        if (DIRTY.getAndSet(false)) {
             SAVE_EXECUTOR.execute(PureFPSConfig::save);
+        }
+    }
+
+    public static void saveNowIfDirty() {
+        if (DIRTY.getAndSet(false)) {
+            save();
         }
     }
 
@@ -687,6 +736,7 @@ public final class PureFPSConfig {
             activeProfile = PureFPSProfile.BALANCED;
         }
         language = normalizeLanguage(language);
+        uiTheme = normalizeUiTheme(uiTheme);
         displayMode = normalizeDisplayMode(displayMode);
         borderlessFullscreen = isBorderlessMode();
         audioOutputDevice = sanitizeSingleLine(audioOutputDevice, MAX_STRING_VALUE_LEN);
@@ -753,6 +803,7 @@ public final class PureFPSConfig {
             lastServerIp = sanitizeSingleLine(props.getProperty("lastServerIp", lastServerIp), MAX_STRING_VALUE_LEN);
             lastServerName = sanitizeSingleLine(props.getProperty("lastServerName", lastServerName), MAX_STRING_VALUE_LEN);
             language = normalizeLanguage(props.getProperty("language", language));
+            uiTheme = normalizeUiTheme(props.getProperty("uiTheme", uiTheme));
             audioOutputDevice = sanitizeSingleLine(
                     props.getProperty("audioOutputDevice", audioOutputDevice != null ? audioOutputDevice : ""),
                     MAX_STRING_VALUE_LEN
@@ -799,7 +850,7 @@ public final class PureFPSConfig {
 
     public static void save() {
         synchronized (SAVE_LOCK) {
-            dirty = false;
+            DIRTY.set(false);
             sanitizeAll();
             if (configFile == null) {
                 Minecraft mc = getMinecraftSafe();
@@ -814,6 +865,7 @@ public final class PureFPSConfig {
             Properties props = new Properties();
             props.setProperty("activeProfile", activeProfile.getId());
             props.setProperty("language", language);
+            props.setProperty("uiTheme", normalizeUiTheme(uiTheme));
             props.setProperty("audioOutputDevice", audioOutputDevice);
             props.setProperty("displayMode", normalizeDisplayMode(displayMode));
             props.setProperty("borderlessFullscreen", Boolean.toString(isBorderlessMode()));

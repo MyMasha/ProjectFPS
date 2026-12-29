@@ -2,8 +2,6 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.GlStateCache;
-import dev.purefps.module.MashFlags;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.OpenGlHelper;
 import org.lwjgl.opengl.ARBFramebufferObject;
 import org.lwjgl.opengl.ARBMultitexture;
@@ -15,7 +13,6 @@ import org.lwjgl.opengl.GL30;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.Unique;
 
 /**
  * Cache d'état OpenGL zéro-allocation sur OpenGlHelper :
@@ -52,38 +49,21 @@ public class MixinOpenGlHelper {
     @Shadow(remap = false)
     public static float lastBrightnessY;
 
-    @Unique
-    private static boolean purefps$fullbrightWasLocked = false;
-
-    @Unique
-    private static boolean purefps$isFullbrightMax() {
-        if (PureFPSConfig.fullbright && MashFlags.fullbrightStrength >= 99.0F) {
-            return true;
-        }
-        Minecraft mc = Minecraft.getMinecraft();
-        return mc != null && mc.gameSettings != null && mc.gameSettings.gammaSetting >= 15.0F;
-    }
-
     /**
      * @author PureFPS
-     * @reason Déduplication directe zéro-allocation des coordonnées lightmap OpenGL + verrou (240, 240) en fullbright max
+     * @reason Déduplication directe zéro-allocation des coordonnées lightmap OpenGL sans écraser les teintes Nether/End
      */
     @Overwrite
     public static void setLightmapTextureCoords(int target, float x, float y) {
         if (target == lightmapTexUnit) {
-            boolean fast = PureFPSConfig.enabled && PureFPSConfig.fastLightmapCoords;
-            if (fast && purefps$isFullbrightMax()) {
-                purefps$fullbrightWasLocked = true;
-                x = 240.0F;
-                y = 240.0F;
-            } else if (purefps$fullbrightWasLocked) {
-                purefps$fullbrightWasLocked = false;
-                GlStateCache.invalidateLightmap();
-            }
             lastBrightnessX = x;
             lastBrightnessY = y;
-            if (fast && GlStateCache.checkAndUpdateLightmap(x, y)) {
-                return;
+            if (PureFPSConfig.enabled && PureFPSConfig.fastLightmapCoords) {
+                if (GlStateCache.checkAndUpdateLightmap(x, y)) {
+                    return;
+                }
+            } else {
+                GlStateCache.invalidateLightmap();
             }
         }
         if (arbMultitexture) {

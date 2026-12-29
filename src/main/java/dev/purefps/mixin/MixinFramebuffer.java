@@ -60,7 +60,8 @@ public class MixinFramebuffer {
         if (!disableBlend
                 || mc == null
                 || (Object) this != mc.getFramebuffer()
-                || (!(PureFPSConfig.enabled && PureFPSConfig.fastFboBlit) && !VulkanBackendHelper.isVulkanActive())
+                || !PureFPSConfig.enabled
+                || !PureFPSConfig.fastFboBlit
                 || this.framebufferObject < 0
                 || this.framebufferTexture <= 0
                 || width <= 0

@@ -290,6 +290,34 @@ pub fn default_display_mode() -> String {
     "borderless".to_owned()
 }
 
+/// Liste canonique des 6 thèmes d'interface partagés entre le Launcher et le client Minecraft.
+pub const VALID_UI_THEMES: [&str; 6] = [
+    "carbon",
+    "obsidian_gold",
+    "nord_slate",
+    "crimson_noir",
+    "emerald_matte",
+    "arctic_light",
+];
+
+pub fn default_ui_theme() -> String {
+    "carbon".to_owned()
+}
+
+/// Retourne l'identifiant canonique si `raw` correspond (insensible à la casse) à l'un des 6 thèmes autorisés.
+pub fn parse_ui_theme(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    VALID_UI_THEMES
+        .iter()
+        .copied()
+        .find(|&id| trimmed.eq_ignore_ascii_case(id))
+}
+
+/// Normalise un identifiant de thème parmi les 6 thèmes autorisés (`"carbon"` par défaut).
+pub fn normalize_ui_theme(raw: &str) -> String {
+    parse_ui_theme(raw).unwrap_or("carbon").to_owned()
+}
+
 pub fn normalize_display_mode(raw: &str) -> String {
     let t = raw.trim();
     if t.eq_ignore_ascii_case("windowed") {
@@ -641,18 +669,23 @@ pub struct ExportedProfileBundle {
     pub modules: serde_json::Value,
 }
 
-/// Table unique des 52 réglages synchronisés entre JSON UI (`set_field`), bornes (`sanitize_bounds`)
+/// Table unique des réglages synchronisés entre JSON UI (`set_field`), bornes (`sanitize_bounds`)
 /// et fichier Java `purefps.properties` (`load_from_game_dir` / `save_to_game_dir`).
 macro_rules! for_each_pure_setting {
     ($cb:ident) => {
         $cb! {
+            ui_strings: [
+                (ui_theme, "uiTheme", normalize_ui_theme),
+            ],
             ui_bools: [
                 (custom_main_menu, "customMainMenu"),
+                (sfx_enabled, "sfxEnabled"),
                 (black_hole_menu_sound, "blackHoleMenuSound"),
                 (tnt_timer, "tntTimer"),
                 (borderless_fullscreen, "borderlessFullscreen"),
                 (borderless_dwm_safe, "borderlessDwmSafe"),
                 (smooth_client_font, "smoothClientFont"),
+                (show_f3_stats, "showF3Stats"),
                 (hud_enabled, "hudEnabled"),
                 (hud_fps_cps, "hudFpsCps"),
                 (hud_ping, "hudPing"),
@@ -668,6 +701,7 @@ macro_rules! for_each_pure_setting {
                 (no_hurt_cam, "noHurtCam"),
                 (static_fov, "staticFov"),
                 (transparent_chat, "transparentChat"),
+                (transparent_nametags, "transparentNametags"),
             ],
             engine_bools: [
                 (enabled, "enabled"),
@@ -689,7 +723,20 @@ macro_rules! for_each_pure_setting {
                 (fast_player_rendering, "fastPlayerRendering"),
                 (fast_sign_text, "fastSignText"),
                 (multi_threaded_chunk_build, "multiThreadedChunkBuild"),
+                (entity_distance_culling, "entityDistanceCulling"),
                 (entity_occlusion_culling, "entityOcclusionCulling"),
+                (tile_entity_frustum_culling, "tileEntityFrustumCulling"),
+                (tile_entity_distance_culling, "tileEntityDistanceCulling"),
+                (particle_frustum_culling, "particleFrustumCulling"),
+                (fast_particle_physics, "fastParticlePhysics"),
+                (fast_block_break_particles, "fastBlockBreakParticles"),
+                (fast_skull_rendering, "fastSkullRendering"),
+                (fast_font_renderer, "fastFontRenderer"),
+                (fast_biome_colors, "fastBiomeColors"),
+                (zero_alloc_smooth_lighting, "zeroAllocSmoothLighting"),
+                (fast_world_vertex_sort, "fastWorldVertexSort"),
+                (disable_world_load_gc, "disableWorldLoadGC"),
+                (disable_vignette, "disableVignette"),
                 (smart_animations, "smartAnimations"),
                 (skip_client_skylight_updates, "skipClientSkylightUpdates"),
                 (unfocused_fps_limiter, "unfocusedFpsLimiter"),
@@ -698,6 +745,7 @@ macro_rules! for_each_pure_setting {
                 (menu_world_unload, "menuWorldUnload"),
             ],
             engine_ints: [
+                (chunk_worker_threads, "chunkWorkerThreads", 0, 8),
                 (max_item_frame_distance, "maxItemFrameDistance", 16, 160),
                 (max_entity_render_distance, "maxEntityRenderDistance", 16, 160),
                 (max_tile_entity_render_distance, "maxTileEntityRenderDistance", 16, 160),
@@ -714,7 +762,11 @@ pub struct PureClientSettings {
     pub enabled: bool,
 
     // Modules MashClient 4.4
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
     pub custom_main_menu: bool,
+    #[serde(default = "default_true")]
+    pub sfx_enabled: bool,
     #[serde(default = "default_true")]
     pub black_hole_menu_sound: bool,
     #[serde(default = "default_true")]
@@ -726,6 +778,8 @@ pub struct PureClientSettings {
     #[serde(default = "default_display_mode")]
     pub display_mode: String,
     pub smooth_client_font: bool,
+    #[serde(default = "default_true")]
+    pub show_f3_stats: bool,
     pub hud_enabled: bool,
     pub hud_fps_cps: bool,
     pub hud_ping: bool,
@@ -741,6 +795,8 @@ pub struct PureClientSettings {
     pub no_hurt_cam: bool,
     pub static_fov: bool,
     pub transparent_chat: bool,
+    #[serde(default)]
+    pub transparent_nametags: bool,
 
     // Moteur GPU & CPU v4.0
     pub disable_gl_error_checks: bool,
@@ -762,7 +818,35 @@ pub struct PureClientSettings {
     pub fast_player_rendering: bool,
     pub fast_sign_text: bool,
     pub multi_threaded_chunk_build: bool,
+    #[serde(default)]
+    pub chunk_worker_threads: i32,
+    #[serde(default = "default_true")]
+    pub entity_distance_culling: bool,
     pub entity_occlusion_culling: bool,
+    #[serde(default = "default_true")]
+    pub tile_entity_frustum_culling: bool,
+    #[serde(default = "default_true")]
+    pub tile_entity_distance_culling: bool,
+    #[serde(default = "default_true")]
+    pub particle_frustum_culling: bool,
+    #[serde(default = "default_true")]
+    pub fast_particle_physics: bool,
+    #[serde(default = "default_true")]
+    pub fast_block_break_particles: bool,
+    #[serde(default = "default_true")]
+    pub fast_skull_rendering: bool,
+    #[serde(default = "default_true")]
+    pub fast_font_renderer: bool,
+    #[serde(default = "default_true")]
+    pub fast_biome_colors: bool,
+    #[serde(default = "default_true")]
+    pub zero_alloc_smooth_lighting: bool,
+    #[serde(default = "default_true")]
+    pub fast_world_vertex_sort: bool,
+    #[serde(default = "default_true")]
+    pub disable_world_load_gc: bool,
+    #[serde(default = "default_true")]
+    pub disable_vignette: bool,
     pub smart_animations: bool,
     pub max_entity_render_distance: i32,
     pub max_tile_entity_render_distance: i32,
@@ -789,13 +873,16 @@ impl Default for PureClientSettings {
         Self {
             active_profile: PureProfile::Balanced,
             enabled: true,
+            ui_theme: default_ui_theme(),
             custom_main_menu: true,
+            sfx_enabled: true,
             black_hole_menu_sound: true,
             tnt_timer: true,
             borderless_fullscreen: true,
             borderless_dwm_safe: true,
             display_mode: default_display_mode(),
             smooth_client_font: true,
+            show_f3_stats: true,
             hud_enabled: true,
             hud_fps_cps: true,
             hud_ping: true,
@@ -811,6 +898,7 @@ impl Default for PureClientSettings {
             no_hurt_cam: false,
             static_fov: false,
             transparent_chat: false,
+            transparent_nametags: false,
             disable_gl_error_checks: true,
             hardware_region_vao: true,
             region_multi_draw: true,
@@ -830,7 +918,21 @@ impl Default for PureClientSettings {
             fast_player_rendering: true,
             fast_sign_text: true,
             multi_threaded_chunk_build: true,
+            chunk_worker_threads: 0,
+            entity_distance_culling: true,
             entity_occlusion_culling: true,
+            tile_entity_frustum_culling: true,
+            tile_entity_distance_culling: true,
+            particle_frustum_culling: true,
+            fast_particle_physics: true,
+            fast_block_break_particles: true,
+            fast_skull_rendering: true,
+            fast_font_renderer: true,
+            fast_biome_colors: true,
+            zero_alloc_smooth_lighting: true,
+            fast_world_vertex_sort: true,
+            disable_world_load_gc: true,
+            disable_vignette: true,
             smart_animations: true,
             max_entity_render_distance: 64,
             max_tile_entity_render_distance: 48,
@@ -849,6 +951,7 @@ impl Default for PureClientSettings {
 
 macro_rules! impl_pure_settings_generated {
     (
+        ui_strings: [$(($us_field:ident, $us_prop:literal, $us_norm:ident)),* $(,)?],
         ui_bools: [$(($ub_field:ident, $ub_prop:literal)),* $(,)?],
         engine_bools: [$(($eb_field:ident, $eb_prop:literal)),* $(,)?],
         engine_ints: [$(($ei_field:ident, $ei_prop:literal, $ei_min:expr, $ei_max:expr)),* $(,)?],
@@ -856,6 +959,7 @@ macro_rules! impl_pure_settings_generated {
         impl PureClientSettings {
             pub fn sanitize_bounds(&mut self) {
                 $(self.$ei_field = self.$ei_field.clamp($ei_min, $ei_max);)*
+                $(self.$us_field = $us_norm(&self.$us_field);)*
                 self.language = normalize_language(&self.language);
                 self.display_mode = normalize_display_mode(&self.display_mode);
             }
@@ -874,6 +978,13 @@ macro_rules! impl_pure_settings_generated {
                         self.display_mode = norm;
                         true
                     }
+                    $(
+                        stringify!($us_field) => {
+                            let Some(s) = value.as_str() else { return false; };
+                            self.$us_field = $us_norm(s);
+                            true
+                        }
+                    )*
                     $(
                         stringify!($ub_field) => {
                             let Some(b) = value.as_bool() else { return false; };
@@ -916,6 +1027,11 @@ macro_rules! impl_pure_settings_generated {
                     self.language = normalize_language(lang);
                 }
                 $(
+                    if let Some(v) = map.get($us_prop) {
+                        self.$us_field = $us_norm(v);
+                    }
+                )*
+                $(
                     if let Some(v) = map.get($ub_prop) {
                         self.$ub_field = v.eq_ignore_ascii_case("true");
                     }
@@ -947,6 +1063,7 @@ macro_rules! impl_pure_settings_generated {
                 map.insert("activeProfile", Cow::Borrowed(self.active_profile.id()));
                 map.insert("language", Cow::Owned(normalize_language(&self.language)));
                 map.insert("displayMode", Cow::Owned(normalize_display_mode(&self.display_mode)));
+                $(map.insert($us_prop, Cow::Owned($us_norm(&self.$us_field)));)*
                 $(map.insert($ub_prop, b_str(self.$ub_field));)*
                 $(map.insert($eb_prop, b_str(self.$eb_field));)*
                 $(map.insert($ei_prop, Cow::Owned(self.$ei_field.clamp($ei_min, $ei_max).to_string()));)*
@@ -977,7 +1094,17 @@ impl PureClientSettings {
         self.fast_scoreboard = true;
         self.fast_armor_stands = true;
         self.fast_item_frames = true;
+        self.tile_entity_frustum_culling = true;
+        self.particle_frustum_culling = true;
+        self.fast_skull_rendering = true;
+        self.fast_font_renderer = true;
+        self.fast_biome_colors = true;
+        self.zero_alloc_smooth_lighting = true;
+        self.fast_world_vertex_sort = true;
+        self.disable_world_load_gc = true;
         self.multi_threaded_chunk_build = true;
+        self.chunk_worker_threads = 0;
+        self.unfocused_fps_limiter = true;
         self.unfocused_fps_limit = 30;
 
         let (opt, skip_skylight, item_dist, ent_dist, tile_dist, particles) = match profile {
@@ -991,7 +1118,12 @@ impl PureClientSettings {
         };
         self.smart_animations = opt;
         self.limit_distant_glint = opt;
+        self.disable_vignette = opt;
+        self.entity_distance_culling = opt;
         self.entity_occlusion_culling = opt;
+        self.tile_entity_distance_culling = opt;
+        self.fast_particle_physics = opt;
+        self.fast_block_break_particles = opt;
         self.fast_nametags = opt;
         self.fast_player_rendering = opt;
         self.fast_sign_text = opt;
@@ -1277,9 +1409,10 @@ fn set_mod_setting_in_map(
 macro_rules! define_module_bidirectional_sync {
     (
         ui_toggles: [$(($ui_id:literal => $ui_field:ident)),* $(,)?],
-        engine_toggles: [$(($eng_id:literal => $eng_field:ident $(+ $eng_extra:ident)?)),* $(,)?],
+        engine_toggles: [$(($eng_id:literal => $eng_field:ident $(+ $eng_extra:ident)*)),* $(,)?],
         int_settings: [$(($si_id:literal, $si_key:literal => $si_field:ident, $si_min:expr, $si_max:expr)),* $(,)?],
         bool_settings: [$(($sb_id:literal, $sb_key:literal => $sb_field:ident, engine: $sb_eng:literal)),* $(,)?],
+        inverted_bool_settings: [$(($ib_id:literal, $ib_key:literal => $ib_field:ident, engine: $ib_eng:literal)),* $(,)?],
     ) => {
         /// Synchronise les réglages `PureClientSettings` (`purefps.properties`) vers l'arbre JSON des modules (`mashclient_modules.json`).
         pub fn sync_pure_settings_to_modules_json(
@@ -1293,6 +1426,13 @@ macro_rules! define_module_bidirectional_sync {
             $(set_mod_enabled_in_map(mods, $ui_id, settings.$ui_field);)*
             $(set_mod_setting_in_map(mods, $si_id, $si_key, serde_json::json!(settings.$si_field));)*
             $(set_mod_setting_in_map(mods, $sb_id, $sb_key, serde_json::json!(settings.$sb_field));)*
+            $(set_mod_setting_in_map(mods, $ib_id, $ib_key, serde_json::json!(!settings.$ib_field));)*
+            if settings.static_fov {
+                set_mod_enabled_in_map(mods, "pvp_fov", true);
+            }
+            if settings.transparent_chat {
+                set_mod_enabled_in_map(mods, "hyp_chat_pro", true);
+            }
         }
 
         /// Répercute la modification d'un module (`mashclient_modules.json`) vers `PureClientSettings` (`purefps.properties`).
@@ -1302,12 +1442,13 @@ macro_rules! define_module_bidirectional_sync {
             settings: &mut PureClientSettings,
         ) {
             let mut engine_edited = false;
-            if let Some(en) = entry.get("enabled").and_then(serde_json::Value::as_bool) {
+            let entry_enabled = entry.get("enabled").and_then(serde_json::Value::as_bool);
+            if let Some(en) = entry_enabled {
                 match mod_id {
                     $($ui_id => settings.$ui_field = en,)*
                     $($eng_id => {
                         settings.$eng_field = en;
-                        $(settings.$eng_extra = en;)?
+                        $(settings.$eng_extra = en;)*
                         engine_edited = true;
                     })*
                     _ => {}
@@ -1318,6 +1459,12 @@ macro_rules! define_module_bidirectional_sync {
                     } else if settings.display_mode == "borderless" {
                         settings.display_mode = "windowed".to_owned();
                     }
+                }
+                if mod_id == "pvp_fov" && !en {
+                    settings.static_fov = false;
+                }
+                if mod_id == "hyp_chat_pro" && !en {
+                    settings.transparent_chat = false;
                 }
             }
             if let Some(cfg) = entry.get("settings").and_then(serde_json::Value::as_object) {
@@ -1332,8 +1479,22 @@ macro_rules! define_module_bidirectional_sync {
                 $(
                     if mod_id == $sb_id {
                         if let Some(b) = cfg.get($sb_key).and_then(serde_json::Value::as_bool) {
-                            settings.$sb_field = b;
+                            if $sb_id != "hyp_chat_pro" || entry_enabled != Some(false) {
+                                settings.$sb_field = b;
+                            }
                             if $sb_eng {
+                                engine_edited = true;
+                            }
+                        }
+                    }
+                )*
+                $(
+                    if mod_id == $ib_id {
+                        if let Some(b) = cfg.get($ib_key).and_then(serde_json::Value::as_bool) {
+                            if $ib_id != "pvp_fov" || entry_enabled != Some(false) {
+                                settings.$ib_field = !b;
+                            }
+                            if $ib_eng {
                                 engine_edited = true;
                             }
                         }
@@ -1358,8 +1519,10 @@ define_module_bidirectional_sync! {
         ("vis_gui_font_hd" => smooth_client_font),
         ("wld_borderless" => borderless_fullscreen),
         ("wld_custom_main_menu" => custom_main_menu),
+        ("wld_f3_enhancer" => show_f3_stats),
         ("hud_fps" => hud_fps_cps),
         ("hud_ping" => hud_ping),
+        ("hud_sprint" => hud_sprint_status),
         ("hud_keystrokes" => hud_keystrokes),
         ("hud_armor" => hud_armor),
     ],
@@ -1373,30 +1536,48 @@ define_module_bidirectional_sync! {
         ("eng_fbo_blit_gl30" => fast_fbo_blit),
         ("eng_no_gl_error" => disable_gl_error_checks),
         ("eng_smart_animations" => smart_animations),
-        ("eng_entity_culling" => entity_occlusion_culling),
+        ("eng_entity_culling" => entity_distance_culling),
         ("eng_item_frame_opt" => fast_item_frames),
         ("eng_player_opt" => fast_player_rendering),
         ("eng_baked_items" => fast_baked_item_models + fast_item_render),
+        ("eng_tile_culling" => tile_entity_frustum_culling + tile_entity_distance_culling),
+        ("eng_skull_cache" => fast_skull_rendering),
+        ("eng_fast_font" => fast_font_renderer),
         ("eng_fast_scoreboard_gpu" => fast_scoreboard),
+        ("eng_particle_engine" => particle_frustum_culling + fast_particle_physics + fast_block_break_particles),
         ("eng_armor_stand_opt" => fast_armor_stands),
+        ("eng_biome_cache" => fast_biome_colors),
+        ("eng_smooth_lighting_zero" => zero_alloc_smooth_lighting),
+        ("eng_quad_radix_sort" => fast_world_vertex_sort),
         ("eng_chunk_threads" => multi_threaded_chunk_build),
         ("eng_skin_pacing" => async_skin_upload_pacing),
         ("eng_distant_glint" => limit_distant_glint),
         ("eng_void_fog_skip" => skip_void_fog_loop),
+        ("eng_world_gc_guard" => disable_world_load_gc),
         ("eng_unfocused_saver" => unfocused_fps_limiter),
+        ("vis_vignette_ctrl" => disable_vignette),
+        ("vis_bed_hide_plates" => fast_sign_text),
+        ("vis_nametags" => fast_nametags),
     ],
     int_settings: [
         ("eng_entity_culling", "max_dist" => max_entity_render_distance, 16, 160),
         ("eng_item_frame_opt", "max_dist" => max_item_frame_distance, 16, 160),
         ("eng_tile_culling", "max_dist" => max_tile_entity_render_distance, 16, 160),
         ("eng_particle_engine", "max_particles" => max_particles_per_layer, 100, 4000),
+        ("eng_chunk_threads", "threads" => chunk_worker_threads, 0, 8),
         ("eng_unfocused_saver", "fps_cap" => unfocused_fps_limit, 5, 60),
     ],
     bool_settings: [
         ("eng_entity_culling", "occlusion" => entity_occlusion_culling, engine: true),
+        ("eng_smooth_lighting_zero", "skip_skylight" => skip_client_skylight_updates, engine: true),
         ("wld_borderless", "dwm_safe_plus1" => borderless_dwm_safe, engine: false),
         ("wld_custom_main_menu", "black_hole_sound" => black_hole_menu_sound, engine: false),
         ("pvp_zoom", "cinematic_cam" => zoom_smooth_camera, engine: false),
+        ("hyp_chat_pro", "transparent_bg" => transparent_chat, engine: false),
+        ("vis_nametags", "transparent_bg" => transparent_nametags, engine: false),
+    ],
+    inverted_bool_settings: [
+        ("pvp_fov", "dynamic_fov" => static_fov, engine: false),
     ],
 }
 
@@ -2757,5 +2938,355 @@ mod tests {
         assert_eq!(empty_modules_json()["version"], env!("CARGO_PKG_VERSION"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_ui_theme_and_sfx_enabled_validation_and_roundtrip() {
+        let tmp = std::env::temp_dir().join("mashclient_theme_sfx_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir_str = tmp.to_string_lossy().to_string();
+
+        // Validation & normalization of all 6 allowed themes
+        for &theme in &VALID_UI_THEMES {
+            assert_eq!(parse_ui_theme(theme), Some(theme));
+            assert_eq!(parse_ui_theme(&format!("  {}  ", theme.to_uppercase())), Some(theme));
+            assert_eq!(normalize_ui_theme(theme), theme);
+        }
+        assert_eq!(parse_ui_theme("unknown_theme"), None);
+        assert_eq!(parse_ui_theme(""), None);
+        assert_eq!(normalize_ui_theme("neon_rainbow"), "carbon");
+
+        // Defaults
+        let mut cfg = PureClientSettings::default();
+        assert_eq!(cfg.ui_theme, "carbon");
+        assert!(cfg.sfx_enabled);
+
+        // set_field validation
+        assert!(!cfg.set_field("ui_theme", &serde_json::json!(123)));
+        assert!(!cfg.set_field("sfx_enabled", &serde_json::json!("yes")));
+        assert!(cfg.set_field("ui_theme", &serde_json::json!("Obsidian_Gold")));
+        assert_eq!(cfg.ui_theme, "obsidian_gold");
+        assert!(cfg.set_field("sfx_enabled", &serde_json::json!(false)));
+        assert!(!cfg.sfx_enabled);
+        // Editing UI theme / SFX must not clobber active profile
+        assert_eq!(cfg.active_profile, PureProfile::Balanced);
+
+        // Properties persistence roundtrip (`uiTheme` & `sfxEnabled`)
+        cfg.save_to_game_dir(&dir_str).unwrap();
+        let props_text =
+            std::fs::read_to_string(tmp.join("config").join("purefps.properties")).unwrap();
+        assert!(props_text.contains("uiTheme=obsidian_gold"));
+        assert!(props_text.contains("sfxEnabled=false"));
+
+        let reloaded = PureClientSettings::load_from_game_dir(&dir_str);
+        assert_eq!(reloaded.ui_theme, "obsidian_gold");
+        assert!(!reloaded.sfx_enabled);
+
+        // Unknown uiTheme on disk safely falls back to "carbon"
+        std::fs::write(
+            tmp.join("config").join("purefps.properties"),
+            "uiTheme=invalid_theme\nsfxEnabled=true\n",
+        )
+        .unwrap();
+        let fallback = PureClientSettings::load_from_game_dir(&dir_str);
+        assert_eq!(fallback.ui_theme, "carbon");
+        assert!(fallback.sfx_enabled);
+
+        // Backward-compatible serde deserialization when ui_theme / sfx_enabled are missing
+        let mut serialized = serde_json::to_value(&cfg).unwrap();
+        let obj = serialized.as_object_mut().unwrap();
+        obj.remove("ui_theme");
+        obj.remove("sfx_enabled");
+        let compat: PureClientSettings = serde_json::from_value(serialized).unwrap();
+        assert_eq!(compat.ui_theme, "carbon");
+        assert!(compat.sfx_enabled);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_complete_bidirectional_module_sync_and_save_order() {
+        let tmp = std::env::temp_dir().join("mashclient_full_bidir_sync_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir_str = tmp.to_string_lossy().to_string();
+
+        // 1. Forward sync: PureClientSettings -> mashclient_modules.json
+        let cfg = PureClientSettings {
+            entity_distance_culling: false,
+            entity_occlusion_culling: true,
+            tile_entity_frustum_culling: false,
+            particle_frustum_culling: false,
+            fast_skull_rendering: false,
+            fast_font_renderer: false,
+            fast_biome_colors: false,
+            zero_alloc_smooth_lighting: false,
+            fast_world_vertex_sort: false,
+            disable_world_load_gc: false,
+            disable_vignette: false,
+            show_f3_stats: false,
+            fast_sign_text: false,
+            fast_nametags: false,
+            hud_sprint_status: false,
+            static_fov: true,
+            transparent_chat: true,
+            transparent_nametags: true,
+            skip_client_skylight_updates: true,
+            chunk_worker_threads: 4,
+            ..PureClientSettings::default()
+        };
+
+        let mut mods = empty_modules_json();
+        sync_pure_settings_to_modules_json(&cfg, &mut mods);
+
+        assert_eq!(mods["modules"]["eng_entity_culling"]["enabled"], false);
+        assert_eq!(mods["modules"]["eng_entity_culling"]["settings"]["occlusion"], true);
+        assert_eq!(mods["modules"]["eng_tile_culling"]["enabled"], false);
+        assert_eq!(mods["modules"]["eng_particle_engine"]["enabled"], false);
+        assert_eq!(mods["modules"]["eng_skull_cache"]["enabled"], false);
+        assert_eq!(mods["modules"]["eng_fast_font"]["enabled"], false);
+        assert_eq!(mods["modules"]["eng_biome_cache"]["enabled"], false);
+        assert_eq!(mods["modules"]["eng_smooth_lighting_zero"]["enabled"], false);
+        assert_eq!(
+            mods["modules"]["eng_smooth_lighting_zero"]["settings"]["skip_skylight"],
+            true
+        );
+        assert_eq!(mods["modules"]["eng_quad_radix_sort"]["enabled"], false);
+        assert_eq!(mods["modules"]["eng_world_gc_guard"]["enabled"], false);
+        assert_eq!(mods["modules"]["eng_chunk_threads"]["settings"]["threads"], 4);
+        assert_eq!(mods["modules"]["vis_vignette_ctrl"]["enabled"], false);
+        assert_eq!(mods["modules"]["wld_f3_enhancer"]["enabled"], false);
+        assert_eq!(mods["modules"]["vis_bed_hide_plates"]["enabled"], false);
+        assert_eq!(mods["modules"]["vis_nametags"]["enabled"], false);
+        assert_eq!(mods["modules"]["vis_nametags"]["settings"]["transparent_bg"], true);
+        assert_eq!(mods["modules"]["hud_sprint"]["enabled"], false);
+        assert_eq!(mods["modules"]["pvp_fov"]["enabled"], true);
+        assert_eq!(mods["modules"]["pvp_fov"]["settings"]["dynamic_fov"], false);
+        assert_eq!(mods["modules"]["hyp_chat_pro"]["enabled"], true);
+        assert_eq!(mods["modules"]["hyp_chat_pro"]["settings"]["transparent_bg"], true);
+
+        // 2. Reverse sync: mashclient_modules.json -> PureClientSettings
+        let mut rev = PureClientSettings::default();
+        apply_module_entry_to_pure_settings(
+            "eng_entity_culling",
+            &serde_json::json!({ "enabled": false, "settings": { "occlusion": true, "max_dist": 44 } }),
+            &mut rev,
+        );
+        assert!(!rev.entity_distance_culling);
+        assert!(rev.entity_occlusion_culling);
+        assert_eq!(rev.max_entity_render_distance, 44);
+
+        for (mod_id, val) in [
+            ("eng_tile_culling", false),
+            ("eng_particle_engine", false),
+            ("eng_skull_cache", false),
+            ("eng_fast_font", false),
+            ("eng_biome_cache", false),
+            ("eng_smooth_lighting_zero", false),
+            ("eng_quad_radix_sort", false),
+            ("eng_world_gc_guard", false),
+            ("vis_vignette_ctrl", false),
+            ("wld_f3_enhancer", false),
+            ("vis_bed_hide_plates", false),
+            ("vis_nametags", false),
+            ("hud_sprint", false),
+        ] {
+            apply_module_entry_to_pure_settings(
+                mod_id,
+                &serde_json::json!({ "enabled": val }),
+                &mut rev,
+            );
+        }
+        assert!(!rev.tile_entity_frustum_culling);
+        assert!(!rev.tile_entity_distance_culling);
+        assert!(!rev.particle_frustum_culling);
+        assert!(!rev.fast_particle_physics);
+        assert!(!rev.fast_block_break_particles);
+        assert!(!rev.fast_skull_rendering);
+        assert!(!rev.fast_font_renderer);
+        assert!(!rev.fast_biome_colors);
+        assert!(!rev.zero_alloc_smooth_lighting);
+        assert!(!rev.fast_world_vertex_sort);
+        assert!(!rev.disable_world_load_gc);
+        assert!(!rev.disable_vignette);
+        assert!(!rev.show_f3_stats);
+        assert!(!rev.fast_sign_text);
+        assert!(!rev.fast_nametags);
+        assert!(!rev.hud_sprint_status);
+
+        apply_module_entry_to_pure_settings(
+            "pvp_fov",
+            &serde_json::json!({ "enabled": true, "settings": { "dynamic_fov": false } }),
+            &mut rev,
+        );
+        assert!(rev.static_fov);
+        apply_module_entry_to_pure_settings(
+            "pvp_fov",
+            &serde_json::json!({ "enabled": false, "settings": { "dynamic_fov": false } }),
+            &mut rev,
+        );
+        assert!(!rev.static_fov);
+
+        apply_module_entry_to_pure_settings(
+            "hyp_chat_pro",
+            &serde_json::json!({ "enabled": true, "settings": { "transparent_bg": true } }),
+            &mut rev,
+        );
+        assert!(rev.transparent_chat);
+        apply_module_entry_to_pure_settings(
+            "hyp_chat_pro",
+            &serde_json::json!({ "enabled": false, "settings": { "transparent_bg": true } }),
+            &mut rev,
+        );
+        assert!(!rev.transparent_chat);
+
+        apply_module_entry_to_pure_settings(
+            "eng_smooth_lighting_zero",
+            &serde_json::json!({ "enabled": true, "settings": { "skip_skylight": true } }),
+            &mut rev,
+        );
+        assert!(rev.zero_alloc_smooth_lighting);
+        assert!(rev.skip_client_skylight_updates);
+
+        // 3. Ordering guarantee: purefps.properties MUST be written before mashclient_modules.json
+        save_all_client_configs(&dir_str, &rev, &mods).unwrap();
+        let props_mtime = std::fs::metadata(tmp.join("config").join("purefps.properties"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let mods_mtime = std::fs::metadata(tmp.join("config").join("mashclient_modules.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(mods_mtime >= props_mtime);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_embedded_ui_html_contract_themes_sfx_mouse_and_165_modules() {
+        const UI_HTML: &str = include_str!("ui.html");
+
+        // 1. All 6 canonical UI themes must be defined in CSS + JS and wired to `set_theme`
+        for &theme in &VALID_UI_THEMES {
+            assert!(
+                UI_HTML.contains(&format!("html[data-theme=\"{theme}\"]")),
+                "ui.html missing CSS theme selector for {theme}"
+            );
+            assert!(
+                UI_HTML.contains(&format!("id: \"{theme}\"")),
+                "ui.html missing JS theme entry for {theme}"
+            );
+        }
+        assert!(UI_HTML.contains(r#"cmd: "set_theme""#));
+
+        // 2. SFX toggle wired to `set_setting` (`sfx_enabled`) and middle-click mapped to LWJGL2 `-98`
+        assert!(UI_HTML.contains(r#"cmd: "set_setting", key: "sfx_enabled""#));
+        assert!(UI_HTML.contains("e.button === 1 ? -98"));
+
+        // 3. Embedded MASH_CATALOG must expose exactly 165 unique modules with expected category totals
+        let cat_marker = "const MASH_CATALOG = ";
+        let cat_start = UI_HTML
+            .find(cat_marker)
+            .expect("MASH_CATALOG declaration missing in ui.html")
+            + cat_marker.len();
+        let cat_line_end = UI_HTML[cat_start..]
+            .find(";\n")
+            .or_else(|| UI_HTML[cat_start..].find(";\r\n"))
+            .expect("MASH_CATALOG terminator missing in ui.html");
+        let catalog: serde_json::Value =
+            serde_json::from_str(&UI_HTML[cat_start..cat_start + cat_line_end])
+                .expect("MASH_CATALOG must be valid JSON");
+        let modules = catalog["modules"]
+            .as_array()
+            .expect("MASH_CATALOG.modules must be an array");
+        assert_eq!(modules.len(), 165, "MASH_CATALOG must contain exactly 165 modules");
+
+        let mut seen_ids = std::collections::HashSet::with_capacity(modules.len());
+        let mut cat_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for entry in modules {
+            let id = entry["id"].as_str().expect("module entry must have string id");
+            let cat = entry["cat"].as_str().expect("module entry must have string cat");
+            assert!(seen_ids.insert(id), "duplicate module id in MASH_CATALOG: {id}");
+            *cat_counts.entry(cat).or_insert(0) += 1;
+        }
+        assert_eq!(cat_counts.get("HUD").copied(), Some(65));
+        assert_eq!(cat_counts.get("PVP").copied(), Some(22));
+        assert_eq!(cat_counts.get("VISUAL").copied(), Some(24));
+        assert_eq!(cat_counts.get("HYPIXEL").copied(), Some(12));
+        assert_eq!(cat_counts.get("WORLD").copied(), Some(14));
+        assert_eq!(cat_counts.get("ENGINE").copied(), Some(28));
+
+        // 4. Embedded MASH_EN_DESC must cover the exact same 165 module IDs
+        let desc_marker = "const MASH_EN_DESC = ";
+        let desc_start = UI_HTML
+            .find(desc_marker)
+            .expect("MASH_EN_DESC declaration missing in ui.html")
+            + desc_marker.len();
+        let desc_line_end = UI_HTML[desc_start..]
+            .find(";\n")
+            .or_else(|| UI_HTML[desc_start..].find(";\r\n"))
+            .expect("MASH_EN_DESC terminator missing in ui.html");
+        let en_desc: serde_json::Value =
+            serde_json::from_str(&UI_HTML[desc_start..desc_start + desc_line_end])
+                .expect("MASH_EN_DESC must be valid JSON");
+        let en_desc_obj = en_desc
+            .as_object()
+            .expect("MASH_EN_DESC must be a JSON object");
+        assert_eq!(en_desc_obj.len(), 165);
+        for &id in &seen_ids {
+            assert!(en_desc_obj.contains_key(id), "MASH_EN_DESC missing {id}");
+        }
+
+        // 5. Zero removed legacy placebo module IDs anywhere in ui.html
+        const REMOVED_PLACEBO_IDS: [&str; 40] = [
+            "pvp_shield_sword_pos",
+            "pvp_rod_tracer_vis",
+            "pvp_potion_glint_col",
+            "pvp_tall_grass_clear",
+            "pvp_team_marker",
+            "pvp_respawn_fast_ui",
+            "pvp_hotbar_lock",
+            "pvp_low_shield_fire_ext",
+            "vis_motion_blur",
+            "vis_menu_blur",
+            "vis_scrollable_tooltips",
+            "vis_clear_glass",
+            "vis_hurt_flash_sky",
+            "vis_void_tint",
+            "vis_glint_particles",
+            "vis_saturation_color",
+            "vis_hotbar_style",
+            "vis_xp_bar_clean",
+            "vis_beacon_beam",
+            "vis_falling_blocks",
+            "hyp_autotip_reminder",
+            "hyp_bedwars_team_color",
+            "hyp_skywars_perk_timer",
+            "hyp_bridge_goal_alert",
+            "hyp_chat_copy",
+            "hyp_friend_highlight",
+            "hyp_party_chat_badge",
+            "hyp_bed_destroy_alert",
+            "hyp_sumo_border_warn",
+            "hyp_quick_play_menu",
+            "hyp_kill_counter",
+            "hyp_winstreak_tracker",
+            "hyp_chat_search",
+            "hyp_anti_portal_trap_ui",
+            "wld_waypoints_local",
+            "wld_lighting_debug",
+            "wld_horse_stats",
+            "wld_book_page_num",
+            "wld_sign_search",
+            "wld_disconnect_confirm",
+        ];
+        for &legacy_id in &REMOVED_PLACEBO_IDS {
+            assert!(
+                !UI_HTML.contains(legacy_id),
+                "ui.html still contains removed placebo module id: {legacy_id}"
+            );
+        }
     }
 }

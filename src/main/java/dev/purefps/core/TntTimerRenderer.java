@@ -186,12 +186,11 @@ public final class TntTimerRenderer {
 
         RenderManager rm = mc.getRenderManager();
         FontRenderer fr = mc.fontRendererObj;
-        float viewSign = (mc.gameSettings != null && mc.gameSettings.thirdPersonView == 2) ? -1.0F : 1.0F;
         float ox = (float) x;
         float oy = (float) y + entity.height + 0.52F;
         float oz = (float) z;
         float viewY = rm.playerViewY;
-        float viewX = rm.playerViewX * viewSign;
+        float viewX = rm.playerViewX;
         int halfW = fr.getStringWidth(label) >> 1;
 
         if (batchActive) {
@@ -268,6 +267,8 @@ public final class TntTimerRenderer {
 
         BASIS.update(viewY, viewX, LABEL_SCALE);
 
+        FastFontBatcher.flushIfPending();
+
         GlStateManager.pushMatrix();
         try {
             GL11.glNormal3f(0.0F, 1.0F, 0.0F);
@@ -276,6 +277,8 @@ public final class TntTimerRenderer {
             GlStateManager.scale(-LABEL_SCALE, -LABEL_SCALE, LABEL_SCALE);
 
             GlStateManager.disableLighting();
+            GlStateManager.enableAlpha();
+            GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
             GlStateManager.depthMask(false);
             GlStateManager.disableDepth();
             GlStateManager.enableBlend();
@@ -311,11 +314,15 @@ public final class TntTimerRenderer {
             // Passe 2 : halo visible à travers les blocs (depth off, 1 seul batch texte)
             drawTextPass(fr, start, end, false, useCpuTransform);
 
-            // Passe 3 : texte net avec ombre et test de profondeur actif (1 seul batch texte)
+            // Passe 3 : texte net avec ombre et test de profondeur actif (depthMask false évite Z-fighting ombre/texte)
+            FastFontBatcher.flushIfPending();
             GlStateManager.enableDepth();
-            GlStateManager.depthMask(true);
+            GlStateManager.depthMask(false);
             drawTextPass(fr, start, end, true, useCpuTransform);
         } finally {
+            FastFontBatcher.clearCpuTransform();
+            FastFontBatcher.flushIfPending();
+            GlStateCache.unbindVertexArray();
             GlStateManager.enableTexture2D();
             GlStateManager.enableDepth();
             GlStateManager.depthMask(true);
@@ -340,7 +347,7 @@ public final class TntTimerRenderer {
                     TntEntry e = tntQueue[i];
                     float lx = BASIS.projectX(e.ox, e.oy, e.oz);
                     float ly = BASIS.projectY(e.ox, e.oy, e.oz);
-                    float lz = BASIS.projectZ(e.ox, e.oy, e.oz);
+                    float lz = BASIS.projectZ(e.ox, e.oy, e.oz) + FastNametagRenderer.TEXT_Z_OFFSET;
                     FastFontBatcher.setCpuTransform(lx, ly, lz, 1.0F);
                     if (withShadow) {
                         fr.drawStringWithShadow(e.label, -e.halfW, 0.0F, e.color);
@@ -351,13 +358,14 @@ public final class TntTimerRenderer {
             } finally {
                 FastFontBatcher.clearCpuTransform();
                 FastFontBatcher.endOuterBatch();
+                FastFontBatcher.flushIfPending();
             }
         } else {
             for (int i = start; i < end; i++) {
                 TntEntry e = tntQueue[i];
                 float lx = BASIS.projectX(e.ox, e.oy, e.oz);
                 float ly = BASIS.projectY(e.ox, e.oy, e.oz);
-                float lz = BASIS.projectZ(e.ox, e.oy, e.oz);
+                float lz = BASIS.projectZ(e.ox, e.oy, e.oz) + FastNametagRenderer.TEXT_Z_OFFSET;
                 GlStateManager.pushMatrix();
                 try {
                     GlStateManager.translate(lx, ly, lz);
@@ -366,6 +374,7 @@ public final class TntTimerRenderer {
                     } else {
                         fr.drawString(e.label, -e.halfW, 0, (e.color & 0x00FFFFFF) | 0x66000000);
                     }
+                    FastFontBatcher.flushIfPending();
                 } finally {
                     GlStateManager.popMatrix();
                 }

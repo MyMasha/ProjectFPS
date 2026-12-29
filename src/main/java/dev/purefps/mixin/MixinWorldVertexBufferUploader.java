@@ -20,7 +20,7 @@ public class MixinWorldVertexBufferUploader {
 
     @Inject(method = "draw", at = @At("HEAD"), cancellable = true)
     private void purefps$drawViaImmediateVbo(WorldRenderer worldRendererIn, CallbackInfo ci) {
-        if (!PureFPSConfig.enabled) {
+        if (!PureFPSConfig.enabled || ImmediateVboUploader.isCompilingDisplayList()) {
             GlStateCache.unbindVertexArray();
             return;
         }

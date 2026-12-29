@@ -3,12 +3,14 @@ package dev.purefps.mixin;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.GlStateCache;
+import dev.purefps.core.ImmediateVboUploader;
 import net.minecraft.client.model.ModelBox;
 import net.minecraft.client.model.ModelRenderer;
 import net.minecraft.client.renderer.GlStateManager;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 
 import java.util.List;
 
@@ -64,6 +66,17 @@ public abstract class MixinModelRenderer {
 
     @Shadow
     private void compileDisplayList(float scale) {
+    }
+
+    @Unique
+    private void purefps$compileDisplayListSafe(float scale) {
+        GlStateCache.unbindVertexArray();
+        ImmediateVboUploader.beginCompileDisplayList();
+        try {
+            this.compileDisplayList(scale);
+        } finally {
+            ImmediateVboUploader.endCompileDisplayList();
+        }
     }
 
     /**
@@ -130,7 +143,7 @@ public abstract class MixinModelRenderer {
             EntityModelBatcher.capturing = false;
             try {
                 if (!this.compiled) {
-                    this.compileDisplayList(scale);
+                    this.purefps$compileDisplayListSafe(scale);
                 }
                 GlStateManager.pushMatrix();
                 try {
@@ -199,7 +212,7 @@ public abstract class MixinModelRenderer {
         if (!useImmediateVbo && (hasCubes || !PureFPSConfig.enabled)) {
             GlStateCache.unbindVertexArray();
             if (!this.compiled) {
-                this.compileDisplayList(scale);
+                this.purefps$compileDisplayListSafe(scale);
             }
         }
 
@@ -336,7 +349,7 @@ public abstract class MixinModelRenderer {
             EntityModelBatcher.capturing = false;
             try {
                 if (!this.compiled) {
-                    this.compileDisplayList(scale);
+                    this.purefps$compileDisplayListSafe(scale);
                 }
                 GlStateManager.pushMatrix();
                 try {
@@ -370,7 +383,7 @@ public abstract class MixinModelRenderer {
         if (!useImmediateVbo && (hasCubes || !PureFPSConfig.enabled)) {
             GlStateCache.unbindVertexArray();
             if (!this.compiled) {
-                this.compileDisplayList(scale);
+                this.purefps$compileDisplayListSafe(scale);
             }
         }
 

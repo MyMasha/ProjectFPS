@@ -5,6 +5,7 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.GlStateCache;
 import dev.purefps.core.LiveFrameProfiler;
 import dev.purefps.module.MashFlags;
+import dev.purefps.module.MashModules;
 import net.minecraft.block.Block;
 import net.minecraft.block.material.Material;
 import net.minecraft.client.Minecraft;
@@ -18,11 +19,15 @@ import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.RenderGlobal;
 import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.client.resources.IResourceManager;
+import net.minecraft.client.settings.GameSettings;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.item.ItemBow;
 import net.minecraft.potion.Potion;
 import net.minecraft.potion.PotionEffect;
 import net.minecraft.util.MathHelper;
+import net.minecraft.world.World;
 import net.minecraftforge.client.ForgeHooksClient;
 import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Final;
@@ -36,12 +41,15 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Modules Caméra, Champ de Vision PvP, Freelook 360°, Météo & Lumière MashClient 4.0 :
+ * Modules Caméra, Champ de Vision PvP, Freelook 360°, Météo, Brouillard, Bobbing & Lumière MashClient :
  * - Champ de Vision PvP (FOV de base custom + multiplicateurs Speed I/II, Sprint, Arc, Vol, Anti-Lenteur)
+ * - Sensibilité adoucie à l'arc (pvp_bow_trajectory_fov) sans muter options.txt
  * - Zoom Optique Pro fluide
- * - Freelook 360° purement local (0 mutation de rotationYaw/Pitch côté physique ou réseau !)
+ * - Freelook 360° purement local actif sur setupCameraTransform / ActiveRenderInfo / setupTerrain / cacheActiveRenderInfo
+ *   avec interpolation prevFreelookYaw/Pitch (zéro chunk manquant derrière le joueur, billboards face caméra)
  * - HurtCam personnalisable (0 % .. 100 %)
- * - Fullbright à intensité réglable & Weather Changer client
+ * - Fullbright à courbe gamma perceptuelle douce + invalidation reload/éclair/fin NightVision
+ * - Fog Customizer (vis_fog_customizer), Minimal View Bobbing (pvp_minimal_bobbing) & Rain Splash (vis_rain_splash)
  */
 @Mixin(EntityRenderer.class)
 public class MixinEntityRenderer {
@@ -55,6 +63,15 @@ public class MixinEntityRenderer {
 
     @Shadow
     private boolean lightmapUpdateNeeded;
+
+    @Shadow
+    private float bossColorModifier;
+
+    @Shadow
+    private float bossColorModifierPrev;
+
+    @Shadow
+    private float farPlaneDistance;
 
     @Unique
     private boolean purefps$lightmapParamsDirty = true;
@@ -83,6 +100,8 @@ public class MixinEntityRenderer {
     @Unique
     private boolean purefps$swappedFreelookAngles = false;
     @Unique
+    private boolean purefps$freelookSwapOwnedByWorldPass = false;
+    @Unique
     private float purefps$realYaw;
     @Unique
     private float purefps$realPrevYaw;
@@ -99,13 +118,60 @@ public class MixinEntityRenderer {
     @Unique
     private boolean purefps$fullbrightLightmapBaked = false;
     @Unique
-    private net.minecraft.world.World purefps$lastLightmapWorld = null;
+    private World purefps$lastLightmapWorld = null;
     @Unique
     private float purefps$lastLightmapStrength = -1.0F;
     @Unique
     private boolean purefps$lastLightmapNightVision = false;
     @Unique
     private float purefps$lastLightmapBossColor = 0.0F;
+    @Unique
+    private int purefps$lastLightmapLightning = 0;
+
+    @Unique
+    private boolean purefps$inCameraSetup = false;
+    @Unique
+    private float purefps$rainSplashAccumulator = 0.0F;
+
+    @Unique
+    private boolean purefps$beginFreelookAngleSwap() {
+        if (this.purefps$swappedFreelookAngles) {
+            return false;
+        }
+        if (PureFPSConfig.enabled
+                && MashFlags.freelookActive
+                && this.mc != null
+                && this.mc.thePlayer != null
+                && this.mc.getRenderViewEntity() == this.mc.thePlayer) {
+            EntityPlayerSP p = this.mc.thePlayer;
+            this.purefps$realYaw = p.rotationYaw;
+            this.purefps$realPrevYaw = p.prevRotationYaw;
+            this.purefps$realPitch = p.rotationPitch;
+            this.purefps$realPrevPitch = p.prevRotationPitch;
+            p.rotationYaw = MashFlags.freelookYaw;
+            p.prevRotationYaw = MashFlags.prevFreelookYaw;
+            p.rotationPitch = MashFlags.freelookPitch;
+            p.prevRotationPitch = MashFlags.prevFreelookPitch;
+            this.purefps$swappedFreelookAngles = true;
+            return true;
+        }
+        return false;
+    }
+
+    @Unique
+    private void purefps$endFreelookAngleSwap() {
+        this.purefps$freelookSwapOwnedByWorldPass = false;
+        if (this.purefps$swappedFreelookAngles) {
+            this.purefps$swappedFreelookAngles = false;
+            if (this.mc != null && this.mc.thePlayer != null) {
+                EntityPlayerSP p = this.mc.thePlayer;
+                p.rotationYaw = this.purefps$realYaw;
+                p.prevRotationYaw = this.purefps$realPrevYaw;
+                p.rotationPitch = this.purefps$realPitch;
+                p.prevRotationPitch = this.purefps$realPrevPitch;
+            }
+        }
+    }
 
     @Inject(method = "getFOVModifier", at = @At("RETURN"), cancellable = true)
     private void purefps$applyPvpFovAndSmoothZoom(float partialTicks, boolean useFOVSetting, CallbackInfoReturnable<Float> cir) {
@@ -204,46 +270,71 @@ public class MixinEntityRenderer {
 
     @Redirect(
             method = "updateCameraAndRender",
+            at = @At(
+                    value = "FIELD",
+                    target = "Lnet/minecraft/client/settings/GameSettings;mouseSensitivity:F",
+                    opcode = 180
+            )
+    )
+    private float purefps$dampBowAimSensitivity(GameSettings settings) {
+        float baseSens = settings != null ? settings.mouseSensitivity : 0.5F;
+        if (PureFPSConfig.enabled
+                && MashFlags.bowFovEnabled
+                && !MashFlags.freelookActive
+                && this.mc != null
+                && this.mc.thePlayer != null
+                && this.mc.thePlayer.isUsingItem()
+                && this.mc.thePlayer.getItemInUse() != null
+                && this.mc.thePlayer.getItemInUse().getItem() instanceof ItemBow) {
+            float pull = MathHelper.clamp_float((float) this.mc.thePlayer.getItemInUseDuration() / 20.0F, 0.0F, 1.0F);
+            float dampPct = MashModules.num("pvp_bow_trajectory_fov", "damp", 85.0F);
+            if (Float.isFinite(dampPct)) {
+                float dampFactor = MathHelper.clamp_float(dampPct * 0.01F, 0.5F, 1.0F);
+                float effective = 1.0F - pull * (1.0F - dampFactor);
+                return baseSens * effective;
+            }
+        }
+        return baseSens;
+    }
+
+    @Redirect(
+            method = "updateCameraAndRender",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/entity/EntityPlayerSP;setAngles(FF)V")
     )
     private void purefps$redirectMouseToFreelookIfActive(EntityPlayerSP player, float yawDelta, float pitchDelta) {
         if (PureFPSConfig.enabled && MashFlags.freelookActive) {
-            MashFlags.freelookYaw += yawDelta * 0.15F;
+            float oldYaw = MashFlags.freelookYaw;
+            float oldPitch = MashFlags.freelookPitch;
+            float nextYaw = oldYaw + yawDelta * 0.15F;
             float sign = MashFlags.freelookInvertY ? 1.0F : -1.0F;
-            MashFlags.freelookPitch = MathHelper.clamp_float(MashFlags.freelookPitch + pitchDelta * 0.15F * sign, -90.0F, 90.0F);
+            float nextPitch = MathHelper.clamp_float(oldPitch + pitchDelta * 0.15F * sign, -90.0F, 90.0F);
+            MashFlags.freelookYaw = nextYaw;
+            MashFlags.freelookPitch = nextPitch;
+            MashFlags.prevFreelookYaw += (nextYaw - oldYaw);
+            MashFlags.prevFreelookPitch += (nextPitch - oldPitch);
         } else if (player != null) {
             player.setAngles(yawDelta, pitchDelta);
         }
     }
 
+    @Inject(method = "renderWorldPass", at = @At("HEAD"))
+    private void purefps$beginFreelookWorldPass(int pass, float partialTicks, long finishTimeNano, CallbackInfo ci) {
+        if (this.purefps$beginFreelookAngleSwap()) {
+            this.purefps$freelookSwapOwnedByWorldPass = true;
+        }
+    }
+
     @Inject(method = "orientCamera", at = @At("HEAD"))
     private void purefps$beginFreelookOrient(float partialTicks, CallbackInfo ci) {
-        if (PureFPSConfig.enabled && MashFlags.freelookActive && this.mc != null && this.mc.thePlayer != null
-                && this.mc.getRenderViewEntity() == this.mc.thePlayer) {
-            EntityPlayerSP p = this.mc.thePlayer;
-            this.purefps$realYaw = p.rotationYaw;
-            this.purefps$realPrevYaw = p.prevRotationYaw;
-            this.purefps$realPitch = p.rotationPitch;
-            this.purefps$realPrevPitch = p.prevRotationPitch;
-            p.rotationYaw = MashFlags.freelookYaw;
-            p.prevRotationYaw = MashFlags.freelookYaw;
-            p.rotationPitch = MashFlags.freelookPitch;
-            p.prevRotationPitch = MashFlags.freelookPitch;
-            this.purefps$swappedFreelookAngles = true;
+        if (!this.purefps$swappedFreelookAngles && this.purefps$beginFreelookAngleSwap()) {
+            this.purefps$freelookSwapOwnedByWorldPass = false;
         }
     }
 
     @Inject(method = "orientCamera", at = @At("RETURN"))
     private void purefps$endFreelookOrient(float partialTicks, CallbackInfo ci) {
-        if (this.purefps$swappedFreelookAngles) {
-            this.purefps$swappedFreelookAngles = false;
-            if (this.mc != null && this.mc.thePlayer != null) {
-                EntityPlayerSP p = this.mc.thePlayer;
-                p.rotationYaw = this.purefps$realYaw;
-                p.prevRotationYaw = this.purefps$realPrevYaw;
-                p.rotationPitch = this.purefps$realPitch;
-                p.prevRotationPitch = this.purefps$realPrevPitch;
-            }
+        if (this.purefps$swappedFreelookAngles && !this.purefps$freelookSwapOwnedByWorldPass) {
+            this.purefps$endFreelookAngleSwap();
         }
     }
 
@@ -269,7 +360,30 @@ public class MixinEntityRenderer {
     private void purefps$skipClearWeatherRainTicks(CallbackInfo ci) {
         if (this.purefps$shouldSkipRain(1.0F)) {
             ci.cancel();
+            return;
         }
+        if (PureFPSConfig.enabled && MashFlags.rainSplashDisabled) {
+            float density = MashModules.num("vis_rain_splash", "density", 35.0F);
+            if (!Float.isFinite(density) || density <= 0.5F) {
+                ci.cancel();
+                return;
+            }
+            if (density < 99.5F) {
+                this.purefps$rainSplashAccumulator += density;
+                if (this.purefps$rainSplashAccumulator < 100.0F) {
+                    ci.cancel();
+                    return;
+                }
+                this.purefps$rainSplashAccumulator -= 100.0F;
+            }
+        }
+    }
+
+    @Inject(method = "onResourceManagerReload", at = @At("RETURN"))
+    private void purefps$invalidateLightmapOnResourceReload(IResourceManager resourceManager, CallbackInfo ci) {
+        this.purefps$fullbrightLightmapBaked = false;
+        this.purefps$lightmapParamsDirty = true;
+        this.lightmapUpdateNeeded = true;
     }
 
     @Inject(method = "updateCameraAndRender", at = @At("HEAD"))
@@ -281,21 +395,13 @@ public class MixinEntityRenderer {
                 this.mc.gameSettings.gammaSetting = this.purefps$savedGamma;
             }
         }
-        if (this.purefps$swappedFreelookAngles) {
-            this.purefps$swappedFreelookAngles = false;
-            if (this.mc != null && this.mc.thePlayer != null) {
-                EntityPlayerSP p = this.mc.thePlayer;
-                p.rotationYaw = this.purefps$realYaw;
-                p.prevRotationYaw = this.purefps$realPrevYaw;
-                p.rotationPitch = this.purefps$realPitch;
-                p.prevRotationPitch = this.purefps$realPrevPitch;
-            }
-        }
+        this.purefps$endFreelookAngleSwap();
         if (this.mc == null || this.mc.theWorld == null) {
             this.purefps$lastLightmapWorld = null;
             this.purefps$fullbrightLightmapBaked = false;
+            this.purefps$lastLightmapLightning = 0;
         }
-        boolean fb = PureFPSConfig.enabled && PureFPSConfig.fullbright;
+        boolean fb = PureFPSConfig.enabled && (MashFlags.fullbrightEnabled || PureFPSConfig.fullbright);
         float strength = MashFlags.fullbrightStrength;
         if (fb != this.purefps$lastFullbrightState || Math.abs(strength - this.purefps$lastFullbrightStrength) > 0.5F) {
             this.purefps$lastFullbrightState = fb;
@@ -305,22 +411,39 @@ public class MixinEntityRenderer {
         }
     }
 
-    @Shadow
-    private float bossColorModifier;
+    @Inject(method = "updateCameraAndRender", at = @At("RETURN"))
+    private void purefps$ensureFreelookRestoredAfterFrame(float partialTicks, long nanoTime, CallbackInfo ci) {
+        this.purefps$endFreelookAngleSwap();
+    }
 
     @Inject(method = "updateLightmap", at = @At("HEAD"), cancellable = true)
     private void purefps$beginFullbrightLightmap(float partialTicks, CallbackInfo ci) {
         if (!this.lightmapUpdateNeeded) {
             return;
         }
-        if (PureFPSConfig.enabled && PureFPSConfig.fullbright && this.mc != null && this.mc.gameSettings != null) {
+        if (PureFPSConfig.enabled && (MashFlags.fullbrightEnabled || PureFPSConfig.fullbright)
+                && this.mc != null && this.mc.gameSettings != null) {
             float strength = MashFlags.fullbrightStrength;
-            boolean nightVision = this.mc.thePlayer != null && this.mc.thePlayer.isPotionActive(Potion.nightVision);
-            net.minecraft.world.World world = this.mc.theWorld;
-            // En Fullbright maximal (>= 99 %), la table lightmap 16x16 est 100 % saturée à 1.0 -> inutile de ré-uploader
-            // glTexSubImage2D 20 fois par seconde tant que le monde, NightVision et bossColorModifier n'ont pas changé !
+            if (!Float.isFinite(strength)) {
+                strength = 100.0F;
+            }
+            PotionEffect nvEffect = (this.mc.thePlayer != null)
+                    ? this.mc.thePlayer.getActivePotionEffect(Potion.nightVision)
+                    : null;
+            boolean nightVision = nvEffect != null;
+            boolean nightVisionFlickering = nvEffect != null && nvEffect.getDuration() <= 200;
+            World world = this.mc.theWorld;
+            int lightning = (world != null) ? world.getLastLightningBolt() : 0;
+            boolean bossTransitioning = Math.abs(this.bossColorModifier - this.bossColorModifierPrev) > 1.0E-4F;
+
+            // En Fullbright maximal (>= 99 %), évite le ré-upload 20 Hz si rien n'a changé
+            // (jamais en cache lors d'un éclair, d'un clignotement fin de Night Vision ou d'un reload de pack).
             if (strength >= 99.0F
                     && this.purefps$fullbrightLightmapBaked
+                    && !nightVisionFlickering
+                    && !bossTransitioning
+                    && lightning == 0
+                    && this.purefps$lastLightmapLightning == 0
                     && world == this.purefps$lastLightmapWorld
                     && nightVision == this.purefps$lastLightmapNightVision
                     && this.bossColorModifier == this.purefps$lastLightmapBossColor
@@ -329,17 +452,23 @@ public class MixinEntityRenderer {
                 ci.cancel();
                 return;
             }
+
             this.purefps$savedGamma = this.mc.gameSettings.gammaSetting;
-            this.mc.gameSettings.gammaSetting = Math.max(1.0F, strength * 0.16F);
+            // Courbe gamma perceptuelle douce : 20% -> 1.32, 50% -> 3.39, 75% -> 6.84, 100% -> 12.0 (aucune saturation dès 45%)
+            float norm = MathHelper.clamp_float(strength * 0.01F, 0.0F, 1.0F);
+            float perceptualGamma = 1.0F + 11.0F * (float) Math.pow((double) norm, 2.2D);
+            this.mc.gameSettings.gammaSetting = Math.max(this.purefps$savedGamma, perceptualGamma);
             this.purefps$overrodeGamma = true;
             this.purefps$lastLightmapWorld = world;
             this.purefps$lastLightmapStrength = strength;
             this.purefps$lastLightmapNightVision = nightVision;
             this.purefps$lastLightmapBossColor = this.bossColorModifier;
-            this.purefps$fullbrightLightmapBaked = true;
+            this.purefps$lastLightmapLightning = lightning;
+            this.purefps$fullbrightLightmapBaked = !nightVisionFlickering && !bossTransitioning && lightning == 0;
         } else {
             this.purefps$fullbrightLightmapBaked = false;
             this.purefps$lastLightmapWorld = null;
+            this.purefps$lastLightmapLightning = 0;
         }
     }
 
@@ -408,6 +537,7 @@ public class MixinEntityRenderer {
 
     @Inject(method = "setupCameraTransform", at = @At("HEAD"))
     private void purefps$beginCameraMatrixRecord(float partialTicks, int pass, CallbackInfo ci) {
+        this.purefps$inCameraSetup = true;
         if (PureFPSConfig.enabled) {
             if (this.mc != null) {
                 dev.purefps.core.FastCameraMatrices.setViewport(0, 0, this.mc.displayWidth, this.mc.displayHeight);
@@ -429,8 +559,98 @@ public class MixinEntityRenderer {
 
     @Inject(method = "setupCameraTransform", at = @At("RETURN"))
     private void purefps$endCameraMatrixRecord(float partialTicks, int pass, CallbackInfo ci) {
+        this.purefps$inCameraSetup = false;
         if (dev.purefps.core.FastCameraMatrices.recording) {
             dev.purefps.core.FastCameraMatrices.endCameraSetup();
+        }
+    }
+
+    @Inject(method = "setupViewBobbing", at = @At("HEAD"), cancellable = true)
+    private void purefps$applyMinimalBobbingHead(float partialTicks, CallbackInfo ci) {
+        if (!PureFPSConfig.enabled || !MashFlags.minimalBobbingEnabled) {
+            return;
+        }
+        if (this.purefps$inCameraSetup || MashFlags.minimalBobbingScale <= 0.001F) {
+            ci.cancel();
+        }
+    }
+
+    @Redirect(
+            method = "setupViewBobbing",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;translate(FFF)V")
+    )
+    private void purefps$scaleViewBobbingTranslate(float x, float y, float z) {
+        if (PureFPSConfig.enabled && MashFlags.minimalBobbingEnabled) {
+            float sc = MathHelper.clamp_float(MashFlags.minimalBobbingScale, 0.0F, 1.0F);
+            GlStateManager.translate(x * sc, y * sc, z * sc);
+        } else {
+            GlStateManager.translate(x, y, z);
+        }
+    }
+
+    @Redirect(
+            method = "setupViewBobbing",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GlStateManager;rotate(FFFF)V")
+    )
+    private void purefps$scaleViewBobbingRotate(float angle, float x, float y, float z) {
+        if (PureFPSConfig.enabled && MashFlags.minimalBobbingEnabled) {
+            float sc = MathHelper.clamp_float(MashFlags.minimalBobbingScale, 0.0F, 1.0F);
+            GlStateManager.rotate(angle * sc, x, y, z);
+        } else {
+            GlStateManager.rotate(angle, x, y, z);
+        }
+    }
+
+    @Inject(method = "setupFog", at = @At("RETURN"))
+    private void purefps$applyFogCustomizer(int startCoords, float partialTicks, CallbackInfo ci) {
+        if (!PureFPSConfig.enabled || this.mc == null || this.mc.theWorld == null) {
+            return;
+        }
+        Entity view = this.mc.getRenderViewEntity();
+        if (view == null) {
+            return;
+        }
+        if (view instanceof EntityLivingBase && ((EntityLivingBase) view).isPotionActive(Potion.blindness)) {
+            return;
+        }
+        Block viewpointBlock = ActiveRenderInfo.getBlockAtEntityViewpoint(this.mc.theWorld, view, partialTicks);
+        Material mat = viewpointBlock != null ? viewpointBlock.getMaterial() : Material.air;
+        if (mat == Material.lava) {
+            return;
+        }
+        if (mat == Material.water) {
+            if (MashFlags.cleanWaterOverlayEnabled) {
+                float clarity = MashModules.num("pvp_clean_water_overlay", "clarity", 70.0F);
+                if (Float.isFinite(clarity)) {
+                    float keep = 1.0F - MathHelper.clamp_float(clarity, 0.0F, 100.0F) * 0.0085F;
+                    GlStateManager.setFogDensity(0.1F * Math.max(0.08F, keep));
+                }
+            }
+            return;
+        }
+        if (!MashFlags.fogCustomizerEnabled) {
+            return;
+        }
+        if (MashFlags.fogDisable) {
+            GlStateManager.disableFog();
+            return;
+        }
+        float scale = MashFlags.fogStartScale;
+        if (Float.isFinite(scale) && Math.abs(scale - 1.0F) > 0.01F) {
+            float far = this.farPlaneDistance;
+            boolean netherFog = this.mc.theWorld.provider != null
+                    && this.mc.theWorld.provider.doesXZShowFog((int) view.posX, (int) view.posZ);
+            if (netherFog) {
+                float baseEnd = Math.min(far, 192.0F) * 0.5F;
+                GlStateManager.setFogStart(far * 0.05F * scale);
+                GlStateManager.setFogEnd(baseEnd * scale);
+            } else if (startCoords == -1) {
+                GlStateManager.setFogStart(0.0F);
+                GlStateManager.setFogEnd(far * scale);
+            } else {
+                GlStateManager.setFogStart(far * 0.75F * scale);
+                GlStateManager.setFogEnd(far * scale);
+            }
         }
     }
 
@@ -536,6 +756,7 @@ public class MixinEntityRenderer {
 
     @Inject(method = "renderWorldPass", at = @At("RETURN"))
     private void purefps$unbindVaoAfterWorldPass(int pass, float partialTicks, long finishTimeNano, CallbackInfo ci) {
+        this.purefps$endFreelookAngleSwap();
         GlStateCache.unbindVertexArray();
     }
 

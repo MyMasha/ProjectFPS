@@ -11,6 +11,7 @@ import net.minecraft.client.model.ModelBase;
 import net.minecraft.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -27,8 +28,30 @@ public abstract class MixinRenderPlayer extends RendererLivingEntity<AbstractCli
     @Shadow
     public abstract ModelPlayer getMainModel();
 
+    @Unique
+    private double purefps$currentRenderDistSq = -1.0D;
+
+    @Unique
+    private double purefps$prevRenderDistSq = -1.0D;
+
     protected MixinRenderPlayer(RenderManager renderManagerIn, ModelBase modelBaseIn, float shadowSizeIn) {
         super(renderManagerIn, modelBaseIn, shadowSizeIn);
+    }
+
+    @Inject(method = "doRender(Lnet/minecraft/client/entity/AbstractClientPlayer;DDDFF)V", at = @At("HEAD"))
+    private void purefps$beginPlayerRenderDist(
+            AbstractClientPlayer entity, double x, double y, double z, float entityYaw, float partialTicks, CallbackInfo ci
+    ) {
+        this.purefps$prevRenderDistSq = this.purefps$currentRenderDistSq;
+        this.purefps$currentRenderDistSq = x * x + y * y + z * z;
+    }
+
+    @Inject(method = "doRender(Lnet/minecraft/client/entity/AbstractClientPlayer;DDDFF)V", at = @At("RETURN"))
+    private void purefps$endPlayerRenderDist(
+            AbstractClientPlayer entity, double x, double y, double z, float entityYaw, float partialTicks, CallbackInfo ci
+    ) {
+        this.purefps$currentRenderDistSq = this.purefps$prevRenderDistSq;
+        this.purefps$prevRenderDistSq = -1.0D;
     }
 
     @Inject(method = "setModelVisibilities", at = @At("RETURN"))
@@ -40,7 +63,10 @@ public abstract class MixinRenderPlayer extends RendererLivingEntity<AbstractCli
         if (viewer == null || viewer == clientPlayer) {
             return;
         }
-        double distSq = viewer.getDistanceSqToEntity(clientPlayer);
+        double distSq = this.purefps$currentRenderDistSq;
+        if (distSq < 0.0D || !Double.isFinite(distSq)) {
+            distSq = viewer.getDistanceSqToEntity(clientPlayer);
+        }
         double wearCutoffSq = (PureFPSConfig.activeProfile == PureFPSProfile.FPS)
                 ? Math.min(576.0D, dev.purefps.module.MashFlags.playerDetailDistSq)
                 : dev.purefps.module.MashFlags.playerDetailDistSq;

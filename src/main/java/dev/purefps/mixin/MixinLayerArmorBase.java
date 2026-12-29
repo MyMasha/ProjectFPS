@@ -1,7 +1,6 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.config.PureFPSProfile;
 import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.FastArmorCache;
 import dev.purefps.core.RenderContexts;
@@ -146,11 +145,18 @@ public abstract class MixinLayerArmorBase<T extends ModelBase> {
         }
     }
 
+    @Inject(method = "shouldCombineTextures", at = @At("HEAD"), cancellable = true)
+    private void purefps$tintArmorOnHit(CallbackInfoReturnable<Boolean> cir) {
+        if (PureFPSConfig.enabled && MashFlags.hitColorEnabled && MashFlags.hitColorTintArmor) {
+            cir.setReturnValue(true);
+        }
+    }
+
     @Unique
     private void purefps$applyGlintLod(EntityLivingBase entity) {
         this.purefps$overrodeSkipGlint = false;
         if (!PureFPSConfig.enabled
-                || (!PureFPSConfig.limitDistantGlint && !MashFlags.armorGlintLimitEnabled)
+                || !MashFlags.armorGlintLimitEnabled
                 || this.skipRenderGlint
                 || entity == null) {
             return;
@@ -159,10 +165,7 @@ public abstract class MixinLayerArmorBase<T extends ModelBase> {
         if (distSq < 0.0D) {
             return;
         }
-        double maxDistSq = MashFlags.armorGlintLimitEnabled
-                ? MashFlags.armorGlintMaxDistSq
-                : ((PureFPSConfig.activeProfile == PureFPSProfile.FPS) ? 324.0D : 1024.0D);
-        if (distSq > maxDistSq) {
+        if (distSq > MashFlags.armorGlintMaxDistSq) {
             this.purefps$prevSkipGlint = this.skipRenderGlint;
             this.skipRenderGlint = true;
             this.purefps$overrodeSkipGlint = true;

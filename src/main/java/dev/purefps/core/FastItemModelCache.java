@@ -763,12 +763,16 @@ public final class FastItemModelCache {
             }
             GlStateCache.bindVertexArray(arenaVaoId);
             boundVao = true;
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
-            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
-            enableAndBindItemPointers();
-            arenaVaoEboId = eboId;
-            boundVao = false;
-            OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            try {
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, arenaVboId);
+                GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboId);
+                enableAndBindItemPointers();
+                arenaVaoEboId = eboId;
+            } finally {
+                GlStateCache.unbindVertexArray();
+                boundVao = false;
+                OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
+            }
         } catch (RuntimeException | Error t) {
             try {
                 OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
@@ -806,16 +810,20 @@ public final class FastItemModelCache {
             }
             if (readyEbo > 0 && arenaVaoId > 0 && !vaoFailed) {
                 GlStateCache.bindVertexArray(arenaVaoId);
-                int remaining = vertCount;
-                int base = firstVert;
-                while (remaining > 0) {
-                    int sliceVerts = remaining > QuadIndexBuffer.MAX_USHORT_VERTICES
-                            ? QuadIndexBuffer.MAX_USHORT_VERTICES
-                            : remaining;
-                    int idxCount = QuadIndexBuffer.quadVertexCountToIndexCount(sliceVerts);
-                    GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L, base);
-                    base += sliceVerts;
-                    remaining -= sliceVerts;
+                try {
+                    int remaining = vertCount;
+                    int base = firstVert;
+                    while (remaining > 0) {
+                        int sliceVerts = remaining > QuadIndexBuffer.MAX_USHORT_VERTICES
+                                ? QuadIndexBuffer.MAX_USHORT_VERTICES
+                                : remaining;
+                        int idxCount = QuadIndexBuffer.quadVertexCountToIndexCount(sliceVerts);
+                        GL32.glDrawElementsBaseVertex(GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_SHORT, 0L, base);
+                        base += sliceVerts;
+                        remaining -= sliceVerts;
+                    }
+                } finally {
+                    GlStateCache.unbindVertexArray();
                 }
                 return true;
             }
@@ -857,7 +865,11 @@ public final class FastItemModelCache {
     static void drawItemTrianglesVboOrVao(int vboId, int vaoId, int firstVert, int vertCount) {
         if (vaoId > 0) {
             GlStateCache.bindVertexArray(vaoId);
-            GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, vertCount);
+            try {
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVert, vertCount);
+            } finally {
+                GlStateCache.unbindVertexArray();
+            }
             return;
         }
         GlStateCache.unbindVertexArray();

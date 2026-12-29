@@ -2,9 +2,12 @@ package dev.purefps.core;
 
 import net.minecraft.util.BlockPos;
 import net.minecraft.world.IBlockAccess;
+import net.minecraft.world.World;
 import net.minecraft.world.biome.BiomeGenBase;
 
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Remplacement zéro-allocation de BiomeColorHelper (gazon, feuillage, eau) :
@@ -23,12 +26,14 @@ public final class FastBiomeColors {
     private static final int GRID_SIZE = GRID_DIM * GRID_DIM; // 324 entrées [-1..16] x [-1..16]
     private static final int CACHE_SIZE = 256;
     private static final int CACHE_MASK = CACHE_SIZE - 1;
+    private static final AtomicInteger GLOBAL_REVISION = new AtomicInteger(1);
 
     private static final class ThreadState {
         final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
 
         // Cache direct 18x18 de BiomeGenBase sur le chunk en cours de compilation (0 collision)
         boolean chunkGridActive = false;
+        boolean chunkGridBound = false;
         int chunkBaseX = 0;
         int chunkBaseZ = 0;
         final BiomeGenBase[] biomeGrid = new BiomeGenBase[GRID_SIZE];
@@ -36,11 +41,12 @@ public final class FastBiomeColors {
         // Cache direct 16x16 des couleurs moyennées 3x3 pour Y<=64 / Eau (3 modes x 256 colonnes = 768 ints)
         final int[] colColorCache = new int[3 * 256];
 
-        // Fallback hors-chunk / Y > 64
+        // Fallback hors-chunk / Y > 64 (comparé par référence exacte WeakReference + révisions)
         final long[] keys = new long[CACHE_SIZE];
         final int[] colors = new int[CACHE_SIZE];
-        boolean hasAccess = false;
-        int lastAccessId = 0;
+        WeakReference<IBlockAccess> lastAccessRef = null;
+        int lastGlobalRev = 0;
+        int lastTerrainRev = 0;
 
         final BiomeGenBase[] waterBiomes = new BiomeGenBase[8];
         final int[] waterColors = new int[8];
@@ -52,8 +58,10 @@ public final class FastBiomeColors {
 
         void resetAll() {
             this.chunkGridActive = false;
-            this.hasAccess = false;
-            this.lastAccessId = 0;
+            this.chunkGridBound = false;
+            this.lastAccessRef = null;
+            this.lastGlobalRev = GLOBAL_REVISION.get();
+            this.lastTerrainRev = SmartChunkUpdateScheduler.getTerrainMutationRevision();
             Arrays.fill(this.biomeGrid, null);
             Arrays.fill(this.colColorCache, -1);
             Arrays.fill(this.keys, Long.MIN_VALUE);
@@ -63,20 +71,51 @@ public final class FastBiomeColors {
         void resetForChunk(int baseX, int baseZ) {
             resetAll();
             this.chunkGridActive = true;
+            this.chunkGridBound = false;
             this.chunkBaseX = baseX;
             this.chunkBaseZ = baseZ;
         }
 
+        void endChunkRebuild() {
+            this.chunkGridActive = false;
+            this.chunkGridBound = false;
+            this.lastAccessRef = null;
+            Arrays.fill(this.biomeGrid, null);
+            Arrays.fill(this.colColorCache, -1);
+        }
+
         void ensureAccess(IBlockAccess access) {
-            int id = System.identityHashCode(access);
-            if (!hasAccess || id != lastAccessId) {
-                hasAccess = true;
-                lastAccessId = id;
-                Arrays.fill(keys, Long.MIN_VALUE);
-                Arrays.fill(waterBiomes, null);
-                if (chunkGridActive) {
-                    Arrays.fill(biomeGrid, null);
-                    Arrays.fill(colColorCache, -1);
+            int gRev = GLOBAL_REVISION.get();
+            boolean isLiveWorld = (access instanceof World);
+            int tRev = isLiveWorld ? SmartChunkUpdateScheduler.getTerrainMutationRevision() : this.lastTerrainRev;
+            IBlockAccess prev = (this.lastAccessRef != null) ? this.lastAccessRef.get() : null;
+
+            boolean accessChanged = (prev != access);
+            boolean revChanged = (gRev != this.lastGlobalRev) || (isLiveWorld && tRev != this.lastTerrainRev);
+
+            if (accessChanged || revChanged) {
+                if (accessChanged) {
+                    this.lastAccessRef = new WeakReference<IBlockAccess>(access);
+                }
+                this.lastGlobalRev = gRev;
+                if (isLiveWorld) {
+                    this.lastTerrainRev = tRev;
+                }
+                Arrays.fill(this.keys, Long.MIN_VALUE);
+                Arrays.fill(this.waterBiomes, null);
+
+                if (this.chunkGridActive) {
+                    if (accessChanged && !this.chunkGridBound && !isLiveWorld) {
+                        // Premier accès RegionRenderCache juste après onChunkRebuildStart(baseX, baseZ)
+                        this.chunkGridBound = true;
+                    } else {
+                        // Changement d'IBlockAccess (ex: WorldClient après rebuildChunk) ou invalidation :
+                        // désactive proprement chunkGridActive pour éviter toute fuite hors rebuildChunk.
+                        this.chunkGridActive = false;
+                        this.chunkGridBound = false;
+                        Arrays.fill(this.biomeGrid, null);
+                        Arrays.fill(this.colColorCache, -1);
+                    }
                 }
             }
         }
@@ -121,11 +160,21 @@ public final class FastBiomeColors {
     }
 
     public static void onChunkRebuildStart() {
+        GLOBAL_REVISION.incrementAndGet();
         STATE.get().resetAll();
     }
 
     public static void onChunkRebuildStart(int chunkBaseX, int chunkBaseZ) {
         STATE.get().resetForChunk(chunkBaseX, chunkBaseZ);
+    }
+
+    public static void onChunkRebuildEnd() {
+        STATE.get().endChunkRebuild();
+    }
+
+    public static void invalidateAll() {
+        GLOBAL_REVISION.incrementAndGet();
+        STATE.get().resetAll();
     }
 
     public static int getBlendedColor(IBlockAccess access, BlockPos pos, int mode) {

@@ -1,10 +1,12 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.module.MashFlags;
 import net.minecraft.block.material.Material;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiIngame;
+import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.WorldRenderer;
@@ -12,6 +14,7 @@ import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.SharedMonsterAttributes;
 import net.minecraft.entity.ai.attributes.IAttributeInstance;
+import net.minecraft.entity.boss.BossStatus;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.potion.Potion;
 import net.minecraft.util.FoodStats;
@@ -30,14 +33,18 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Fusionne les draw calls unitaires de GuiIngameForge (coeurs, nourriture, armure, air)
- * en 1 seul lot Tessellator GL_QUADS par barre (zéro méthode static sur la classe @Mixin).
+ * en 1 seul lot Tessellator GL_QUADS par barre (zéro méthode static sur la classe @Mixin),
+ * et câble les modules vis_bossbar et vis_titles_scale sur Forge 1.8.9.
  */
-@Mixin(value = GuiIngameForge.class, remap = false)
+@Mixin(GuiIngameForge.class)
 public abstract class MixinGuiIngameForge extends GuiIngame {
 
     public MixinGuiIngameForge(Minecraft mcIn) {
         super(mcIn);
     }
+
+    @Shadow(remap = false)
+    private ScaledResolution res;
 
     @Shadow(remap = false)
     private boolean pre(RenderGameOverlayEvent.ElementType type) {
@@ -52,6 +59,78 @@ public abstract class MixinGuiIngameForge extends GuiIngame {
     @Shadow(remap = false)
     private void bind(ResourceLocation res) {
         throw new AbstractMethodError("Shadow");
+    }
+
+    @Unique
+    private boolean purefps$bossbarScaled = false;
+
+    @Unique
+    private boolean purefps$titleScaled = false;
+
+    @Inject(method = "renderBossHealth", at = @At("HEAD"), cancellable = true)
+    private void purefps$beginBossbarControl(CallbackInfo ci) {
+        this.purefps$bossbarScaled = false;
+        if (!PureFPSConfig.enabled) {
+            return;
+        }
+        if (!MashFlags.bossbarEnabled) {
+            if (BossStatus.statusBarTime > 0) {
+                BossStatus.statusBarTime--;
+            }
+            ci.cancel();
+            return;
+        }
+        if (BossStatus.bossName == null || BossStatus.statusBarTime <= 0) {
+            return;
+        }
+        float scale = MashFlags.bossbarScale;
+        if (Float.isFinite(scale) && scale > 0.05F && Math.abs(scale - 1.0F) > 0.005F) {
+            int sw = this.res != null
+                    ? this.res.getScaledWidth()
+                    : (this.mc != null ? new ScaledResolution(this.mc).getScaledWidth() : 0);
+            if (sw > 0) {
+                float cx = sw * 0.5F;
+                GlStateManager.pushMatrix();
+                GlStateManager.translate(cx, 0.0F, 0.0F);
+                GlStateManager.scale(scale, scale, 1.0F);
+                GlStateManager.translate(-cx, 0.0F, 0.0F);
+                this.purefps$bossbarScaled = true;
+            }
+        }
+    }
+
+    @Inject(method = "renderBossHealth", at = @At("RETURN"))
+    private void purefps$endBossbarControl(CallbackInfo ci) {
+        if (this.purefps$bossbarScaled) {
+            this.purefps$bossbarScaled = false;
+            GlStateManager.popMatrix();
+        }
+    }
+
+    @Inject(method = "renderTitle(IIF)V", at = @At("HEAD"), remap = false)
+    private void purefps$beginTitleScale(int width, int height, float partialTicks, CallbackInfo ci) {
+        this.purefps$titleScaled = false;
+        if (!PureFPSConfig.enabled || !MashFlags.titlesScaleEnabled || this.titlesTimer <= 0) {
+            return;
+        }
+        float factor = MashFlags.titlesScaleFactor;
+        if (Float.isFinite(factor) && factor > 0.05F && Math.abs(factor - 1.0F) > 0.005F) {
+            float cx = width * 0.5F;
+            float cy = height * 0.5F;
+            GlStateManager.pushMatrix();
+            GlStateManager.translate(cx, cy, 0.0F);
+            GlStateManager.scale(factor, factor, 1.0F);
+            GlStateManager.translate(-cx, -cy, 0.0F);
+            this.purefps$titleScaled = true;
+        }
+    }
+
+    @Inject(method = "renderTitle(IIF)V", at = @At("RETURN"), remap = false)
+    private void purefps$endTitleScale(int width, int height, float partialTicks, CallbackInfo ci) {
+        if (this.purefps$titleScaled) {
+            this.purefps$titleScaled = false;
+            GlStateManager.popMatrix();
+        }
     }
 
     @Unique
@@ -77,11 +156,12 @@ public abstract class MixinGuiIngameForge extends GuiIngame {
             return;
         }
 
-        this.bind(Gui.icons);
         if (this.pre(RenderGameOverlayEvent.ElementType.HEALTH)) {
             ci.cancel();
             return;
         }
+        this.bind(Gui.icons);
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
 
         this.mc.mcProfiler.startSection("health");
         GlStateManager.enableBlend();
@@ -207,6 +287,8 @@ public abstract class MixinGuiIngameForge extends GuiIngame {
             ci.cancel();
             return;
         }
+        this.bind(Gui.icons);
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
 
         this.mc.mcProfiler.startSection("food");
         EntityPlayer player = (EntityPlayer) viewEntity;
@@ -264,6 +346,8 @@ public abstract class MixinGuiIngameForge extends GuiIngame {
             ci.cancel();
             return;
         }
+        this.bind(Gui.icons);
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
 
         this.mc.mcProfiler.startSection("armor");
         GlStateManager.enableBlend();
@@ -313,6 +397,8 @@ public abstract class MixinGuiIngameForge extends GuiIngame {
             ci.cancel();
             return;
         }
+        this.bind(Gui.icons);
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
 
         this.mc.mcProfiler.startSection("air");
         EntityPlayer player = (EntityPlayer) viewEntity;

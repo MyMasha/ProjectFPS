@@ -2,11 +2,15 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.OcclusionCuller;
+import dev.purefps.module.MashFlags;
 import net.minecraft.block.Block;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.particle.EffectRenderer;
 import net.minecraft.client.particle.EntityDiggingFX;
 import net.minecraft.client.particle.EntityFX;
+import net.minecraft.client.particle.EntityFirework;
+import net.minecraft.client.particle.EntityHugeExplodeFX;
+import net.minecraft.client.particle.EntityLargeExplodeFX;
 import net.minecraft.client.renderer.ActiveRenderInfo;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.Tessellator;
@@ -17,6 +21,7 @@ import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.crash.CrashReport;
 import net.minecraft.entity.Entity;
 import net.minecraft.util.BlockPos;
+import net.minecraft.util.EnumParticleTypes;
 import net.minecraft.util.ReportedException;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.world.World;
@@ -27,7 +32,9 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -68,6 +75,48 @@ public abstract class MixinEffectRenderer {
     @Unique
     private final int[][] purefps$ringCursors = new int[4][2];
 
+    @Unique
+    private boolean purefps$compacting = false;
+
+    @Unique
+    private final List<EntityFX> purefps$pendingAdds = new ArrayList<EntityFX>();
+
+    @Unique
+    private int purefps$fireworkDecimator = 0;
+
+    @Inject(method = "spawnEffectParticle", at = @At("HEAD"), cancellable = true)
+    private void purefps$filterSprintParticles(
+            int particleId,
+            double xCoord,
+            double yCoord,
+            double zCoord,
+            double xSpeed,
+            double ySpeed,
+            double zSpeed,
+            int[] parameters,
+            CallbackInfoReturnable<EntityFX> cir
+    ) {
+        if (!PureFPSConfig.enabled) {
+            return;
+        }
+        // Entity.createRunningParticles() émet toujours BLOCK_CRACK avec ySpeed == 1.5D
+        if (MashFlags.sprintParticlesDisabled
+                && particleId == EnumParticleTypes.BLOCK_CRACK.getParticleID()
+                && Math.abs(ySpeed - 1.5D) < 1.0e-4D) {
+            cir.setReturnValue(null);
+        }
+    }
+
+    @Inject(method = "clearEffects", at = @At("HEAD"))
+    private void purefps$resetRingStateOnClear(World worldIn, CallbackInfo ci) {
+        for (int l = 0; l < this.purefps$ringCursors.length; l++) {
+            this.purefps$ringCursors[l][0] = 0;
+            this.purefps$ringCursors[l][1] = 0;
+        }
+        this.purefps$pendingAdds.clear();
+        this.purefps$compacting = false;
+    }
+
     @Inject(method = "addEffect", at = @At("HEAD"), cancellable = true)
     private void purefps$ringAddEffect(EntityFX effect, CallbackInfo ci) {
         if (!PureFPSConfig.enabled) {
@@ -77,6 +126,26 @@ public abstract class MixinEffectRenderer {
         if (effect == null || this.fxLayers == null) {
             return;
         }
+        if (MashFlags.fireworksReduced
+                && (effect instanceof EntityFirework.SparkFX || effect instanceof EntityFirework.OverlayFX)) {
+            if ((++this.purefps$fireworkDecimator % 3) != 0) {
+                return;
+            }
+        }
+        // Diffère tout ajout réentrant depuis tickParticle (ex: EntityFirework.StarterFX) pour ne jamais
+        // écraser des particules vivantes ni corrompre la compaction en place.
+        if (this.purefps$compacting) {
+            int maxPending = Math.max(256, PureFPSConfig.maxParticlesPerLayer * 2);
+            if (this.purefps$pendingAdds.size() < maxPending) {
+                this.purefps$pendingAdds.add(effect);
+            }
+            return;
+        }
+        this.purefps$insertIntoLayer(effect);
+    }
+
+    @Unique
+    private void purefps$insertIntoLayer(EntityFX effect) {
         int layer = effect.getFXLayer();
         int alphaIdx = effect.getAlpha() != 1.0F ? 0 : 1;
         if (layer < 0 || layer >= this.fxLayers.length || layer >= this.purefps$ringCursors.length
@@ -114,34 +183,87 @@ public abstract class MixinEffectRenderer {
         if (size == 0) {
             return;
         }
+
+        // Localise le curseur circulaire associé à cette liste pour le recaler exactement lors du compactage
+        int matchedLayer = -1;
+        int matchedAlpha = -1;
+        int oldCursor = 0;
+        if (this.fxLayers != null) {
+            int maxL = Math.min(this.fxLayers.length, this.purefps$ringCursors.length);
+            for (int l = 0; l < maxL && matchedLayer < 0; l++) {
+                List<EntityFX>[] sub = this.fxLayers[l];
+                if (sub == null) {
+                    continue;
+                }
+                int maxA = Math.min(sub.length, 2);
+                for (int a = 0; a < maxA; a++) {
+                    if (sub[a] == list) {
+                        matchedLayer = l;
+                        matchedAlpha = a;
+                        oldCursor = this.purefps$ringCursors[l][a];
+                        if (oldCursor < 0 || oldCursor >= size) {
+                            oldCursor = 0;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         int write = 0;
-        for (int i = 0; i < size; i++) {
-            EntityFX fx = list.get(i);
-            if (fx != null) {
-                this.tickParticle(fx);
-                if (!fx.isDead) {
-                    if (write != i) {
-                        list.set(write, fx);
+        int nextCursor = oldCursor;
+        boolean prevCompacting = this.purefps$compacting;
+        this.purefps$compacting = true;
+        try {
+            for (int i = 0; i < size; i++) {
+                EntityFX fx = list.get(i);
+                if (fx != null) {
+                    this.tickParticle(fx);
+                    if (!fx.isDead) {
+                        if (write != i) {
+                            list.set(write, fx);
+                        }
+                        write++;
+                    } else if (i < oldCursor) {
+                        nextCursor--;
                     }
-                    write++;
+                } else if (i < oldCursor) {
+                    nextCursor--;
                 }
             }
-        }
-        int finalSize = list.size();
-        if (finalSize > size) {
-            for (int i = size; i < finalSize; i++) {
-                EntityFX spawned = list.get(i);
-                if (spawned != null && !spawned.isDead) {
-                    if (write != i) {
-                        list.set(write, spawned);
+            int finalSize = list.size();
+            if (finalSize > size) {
+                for (int i = size; i < finalSize; i++) {
+                    EntityFX spawned = list.get(i);
+                    if (spawned != null && !spawned.isDead) {
+                        if (write != i) {
+                            list.set(write, spawned);
+                        }
+                        write++;
                     }
-                    write++;
                 }
             }
-        }
-        // Troncature O(dead) depuis la fin (0 décalage mémoire dans ArrayList)
-        for (int i = list.size() - 1; i >= write; i--) {
-            list.remove(i);
+            // Troncature O(dead) depuis la fin (0 décalage mémoire dans ArrayList)
+            for (int i = list.size() - 1; i >= write; i--) {
+                list.remove(i);
+            }
+            if (matchedLayer >= 0) {
+                if (write <= 0 || nextCursor < 0 || nextCursor >= write) {
+                    nextCursor = 0;
+                }
+                this.purefps$ringCursors[matchedLayer][matchedAlpha] = nextCursor;
+            }
+        } finally {
+            this.purefps$compacting = prevCompacting;
+            if (!prevCompacting && !this.purefps$pendingAdds.isEmpty()) {
+                for (int i = 0; i < this.purefps$pendingAdds.size(); i++) {
+                    EntityFX pending = this.purefps$pendingAdds.get(i);
+                    if (pending != null && !pending.isDead) {
+                        this.purefps$insertIntoLayer(pending);
+                    }
+                }
+                this.purefps$pendingAdds.clear();
+            }
         }
     }
 
@@ -206,7 +328,10 @@ public abstract class MixinEffectRenderer {
                         if (entityfx == null) {
                             continue;
                         }
-                        if (cullFrustum && !OcclusionCuller.isParticleInFrustum(entityfx.posX, entityfx.posY, entityfx.posZ, 1.0F)) {
+                        float cullRadius = (entityfx instanceof EntityLargeExplodeFX || entityfx instanceof EntityHugeExplodeFX)
+                                ? 4.0F
+                                : 1.0F;
+                        if (cullFrustum && !OcclusionCuller.isParticleInFrustum(entityfx.posX, entityfx.posY, entityfx.posZ, cullRadius)) {
                             PureFPSConfig.frameParticlesAccumulator++;
                             continue;
                         }

@@ -1,5 +1,6 @@
 package dev.purefps.core;
 
+import dev.purefps.client.ui.UiThemePalette;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.gui.GuiPureMainMenu;
 import dev.purefps.module.MashFlags;
@@ -161,16 +162,32 @@ public final class MenuCursorRenderer {
             return 0xFF000000 | hueRgb;
         }
         int rgb = MashFlags.menuCursorColor & 0x00FFFFFF;
-        if (style == 1 && rgb == 0x00FFFFFF) {
-            return 0xFF0E121B;
+        if (rgb == 0x00FFFFFF) {
+            UiThemePalette theme = UiThemePalette.current();
+            if (style == 1) {
+                // Chevron Mash : corps assorti à la surface du thème (sombre en thème sombre, clair en Arctic Light)
+                return 0xFF000000 | (theme.shellBg & 0x00FFFFFF);
+            }
+            if (style == 3) {
+                // Réticule menu : couleur d'accent du thème (contraste élevé en clair et sombre)
+                return 0xFF000000 | (theme.accent & 0x00FFFFFF);
+            }
+            // Flèche système & Diamant : textPrimary (blanc en sombre, anthracite #111114 en Arctic Light)
+            return 0xFF000000 | (theme.textPrimary & 0x00FFFFFF);
         }
         return 0xFF000000 | rgb;
     }
 
     private static int resolveOutlineArgb(int style) {
         int rgb = MashFlags.menuCursorOutlineColor & 0x00FFFFFF;
-        if (style == 1 && rgb == 0x000A0D14) {
-            return 0xFFF5B85C;
+        if (rgb == 0x000A0D14) {
+            UiThemePalette theme = UiThemePalette.current();
+            if (style == 1) {
+                // Contour d'accent du thème actif (blanc Carbon, or Obsidian, bleu Nord, rouge Crimson, vert Emerald, anthracite Arctic)
+                return 0xFF000000 | (theme.accent & 0x00FFFFFF);
+            }
+            // Halo contrasté garanti : blanc pur autour du curseur sombre en Arctic Light, surface sombre en thèmes sombres
+            return 0xFF000000 | (theme.shellBg & 0x00FFFFFF);
         }
         return 0xFF000000 | rgb;
     }

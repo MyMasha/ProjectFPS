@@ -3,6 +3,7 @@ package dev.purefps.gui;
 import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.client.ui.SmoothFontRenderer;
+import dev.purefps.client.ui.UiThemePalette;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.config.PureFPSProfile;
 import dev.purefps.module.HudSnapEngine;
@@ -24,53 +25,50 @@ import org.lwjgl.opengl.GL11;
 import java.awt.Color;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
- * Menu des modules MashClient 4.4 (touche RSHIFT) :
- * - Grille compacte 3 colonnes style Lunar Client avec badges d'icônes vectorielles SDF.
- * - Recherche FR/EN instantanée, tiroir de réglages clic droit et éditeur HUD magnétique.
+ * Menu des modules MashClient (touche RSHIFT) — style minimaliste Opti Client multi-thèmes :
+ * - Fenêtre centrale matte sur micro-grille subtile avec bordure hairline 1px nette.
+ * - Barre supérieure unifiée : marque, onglets pilules (All / HUD / PvP / Visual / Hypixel / World / Perf),
+ *   recherche instantanée, sélecteur de thème interactif (6 thèmes live), Edit HUD et fermeture.
+ * - Grille 4 colonnes de cartes sobres (icône fine, titre, interrupteur pilule animé, description, engrenage)
+ *   avec inspecteur de réglages latéral et éditeur HUD magnétique intégré.
  */
 public class GuiMashClientMenu extends GuiScreen {
 
     private final GuiScreen parentScreen;
 
     private enum NavTab {
-        ALL("All", "Tous", "Modules", "Modules", null),
-        ACTIVE("Active", "Actifs", "Active", "Actifs", null),
-        FAVORITES("Favorites", "Favoris", "Favorites", "Favoris", null),
-        HUD("HUD", "HUD", "HUD", "HUD", MashCategory.HUD),
-        PVP("PvP", "PvP", "PvP", "PvP", MashCategory.PVP),
-        VISUAL("Visual", "Visuel", "Visual", "Visuel", MashCategory.VISUAL),
-        HYPIXEL("Hypixel", "Hypixel", "Hypixel", "Hypixel", MashCategory.HYPIXEL),
-        WORLD("World", "Monde", "World", "Monde", MashCategory.WORLD),
-        ENGINE("FPS", "FPS", "Performance", "Performance", MashCategory.ENGINE);
+        ALL("All", "Tous", null),
+        HUD("HUD", "HUD", MashCategory.HUD),
+        PVP("PvP", "PvP", MashCategory.PVP),
+        VISUAL("Visual", "Visuel", MashCategory.VISUAL),
+        HYPIXEL("Hypixel", "Hypixel", MashCategory.HYPIXEL),
+        WORLD("World", "Monde", MashCategory.WORLD),
+        PERF("Perf", "Perf", MashCategory.ENGINE);
 
-        final String pillLabelEn;
-        final String pillLabelFr;
-        final String headerTitleEn;
-        final String headerTitleFr;
+        final String labelEn;
+        final String labelFr;
         final MashCategory category;
 
-        NavTab(String pillLabelEn, String pillLabelFr, String headerTitleEn, String headerTitleFr, MashCategory category) {
-            this.pillLabelEn = pillLabelEn;
-            this.pillLabelFr = pillLabelFr;
-            this.headerTitleEn = headerTitleEn;
-            this.headerTitleFr = headerTitleFr;
+        NavTab(String labelEn, String labelFr, MashCategory category) {
+            this.labelEn = labelEn;
+            this.labelFr = labelFr;
             this.category = category;
         }
 
-        String pillLabel() {
-            return PureFPSConfig.isEnglish() ? pillLabelEn : pillLabelFr;
-        }
-
-        String headerTitle() {
-            return PureFPSConfig.isEnglish() ? headerTitleEn : headerTitleFr;
+        String label() {
+            return PureFPSConfig.isEnglish() ? labelEn : labelFr;
         }
     }
 
     private static final NavTab[] NAV_TABS = NavTab.values();
-    private static final PureFPSProfile[] FOOTER_PROFILES = {PureFPSProfile.FPS, PureFPSProfile.BALANCED, PureFPSProfile.QUALITY};
+    private static final PureFPSProfile[] FOOTER_PROFILES = {
+            PureFPSProfile.FPS, PureFPSProfile.BALANCED, PureFPSProfile.QUALITY
+    };
     private static final String[] PROFILE_NAMES_EN = {"FPS", "Balanced", "Quality"};
     private static final String[] PROFILE_NAMES_FR = {"FPS", "Équilibré", "Qualité"};
 
@@ -80,7 +78,8 @@ public class GuiMashClientMenu extends GuiScreen {
     private NavTab currentTab = persistedTab != null ? persistedTab : NavTab.ALL;
     private String searchQuery = persistedSearch != null ? persistedSearch : "";
     private boolean searchFocused = false;
-    private List<MashModule> filteredModules = new ArrayList<>();
+    private boolean themePopoverOpen = false;
+    private List<MashModule> filteredModules = new ArrayList<MashModule>();
 
     private float gridScroll = 0.0F;
     private float gridScrollTarget = 0.0F;
@@ -114,8 +113,10 @@ public class GuiMashClientMenu extends GuiScreen {
     private float resizeStartMouseX = 0.0F;
     private float resizeStartScale = 1.0F;
     private HudSnapEngine.SnapResult activeSnap = null;
-    private final List<HudSnapEngine.Box> snapScratchBoxes = new ArrayList<>(68);
-    private final float[] tabWidthsScratch = new float[NAV_TABS.length];
+    private final List<HudSnapEngine.Box> snapScratchBoxes = new ArrayList<HudSnapEngine.Box>(68);
+    private final float[] tabXScratch = new float[NAV_TABS.length];
+    private final float[] tabWScratch = new float[NAV_TABS.length];
+    private final Map<String, Float> switchAnimMap = new HashMap<String, Float>(192);
     private final StringBuilder uiFmtSb = new StringBuilder(64);
 
     private float panelX;
@@ -123,23 +124,47 @@ public class GuiMashClientMenu extends GuiScreen {
     private float panelW;
     private float panelH;
     private float panelAlpha = 1.0F;
-    private int lastHoveredCard = -1;
+    private int lastHoverId = -1;
     private long openedAtMs = 0L;
+    private long lastFrameNs = 0L;
 
-    private static final float TOP_BAR_H = 46.0F;
-    private static final float SUB_HEADER_H = 46.0F;
-    private static final float FOOTER_H = 36.0F;
-    private static final float INSPECTOR_W = 336.0F;
+    // Géométrie de la barre supérieure recalculée de manière partagée (rendu + clics)
+    private float tbCloseX;
+    private float tbEditHudX;
+    private float tbEditHudW;
+    private float tbThemeX;
+    private float tbThemeW;
+    private boolean tbThemeCompact;
+    private float tbSearchX;
+    private float tbSearchW;
 
-    private static final float HUD_BAR_W = 444.0F;
+    // Géométrie du pied de page recalculée de manière partagée (rendu + clics)
+    private final float[] ftProfileX = new float[3];
+    private final float[] ftProfileW = new float[3];
+    private float ftDisableX;
+    private float ftDisableW;
+    private float ftLangX;
+    private float ftLangW;
+
+    private static final float TOP_BAR_H = 44.0F;
+    private static final float FOOTER_H = 34.0F;
+    private static final float INSPECTOR_W = 316.0F;
+
+    private static final float HUD_BAR_W = 436.0F;
     private static final float HUD_BAR_H = 34.0F;
     private static final float HUD_BAR_Y = 14.0F;
-    private static final float HUD_DONE_BTN_W = 90.0F;
-    private static final float HUD_SNAP_BTN_W = 126.0F;
+    private static final float HUD_DONE_BTN_W = 86.0F;
+    private static final float HUD_SNAP_BTN_W = 120.0F;
 
-    private static final float CARD_H = 50.0F;
-    private static final float CARD_GAP_X = 9.0F;
+    private static final float GRID_PAD_X = 14.0F;
+    private static final float GRID_PAD_Y = 12.0F;
+    private static final float CARD_H = 62.0F;
+    private static final float CARD_GAP_X = 8.0F;
     private static final float CARD_GAP_Y = 8.0F;
+
+    private static final float POPOVER_W = 176.0F;
+    private static final float POPOVER_ROW_H = 26.0F;
+    private static final float POPOVER_PAD = 6.0F;
 
     public GuiMashClientMenu(GuiScreen parentScreen) {
         this.parentScreen = parentScreen;
@@ -178,6 +203,13 @@ public class GuiMashClientMenu extends GuiScreen {
         this.listeningKeybind = null;
     }
 
+    private void closeMenu() {
+        MashAudioEngine.playMenuClose();
+        if (this.mc != null) {
+            this.mc.displayGuiScreen(this.parentScreen);
+        }
+    }
+
     private void exitHudCanvasMode() {
         if (this.draggingHud || this.resizingHud) {
             MashModules.saveAsyncIfDirty();
@@ -194,10 +226,56 @@ public class GuiMashClientMenu extends GuiScreen {
         rebuildFilteredList();
     }
 
+    /**
+     * Source de vérité UNIQUE du nombre de colonnes de la grille (partagée entre rendu, clics et scroll).
+     */
+    private int getGridColumns() {
+        if (this.inspectedModule != null) {
+            return this.panelW >= 960.0F ? 3 : 2;
+        }
+        return this.panelW >= 820.0F ? 4 : 3;
+    }
+
+    private float getGridX() {
+        return this.panelX + GRID_PAD_X;
+    }
+
+    private float getGridY() {
+        return this.panelY + TOP_BAR_H + GRID_PAD_Y;
+    }
+
+    private float getGridW() {
+        float insp = (this.inspectedModule != null) ? INSPECTOR_W : 0.0F;
+        return this.panelW - insp - GRID_PAD_X * 2.0F;
+    }
+
+    private float getGridH() {
+        return this.panelH - TOP_BAR_H - FOOTER_H - GRID_PAD_Y * 2.0F;
+    }
+
+    private float getInspectorX() {
+        return this.panelX + this.panelW - INSPECTOR_W;
+    }
+
     private boolean isInsideInspector(float dmx, float dmy) {
-        float bodyTop = panelY + TOP_BAR_H + SUB_HEADER_H;
-        float bodyH = panelH - TOP_BAR_H - SUB_HEADER_H - FOOTER_H;
+        float bodyTop = this.panelY + TOP_BAR_H;
+        float bodyH = this.panelH - TOP_BAR_H - FOOTER_H;
         return NanoUiRenderer.inside(dmx, dmy, getInspectorX(), bodyTop, INSPECTOR_W, bodyH);
+    }
+
+    private float getThemePopoverX() {
+        float ideal = this.tbThemeX + this.tbThemeW - POPOVER_W;
+        float minX = this.panelX + 10.0F;
+        float maxX = this.panelX + this.panelW - POPOVER_W - 10.0F;
+        return NanoUiRenderer.clamp(ideal, minX, maxX);
+    }
+
+    private float getThemePopoverY() {
+        return this.panelY + TOP_BAR_H + 4.0F;
+    }
+
+    private float getThemePopoverH() {
+        return POPOVER_PAD * 2.0F + UiThemePalette.ALL.length * POPOVER_ROW_H;
     }
 
     private static boolean isCtrlShortcutHeld() {
@@ -206,24 +284,103 @@ public class GuiMashClientMenu extends GuiScreen {
                 && !Keyboard.isKeyDown(Keyboard.KEY_RMENU);
     }
 
-    private float computeTabWidths(SmoothFontRenderer smallF) {
-        float totalW = 8.0F;
-        for (int i = 0; i < NAV_TABS.length; i++) {
-            float tw = smallF.getStringWidth(NAV_TABS[i].pillLabel()) + 30.0F;
-            this.tabWidthsScratch[i] = tw;
-            totalW += tw;
-        }
-        return totalW;
-    }
-
     private static float smoothScroll(float current, float target) {
         float next = current + (target - current) * 0.32F;
         return Math.abs(target - next) < 0.1F ? target : next;
     }
 
+    private static int shadowArgb(UiThemePalette theme, float alpha) {
+        int base = theme.light ? 0x2609090B : 0xB8000000;
+        return NanoUiRenderer.mulAlpha(base, alpha);
+    }
+
+    private float stepSwitchAnim(String key, boolean active, float dt) {
+        float target = active ? 1.0F : 0.0F;
+        Float prev = this.switchAnimMap.get(key);
+        if (prev == null) {
+            this.switchAnimMap.put(key, target);
+            return target;
+        }
+        float cur = prev.floatValue();
+        float diff = target - cur;
+        if (Math.abs(diff) < 0.005F) {
+            if (cur != target) {
+                this.switchAnimMap.put(key, target);
+            }
+            return target;
+        }
+        float next = cur + diff * Math.min(1.0F, dt * 18.0F);
+        this.switchAnimMap.put(key, next);
+        return next;
+    }
+
+    private void computeDesktopLayout(float dw, float dh) {
+        this.panelW = Math.min(1060.0F, Math.max(820.0F, dw - 84.0F));
+        this.panelH = Math.min(592.0F, Math.max(460.0F, dh - 72.0F));
+        this.panelX = (dw - this.panelW) * 0.5F;
+        this.panelY = (dh - this.panelH) * 0.5F;
+    }
+
+    private void computeTopBarLayout(SmoothFontRenderer smallF, SmoothFontRenderer boldSmallF, UiThemePalette theme) {
+        boolean en = PureFPSConfig.isEnglish();
+        float brandTextW = boldSmallF.getStringWidth("MASH CLIENT");
+        float curX = this.panelX + 36.0F + brandTextW + 14.0F;
+        for (int i = 0; i < NAV_TABS.length; i++) {
+            float tw = smallF.getStringWidth(NAV_TABS[i].label()) + 16.0F;
+            this.tabXScratch[i] = curX;
+            this.tabWScratch[i] = tw;
+            curX += tw + 3.0F;
+        }
+        float tabsEndX = curX;
+
+        this.tbCloseX = this.panelX + this.panelW - 14.0F - 24.0F;
+        this.tbEditHudW = en ? 68.0F : 76.0F;
+        this.tbEditHudX = this.tbCloseX - 6.0F - this.tbEditHudW;
+
+        this.tbThemeCompact = this.panelW < 950.0F;
+        this.tbThemeW = this.tbThemeCompact
+                ? 28.0F
+                : NanoUiRenderer.clamp(smallF.getStringWidth(theme.displayName) + 28.0F, 76.0F, 114.0F);
+        this.tbThemeX = this.tbEditHudX - 6.0F - this.tbThemeW;
+
+        float availSearch = (this.tbThemeX - 6.0F) - (tabsEndX + 10.0F);
+        this.tbSearchW = NanoUiRenderer.clamp(availSearch, 108.0F, 196.0F);
+        this.tbSearchX = this.tbThemeX - 6.0F - this.tbSearchW;
+    }
+
+    private void computeFooterLayout(SmoothFontRenderer smallF) {
+        boolean en = PureFPSConfig.isEnglish();
+        uiFmtSb.setLength(0);
+        uiFmtSb.append(MashModules.getActiveCount())
+                .append(" / ")
+                .append(MashModules.getAll().size())
+                .append(en ? " enabled" : " actifs");
+        float countW = smallF.getStringWidth(uiFmtSb.toString());
+
+        float curX = this.panelX + 16.0F + countW + 14.0F;
+        String[] profNames = en ? PROFILE_NAMES_EN : PROFILE_NAMES_FR;
+        for (int i = 0; i < 3; i++) {
+            float pw = smallF.getStringWidth(profNames[i]) + 14.0F;
+            this.ftProfileX[i] = curX;
+            this.ftProfileW[i] = pw;
+            curX += pw + 3.0F;
+        }
+
+        curX += 8.0F;
+        String disTxt = en ? "Disable all" : "Tout désactiver";
+        this.ftDisableX = curX;
+        this.ftDisableW = smallF.getStringWidth(disTxt) + 12.0F;
+
+        this.ftLangX = this.ftDisableX + this.ftDisableW + 8.0F;
+        this.ftLangW = 30.0F;
+    }
+
     @Override
     public void initGui() {
         this.openedAtMs = System.currentTimeMillis();
+        this.lastFrameNs = System.nanoTime();
+        this.themePopoverOpen = false;
+        this.lastHoverId = -1;
         resetDragAndInputState(true);
         Keyboard.enableRepeatEvents(true);
         MashModules.ensureRegistered();
@@ -234,6 +391,7 @@ public class GuiMashClientMenu extends GuiScreen {
     public void onGuiClosed() {
         Keyboard.enableRepeatEvents(false);
         resetDragAndInputState(true);
+        this.themePopoverOpen = false;
         persistedTab = this.currentTab;
         persistedSearch = this.searchQuery;
         MashModules.saveAsyncIfDirty();
@@ -250,68 +408,26 @@ public class GuiMashClientMenu extends GuiScreen {
     }
 
     private void rebuildFilteredList() {
-        boolean onlyEn = this.currentTab == NavTab.ACTIVE;
-        boolean onlyFav = this.currentTab == NavTab.FAVORITES;
-        this.filteredModules = MashModules.filter(this.currentTab.category, onlyEn, onlyFav, this.searchQuery);
+        this.filteredModules = MashModules.filter(this.currentTab.category, false, false, this.searchQuery);
         this.gridScroll = 0.0F;
         this.gridScrollTarget = 0.0F;
-    }
-
-    private void computeDesktopLayout(float dw, float dh) {
-        this.panelW = Math.min(1040.0F, Math.max(760.0F, dw - 84.0F));
-        this.panelH = Math.min(596.0F, Math.max(450.0F, dh - 72.0F));
-        this.panelX = (dw - this.panelW) * 0.5F;
-        this.panelY = (dh - this.panelH) * 0.5F;
-    }
-
-    private static void drawNavTabIcon(NavTab tab, float cx, float cy, float size, int argb) {
-        switch (tab) {
-            case ALL:
-            case HUD:
-                NanoUiRenderer.drawGridIcon(cx, cy, size, argb);
-                break;
-            case ACTIVE:
-            case HYPIXEL:
-                NanoUiRenderer.drawBoltIcon(cx, cy, size, argb);
-                break;
-            case FAVORITES:
-                NanoUiRenderer.drawStarIcon(cx, cy, size, true, argb);
-                break;
-            case PVP:
-                NanoUiRenderer.drawCrosshairIcon(cx, cy, size, argb);
-                break;
-            case VISUAL:
-                NanoUiRenderer.drawEyeIcon(cx, cy, size, argb);
-                break;
-            case WORLD:
-                NanoUiRenderer.drawGlobeIcon(cx, cy, size, argb);
-                break;
-            case ENGINE:
-                NanoUiRenderer.drawCpuIcon(cx, cy, size, argb);
-                break;
-            default:
-                NanoUiRenderer.drawGridIcon(cx, cy, size, argb);
-                break;
-        }
     }
 
     @Override
     public void handleMouseInput() throws IOException {
         super.handleMouseInput();
         int wheel = Mouse.getEventDWheel();
-        if (wheel != 0 && !draggingHud && !resizingHud && !hudCanvasMode) {
+        if (wheel != 0 && !draggingHud && !resizingHud && !hudCanvasMode && !themePopoverOpen) {
             float dw = NanoUiRenderer.desktopWidth(this.mc);
             float dh = NanoUiRenderer.desktopHeight(this.mc);
             computeDesktopLayout(dw, dh);
             float dmx = NanoUiRenderer.desktopEventMouseX(this.mc);
             float dmy = NanoUiRenderer.desktopEventMouseY(this.mc);
-            float delta = (wheel > 0 ? -52.0F : 52.0F);
+            float delta = (wheel > 0 ? -54.0F : 54.0F);
 
-            float bodyTop = panelY + TOP_BAR_H + SUB_HEADER_H;
-            float bodyBot = panelY + panelH - FOOTER_H;
             if (inspectedModule != null && isInsideInspector(dmx, dmy)) {
                 inspectorScrollTarget = NanoUiRenderer.clamp(inspectorScrollTarget + delta, 0.0F, inspectorMaxScroll);
-            } else if (NanoUiRenderer.inside(dmx, dmy, panelX, bodyTop, panelW, bodyBot - bodyTop)) {
+            } else if (NanoUiRenderer.inside(dmx, dmy, getGridX(), getGridY(), getGridW(), getGridH())) {
                 gridScrollTarget = NanoUiRenderer.clamp(gridScrollTarget + delta, 0.0F, gridMaxScroll);
             }
         }
@@ -322,6 +438,14 @@ public class GuiMashClientMenu extends GuiScreen {
         ScaledResolution sr = new ScaledResolution(this.mc);
         NanoUiRenderer.setScaleFactor(sr.getScaleFactor());
 
+        long nowNs = System.nanoTime();
+        float dt = this.lastFrameNs == 0L ? 0.016F : (float) ((nowNs - this.lastFrameNs) * 1.0E-9D);
+        this.lastFrameNs = nowNs;
+        if (!Float.isFinite(dt) || dt < 0.001F || dt > 0.1F) {
+            dt = 0.016F;
+        }
+
+        UiThemePalette theme = UiThemePalette.current();
         float dw = NanoUiRenderer.desktopWidth(this.mc);
         float dh = NanoUiRenderer.desktopHeight(this.mc);
         float dmx = NanoUiRenderer.desktopMouseX(this.mc);
@@ -360,24 +484,27 @@ public class GuiMashClientMenu extends GuiScreen {
 
         boolean canvasPeek = hudCanvasMode || draggingHud || resizingHud || Keyboard.isKeyDown(Keyboard.KEY_TAB);
         float targetAlpha = hudCanvasMode ? 0.0F : ((draggingHud || resizingHud || Keyboard.isKeyDown(Keyboard.KEY_TAB)) ? 0.10F : 1.0F);
-        panelAlpha += (targetAlpha - panelAlpha) * 0.30F;
+        panelAlpha += (targetAlpha - panelAlpha) * Math.min(1.0F, dt * 18.0F);
 
+        // Fond plein écran discret (laisse les widgets HUD visibles en mode peek/canvas)
         NanoUiRenderer.beginBatch();
-        int backdropAlpha = canvasPeek ? 0x2404060B : 0x7204060B;
-        NanoUiRenderer.drawRoundedRect(-2.0F, -2.0F, this.width + 4.0F, this.height + 4.0F, 0.0F, backdropAlpha, 0, 0.0F);
+        int backdropCol = canvasPeek
+                ? NanoUiRenderer.mulAlpha(theme.canvasBg, 0.22F)
+                : NanoUiRenderer.mulAlpha(theme.canvasBg, panelAlpha * 0.88F);
+        NanoUiRenderer.drawRoundedRect(-2.0F, -2.0F, this.width + 4.0F, this.height + 4.0F, 0.0F, backdropCol, 0, 0.0F);
         NanoUiRenderer.endBatch();
 
         String selId = selectedHud != null ? selectedHud.getId() : null;
         MashHudRenderer.renderOverlay(this.mc, sr, true, selId, draggingHud || resizingHud);
-        renderHudInteractiveSelectionAndSnapGuides(mouseX, mouseY, canvasPeek);
+        renderHudInteractiveSelectionAndSnapGuides(mouseX, mouseY, canvasPeek, theme);
 
         NanoUiRenderer.beginDesktopViewport(this.mc);
         try {
             if (panelAlpha > 0.025F) {
-                renderDesktopStudioWindow(dmx, dmy, panelAlpha);
+                renderDesktopStudioWindow(dw, dh, dmx, dmy, panelAlpha, dt, theme);
             }
             if (hudCanvasMode) {
-                renderHudCanvasFloatingBar(dw, dmx, dmy);
+                renderHudCanvasFloatingBar(dw, dmx, dmy, theme);
             }
         } finally {
             NanoUiRenderer.endDesktopViewport();
@@ -387,7 +514,7 @@ public class GuiMashClientMenu extends GuiScreen {
         super.drawScreen(mouseX, mouseY, partialTicks);
     }
 
-    private void renderHudCanvasFloatingBar(float dw, float dmx, float dmy) {
+    private void renderHudCanvasFloatingBar(float dw, float dmx, float dmy, UiThemePalette theme) {
         float bw = HUD_BAR_W;
         float bh = HUD_BAR_H;
         float bx = (dw - bw) * 0.5F;
@@ -398,32 +525,32 @@ public class GuiMashClientMenu extends GuiScreen {
         boolean snapHov = NanoUiRenderer.inside(dmx, dmy, snapBtnX, by + 4.0F, HUD_SNAP_BTN_W, 26.0F);
 
         NanoUiRenderer.beginBatch();
-        NanoUiRenderer.drawShadow(bx, by, bw, bh, 17.0F, 14.0F, 0xAA000000);
-        NanoUiRenderer.drawRoundedRect(bx, by, bw, bh, 17.0F, 0xE8080A11, 0x34FFFFFF, 1.0F);
-        NanoUiRenderer.drawRoundedGradient(
-                doneBtnX, by + 4.0F, HUD_DONE_BTN_W, 26.0F, 13.0F,
-                doneHov ? 0xFFF7CB7B : 0xFFEBB65B,
-                doneHov ? 0xFFDF9938 : 0xFFCE8B2E,
-                0x88FFE6B3, 1.0F
-        );
-        NanoUiRenderer.drawRoundedRect(
-                snapBtnX, by + 4.0F, HUD_SNAP_BTN_W, 26.0F, 13.0F,
-                magneticSnapEnabled ? 0x2238BDF8 : 0xFF121622,
-                magneticSnapEnabled ? (snapHov ? 0x9938BDF8 : 0x5838BDF8) : 0x24FFFFFF,
-                1.0F
-        );
+        NanoUiRenderer.drawShadow(bx, by, bw, bh, 17.0F, 12.0F, shadowArgb(theme, 0.85F));
+        NanoUiRenderer.drawRoundedRect(bx, by, bw, bh, 17.0F, theme.shellBg, theme.shellBorder, 1.0F);
+
+        int doneBg = doneHov ? NanoUiRenderer.lerpColor(theme.accent, theme.textPrimary, 0.12F) : theme.accent;
+        NanoUiRenderer.drawRoundedRect(doneBtnX, by + 4.0F, HUD_DONE_BTN_W, 26.0F, 13.0F, doneBg, 0, 0.0F);
+
+        int snapBg = magneticSnapEnabled ? theme.accentSoft : theme.pillBg;
+        int snapBrd = magneticSnapEnabled
+                ? (snapHov ? theme.accent : theme.cardBorderActive)
+                : (snapHov ? theme.cardBorderHover : theme.cardBorder);
+        NanoUiRenderer.drawRoundedRect(snapBtnX, by + 4.0F, HUD_SNAP_BTN_W, 26.0F, 13.0F, snapBg, snapBrd, 1.0F);
         NanoUiRenderer.endBatch();
 
         SmoothFontRenderer boldSmallF = SmoothFontRenderer.uiBoldSmall();
         SmoothFontRenderer smallF = SmoothFontRenderer.uiSmall();
         boolean en = PureFPSConfig.isEnglish();
-        boldSmallF.drawCentered(en ? "Done" : "Terminer", doneBtnX + HUD_DONE_BTN_W * 0.5F, by + 11.5F, 0xFF0A0B0E, false);
+        boldSmallF.drawCentered(en ? "Done" : "Terminer", doneBtnX + HUD_DONE_BTN_W * 0.5F, by + 11.5F, theme.textOnAccent, false);
         float hintCenterX = (doneBtnX + HUD_DONE_BTN_W + snapBtnX) * 0.5F;
-        smallF.drawCentered(en ? "Drag HUD widgets  \u00B7  SHIFT: Axis" : "Glisser les éléments  \u00B7  SHIFT : Axe", hintCenterX, by + 11.5F, 0xFFC5CEE0, false);
         smallF.drawCentered(
-                magneticSnapEnabled ? (en ? "Snap: ON" : "Aimantation : ON") : (en ? "Snap: OFF" : "Aimantation : OFF"),
+                en ? "Drag HUD widgets  \u00B7  SHIFT: Axis" : "Glisser les widgets  \u00B7  SHIFT : Axe",
+                hintCenterX, by + 11.5F, theme.textSecondary, false
+        );
+        smallF.drawCentered(
+                magneticSnapEnabled ? (en ? "Snap: ON" : "Aimant : ON") : (en ? "Snap: OFF" : "Aimant : OFF"),
                 snapBtnX + HUD_SNAP_BTN_W * 0.5F, by + 11.5F,
-                magneticSnapEnabled ? 0xFF7DD3FC : 0xFF949CB0, false
+                magneticSnapEnabled ? theme.accent : theme.textMuted, false
         );
     }
 
@@ -448,7 +575,8 @@ public class GuiMashClientMenu extends GuiScreen {
             for (int i = 0; i < hudMods.size(); i++) {
                 MashModule m = hudMods.get(i);
                 if (m.isEnabled() && m != selectedHud) {
-                    snapScratchBoxes.add(new HudSnapEngine.Box(m.getId(), m.getHudX(), m.getHudY(), m.getScaledHudW(), m.getScaledHudH()));
+                    snapScratchBoxes.add(new HudSnapEngine.Box(
+                            m.getId(), m.getHudX(), m.getHudY(), m.getScaledHudW(), m.getScaledHudH()));
                 }
             }
         }
@@ -471,28 +599,33 @@ public class GuiMashClientMenu extends GuiScreen {
         selectedHud.setHudPos(activeSnap.x, activeSnap.y);
     }
 
-    private void renderHudInteractiveSelectionAndSnapGuides(int mouseX, int mouseY, boolean showAllOutlines) {
+    private void renderHudInteractiveSelectionAndSnapGuides(int mouseX, int mouseY, boolean showAllOutlines, UiThemePalette theme) {
         List<MashModule> hudMods = MashModules.getHudModules();
         MashModule hoveredHud = (!draggingHud && !resizingHud) ? hitTestHudOutsideOrCanvas(mouseX, mouseY) : null;
 
         NanoUiRenderer.beginBatch();
 
         if ((draggingHud || resizingHud) && activeSnap != null) {
+            int centerCore = NanoUiRenderer.withAlpha(theme.accent, 0xEE);
+            int centerGlow = NanoUiRenderer.withAlpha(theme.accent, 0x40);
+            int alignCore = NanoUiRenderer.withAlpha(theme.textPrimary, 0xCC);
+            int alignGlow = NanoUiRenderer.withAlpha(theme.textPrimary, 0x2C);
             if (activeSnap.hasVerticalGuide) {
-                int glow = activeSnap.verticalIsGlueOrCenter ? 0x44F5B85C : 0x3A38BDF8;
-                int core = activeSnap.verticalIsGlueOrCenter ? 0xF5F5B85C : 0xEE38BDF8;
-                NanoUiRenderer.drawLine(activeSnap.verticalLineX, activeSnap.vMinY, activeSnap.verticalLineX, activeSnap.vMaxY, 3.2F, glow);
+                int glow = activeSnap.verticalIsGlueOrCenter ? centerGlow : alignGlow;
+                int core = activeSnap.verticalIsGlueOrCenter ? centerCore : alignCore;
+                NanoUiRenderer.drawLine(activeSnap.verticalLineX, activeSnap.vMinY, activeSnap.verticalLineX, activeSnap.vMaxY, 3.0F, glow);
                 NanoUiRenderer.drawLine(activeSnap.verticalLineX, activeSnap.vMinY, activeSnap.verticalLineX, activeSnap.vMaxY, 1.0F, core);
             }
             if (activeSnap.hasHorizontalGuide) {
-                int glow = activeSnap.horizontalIsGlueOrCenter ? 0x44F5B85C : 0x3A38BDF8;
-                int core = activeSnap.horizontalIsGlueOrCenter ? 0xF5F5B85C : 0xEE38BDF8;
-                NanoUiRenderer.drawLine(activeSnap.hMinX, activeSnap.horizontalLineY, activeSnap.hMaxX, activeSnap.horizontalLineY, 3.2F, glow);
+                int glow = activeSnap.horizontalIsGlueOrCenter ? centerGlow : alignGlow;
+                int core = activeSnap.horizontalIsGlueOrCenter ? centerCore : alignCore;
+                NanoUiRenderer.drawLine(activeSnap.hMinX, activeSnap.horizontalLineY, activeSnap.hMaxX, activeSnap.horizontalLineY, 3.0F, glow);
                 NanoUiRenderer.drawLine(activeSnap.hMinX, activeSnap.horizontalLineY, activeSnap.hMaxX, activeSnap.horizontalLineY, 1.0F, core);
             }
         }
 
         if (showAllOutlines) {
+            int outlineCol = NanoUiRenderer.withAlpha(theme.textMuted, 0x66);
             for (int i = 0; i < hudMods.size(); i++) {
                 MashModule m = hudMods.get(i);
                 if (!m.isEnabled() || m == selectedHud) {
@@ -505,7 +638,7 @@ public class GuiMashClientMenu extends GuiScreen {
                         m.getScaledHudH() + 2.0F,
                         5.0F,
                         0x00000000,
-                        0x4C94A3B8,
+                        outlineCol,
                         1.0F
                 );
             }
@@ -518,8 +651,8 @@ public class GuiMashClientMenu extends GuiScreen {
                     hoveredHud.getScaledHudW() + 3.0F,
                     hoveredHud.getScaledHudH() + 3.0F,
                     5.5F,
-                    0x16F5B85C,
-                    0xBB38BDF8,
+                    NanoUiRenderer.withAlpha(theme.accent, 0x18),
+                    NanoUiRenderer.withAlpha(theme.accent, 0xB8),
                     1.2F
             );
         }
@@ -541,12 +674,12 @@ public class GuiMashClientMenu extends GuiScreen {
                     sw + 4.0F,
                     sh + 4.0F,
                     6.0F,
-                    0x14F5B85C,
-                    0xEEF5B85C,
+                    NanoUiRenderer.withAlpha(theme.accent, 0x18),
+                    NanoUiRenderer.withAlpha(theme.accent, 0xEE),
                     1.4F
             );
-            NanoUiRenderer.drawCircle(sx + sw + 1.5F, sy + sh + 1.5F, 3.3F, 0xFFF5B85C);
-            NanoUiRenderer.drawCircle(sx + sw + 1.5F, sy + sh + 1.5F, 1.4F, 0xFF0A0B0E);
+            NanoUiRenderer.drawCircle(sx + sw + 1.5F, sy + sh + 1.5F, 3.3F, theme.accent);
+            NanoUiRenderer.drawCircle(sx + sw + 1.5F, sy + sh + 1.5F, 1.4F, theme.textOnAccent);
 
             int scaleCents = Math.round(selectedHud.getScale() * 100.0F);
             int scaleFrac = Math.abs(scaleCents % 100);
@@ -554,13 +687,15 @@ public class GuiMashClientMenu extends GuiScreen {
             uiFmtSb.append(selectedHud.getDisplayName()).append("  \u00B7  ")
                     .append(Math.round(sx)).append(", ").append(Math.round(sy))
                     .append("  (").append(scaleCents / 100).append('.');
-            if (scaleFrac < 10) uiFmtSb.append('0');
+            if (scaleFrac < 10) {
+                uiFmtSb.append('0');
+            }
             uiFmtSb.append(scaleFrac).append("x)");
             coordBadge = uiFmtSb.toString();
             badgeW = SmoothFontRenderer.small().getStringWidth(coordBadge) + 12.0F;
             badgeX = NanoUiRenderer.clamp(sx + sw * 0.5F - badgeW * 0.5F, 4.0F, Math.max(4.0F, this.width - badgeW - 4.0F));
             badgeY = (sy > 20.0F) ? (sy - 16.5F) : (sy + sh + 5.0F);
-            NanoUiRenderer.drawRoundedRect(badgeX, badgeY, badgeW, 13.5F, 4.5F, 0xEA090C14, 0x88F5B85C, 1.0F);
+            NanoUiRenderer.drawRoundedRect(badgeX, badgeY, badgeW, 13.5F, 4.5F, theme.shellBg, theme.shellBorder, 1.0F);
         }
 
         NanoUiRenderer.endBatch();
@@ -568,271 +703,460 @@ public class GuiMashClientMenu extends GuiScreen {
         if (coordBadge != null) {
             SmoothFontRenderer smallHud = SmoothFontRenderer.small();
             smallHud.beginBatch();
-            smallHud.drawCentered(coordBadge, badgeX + badgeW * 0.5F, badgeY + 3.0F, 0xFFF7CE86, false);
+            smallHud.drawCentered(coordBadge, badgeX + badgeW * 0.5F, badgeY + 3.0F, theme.textPrimary, false);
             smallHud.endBatch();
         }
     }
 
-    private void renderDesktopStudioWindow(float dmx, float dmy, float alpha) {
-        float px = panelX;
-        float py = panelY;
-        float pw = panelW;
-        float ph = panelH;
-        boolean hasInspector = inspectedModule != null;
-        float inspectorW = hasInspector ? INSPECTOR_W : 0.0F;
+    private void renderDesktopStudioWindow(
+            float dw,
+            float dh,
+            float dmx,
+            float dmy,
+            float alpha,
+            float dt,
+            UiThemePalette theme
+    ) {
+        float px = this.panelX;
+        float py = this.panelY;
+        float pw = this.panelW;
+        float ph = this.panelH;
+        boolean hasInspector = this.inspectedModule != null;
         boolean interactive = alpha > 0.72F;
-        boolean mainInteractive = interactive && !hasInspector;
+        boolean mainInteractive = interactive && !this.themePopoverOpen;
         boolean en = PureFPSConfig.isEnglish();
 
-        SmoothFontRenderer headerF = SmoothFontRenderer.uiHeader();
         SmoothFontRenderer cardTitleF = SmoothFontRenderer.uiCardTitle();
         SmoothFontRenderer bodyF = SmoothFontRenderer.uiBody();
         SmoothFontRenderer smallF = SmoothFontRenderer.uiSmall();
         SmoothFontRenderer boldSmallF = SmoothFontRenderer.uiBoldSmall();
 
-        float tabsTotalW = computeTabWidths(smallF);
-        float closeBtnX = px + pw - 38.0F;
-        float tabsPillX = closeBtnX - tabsTotalW - 10.0F;
-        float tabsPillY = py + 8.0F;
+        computeTopBarLayout(smallF, boldSmallF, theme);
+        computeFooterLayout(smallF);
 
-        float subY = py + TOP_BAR_H;
-        float hudBtnW = 106.0F;
-        float hudBtnX = px + pw - hudBtnW - 18.0F;
-        float hudBtnY = subY + 8.0F;
-        float searchW = 276.0F;
-        float searchX = hudBtnX - searchW - 8.0F;
-        float searchY = subY + 8.0F;
+        int hoveredElement = -1;
 
         NanoUiRenderer.beginBatch();
 
-        NanoUiRenderer.drawShadow(px, py, pw, ph, 14.0F, 24.0F, NanoUiRenderer.mulAlpha(0xC8000000, alpha));
-        NanoUiRenderer.drawRoundedGradient(
-                px, py, pw, ph, 14.0F,
-                NanoUiRenderer.mulAlpha(0xEA090B11, alpha),
-                NanoUiRenderer.mulAlpha(0xF206080D, alpha),
-                NanoUiRenderer.mulAlpha(0x22FFFFFF, alpha),
+        // Micro-grille subtile style Opti Client sur tout l'arrière-plan
+        NanoUiRenderer.drawMicroGrid(0.0F, 0.0F, dw, dh, 34.0F, NanoUiRenderer.mulAlpha(theme.gridLine, alpha));
+
+        // Coque centrale flottante matte + ombre douce + bordure hairline 1px
+        NanoUiRenderer.drawShadow(px, py, pw, ph, 10.0F, 22.0F, shadowArgb(theme, alpha));
+        NanoUiRenderer.drawRoundedRect(
+                px, py, pw, ph, 10.0F,
+                NanoUiRenderer.mulAlpha(theme.shellBg, alpha),
+                NanoUiRenderer.mulAlpha(theme.shellBorder, alpha),
                 1.0F
         );
 
-        NanoUiRenderer.drawLine(px + 1.0F, py + TOP_BAR_H, px + pw - 1.0F, py + TOP_BAR_H, 1.0F, NanoUiRenderer.mulAlpha(0x16FFFFFF, alpha));
-        NanoUiRenderer.drawLine(px + 18.0F, subY + SUB_HEADER_H, px + pw - 18.0F, subY + SUB_HEADER_H, 1.0F, NanoUiRenderer.mulAlpha(0x14FFFFFF, alpha));
-        NanoUiRenderer.drawLine(px + 1.0F, py + ph - FOOTER_H, px + pw - 1.0F, py + ph - FOOTER_H, 1.0F, NanoUiRenderer.mulAlpha(0x16FFFFFF, alpha));
+        // Séparateurs hairline 1px haut (barre supérieure) et bas (pied de page)
+        NanoUiRenderer.drawLine(px + 1.0F, py + TOP_BAR_H, px + pw - 1.0F, py + TOP_BAR_H, 1.0F,
+                NanoUiRenderer.mulAlpha(theme.shellBorder, alpha));
+        NanoUiRenderer.drawLine(px + 1.0F, py + ph - FOOTER_H, px + pw - 1.0F, py + ph - FOOTER_H, 1.0F,
+                NanoUiRenderer.mulAlpha(theme.shellBorder, alpha));
 
-        NanoUiRenderer.drawBrandLogo(this.mc, px + 27.0F, py + 23.0F, 19.0F, alpha);
+        // Marque gauche (anneau géométrique minimaliste Opti)
+        float topMidY = py + TOP_BAR_H * 0.5F;
+        NanoUiRenderer.drawBrandMark(px + 23.0F, topMidY, 13.0F, NanoUiRenderer.mulAlpha(theme.textPrimary, alpha));
 
-        // Barre d'onglets compacte avec icônes vectorielles
-        NanoUiRenderer.drawRoundedRect(
-                tabsPillX, tabsPillY, tabsTotalW, 30.0F, 15.0F,
-                NanoUiRenderer.mulAlpha(0xD80C0F17, alpha), NanoUiRenderer.mulAlpha(0x1EFFFFFF, alpha), 1.0F
-        );
-        float curTabX = tabsPillX + 4.0F;
+        // Onglets pilules horizontaux : All / HUD / PvP / Visual / Hypixel / World / Perf
+        float tabY = py + 10.0F;
+        float tabH = 24.0F;
         for (int i = 0; i < NAV_TABS.length; i++) {
-            float tw = tabWidthsScratch[i];
-            boolean sel = currentTab == NAV_TABS[i];
-            boolean hov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, curTabX, tabsPillY + 3.0F, tw, 24.0F);
-            if (sel || hov) {
+            float tx = this.tabXScratch[i];
+            float tw = this.tabWScratch[i];
+            boolean sel = this.currentTab == NAV_TABS[i];
+            boolean hov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, tx, tabY, tw, tabH);
+            if (hov) {
+                hoveredElement = 1000 + i;
+            }
+            if (sel) {
                 NanoUiRenderer.drawRoundedRect(
-                        curTabX, tabsPillY + 3.0F, tw, 24.0F, 12.0F,
-                        NanoUiRenderer.mulAlpha(sel ? 0x2AF5B85C : 0x16FFFFFF, alpha),
-                        NanoUiRenderer.mulAlpha(sel ? 0x6EF5B85C : 0x00000000, alpha),
-                        sel ? 1.0F : 0.0F
+                        tx, tabY, tw, tabH, 6.0F,
+                        NanoUiRenderer.mulAlpha(theme.pillBgActive, alpha),
+                        0, 0.0F
+                );
+            } else if (hov) {
+                NanoUiRenderer.drawRoundedRect(
+                        tx, tabY, tw, tabH, 6.0F,
+                        NanoUiRenderer.mulAlpha(theme.pillBg, alpha),
+                        NanoUiRenderer.mulAlpha(theme.cardBorder, alpha),
+                        1.0F
                 );
             }
-            int iconCol = sel ? 0xFFFFDF9E : (hov ? 0xFFF2F4F8 : 0xFF7F889E);
-            drawNavTabIcon(NAV_TABS[i], curTabX + 11.5F, tabsPillY + 15.0F, 9.5F, NanoUiRenderer.mulAlpha(iconCol, alpha));
-            curTabX += tw;
         }
 
-        // Bouton Fermer compact (24x24)
-        boolean closeHov = interactive && NanoUiRenderer.inside(dmx, dmy, closeBtnX, py + 11.0F, 24.0F, 24.0F);
+        // Champ de recherche compact dans la barre supérieure
+        float ctrlY = py + 9.0F;
+        float ctrlH = 26.0F;
+        boolean searchHov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, this.tbSearchX, ctrlY, this.tbSearchW, ctrlH);
+        int searchBrd = this.searchFocused ? theme.inputBorderFocus : (searchHov ? theme.cardBorderHover : theme.inputBorder);
         NanoUiRenderer.drawRoundedRect(
-                closeBtnX, py + 11.0F, 24.0F, 24.0F, 12.0F,
-                NanoUiRenderer.mulAlpha(closeHov ? 0xDD3C1820 : 0xFF10131C, alpha),
-                NanoUiRenderer.mulAlpha(closeHov ? 0x88F87171 : 0x24FFFFFF, alpha),
+                this.tbSearchX, ctrlY, this.tbSearchW, ctrlH, 6.0F,
+                NanoUiRenderer.mulAlpha(theme.inputBg, alpha),
+                NanoUiRenderer.mulAlpha(searchBrd, alpha),
                 1.0F
         );
-        NanoUiRenderer.drawCloseIcon(closeBtnX + 12.0F, py + 23.0F, 10.0F, NanoUiRenderer.mulAlpha(closeHov ? 0xFFFFB4B4 : 0xFFB4BCD0, alpha));
-
-        // Barre de recherche compacte (30px)
-        boolean searchHov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, searchX, searchY, searchW, 30.0F);
-        NanoUiRenderer.drawRoundedRect(
-                searchX, searchY, searchW, 30.0F, 8.0F,
-                NanoUiRenderer.mulAlpha(0xFF0D1018, alpha),
-                NanoUiRenderer.mulAlpha(searchFocused ? 0xBBF5B85C : (searchHov ? 0x42FFFFFF : 0x22FFFFFF), alpha),
-                1.0F
+        NanoUiRenderer.drawSearchIcon(
+                this.tbSearchX + 13.0F, topMidY, 10.5F,
+                NanoUiRenderer.mulAlpha(this.searchFocused ? theme.textPrimary : theme.textMuted, alpha)
         );
-        NanoUiRenderer.drawRing(searchX + 14.0F, searchY + 13.8F, 4.2F, 1.35F, NanoUiRenderer.mulAlpha(searchFocused ? 0xFFF5B85C : 0xFF7D869C, alpha));
-        NanoUiRenderer.drawLine(searchX + 17.2F, searchY + 17.0F, searchX + 20.5F, searchY + 20.3F, 1.4F, NanoUiRenderer.mulAlpha(searchFocused ? 0xFFF5B85C : 0xFF7D869C, alpha));
-
-        if (!searchQuery.isEmpty()) {
-            boolean clrHov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, searchX + searchW - 24.0F, searchY + 5.0F, 20.0F, 20.0F);
+        if (!this.searchQuery.isEmpty()) {
+            boolean clrHov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, this.tbSearchX + this.tbSearchW - 21.0F, ctrlY + 4.0F, 18.0F, 18.0F);
+            if (clrHov) {
+                hoveredElement = 2001;
+            }
             NanoUiRenderer.drawRoundedRect(
-                    searchX + searchW - 24.0F, searchY + 5.0F, 20.0F, 20.0F, 10.0F,
-                    NanoUiRenderer.mulAlpha(clrHov ? 0x3CFFFFFF : 0x1AFFFFFF, alpha), 0, 0.0F
+                    this.tbSearchX + this.tbSearchW - 21.0F, ctrlY + 4.0F, 18.0F, 18.0F, 9.0F,
+                    NanoUiRenderer.mulAlpha(clrHov ? theme.cardBgHover : theme.pillBg, alpha), 0, 0.0F
             );
             NanoUiRenderer.drawCloseIcon(
-                    searchX + searchW - 14.0F, searchY + 15.0F, 8.5F,
-                    NanoUiRenderer.mulAlpha(clrHov ? 0xFFFFFFFF : 0xFFD5DCEB, alpha)
+                    this.tbSearchX + this.tbSearchW - 12.0F, topMidY, 7.5F,
+                    NanoUiRenderer.mulAlpha(clrHov ? theme.textPrimary : theme.textMuted, alpha)
             );
         }
 
-        // Bouton Éditer HUD compact (30px + icône grille)
-        boolean hudHov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, hudBtnX, hudBtnY, hudBtnW, 30.0F);
+        // Sélecteur de thème compact (pastille couleur + nom du thème)
+        boolean themeBtnHov = interactive && NanoUiRenderer.inside(dmx, dmy, this.tbThemeX, ctrlY, this.tbThemeW, ctrlH);
+        if (themeBtnHov) {
+            hoveredElement = 2002;
+        }
+        int themeBtnBg = (this.themePopoverOpen || themeBtnHov) ? theme.cardBgHover : theme.pillBg;
+        int themeBtnBrd = this.themePopoverOpen ? theme.inputBorderFocus : (themeBtnHov ? theme.cardBorderHover : theme.cardBorder);
         NanoUiRenderer.drawRoundedRect(
-                hudBtnX, hudBtnY, hudBtnW, 30.0F, 8.0F,
-                NanoUiRenderer.mulAlpha(hudHov ? 0x2C38BDF8 : 0x1838BDF8, alpha),
-                NanoUiRenderer.mulAlpha(hudHov ? 0x8838BDF8 : 0x4C38BDF8, alpha),
+                this.tbThemeX, ctrlY, this.tbThemeW, ctrlH, 6.0F,
+                NanoUiRenderer.mulAlpha(themeBtnBg, alpha),
+                NanoUiRenderer.mulAlpha(themeBtnBrd, alpha),
                 1.0F
         );
-        NanoUiRenderer.drawGridIcon(hudBtnX + 15.0F, hudBtnY + 15.0F, 9.5F, NanoUiRenderer.mulAlpha(0xFF93DDFF, alpha));
+        float swatchCx = this.tbThemeCompact ? (this.tbThemeX + this.tbThemeW * 0.5F) : (this.tbThemeX + 12.0F);
+        NanoUiRenderer.drawCircle(swatchCx, topMidY, 4.4F, NanoUiRenderer.mulAlpha(theme.accent, alpha));
+        NanoUiRenderer.drawRing(swatchCx, topMidY, 4.6F, 1.0F, NanoUiRenderer.mulAlpha(theme.cardBorderHover, alpha));
 
-        // Pied de page compact (36px)
-        float footY = py + ph - FOOTER_H;
-        PureFPSProfile activeProf = PureFPSConfig.activeProfile;
+        // Bouton Edit HUD sobre hairline 1px
+        boolean editHudHov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, this.tbEditHudX, ctrlY, this.tbEditHudW, ctrlH);
+        if (editHudHov) {
+            hoveredElement = 2003;
+        }
         NanoUiRenderer.drawRoundedRect(
-                px + 18.0F, footY + 5.0F, 214.0F, 26.0F, 7.0F,
-                NanoUiRenderer.mulAlpha(0xFF0C0F17, alpha), NanoUiRenderer.mulAlpha(0x1EFFFFFF, alpha), 1.0F
+                this.tbEditHudX, ctrlY, this.tbEditHudW, ctrlH, 6.0F,
+                NanoUiRenderer.mulAlpha(editHudHov ? theme.cardBgHover : theme.pillBg, alpha),
+                NanoUiRenderer.mulAlpha(editHudHov ? theme.cardBorderHover : theme.cardBorder, alpha),
+                1.0F
         );
-        float fpW = 68.0F;
+
+        // Bouton Fermer ×
+        boolean closeHov = interactive && NanoUiRenderer.inside(dmx, dmy, this.tbCloseX, ctrlY + 1.0F, 24.0F, 24.0F);
+        if (closeHov) {
+            hoveredElement = 2004;
+        }
+        if (closeHov) {
+            NanoUiRenderer.drawRoundedRect(
+                    this.tbCloseX, ctrlY + 1.0F, 24.0F, 24.0F, 6.0F,
+                    NanoUiRenderer.mulAlpha(NanoUiRenderer.withAlpha(theme.danger, 0x2A), alpha),
+                    NanoUiRenderer.mulAlpha(NanoUiRenderer.withAlpha(theme.danger, 0x88), alpha),
+                    1.0F
+            );
+        }
+        NanoUiRenderer.drawCloseIcon(
+                this.tbCloseX + 12.0F, topMidY, 9.5F,
+                NanoUiRenderer.mulAlpha(closeHov ? theme.danger : theme.textSecondary, alpha)
+        );
+
+        // Pied de page : sélecteur de profils, Disable all, langue, keycaps RShift & /
+        float footY = py + ph - FOOTER_H;
+        float footBtnY = footY + 7.0F;
+        float footBtnH = 20.0F;
+        PureFPSProfile activeProf = PureFPSConfig.activeProfile;
         for (int i = 0; i < 3; i++) {
-            float bx = px + 21.0F + i * (fpW + 2.0F);
+            float bx = this.ftProfileX[i];
+            float bw = this.ftProfileW[i];
             boolean sel = activeProf == FOOTER_PROFILES[i];
-            boolean hov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, bx, footY + 7.5F, fpW, 21.0F);
+            boolean hov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, bx, footBtnY, bw, footBtnH);
+            if (hov) {
+                hoveredElement = 4000 + i;
+            }
             if (sel || hov) {
                 NanoUiRenderer.drawRoundedRect(
-                        bx, footY + 7.5F, fpW, 21.0F, 5.5F,
-                        NanoUiRenderer.mulAlpha(sel ? 0x2EF5B85C : 0x16FFFFFF, alpha),
-                        NanoUiRenderer.mulAlpha(sel ? 0x6EEAB354 : 0x00000000, alpha),
-                        sel ? 1.0F : 0.0F
+                        bx, footBtnY, bw, footBtnH, 5.0F,
+                        NanoUiRenderer.mulAlpha(sel ? theme.pillBg : theme.cardBgHover, alpha),
+                        NanoUiRenderer.mulAlpha(sel ? theme.cardBorderHover : theme.cardBorder, alpha),
+                        1.0F
                 );
             }
         }
 
-        float snapPillX = px + 240.0F;
-        boolean snapHov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, snapPillX, footY + 5.0F, 126.0F, 26.0F);
+        boolean disHov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, this.ftDisableX, footBtnY, this.ftDisableW, footBtnH);
+        if (disHov) {
+            hoveredElement = 4010;
+            NanoUiRenderer.drawRoundedRect(
+                    this.ftDisableX, footBtnY, this.ftDisableW, footBtnH, 5.0F,
+                    NanoUiRenderer.mulAlpha(NanoUiRenderer.withAlpha(theme.danger, 0x22), alpha),
+                    NanoUiRenderer.mulAlpha(NanoUiRenderer.withAlpha(theme.danger, 0x66), alpha),
+                    1.0F
+            );
+        }
+
+        boolean langHov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, this.ftLangX, footBtnY, this.ftLangW, footBtnH);
+        if (langHov) {
+            hoveredElement = 4011;
+        }
         NanoUiRenderer.drawRoundedRect(
-                snapPillX, footY + 5.0F, 126.0F, 26.0F, 7.0F,
-                NanoUiRenderer.mulAlpha(magneticSnapEnabled ? 0x1C38BDF8 : 0xFF0C0F17, alpha),
-                NanoUiRenderer.mulAlpha(magneticSnapEnabled ? (snapHov ? 0x8838BDF8 : 0x4E38BDF8) : 0x20FFFFFF, alpha),
+                this.ftLangX, footBtnY, this.ftLangW, footBtnH, 5.0F,
+                NanoUiRenderer.mulAlpha(langHov ? theme.cardBgHover : theme.pillBg, alpha),
+                NanoUiRenderer.mulAlpha(langHov ? theme.cardBorderHover : theme.cardBorder, alpha),
                 1.0F
         );
 
-        float langPillX = snapPillX + 132.0F;
-        boolean langHov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, langPillX, footY + 5.0F, 72.0F, 26.0F);
+        // Keycaps de raccourcis à droite du pied de page (exact style Image 1)
+        String toggleLbl = en ? "toggle" : "menu";
+        String searchLbl = en ? "search" : "recherche";
+        float searchLblW = smallF.getStringWidth(searchLbl);
+        float slashKeyW = 18.0F;
+        float toggleLblW = smallF.getStringWidth(toggleLbl);
+        float rshiftKeyW = 42.0F;
+        float rightEdge = px + pw - 16.0F;
+        float searchLblX = rightEdge - searchLblW;
+        float slashKeyX = searchLblX - slashKeyW - 5.0F;
+        float toggleLblX = slashKeyX - toggleLblW - 12.0F;
+        float rshiftKeyX = toggleLblX - rshiftKeyW - 5.0F;
+        float keycapY = footY + 8.0F;
+
         NanoUiRenderer.drawRoundedRect(
-                langPillX, footY + 5.0F, 72.0F, 26.0F, 7.0F,
-                NanoUiRenderer.mulAlpha(langHov ? 0x28F5B85C : 0xFF0C0F17, alpha),
-                NanoUiRenderer.mulAlpha(langHov ? 0x88F5B85C : 0x2EFFFFFF, alpha),
+                rshiftKeyX, keycapY, rshiftKeyW, 18.0F, 4.0F,
+                NanoUiRenderer.mulAlpha(theme.pillBg, alpha),
+                NanoUiRenderer.mulAlpha(theme.cardBorder, alpha),
+                1.0F
+        );
+        NanoUiRenderer.drawRoundedRect(
+                slashKeyX, keycapY, slashKeyW, 18.0F, 4.0F,
+                NanoUiRenderer.mulAlpha(theme.pillBg, alpha),
+                NanoUiRenderer.mulAlpha(theme.cardBorder, alpha),
                 1.0F
         );
 
+        // Séparateur vertical de l'inspecteur droit lorsqu'il est ouvert
         if (hasInspector) {
             float ix = getInspectorX();
             NanoUiRenderer.drawRoundedRect(
-                    ix, subY + SUB_HEADER_H + 1.0F, inspectorW - 1.0F, ph - TOP_BAR_H - SUB_HEADER_H - FOOTER_H - 2.0F, 0.0F,
-                    NanoUiRenderer.mulAlpha(0x8805070C, alpha), 0, 0.0F
+                    ix, py + TOP_BAR_H + 1.0F, INSPECTOR_W - 1.0F, ph - TOP_BAR_H - FOOTER_H - 2.0F, 0.0F,
+                    NanoUiRenderer.mulAlpha(theme.cardBg, alpha * 0.55F), 0, 0.0F
             );
-            NanoUiRenderer.drawLine(ix, subY + SUB_HEADER_H, ix, py + ph - FOOTER_H, 1.0F, NanoUiRenderer.mulAlpha(0x20FFFFFF, alpha));
+            NanoUiRenderer.drawLine(ix, py + TOP_BAR_H, ix, py + ph - FOOTER_H, 1.0F,
+                    NanoUiRenderer.mulAlpha(theme.shellBorder, alpha));
         }
 
         NanoUiRenderer.endBatch();
 
-        uiFmtSb.setLength(0);
-        uiFmtSb.append(currentTab.headerTitle()).append("  \u00B7  ").append(filteredModules.size());
-        headerF.drawString(uiFmtSb.toString(), px + 20.0F, subY + 13.5F, NanoUiRenderer.mulAlpha(0xFFF7F4EC, alpha));
-
+        // Textes barre supérieure
         boldSmallF.beginBatch();
-        boldSmallF.drawString("MASHCLIENT", px + 43.0F, py + 17.5F, NanoUiRenderer.mulAlpha(0xFFF7F4EC, alpha));
+        boldSmallF.drawString("MASH CLIENT", px + 36.0F, py + 16.5F, NanoUiRenderer.mulAlpha(theme.textPrimary, alpha));
         boldSmallF.endBatch();
 
         smallF.beginBatch();
-        curTabX = tabsPillX + 4.0F;
         for (int i = 0; i < NAV_TABS.length; i++) {
-            float tw = tabWidthsScratch[i];
-            boolean sel = currentTab == NAV_TABS[i];
-            boolean hov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, curTabX, tabsPillY + 3.0F, tw, 24.0F);
-            int col = sel ? 0xFFFFDF9E : (hov ? 0xFFF7F4EC : 0xFF9AA3B8);
-            smallF.drawString(NAV_TABS[i].pillLabel(), curTabX + 21.0F, tabsPillY + 9.5F, NanoUiRenderer.mulAlpha(col, alpha));
-            curTabX += tw;
+            boolean sel = this.currentTab == NAV_TABS[i];
+            boolean hov = mainInteractive && NanoUiRenderer.inside(dmx, dmy, this.tabXScratch[i], tabY, this.tabWScratch[i], tabH);
+            int col = sel ? theme.textOnAccent : (hov ? theme.textPrimary : theme.textSecondary);
+            smallF.drawCentered(
+                    NAV_TABS[i].label(),
+                    this.tabXScratch[i] + this.tabWScratch[i] * 0.5F,
+                    tabY + (tabH - smallF.getHeight()) * 0.5F + 0.5F,
+                    NanoUiRenderer.mulAlpha(col, alpha),
+                    false
+            );
         }
 
+        // Texte champ de recherche
         String searchDisplay;
         int searchCol;
-        if (searchQuery.isEmpty() && !searchFocused) {
-            searchDisplay = en ? "Search modules..." : "Rechercher un module...";
-            searchCol = 0xFF6E778D;
+        if (this.searchQuery.isEmpty() && !this.searchFocused) {
+            searchDisplay = en ? "Search mods..." : "Rechercher...";
+            searchCol = theme.textMuted;
         } else {
-            boolean showCaret = searchFocused && ((System.currentTimeMillis() / 450L) & 1L) == 0L;
-            searchDisplay = showCaret ? (searchQuery + "|") : searchQuery;
-            searchCol = 0xFFF2F4F8;
+            boolean showCaret = this.searchFocused && ((System.currentTimeMillis() / 460L) & 1L) == 0L;
+            searchDisplay = showCaret ? (this.searchQuery + "|") : this.searchQuery;
+            searchCol = theme.textPrimary;
         }
-        float maxSearchTxtW = searchW - (searchQuery.isEmpty() ? 36.0F : 58.0F);
-        smallF.drawString(smallF.trimToWidth(searchDisplay, maxSearchTxtW), searchX + 27.0F, searchY + 9.5F, NanoUiRenderer.mulAlpha(searchCol, alpha));
+        float maxSearchTxtW = this.tbSearchW - (this.searchQuery.isEmpty() ? 28.0F : 46.0F);
+        smallF.drawString(
+                smallF.trimToWidth(searchDisplay, maxSearchTxtW),
+                this.tbSearchX + 23.0F,
+                ctrlY + (ctrlH - smallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(searchCol, alpha)
+        );
 
-        smallF.drawString(en ? "Edit HUD" : "Éditer HUD", hudBtnX + 27.0F, hudBtnY + 9.5F, NanoUiRenderer.mulAlpha(0xFF93DDFF, alpha));
+        // Nom du thème sur le bouton sélecteur (si non compact)
+        if (!this.tbThemeCompact) {
+            smallF.drawString(
+                    smallF.trimToWidth(theme.displayName, this.tbThemeW - 24.0F),
+                    this.tbThemeX + 21.0F,
+                    ctrlY + (ctrlH - smallF.getHeight()) * 0.5F + 0.5F,
+                    NanoUiRenderer.mulAlpha(theme.textPrimary, alpha)
+            );
+        }
+
+        // Label Edit HUD
+        smallF.drawCentered(
+                en ? "Edit HUD" : "Éditer HUD",
+                this.tbEditHudX + this.tbEditHudW * 0.5F,
+                ctrlY + (ctrlH - smallF.getHeight()) * 0.5F + 0.5F,
+                NanoUiRenderer.mulAlpha(theme.textPrimary, alpha),
+                false
+        );
+
+        // Textes pied de page
+        float footTxtY = footY + (FOOTER_H - smallF.getHeight()) * 0.5F + 0.5F;
+        uiFmtSb.setLength(0);
+        uiFmtSb.append(MashModules.getActiveCount())
+                .append(" / ")
+                .append(MashModules.getAll().size())
+                .append(en ? " enabled" : " actifs");
+        smallF.drawString(uiFmtSb.toString(), px + 16.0F, footTxtY, NanoUiRenderer.mulAlpha(theme.textMuted, alpha));
 
         String[] profNames = en ? PROFILE_NAMES_EN : PROFILE_NAMES_FR;
         for (int i = 0; i < 3; i++) {
-            float bx = px + 21.0F + i * (fpW + 2.0F);
             boolean sel = activeProf == FOOTER_PROFILES[i];
-            smallF.drawCentered(profNames[i], bx + fpW * 0.5F, footY + 13.0F, NanoUiRenderer.mulAlpha(sel ? 0xFFFFDF9E : 0xFF949CB0, alpha), false);
+            int pCol = sel ? theme.textPrimary : theme.textMuted;
+            smallF.drawCentered(profNames[i], this.ftProfileX[i] + this.ftProfileW[i] * 0.5F, footTxtY,
+                    NanoUiRenderer.mulAlpha(pCol, alpha), false);
         }
 
         smallF.drawCentered(
-                magneticSnapEnabled ? (en ? "Snap: ON" : "Aimantation : ON") : (en ? "Snap: OFF" : "Aimantation : OFF"),
-                snapPillX + 63.0F, footY + 13.0F,
-                NanoUiRenderer.mulAlpha(magneticSnapEnabled ? 0xFF7DD3FC : 0xFF8E96AA, alpha), false
+                en ? "Disable all" : "Tout désactiver",
+                this.ftDisableX + this.ftDisableW * 0.5F,
+                footTxtY,
+                NanoUiRenderer.mulAlpha(disHov ? theme.danger : theme.textMuted, alpha),
+                false
         );
-
         smallF.drawCentered(
-                en ? "Lang: EN" : "Lang: FR",
-                langPillX + 36.0F, footY + 13.0F,
-                NanoUiRenderer.mulAlpha(0xFFFFDF9E, alpha), false
+                en ? "EN" : "FR",
+                this.ftLangX + this.ftLangW * 0.5F,
+                footTxtY,
+                NanoUiRenderer.mulAlpha(langHov ? theme.textPrimary : theme.textSecondary, alpha),
+                false
         );
 
-        uiFmtSb.setLength(0);
-        uiFmtSb.append(MashModules.getActiveCount()).append(en ? " active  \u00B7  " : " actifs  \u00B7  ")
-                .append(Minecraft.getDebugFPS()).append(" FPS");
-        String rightTele = uiFmtSb.toString();
-        smallF.drawString(rightTele, px + pw - smallF.getStringWidth(rightTele) - 20.0F, footY + 13.0F, NanoUiRenderer.mulAlpha(0xFF7D869C, alpha));
+        // Labels keycaps droite
+        float kcTxtY = keycapY + (18.0F - smallF.getHeight()) * 0.5F + 0.5F;
+        smallF.drawCentered("RShift", rshiftKeyX + rshiftKeyW * 0.5F, kcTxtY, NanoUiRenderer.mulAlpha(theme.textSecondary, alpha), false);
+        smallF.drawString(toggleLbl, toggleLblX, footTxtY, NanoUiRenderer.mulAlpha(theme.textMuted, alpha));
+        smallF.drawCentered("/", slashKeyX + slashKeyW * 0.5F, kcTxtY, NanoUiRenderer.mulAlpha(theme.textSecondary, alpha), false);
+        smallF.drawString(searchLbl, searchLblX, footTxtY, NanoUiRenderer.mulAlpha(theme.textMuted, alpha));
         smallF.endBatch();
 
-        // Grille 3 colonnes compacte (2 colonnes lorsque le tiroir d'options est ouvert)
-        float gridX = px + 18.0F;
-        float gridY = subY + SUB_HEADER_H + 8.0F;
-        float gridW = pw - inspectorW - (hasInspector ? 28.0F : 36.0F);
-        float gridH = ph - TOP_BAR_H - SUB_HEADER_H - FOOTER_H - 14.0F;
+        // Grille 4 colonnes (ou 2/3 colonnes quand l'inspecteur est ouvert)
+        float gridX = getGridX();
+        float gridY = getGridY();
+        float gridW = getGridW();
+        float gridH = getGridH();
 
-        NanoUiRenderer.enableDesktopScissor(this.mc, gridX - 2.0F, gridY, gridW + 4.0F, gridH);
+        NanoUiRenderer.enableDesktopScissor(this.mc, gridX - 2.0F, gridY, gridW + 8.0F, gridH);
+        int hoveredCard = -1;
         try {
-            renderModuleCardsGrid(gridX, gridY, gridW, gridH, dmx, dmy, alpha, boldSmallF, bodyF, smallF);
+            hoveredCard = renderModuleCardsGrid(gridX, gridY, gridW, gridH, dmx, dmy, alpha, dt, theme, boldSmallF, bodyF, smallF);
         } finally {
             GL11.glDisable(GL11.GL_SCISSOR_TEST);
         }
+        if (hoveredCard >= 0 && !this.themePopoverOpen) {
+            hoveredElement = hoveredCard;
+        }
 
+        // Inspecteur de réglages latéral droit
         if (hasInspector) {
             float ix = getInspectorX();
-            // Léger voile sur la grille de gauche pour indiquer qu'un clic extérieur ferme le tiroir
-            NanoUiRenderer.beginBatch();
-            NanoUiRenderer.drawRoundedRect(
-                    px + 1.0F, subY + SUB_HEADER_H + 1.0F, ix - px - 1.0F, ph - TOP_BAR_H - SUB_HEADER_H - FOOTER_H - 2.0F, 0.0F,
-                    NanoUiRenderer.mulAlpha(0x3004060B, alpha), 0, 0.0F
-            );
-            NanoUiRenderer.endBatch();
-
-            float iy = subY + SUB_HEADER_H + 4.0F;
-            float iw = inspectorW - 6.0F;
-            float ih = ph - TOP_BAR_H - SUB_HEADER_H - FOOTER_H - 8.0F;
+            float iy = py + TOP_BAR_H + 4.0F;
+            float iw = INSPECTOR_W - 4.0F;
+            float ih = ph - TOP_BAR_H - FOOTER_H - 8.0F;
             NanoUiRenderer.enableDesktopScissor(this.mc, ix, iy, iw, ih);
             try {
-                renderSubSettingsInspector(ix, iy, iw, ih, dmx, dmy, alpha, cardTitleF, smallF);
+                renderSubSettingsInspector(ix, iy, iw, ih, dmx, dmy, alpha, dt, theme, cardTitleF, smallF);
             } finally {
                 GL11.glDisable(GL11.GL_SCISSOR_TEST);
             }
         }
+
+        // Popover interactif des 6 thèmes (au premier plan au-dessus de tout)
+        if (this.themePopoverOpen) {
+            int popHover = renderThemePopover(dmx, dmy, alpha, theme, smallF);
+            if (popHover >= 0) {
+                hoveredElement = 3000 + popHover;
+            }
+        }
+
+        if (hoveredElement != this.lastHoverId) {
+            if (hoveredElement >= 0) {
+                MashAudioEngine.playHover();
+            }
+            this.lastHoverId = hoveredElement;
+        }
     }
 
-    private void renderModuleCardsGrid(
+    private int renderThemePopover(float dmx, float dmy, float alpha, UiThemePalette activeTheme, SmoothFontRenderer smallF) {
+        float popX = getThemePopoverX();
+        float popY = getThemePopoverY();
+        float popH = getThemePopoverH();
+        UiThemePalette[] all = UiThemePalette.ALL;
+        int hoveredRow = -1;
+
+        NanoUiRenderer.beginBatch();
+        NanoUiRenderer.drawShadow(popX, popY, POPOVER_W, popH, 8.0F, 16.0F, shadowArgb(activeTheme, alpha));
+        NanoUiRenderer.drawRoundedRect(
+                popX, popY, POPOVER_W, popH, 8.0F,
+                NanoUiRenderer.mulAlpha(activeTheme.shellBg, alpha),
+                NanoUiRenderer.mulAlpha(activeTheme.shellBorder, alpha),
+                1.0F
+        );
+
+        for (int i = 0; i < all.length; i++) {
+            UiThemePalette opt = all[i];
+            float ry = popY + POPOVER_PAD + i * POPOVER_ROW_H;
+            boolean sel = (opt == activeTheme);
+            boolean hov = NanoUiRenderer.inside(dmx, dmy, popX + POPOVER_PAD, ry, POPOVER_W - POPOVER_PAD * 2.0F, POPOVER_ROW_H - 2.0F);
+            if (hov) {
+                hoveredRow = i;
+            }
+            if (sel || hov) {
+                NanoUiRenderer.drawRoundedRect(
+                        popX + POPOVER_PAD, ry, POPOVER_W - POPOVER_PAD * 2.0F, POPOVER_ROW_H - 2.0F, 5.5F,
+                        NanoUiRenderer.mulAlpha(sel ? activeTheme.accentSoft : activeTheme.cardBgHover, alpha),
+                        NanoUiRenderer.mulAlpha(sel ? activeTheme.cardBorderActive : 0, alpha),
+                        sel ? 1.0F : 0.0F
+                );
+            }
+            // Double pastille : surface du thème + accent du thème
+            float cy = ry + (POPOVER_ROW_H - 2.0F) * 0.5F;
+            NanoUiRenderer.drawCircle(popX + 18.0F, cy, 5.2F, NanoUiRenderer.mulAlpha(opt.shellBg, alpha));
+            NanoUiRenderer.drawRing(popX + 18.0F, cy, 5.3F, 1.0F, NanoUiRenderer.mulAlpha(activeTheme.cardBorderHover, alpha));
+            NanoUiRenderer.drawCircle(popX + 27.0F, cy, 4.0F, NanoUiRenderer.mulAlpha(opt.accent, alpha));
+            NanoUiRenderer.drawRing(popX + 27.0F, cy, 4.1F, 0.9F, NanoUiRenderer.mulAlpha(activeTheme.cardBorder, alpha));
+
+            if (sel) {
+                NanoUiRenderer.drawCheckIcon(popX + POPOVER_W - 18.0F, cy, 9.5F, NanoUiRenderer.mulAlpha(activeTheme.accent, alpha));
+            }
+        }
+        NanoUiRenderer.endBatch();
+
+        smallF.beginBatch();
+        for (int i = 0; i < all.length; i++) {
+            UiThemePalette opt = all[i];
+            float ry = popY + POPOVER_PAD + i * POPOVER_ROW_H;
+            boolean sel = (opt == activeTheme);
+            int txtCol = (sel || hoveredRow == i) ? activeTheme.textPrimary : activeTheme.textSecondary;
+            smallF.drawString(
+                    opt.displayName,
+                    popX + 38.0F,
+                    ry + (POPOVER_ROW_H - 2.0F - smallF.getHeight()) * 0.5F + 0.5F,
+                    NanoUiRenderer.mulAlpha(txtCol, alpha)
+            );
+        }
+        smallF.endBatch();
+
+        return hoveredRow;
+    }
+
+    private int renderModuleCardsGrid(
             float gx,
             float gy,
             float gw,
@@ -840,27 +1164,29 @@ public class GuiMashClientMenu extends GuiScreen {
             float dmx,
             float dmy,
             float alpha,
+            float dt,
+            UiThemePalette theme,
             SmoothFontRenderer boldSmallF,
             SmoothFontRenderer bodyF,
             SmoothFontRenderer smallF
     ) {
-        int cols = (inspectedModule != null) ? 2 : 3;
+        int cols = getGridColumns();
         float cardW = (gw - CARD_GAP_X * (cols - 1)) / (float) cols;
 
         int total = filteredModules.size();
         int rows = (total + cols - 1) / cols;
-        float contentH = rows * (CARD_H + CARD_GAP_Y);
-        gridMaxScroll = Math.max(0.0F, contentH - gh + 6.0F);
+        float rowStride = CARD_H + CARD_GAP_Y;
+        float contentH = rows * rowStride;
+        gridMaxScroll = Math.max(0.0F, contentH - gh + 4.0F);
         gridScrollTarget = NanoUiRenderer.clamp(gridScrollTarget, 0.0F, gridMaxScroll);
         gridScroll = NanoUiRenderer.clamp(gridScroll, 0.0F, gridMaxScroll);
 
-        float rowStride = CARD_H + CARD_GAP_Y;
         int firstRow = Math.max(0, (int) Math.floor((gridScroll - 2.0F) / rowStride));
         int lastRow = Math.min(Math.max(0, rows - 1), (int) Math.ceil((gridScroll + gh + 2.0F) / rowStride));
         int startIdx = Math.min(total, firstRow * cols);
         int endIdx = Math.min(total, (lastRow + 1) * cols);
 
-        boolean mouseInViewport = alpha > 0.72F && inspectedModule == null && NanoUiRenderer.inside(dmx, dmy, gx, gy, gw, gh);
+        boolean mouseInViewport = alpha > 0.72F && !this.themePopoverOpen && NanoUiRenderer.inside(dmx, dmy, gx, gy, gw, gh);
         int hoveredIdx = -1;
 
         NanoUiRenderer.beginBatch();
@@ -881,67 +1207,69 @@ public class GuiMashClientMenu extends GuiScreen {
                 hoveredIdx = i;
             }
 
-            int topBg = inspected ? 0xEE18161E : (on ? (hov ? 0xEA151822 : 0xE210131C) : (hov ? 0xE411141D : 0xD80B0E15));
-            int botBg = inspected ? 0xEE121118 : (on ? 0xE20C0F17 : 0xD8090B11);
-            int border = inspected ? 0xEEF5B85C : (on ? (hov ? 0x7AEAB354 : 0x44EAB354) : (hov ? 0x36FFFFFF : 0x1BFFFFFF));
+            int cardBg;
+            int cardBrd;
+            if (inspected) {
+                cardBg = theme.cardBgActive;
+                cardBrd = theme.accent;
+            } else if (on) {
+                cardBg = hov ? theme.cardBgHover : theme.cardBgActive;
+                cardBrd = hov ? theme.cardBorderHover : theme.cardBorderActive;
+            } else {
+                cardBg = hov ? theme.cardBgHover : theme.cardBg;
+                cardBrd = hov ? theme.cardBorderHover : theme.cardBorder;
+            }
 
-            NanoUiRenderer.drawRoundedGradient(
-                    cx, cy, cardW, CARD_H, 8.5F,
-                    NanoUiRenderer.mulAlpha(topBg, alpha), NanoUiRenderer.mulAlpha(botBg, alpha), NanoUiRenderer.mulAlpha(border, alpha), 1.0F
-            );
-
-            // Badge icône de catégorie à gauche (28x28)
-            int badgeBg = on ? 0x26F5B85C : 0xFF10141F;
-            int badgeBrd = on ? 0x4CF5B85C : 0x1FFFFFFF;
-            int iconCol = on ? 0xFFFFDF9E : (hov ? 0xFFD5DCEB : 0xFF7E889E);
             NanoUiRenderer.drawRoundedRect(
-                    cx + 9.0F, cy + 11.0F, 28.0F, 28.0F, 7.0F,
-                    NanoUiRenderer.mulAlpha(badgeBg, alpha), NanoUiRenderer.mulAlpha(badgeBrd, alpha), 1.0F
-            );
-            NanoUiRenderer.drawCategoryIcon(m.getCategory(), cx + 23.0F, cy + 25.0F, 12.0F, NanoUiRenderer.mulAlpha(iconCol, alpha));
-
-            // Étoile favori compacte
-            boolean starHov = hov && NanoUiRenderer.inside(dmx, dmy, cx + cardW - 86.0F, cy + 13.0F, 20.0F, 24.0F);
-            NanoUiRenderer.drawStarIcon(
-                    cx + cardW - 76.0F, cy + 25.0F, 10.5F,
-                    m.isFavorite(),
-                    NanoUiRenderer.mulAlpha(m.isFavorite() ? 0xFFF5B85C : (starHov ? 0xFFAAB4C8 : 0xFF4E576B), alpha)
-            );
-
-            // Bouton réglages compact (22x20)
-            float gearX = cx + cardW - 62.0F;
-            float gearY = cy + 15.0F;
-            boolean gearHov = hov && NanoUiRenderer.inside(dmx, dmy, gearX, gearY, 22.0F, 20.0F);
-            NanoUiRenderer.drawRoundedRect(
-                    gearX, gearY, 22.0F, 20.0F, 5.5F,
-                    NanoUiRenderer.mulAlpha(gearHov || inspected ? 0x36F5B85C : 0xFF131722, alpha),
-                    NanoUiRenderer.mulAlpha(gearHov || inspected ? 0x88F5B85C : 0x20FFFFFF, alpha),
+                    cx, cy, cardW, CARD_H, 7.5F,
+                    NanoUiRenderer.mulAlpha(cardBg, alpha),
+                    NanoUiRenderer.mulAlpha(cardBrd, alpha),
                     1.0F
             );
-            NanoUiRenderer.drawSlidersIcon(
-                    gearX + 11.0F, gearY + 10.0F, 10.5F,
-                    NanoUiRenderer.mulAlpha(inspected || gearHov ? 0xFFFFDF9E : 0xFF9AA3B8, alpha)
+
+            // Icône fine géométrique en haut à gauche
+            int iconCol = inspected ? theme.accent : (on ? theme.textPrimary : (hov ? theme.textSecondary : theme.textMuted));
+            NanoUiRenderer.drawModuleIcon(
+                    m.getId(), m.getCategory(),
+                    cx + 18.0F, cy + 19.0F, 11.5F,
+                    NanoUiRenderer.mulAlpha(iconCol, alpha)
             );
 
-            // Interrupteur compact style Lunar (28x15)
-            NanoUiRenderer.drawCompactSwitch(cx + cardW - 36.0F, cy + 17.5F, on, hov, alpha);
-        }
+            // Interrupteur pilule animé en haut à droite
+            float anim = stepSwitchAnim("mod:" + m.getId(), on, dt);
+            float swX = cx + cardW - 38.0F;
+            float swY = cy + 12.0F;
+            boolean swHov = hov && NanoUiRenderer.inside(dmx, dmy, swX - 2.0F, swY - 2.0F, 32.0F, 18.5F);
+            NanoUiRenderer.drawPillSwitch(swX, swY, 28.0F, 14.5F, anim, swHov || hov, theme, alpha);
 
-        if (hoveredIdx != this.lastHoveredCard) {
-            if (hoveredIdx >= 0) {
-                MashAudioEngine.playHover();
+            // Icône engrenage discrète en bas à droite
+            float gearX = cx + cardW - 28.0F;
+            float gearY = cy + 36.0F;
+            boolean gearHov = hov && NanoUiRenderer.inside(dmx, dmy, gearX - 2.0F, gearY - 2.0F, 22.0F, 22.0F);
+            if (gearHov || inspected) {
+                NanoUiRenderer.drawRoundedRect(
+                        gearX, gearY, 18.0F, 18.0F, 5.0F,
+                        NanoUiRenderer.mulAlpha(inspected ? theme.accentSoft : theme.pillBg, alpha),
+                        NanoUiRenderer.mulAlpha(inspected ? theme.cardBorderActive : theme.cardBorder, alpha),
+                        1.0F
+                );
             }
-            this.lastHoveredCard = hoveredIdx;
+            int gearCol = inspected ? theme.accent : (gearHov ? theme.textPrimary : theme.textMuted);
+            NanoUiRenderer.drawGearIcon(gearX + 9.0F, gearY + 9.0F, 9.5F, NanoUiRenderer.mulAlpha(gearCol, alpha));
         }
 
         if (gridMaxScroll > 4.0F) {
-            float sbTrackX = gx + gw + 1.0F;
+            float sbTrackX = gx + gw + 3.0F;
             float thumbH = Math.max(24.0F, gh * (gh / (contentH + 1.0F)));
             float thumbY = gy + (gh - thumbH) * (gridScroll / gridMaxScroll);
-            NanoUiRenderer.drawRoundedRect(sbTrackX, thumbY, 3.0F, thumbH, 1.5F, NanoUiRenderer.mulAlpha(0x66F5B85C, alpha), 0, 0.0F);
+            NanoUiRenderer.drawRoundedRect(
+                    sbTrackX, thumbY, 2.8F, thumbH, 1.4F,
+                    NanoUiRenderer.mulAlpha(theme.cardBorderHover, alpha), 0, 0.0F
+            );
         }
         NanoUiRenderer.endBatch();
 
+        // Titres des cartes
         boldSmallF.beginBatch();
         for (int i = startIdx; i < endIdx; i++) {
             int col = i % cols;
@@ -952,18 +1280,20 @@ public class GuiMashClientMenu extends GuiScreen {
                 continue;
             }
             MashModule m = filteredModules.get(i);
-            String title = boldSmallF.trimToWidth(m.getDisplayName(), cardW - 134.0F);
-            boldSmallF.drawString(title, cx + 44.0F, cy + 11.0F, NanoUiRenderer.mulAlpha(m.isEnabled() ? 0xFFFFFFFF : 0xFFD8DFEC, alpha));
+            int titleCol = m.isEnabled() ? theme.textPrimary : theme.textSecondary;
+            String title = boldSmallF.trimToWidth(m.getDisplayName(), cardW - 76.0F);
+            boldSmallF.drawString(title, cx + 31.0F, cy + 13.5F, NanoUiRenderer.mulAlpha(titleCol, alpha));
         }
         boldSmallF.endBatch();
 
         if (total == 0) {
             bodyF.drawCentered(
-                    (PureFPSConfig.isEnglish() ? "No results for \"" : "Aucun résultat pour \"") + searchQuery + "\"",
-                    gx + gw * 0.5F, gy + gh * 0.44F, NanoUiRenderer.mulAlpha(0xFF949CB0, alpha), false
+                    (PureFPSConfig.isEnglish() ? "No mods matching \"" : "Aucun résultat pour \"") + searchQuery + "\"",
+                    gx + gw * 0.5F, gy + gh * 0.44F, NanoUiRenderer.mulAlpha(theme.textMuted, alpha), false
             );
         }
 
+        // Descriptions discrètes en bas à gauche
         smallF.beginBatch();
         for (int i = startIdx; i < endIdx; i++) {
             int col = i % cols;
@@ -974,10 +1304,12 @@ public class GuiMashClientMenu extends GuiScreen {
                 continue;
             }
             MashModule m = filteredModules.get(i);
-            String desc = smallF.trimToWidth(m.getDescription(), cardW - 134.0F);
-            smallF.drawString(desc, cx + 44.0F, cy + 28.0F, NanoUiRenderer.mulAlpha(0xFF848EA4, alpha));
+            String desc = smallF.trimToWidth(m.getDescription(), cardW - 44.0F);
+            smallF.drawString(desc, cx + 12.0F, cy + 40.5F, NanoUiRenderer.mulAlpha(theme.textMuted, alpha));
         }
         smallF.endBatch();
+
+        return hoveredIdx;
     }
 
     private void renderSubSettingsInspector(
@@ -988,6 +1320,8 @@ public class GuiMashClientMenu extends GuiScreen {
             float dmx,
             float dmy,
             float alpha,
+            float dt,
+            UiThemePalette theme,
             SmoothFontRenderer cardTitleF,
             SmoothFontRenderer smallF
     ) {
@@ -996,51 +1330,56 @@ public class GuiMashClientMenu extends GuiScreen {
             return;
         }
 
-        boolean interactive = alpha > 0.72F;
+        boolean interactive = alpha > 0.72F && !this.themePopoverOpen;
         boolean isCrosshair = (mod == MashModules.MOD_CROSSHAIR);
         float headerBlockH = isCrosshair ? 108.0F : 66.0F;
         float listY = iy + headerBlockH;
         float listH = ih - headerBlockH - 38.0F;
 
         NanoUiRenderer.beginBatch();
-        NanoUiRenderer.drawCompactSwitch(
-                ix + iw - 64.0F, iy + 11.5F, mod.isEnabled(),
-                interactive && NanoUiRenderer.inside(dmx, dmy, ix + iw - 66.0F, iy + 9.0F, 32.0F, 20.0F), alpha
-        );
+        float swAnim = stepSwitchAnim("insp:" + mod.getId(), mod.isEnabled(), dt);
+        boolean swHov = interactive && NanoUiRenderer.inside(dmx, dmy, ix + iw - 66.0F, iy + 9.0F, 32.0F, 20.0F);
+        NanoUiRenderer.drawPillSwitch(ix + iw - 64.0F, iy + 11.5F, 28.0F, 14.5F, swAnim, swHov, theme, alpha);
+
         boolean clsHov = interactive && NanoUiRenderer.inside(dmx, dmy, ix + iw - 28.0F, iy + 8.0F, 22.0F, 22.0F);
         NanoUiRenderer.drawRoundedRect(
-                ix + iw - 28.0F, iy + 8.0F, 22.0F, 22.0F, 11.0F,
-                NanoUiRenderer.mulAlpha(clsHov ? 0xDD3A1820 : 0xFF141824, alpha),
-                NanoUiRenderer.mulAlpha(clsHov ? 0x88F87171 : 0x28FFFFFF, alpha), 1.0F
+                ix + iw - 28.0F, iy + 8.0F, 22.0F, 22.0F, 6.0F,
+                NanoUiRenderer.mulAlpha(clsHov ? NanoUiRenderer.withAlpha(theme.danger, 0x26) : theme.pillBg, alpha),
+                NanoUiRenderer.mulAlpha(clsHov ? NanoUiRenderer.withAlpha(theme.danger, 0x88) : theme.cardBorder, alpha),
+                1.0F
         );
-        NanoUiRenderer.drawCloseIcon(ix + iw - 17.0F, iy + 19.0F, 9.0F, NanoUiRenderer.mulAlpha(clsHov ? 0xFFFFB4B4 : 0xFFB8C0D4, alpha));
+        NanoUiRenderer.drawCloseIcon(ix + iw - 17.0F, iy + 19.0F, 8.5F,
+                NanoUiRenderer.mulAlpha(clsHov ? theme.danger : theme.textSecondary, alpha));
 
         if (isCrosshair) {
             float prevX = ix + 12.0F;
             float prevY = iy + 64.0F;
             float prevW = iw - 20.0F;
             float prevH = 36.0F;
-            NanoUiRenderer.drawRoundedRect(prevX, prevY, prevW, prevH, 7.5F, NanoUiRenderer.mulAlpha(0xFF0E121C, alpha), NanoUiRenderer.mulAlpha(0x28FFFFFF, alpha), 1.0F);
+            NanoUiRenderer.drawRoundedRect(prevX, prevY, prevW, prevH, 7.0F,
+                    NanoUiRenderer.mulAlpha(theme.inputBg, alpha),
+                    NanoUiRenderer.mulAlpha(theme.cardBorder, alpha), 1.0F);
             drawMiniCrosshairPreview(prevX + prevW * 0.5F, prevY + prevH * 0.5F, alpha);
         }
 
-        NanoUiRenderer.drawLine(ix + 12.0F, listY - 3.0F, ix + iw - 8.0F, listY - 3.0F, 1.0F, NanoUiRenderer.mulAlpha(0x1EFFFFFF, alpha));
+        NanoUiRenderer.drawLine(ix + 12.0F, listY - 3.0F, ix + iw - 8.0F, listY - 3.0F, 1.0F,
+                NanoUiRenderer.mulAlpha(theme.shellBorder, alpha));
         NanoUiRenderer.endBatch();
 
         cardTitleF.drawString(
                 cardTitleF.trimToWidth(mod.getDisplayName(), iw - 84.0F),
-                ix + 12.0F, iy + 9.5F, NanoUiRenderer.mulAlpha(0xFFFFDF9E, alpha)
+                ix + 12.0F, iy + 9.5F, NanoUiRenderer.mulAlpha(theme.textPrimary, alpha)
         );
         String subLine = PureFPSConfig.isEnglish()
                 ? (mod.getCategory().getDisplayName() + (mod.isHudWidget() ? "  \u00B7  HUD Widget" : "  \u00B7  Module"))
                 : (mod.getEnglishName() + "  \u00B7  " + mod.getCategory().getDisplayName());
         smallF.drawString(
                 smallF.trimToWidth(subLine, iw - 84.0F),
-                ix + 12.0F, iy + 27.5F, NanoUiRenderer.mulAlpha(0xFFC89B54, alpha)
+                ix + 12.0F, iy + 27.5F, NanoUiRenderer.mulAlpha(theme.textSecondary, alpha)
         );
         smallF.drawString(
                 smallF.trimToWidth(mod.getDescription(), iw - 20.0F),
-                ix + 12.0F, iy + 43.5F, NanoUiRenderer.mulAlpha(0xFF8E97AC, alpha)
+                ix + 12.0F, iy + 43.5F, NanoUiRenderer.mulAlpha(theme.textMuted, alpha)
         );
 
         List<MashSetting> settings = mod.getSettings();
@@ -1062,9 +1401,11 @@ public class GuiMashClientMenu extends GuiScreen {
             if (curY + rowH >= listY - 4.0F && curY <= listY + listH + 4.0F) {
                 NanoUiRenderer.drawRoundedRect(
                         ix + 12.0F, curY, iw - 18.0F, rowH - 5.0F, 7.0F,
-                        NanoUiRenderer.mulAlpha(0xFF0E111B, alpha), NanoUiRenderer.mulAlpha(0x1DFFFFFF, alpha), 1.0F
+                        NanoUiRenderer.mulAlpha(theme.cardBg, alpha),
+                        NanoUiRenderer.mulAlpha(theme.cardBorder, alpha),
+                        1.0F
                 );
-                drawSettingShapes(s, ix + 12.0F, curY, iw - 18.0F, dmx, dmy, alpha);
+                drawSettingShapes(s, ix + 12.0F, curY, iw - 18.0F, dmx, dmy, alpha, dt, theme);
             }
             curY += rowH;
         }
@@ -1076,7 +1417,7 @@ public class GuiMashClientMenu extends GuiScreen {
             MashSetting s = settings.get(i);
             float rowH = getSettingRowHeight(s);
             if (curY + rowH >= listY - 4.0F && curY <= listY + listH + 4.0F) {
-                drawSettingLabels(smallF, s, ix + 12.0F, curY, iw - 18.0F, alpha);
+                drawSettingLabels(smallF, s, ix + 12.0F, curY, iw - 18.0F, alpha, theme);
             }
             curY += rowH;
         }
@@ -1087,17 +1428,17 @@ public class GuiMashClientMenu extends GuiScreen {
         boolean resetHov = interactive && NanoUiRenderer.inside(dmx, dmy, ix + 12.0F, resetY, iw - 18.0F, 25.0F);
         NanoUiRenderer.beginBatch();
         NanoUiRenderer.drawRoundedRect(
-                ix + 12.0F, resetY, iw - 18.0F, 25.0F, 7.0F,
-                NanoUiRenderer.mulAlpha(resetHov ? 0xFF281720 : 0xFF101420, alpha),
-                NanoUiRenderer.mulAlpha(resetHov ? 0x88F87171 : 0x24FFFFFF, alpha),
+                ix + 12.0F, resetY, iw - 18.0F, 25.0F, 6.5F,
+                NanoUiRenderer.mulAlpha(resetHov ? NanoUiRenderer.withAlpha(theme.danger, 0x22) : theme.pillBg, alpha),
+                NanoUiRenderer.mulAlpha(resetHov ? NanoUiRenderer.withAlpha(theme.danger, 0x88) : theme.cardBorder, alpha),
                 1.0F
         );
         NanoUiRenderer.endBatch();
 
         smallF.drawCentered(
-                PureFPSConfig.isEnglish() ? "Reset" : "Réinit.",
+                PureFPSConfig.isEnglish() ? "Reset defaults" : "Réinitialiser",
                 ix + 12.0F + (iw - 18.0F) * 0.5F, resetY + 7.5F,
-                NanoUiRenderer.mulAlpha(resetHov ? 0xFFFFB4B4 : 0xFFA2AABF, alpha), false
+                NanoUiRenderer.mulAlpha(resetHov ? theme.danger : theme.textSecondary, alpha), false
         );
     }
 
@@ -1137,34 +1478,50 @@ public class GuiMashClientMenu extends GuiScreen {
         return 36.0F;
     }
 
-    private void drawSettingShapes(MashSetting s, float rx, float ry, float rw, float dmx, float dmy, float alpha) {
+    private void drawSettingShapes(
+            MashSetting s,
+            float rx,
+            float ry,
+            float rw,
+            float dmx,
+            float dmy,
+            float alpha,
+            float dt,
+            UiThemePalette theme
+    ) {
         if (s instanceof MashSetting.BooleanSetting) {
             MashSetting.BooleanSetting bs = (MashSetting.BooleanSetting) s;
-            NanoUiRenderer.drawCompactSwitch(rx + rw - 36.0F, ry + 8.0F, bs.get(), NanoUiRenderer.inside(dmx, dmy, rx, ry, rw, 31.0F), alpha);
+            float anim = stepSwitchAnim("set:" + (inspectedModule != null ? inspectedModule.getId() : "") + ":" + bs.getId(), bs.get(), dt);
+            NanoUiRenderer.drawPillSwitch(
+                    rx + rw - 36.0F, ry + 8.0F, 28.0F, 14.5F, anim,
+                    NanoUiRenderer.inside(dmx, dmy, rx, ry, rw, 31.0F), theme, alpha
+            );
         } else if (s instanceof MashSetting.NumberSetting) {
             MashSetting.NumberSetting ns = (MashSetting.NumberSetting) s;
             float sx = rx + 10.0F;
             float sw = rw - 20.0F;
             boolean hov = NanoUiRenderer.inside(dmx, dmy, sx - 4.0F, ry + 21.0F, sw + 8.0F, 16.0F);
-            NanoUiRenderer.drawSlider(sx, ry + 27.5F, sw, ns.getFraction(), NanoUiRenderer.mulAlpha(0xFFEBB65B, alpha), hov || activeDraggingSlider == ns);
+            NanoUiRenderer.drawSlider(sx, ry + 27.5F, sw, ns.getFraction(),
+                    NanoUiRenderer.mulAlpha(theme.accent, alpha), hov || activeDraggingSlider == ns);
         } else if (s instanceof MashSetting.ModeSetting) {
-            float pillW = Math.min(126.0F, rw * 0.46F);
+            float pillW = Math.min(122.0F, rw * 0.46F);
             float pillX = rx + rw - pillW - 8.0F;
             boolean hov = NanoUiRenderer.inside(dmx, dmy, pillX, ry + 5.0F, pillW, 21.0F);
             NanoUiRenderer.drawRoundedRect(
                     pillX, ry + 5.0F, pillW, 21.0F, 5.5F,
-                    NanoUiRenderer.mulAlpha(hov ? 0xFF1B2030 : 0xFF141824, alpha),
-                    NanoUiRenderer.mulAlpha(0x44F5B85C, alpha), 1.0F
+                    NanoUiRenderer.mulAlpha(hov ? theme.cardBgHover : theme.pillBg, alpha),
+                    NanoUiRenderer.mulAlpha(hov ? theme.cardBorderHover : theme.cardBorder, alpha),
+                    1.0F
             );
         } else if (s instanceof MashSetting.KeybindSetting) {
             MashSetting.KeybindSetting ks = (MashSetting.KeybindSetting) s;
             boolean listening = listeningKeybind == ks;
-            float pillW = 86.0F;
+            float pillW = 84.0F;
             float pillX = rx + rw - pillW - 8.0F;
             NanoUiRenderer.drawRoundedRect(
                     pillX, ry + 5.0F, pillW, 21.0F, 5.5F,
-                    NanoUiRenderer.mulAlpha(listening ? 0x44F5B85C : 0xFF141824, alpha),
-                    NanoUiRenderer.mulAlpha(listening ? 0xEEF5B85C : 0x2CFFFFFF, alpha),
+                    NanoUiRenderer.mulAlpha(listening ? theme.accentSoft : theme.pillBg, alpha),
+                    NanoUiRenderer.mulAlpha(listening ? theme.accent : theme.cardBorder, alpha),
                     1.0F
             );
         } else if (s instanceof MashSetting.ColorSetting) {
@@ -1173,51 +1530,71 @@ public class GuiMashClientMenu extends GuiScreen {
             float chX = rx + rw - 84.0F;
             NanoUiRenderer.drawRoundedRect(
                     chX, ry + 5.5F, 48.0F, 20.0F, 5.5F,
-                    NanoUiRenderer.mulAlpha(cs.isChroma() ? 0x38F5B85C : 0xFF141824, alpha),
-                    NanoUiRenderer.mulAlpha(cs.isChroma() ? 0xAAF5B85C : 0x24FFFFFF, alpha),
+                    NanoUiRenderer.mulAlpha(cs.isChroma() ? theme.accentSoft : theme.pillBg, alpha),
+                    NanoUiRenderer.mulAlpha(cs.isChroma() ? theme.accent : theme.cardBorder, alpha),
                     1.0F
             );
-            NanoUiRenderer.drawRoundedRect(rx + rw - 30.0F, ry + 5.5F, 20.0F, 20.0F, 5.5F, resolved, NanoUiRenderer.mulAlpha(0x88FFFFFF, alpha), 1.0F);
+            NanoUiRenderer.drawRoundedRect(
+                    rx + rw - 30.0F, ry + 5.5F, 20.0F, 20.0F, 5.5F,
+                    resolved, NanoUiRenderer.mulAlpha(theme.cardBorderHover, alpha), 1.0F
+            );
 
             if (expandedColorSetting == cs) {
                 float bx = rx + 10.0F;
                 float bw = rw - 20.0F;
                 int pureHue = Color.HSBtoRGB(cs.getHue(), 1.0F, 1.0F) | 0xFF000000;
                 NanoUiRenderer.drawSlider(bx, ry + 40.0F, bw, cs.getHue(), NanoUiRenderer.mulAlpha(pureHue, alpha), activeColorDragChannel == 0);
-                NanoUiRenderer.drawSlider(bx, ry + 59.0F, bw, cs.getSaturation(), NanoUiRenderer.mulAlpha(0xFF38BDF8, alpha), activeColorDragChannel == 1);
-                NanoUiRenderer.drawSlider(bx, ry + 78.0F, bw, cs.getBrightness(), NanoUiRenderer.mulAlpha(0xFFEBB65B, alpha), activeColorDragChannel == 2);
-                NanoUiRenderer.drawSlider(bx, ry + 97.0F, bw, cs.getAlpha() / 255.0F, NanoUiRenderer.mulAlpha(0xFFE2E8F0, alpha), activeColorDragChannel == 3);
+                NanoUiRenderer.drawSlider(bx, ry + 59.0F, bw, cs.getSaturation(), NanoUiRenderer.mulAlpha(theme.accent, alpha), activeColorDragChannel == 1);
+                NanoUiRenderer.drawSlider(bx, ry + 78.0F, bw, cs.getBrightness(), NanoUiRenderer.mulAlpha(theme.textPrimary, alpha), activeColorDragChannel == 2);
+                NanoUiRenderer.drawSlider(bx, ry + 97.0F, bw, cs.getAlpha() / 255.0F, NanoUiRenderer.mulAlpha(theme.textSecondary, alpha), activeColorDragChannel == 3);
             }
         }
     }
 
-    private void drawSettingLabels(SmoothFontRenderer smallF, MashSetting s, float rx, float ry, float rw, float alpha) {
+    private void drawSettingLabels(
+            SmoothFontRenderer smallF,
+            MashSetting s,
+            float rx,
+            float ry,
+            float rw,
+            float alpha,
+            UiThemePalette theme
+    ) {
         if (s instanceof MashSetting.BooleanSetting) {
-            smallF.drawString(smallF.trimToWidth(s.getName(), rw - 52.0F), rx + 10.0F, ry + 10.0F, NanoUiRenderer.mulAlpha(0xFFECEFF6, alpha));
+            smallF.drawString(smallF.trimToWidth(s.getName(), rw - 52.0F), rx + 10.0F, ry + 10.0F,
+                    NanoUiRenderer.mulAlpha(theme.textPrimary, alpha));
         } else if (s instanceof MashSetting.NumberSetting) {
             MashSetting.NumberSetting ns = (MashSetting.NumberSetting) s;
             String val = ns.formatValue();
             float vw = smallF.getStringWidth(val);
-            smallF.drawString(smallF.trimToWidth(s.getName(), rw - vw - 24.0F), rx + 10.0F, ry + 7.5F, NanoUiRenderer.mulAlpha(0xFFECEFF6, alpha));
-            smallF.drawString(val, rx + rw - vw - 10.0F, ry + 7.5F, NanoUiRenderer.mulAlpha(0xFFFFDF9E, alpha));
+            smallF.drawString(smallF.trimToWidth(s.getName(), rw - vw - 24.0F), rx + 10.0F, ry + 7.5F,
+                    NanoUiRenderer.mulAlpha(theme.textPrimary, alpha));
+            smallF.drawString(val, rx + rw - vw - 10.0F, ry + 7.5F,
+                    NanoUiRenderer.mulAlpha(theme.accent, alpha));
         } else if (s instanceof MashSetting.ModeSetting) {
             MashSetting.ModeSetting ms = (MashSetting.ModeSetting) s;
-            float pillW = Math.min(126.0F, rw * 0.46F);
+            float pillW = Math.min(122.0F, rw * 0.46F);
             float pillX = rx + rw - pillW - 8.0F;
-            smallF.drawString(smallF.trimToWidth(s.getName(), rw - pillW - 20.0F), rx + 10.0F, ry + 10.0F, NanoUiRenderer.mulAlpha(0xFFECEFF6, alpha));
-            smallF.drawCentered(smallF.trimToWidth(ms.getMode(), pillW - 10.0F), pillX + pillW * 0.5F, ry + 10.0F, NanoUiRenderer.mulAlpha(0xFFFFDF9E, alpha), false);
+            smallF.drawString(smallF.trimToWidth(s.getName(), rw - pillW - 20.0F), rx + 10.0F, ry + 10.0F,
+                    NanoUiRenderer.mulAlpha(theme.textPrimary, alpha));
+            smallF.drawCentered(smallF.trimToWidth(ms.getMode(), pillW - 10.0F), pillX + pillW * 0.5F, ry + 10.0F,
+                    NanoUiRenderer.mulAlpha(theme.textPrimary, alpha), false);
         } else if (s instanceof MashSetting.KeybindSetting) {
             MashSetting.KeybindSetting ks = (MashSetting.KeybindSetting) s;
             boolean listening = listeningKeybind == ks;
-            float pillW = 86.0F;
+            float pillW = 84.0F;
             float pillX = rx + rw - pillW - 8.0F;
-            smallF.drawString(smallF.trimToWidth(s.getName(), rw - pillW - 20.0F), rx + 10.0F, ry + 10.0F, NanoUiRenderer.mulAlpha(0xFFECEFF6, alpha));
+            smallF.drawString(smallF.trimToWidth(s.getName(), rw - pillW - 20.0F), rx + 10.0F, ry + 10.0F,
+                    NanoUiRenderer.mulAlpha(theme.textPrimary, alpha));
             String txt = listening ? (PureFPSConfig.isEnglish() ? "Press key..." : "Touche...") : ks.getDisplayString();
-            smallF.drawCentered(txt, pillX + pillW * 0.5F, ry + 10.0F, NanoUiRenderer.mulAlpha(listening ? 0xFFFFF4DC : 0xFFECEFF6, alpha), false);
+            smallF.drawCentered(txt, pillX + pillW * 0.5F, ry + 10.0F,
+                    NanoUiRenderer.mulAlpha(listening ? theme.accent : theme.textPrimary, alpha), false);
         } else if (s instanceof MashSetting.ColorSetting) {
             MashSetting.ColorSetting cs = (MashSetting.ColorSetting) s;
-            smallF.drawString(smallF.trimToWidth(s.getName(), rw - 98.0F), rx + 10.0F, ry + 10.0F, NanoUiRenderer.mulAlpha(0xFFECEFF6, alpha));
-            smallF.drawCentered("Chroma", rx + rw - 60.0F, ry + 10.0F, NanoUiRenderer.mulAlpha(cs.isChroma() ? 0xFFFFDF9E : 0xFF8E96AA, alpha), false);
+            smallF.drawString(smallF.trimToWidth(s.getName(), rw - 98.0F), rx + 10.0F, ry + 10.0F,
+                    NanoUiRenderer.mulAlpha(theme.textPrimary, alpha));
+            smallF.drawCentered("Chroma", rx + rw - 60.0F, ry + 10.0F,
+                    NanoUiRenderer.mulAlpha(cs.isChroma() ? theme.accent : theme.textMuted, alpha), false);
         }
     }
 
@@ -1228,11 +1605,12 @@ public class GuiMashClientMenu extends GuiScreen {
             listeningKeybind.setKeyCode(-100 + mouseButton);
             listeningKeybind = null;
             MashModules.saveAsyncIfDirty();
-            playClick();
+            MashAudioEngine.playClick();
             return;
         }
         listeningKeybind = null;
 
+        UiThemePalette theme = UiThemePalette.current();
         float dw = NanoUiRenderer.desktopWidth(this.mc);
         float dh = NanoUiRenderer.desktopHeight(this.mc);
         float dmx = NanoUiRenderer.desktopEventMouseX(this.mc);
@@ -1244,7 +1622,7 @@ public class GuiMashClientMenu extends GuiScreen {
             float by = HUD_BAR_Y;
             if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, bx + 5.0F, by + 4.0F, HUD_DONE_BTN_W, 26.0F)) {
                 exitHudCanvasMode();
-                playClick();
+                MashAudioEngine.playClick();
                 return;
             }
             if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, bx + HUD_BAR_W - HUD_SNAP_BTN_W - 5.0F, by + 4.0F, HUD_SNAP_BTN_W, 26.0F)) {
@@ -1263,31 +1641,39 @@ public class GuiMashClientMenu extends GuiScreen {
         }
 
         boolean tabPeek = Keyboard.isKeyDown(Keyboard.KEY_TAB);
-        float px = panelX;
-        float py = panelY;
-        float pw = panelW;
-        float ph = panelH;
-        float subY = py + TOP_BAR_H;
-        float closeBtnX = px + pw - 38.0F;
+        SmoothFontRenderer smallF = SmoothFontRenderer.uiSmall();
+        SmoothFontRenderer boldSmallF = SmoothFontRenderer.uiBoldSmall();
+        computeTopBarLayout(smallF, boldSmallF, theme);
+        computeFooterLayout(smallF);
 
-        if (!tabPeek && inspectedModule != null) {
-            if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, closeBtnX, py + 11.0F, 24.0F, 24.0F)) {
-                playClick();
-                this.mc.displayGuiScreen(this.parentScreen);
+        // Gestion prioritaire du popover de sélection de thème
+        if (!tabPeek && this.themePopoverOpen) {
+            float popX = getThemePopoverX();
+            float popY = getThemePopoverY();
+            float popH = getThemePopoverH();
+            if (NanoUiRenderer.inside(dmx, dmy, popX, popY, POPOVER_W, popH)) {
+                if (mouseButton == 0) {
+                    UiThemePalette[] all = UiThemePalette.ALL;
+                    for (int i = 0; i < all.length; i++) {
+                        float ry = popY + POPOVER_PAD + i * POPOVER_ROW_H;
+                        if (NanoUiRenderer.inside(dmx, dmy, popX + POPOVER_PAD, ry, POPOVER_W - POPOVER_PAD * 2.0F, POPOVER_ROW_H)) {
+                            PureFPSConfig.uiTheme = all[i].id;
+                            PureFPSConfig.markDirty();
+                            PureFPSConfig.saveNowIfDirty();
+                            this.themePopoverOpen = false;
+                            MashAudioEngine.playToggle(true);
+                            return;
+                        }
+                    }
+                }
                 return;
             }
-            if (isInsideInspector(dmx, dmy)) {
-                handleInspectorClick(dmx, dmy, mouseButton, prevListening);
-                return;
-            }
-            openInspector(null);
-            this.searchFocused = false;
-            playClick();
+            this.themePopoverOpen = false;
+            MashAudioEngine.playClick();
             return;
         }
 
-        boolean overStudio = !tabPeek && NanoUiRenderer.inside(dmx, dmy, panelX, panelY, panelW, panelH);
-
+        boolean overStudio = !tabPeek && NanoUiRenderer.inside(dmx, dmy, this.panelX, this.panelY, this.panelW, this.panelH);
         if (!overStudio) {
             this.searchFocused = false;
             if (handleHudCanvasClick(mouseX, mouseY, mouseButton)) {
@@ -1297,86 +1683,123 @@ public class GuiMashClientMenu extends GuiScreen {
             return;
         }
 
-        if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, closeBtnX, py + 11.0F, 24.0F, 24.0F)) {
-            playClick();
-            this.mc.displayGuiScreen(this.parentScreen);
+        float py = this.panelY;
+        float ctrlY = py + 9.0F;
+        float ctrlH = 26.0F;
+
+        // Bouton fermer ×
+        if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, this.tbCloseX, ctrlY + 1.0F, 24.0F, 24.0F)) {
+            closeMenu();
             return;
         }
 
-        SmoothFontRenderer smallF = SmoothFontRenderer.uiSmall();
-        float tabsTotalW = computeTabWidths(smallF);
-        float tabsPillX = closeBtnX - tabsTotalW - 10.0F;
-        float curTabX = tabsPillX + 4.0F;
+        // Bouton sélecteur de thème (clic gauche : ouvre popover ; clic droit : cycle rapide)
+        if (NanoUiRenderer.inside(dmx, dmy, this.tbThemeX, ctrlY, this.tbThemeW, ctrlH)) {
+            this.searchFocused = false;
+            if (mouseButton == 1) {
+                UiThemePalette.nextTheme();
+                PureFPSConfig.save();
+                MashAudioEngine.playToggle(true);
+            } else if (mouseButton == 0) {
+                this.themePopoverOpen = !this.themePopoverOpen;
+                MashAudioEngine.playClick();
+            }
+            return;
+        }
+
+        // Bouton Edit HUD
+        if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, this.tbEditHudX, ctrlY, this.tbEditHudW, ctrlH)) {
+            this.hudCanvasMode = true;
+            this.searchFocused = false;
+            this.themePopoverOpen = false;
+            openInspector(null);
+            MashAudioEngine.playClick();
+            return;
+        }
+
+        // Champ de recherche (et bouton effacer ×)
+        if (!this.searchQuery.isEmpty() && mouseButton == 0
+                && NanoUiRenderer.inside(dmx, dmy, this.tbSearchX + this.tbSearchW - 21.0F, ctrlY + 4.0F, 18.0F, 18.0F)) {
+            clearSearchQuery(true);
+            MashAudioEngine.playClick();
+            return;
+        }
+        if (NanoUiRenderer.inside(dmx, dmy, this.tbSearchX, ctrlY, this.tbSearchW, ctrlH)) {
+            this.searchFocused = true;
+            if (mouseButton == 1) {
+                clearSearchQuery(true);
+            }
+            MashAudioEngine.playClick();
+            return;
+        }
+        this.searchFocused = false;
+
+        // Onglets pilules horizontaux
+        float tabY = py + 10.0F;
         for (int i = 0; i < NAV_TABS.length; i++) {
-            float tw = tabWidthsScratch[i];
-            if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, curTabX, py + 11.0F, tw, 24.0F)) {
+            if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, this.tabXScratch[i], tabY, this.tabWScratch[i], 24.0F)) {
                 this.currentTab = NAV_TABS[i];
                 rebuildFilteredList();
-                playClick();
+                MashAudioEngine.playClick();
                 return;
             }
-            curTabX += tw;
         }
 
-        float hudBtnW = 106.0F;
-        float hudBtnX = px + pw - hudBtnW - 18.0F;
-        float hudBtnY = subY + 8.0F;
-        if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, hudBtnX, hudBtnY, hudBtnW, 30.0F)) {
-            hudCanvasMode = true;
-            searchFocused = false;
-            openInspector(null);
-            playClick();
-            return;
-        }
-
-        float searchW = 276.0F;
-        float searchX = hudBtnX - searchW - 8.0F;
-        float searchY = subY + 8.0F;
-        if (!searchQuery.isEmpty() && mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, searchX + searchW - 24.0F, searchY + 5.0F, 20.0F, 20.0F)) {
-            clearSearchQuery(true);
-            playClick();
-            return;
-        }
-        this.searchFocused = NanoUiRenderer.inside(dmx, dmy, searchX, searchY, searchW, 30.0F);
-        if (this.searchFocused && mouseButton == 1) {
-            clearSearchQuery(true);
-            return;
-        }
-
-        float footY = py + ph - FOOTER_H;
-        float fpW = 68.0F;
+        // Pied de page : profils rapides (markDirty + saveNow), Disable all, langue
+        float footY = py + this.panelH - FOOTER_H;
+        float footBtnY = footY + 7.0F;
+        float footBtnH = 20.0F;
         for (int i = 0; i < 3; i++) {
-            float bx = px + 21.0F + i * (fpW + 2.0F);
-            if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, bx, footY + 7.5F, fpW, 21.0F)) {
+            if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, this.ftProfileX[i], footBtnY, this.ftProfileW[i], footBtnH)) {
                 PureFPSConfig.applyProfile(FOOTER_PROFILES[i], true);
+                PureFPSConfig.markDirty();
+                PureFPSConfig.saveNowIfDirty();
                 MashModules.syncFromPureConfig();
-                playClick();
+                MashModules.markDirty();
+                MashModules.saveNow();
+                MashAudioEngine.playClick();
                 return;
             }
         }
-        float snapPillX = px + 240.0F;
-        if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, snapPillX, footY + 5.0F, 126.0F, 26.0F)) {
-            magneticSnapEnabled = !magneticSnapEnabled;
-            MashAudioEngine.playToggle(magneticSnapEnabled);
+
+        if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, this.ftDisableX, footBtnY, this.ftDisableW, footBtnH)) {
+            List<MashModule> allMods = MashModules.getAll();
+            for (int i = 0; i < allMods.size(); i++) {
+                MashModule m = allMods.get(i);
+                if (m.isEnabled()) {
+                    m.setEnabled(false);
+                }
+            }
+            this.selectedHud = null;
+            MashModules.markDirty();
+            MashModules.saveNow();
+            PureFPSConfig.saveNowIfDirty();
+            MashAudioEngine.playToggle(false);
             return;
         }
-        float langPillX = snapPillX + 132.0F;
-        if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, langPillX, footY + 5.0F, 72.0F, 26.0F)) {
+
+        if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, this.ftLangX, footBtnY, this.ftLangW, footBtnH)) {
             PureFPSConfig.language = PureFPSConfig.isEnglish() ? "fr" : "en";
             MashModules.syncRuntimeFlags();
             PureFPSConfig.markDirty();
-            PureFPSConfig.saveIfDirty();
+            PureFPSConfig.saveNowIfDirty();
             MashAudioEngine.playToggle(PureFPSConfig.isEnglish());
             return;
         }
 
-        float gx = px + 18.0F;
-        float gy = subY + SUB_HEADER_H + 8.0F;
-        float gw = pw - 36.0F;
-        float gh = ph - TOP_BAR_H - SUB_HEADER_H - FOOTER_H - 14.0F;
+        // Inspecteur droit
+        if (this.inspectedModule != null && isInsideInspector(dmx, dmy)) {
+            handleInspectorClick(dmx, dmy, mouseButton, prevListening);
+            return;
+        }
 
+        // Grille des cartes modules (utilise la MÊME géométrie et getGridColumns() que le rendu !)
+        float gx = getGridX();
+        float gy = getGridY();
+        float gw = getGridW();
+        float gh = getGridH();
         if (NanoUiRenderer.inside(dmx, dmy, gx, gy, gw, gh)) {
-            int cols = 3;
+            int cols = getGridColumns();
             float cardW = (gw - CARD_GAP_X * (cols - 1)) / (float) cols;
             float rowStride = CARD_H + CARD_GAP_Y;
 
@@ -1387,24 +1810,25 @@ public class GuiMashClientMenu extends GuiScreen {
                 float cy = gy + row * rowStride - gridScroll;
                 if (NanoUiRenderer.inside(dmx, dmy, cx, cy, cardW, CARD_H)) {
                     MashModule m = filteredModules.get(i);
-                    if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, cx + cardW - 86.0F, cy + 13.0F, 20.0F, 24.0F)) {
-                        m.toggleFavorite();
-                        MashAudioEngine.playToggle(m.isFavorite());
-                        return;
-                    }
-                    boolean gearClick = mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, cx + cardW - 64.0F, cy + 13.0F, 25.0F, 24.0F);
+                    float gearX = cx + cardW - 30.0F;
+                    float gearY = cy + 34.0F;
+                    boolean gearClick = mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, gearX, gearY, 24.0F, 24.0F);
                     if (mouseButton == 1 || gearClick) {
-                        openInspector(m);
-                        if (m.isHudWidget() && m.isEnabled()) {
-                            selectedHud = m;
+                        if (gearClick && this.inspectedModule == m) {
+                            openInspector(null);
+                        } else {
+                            openInspector(m);
+                            if (m.isHudWidget() && m.isEnabled()) {
+                                this.selectedHud = m;
+                            }
                         }
-                        playClick();
+                        MashAudioEngine.playClick();
                         return;
                     }
                     if (mouseButton == 0) {
                         m.toggle();
                         if (m.isHudWidget()) {
-                            selectedHud = m.isEnabled() ? m : null;
+                            this.selectedHud = m.isEnabled() ? m : null;
                         }
                         MashAudioEngine.playToggle(m.isEnabled());
                         return;
@@ -1423,7 +1847,7 @@ public class GuiMashClientMenu extends GuiScreen {
             if (mouseButton == 1) {
                 hudCanvasMode = false;
                 openInspector(hitHud);
-                playClick();
+                MashAudioEngine.playClick();
                 return true;
             }
             if (mouseButton == 0) {
@@ -1440,7 +1864,7 @@ public class GuiMashClientMenu extends GuiScreen {
                     dragOriginX = hitHud.getHudX();
                     dragOriginY = hitHud.getHudY();
                 }
-                playClick();
+                MashAudioEngine.playClick();
                 return true;
             }
         } else if (mouseButton == 0) {
@@ -1455,9 +1879,9 @@ public class GuiMashClientMenu extends GuiScreen {
             return;
         }
         float ix = getInspectorX();
-        float iy = panelY + TOP_BAR_H + SUB_HEADER_H + 4.0F;
-        float iw = INSPECTOR_W - 6.0F;
-        float ih = panelH - TOP_BAR_H - SUB_HEADER_H - FOOTER_H - 8.0F;
+        float iy = panelY + TOP_BAR_H + 4.0F;
+        float iw = INSPECTOR_W - 4.0F;
+        float ih = panelH - TOP_BAR_H - FOOTER_H - 8.0F;
 
         if (btn == 0 && NanoUiRenderer.inside(dmx, dmy, ix + iw - 66.0F, iy + 9.0F, 32.0F, 20.0F)) {
             mod.toggle();
@@ -1466,7 +1890,7 @@ public class GuiMashClientMenu extends GuiScreen {
         }
         if (btn == 0 && NanoUiRenderer.inside(dmx, dmy, ix + iw - 29.0F, iy + 7.0F, 24.0F, 24.0F)) {
             openInspector(null);
-            playClick();
+            MashAudioEngine.playClick();
             return;
         }
         float resetY = iy + ih - 31.0F;
@@ -1478,7 +1902,7 @@ public class GuiMashClientMenu extends GuiScreen {
             this.listeningKeybind = null;
             MashModules.markDirty();
             MashModules.saveAsyncIfDirty();
-            playClick();
+            MashAudioEngine.playClick();
             return;
         }
 
@@ -1510,47 +1934,57 @@ public class GuiMashClientMenu extends GuiScreen {
                     activeSliderX = rx + 10.0F;
                     activeSliderW = rw - 20.0F;
                     ns.setFraction((dmx - activeSliderX) / Math.max(1.0F, activeSliderW));
+                    MashAudioEngine.playClick();
                     return;
                 }
                 if (s instanceof MashSetting.ModeSetting) {
                     MashSetting.ModeSetting ms = (MashSetting.ModeSetting) s;
-                    if (btn == 0) ms.cycleNext();
-                    else if (btn == 1) ms.cyclePrev();
-                    playClick();
+                    if (btn == 0) {
+                        ms.cycleNext();
+                    } else if (btn == 1) {
+                        ms.cyclePrev();
+                    }
+                    MashAudioEngine.playClick();
                     return;
                 }
                 if (s instanceof MashSetting.KeybindSetting && btn == 0) {
                     if (prevListening != s) {
                         listeningKeybind = (MashSetting.KeybindSetting) s;
                     }
-                    playClick();
+                    MashAudioEngine.playClick();
                     return;
                 }
                 if (s instanceof MashSetting.ColorSetting) {
                     MashSetting.ColorSetting cs = (MashSetting.ColorSetting) s;
                     if (btn == 0 && NanoUiRenderer.inside(dmx, dmy, rx + rw - 86.0F, curY + 4.0F, 52.0F, 24.0F)) {
                         cs.setChroma(!cs.isChroma());
-                        playClick();
+                        MashAudioEngine.playToggle(cs.isChroma());
                         return;
                     }
                     if (NanoUiRenderer.inside(dmx, dmy, rx, curY, rw, 31.0F)) {
                         expandedColorSetting = (expandedColorSetting == cs) ? null : cs;
                         activeColorDragChannel = -1;
-                        playClick();
+                        MashAudioEngine.playClick();
                         return;
                     }
                     if (expandedColorSetting == cs && btn == 0) {
                         activeColorBarX = rx + 10.0F;
                         activeColorBarW = rw - 20.0F;
                         int ch = -1;
-                        if (dmy >= curY + 34.0F && dmy < curY + 53.0F) ch = 0;
-                        else if (dmy >= curY + 53.0F && dmy < curY + 72.0F) ch = 1;
-                        else if (dmy >= curY + 72.0F && dmy < curY + 91.0F) ch = 2;
-                        else if (dmy >= curY + 91.0F) ch = 3;
+                        if (dmy >= curY + 34.0F && dmy < curY + 53.0F) {
+                            ch = 0;
+                        } else if (dmy >= curY + 53.0F && dmy < curY + 72.0F) {
+                            ch = 1;
+                        } else if (dmy >= curY + 72.0F && dmy < curY + 91.0F) {
+                            ch = 2;
+                        } else if (dmy >= curY + 91.0F) {
+                            ch = 3;
+                        }
                         if (ch >= 0) {
                             activeColorDragChannel = ch;
                             applyColorSliderFraction(cs, ch,
                                     NanoUiRenderer.clamp01((dmx - activeColorBarX) / Math.max(1.0F, activeColorBarW)));
+                            MashAudioEngine.playClick();
                         }
                         return;
                     }
@@ -1565,10 +1999,15 @@ public class GuiMashClientMenu extends GuiScreen {
         float s = cs.getSaturation();
         float b = cs.getBrightness();
         int a = cs.getAlpha();
-        if (channel == 0) h = frac;
-        else if (channel == 1) s = frac;
-        else if (channel == 2) b = frac;
-        else if (channel == 3) a = Math.round(frac * 255.0F);
+        if (channel == 0) {
+            h = frac;
+        } else if (channel == 1) {
+            s = frac;
+        } else if (channel == 2) {
+            b = frac;
+        } else if (channel == 3) {
+            a = Math.round(frac * 255.0F);
+        }
         cs.setHsbAndAlpha(h, s, b, a);
     }
 
@@ -1587,18 +2026,18 @@ public class GuiMashClientMenu extends GuiScreen {
             if (keyCode == Keyboard.KEY_ESCAPE) {
                 if (!Keyboard.isRepeatEvent()) {
                     listeningKeybind = null;
-                    playClick();
+                    MashAudioEngine.playClick();
                 }
             } else if (keyCode == Keyboard.KEY_BACK || keyCode == Keyboard.KEY_DELETE) {
                 listeningKeybind.setKeyCode(Keyboard.KEY_NONE);
                 listeningKeybind = null;
                 MashModules.saveAsyncIfDirty();
-                playClick();
+                MashAudioEngine.playClick();
             } else if (keyCode > 0) {
                 listeningKeybind.setKeyCode(keyCode);
                 listeningKeybind = null;
                 MashModules.saveAsyncIfDirty();
-                playClick();
+                MashAudioEngine.playClick();
             }
             return;
         }
@@ -1607,79 +2046,87 @@ public class GuiMashClientMenu extends GuiScreen {
             if (Keyboard.isRepeatEvent()) {
                 return;
             }
-            if (expandedColorSetting != null) {
-                expandedColorSetting = null;
-                activeColorDragChannel = -1;
-                playClick();
+            if (this.themePopoverOpen) {
+                this.themePopoverOpen = false;
+                MashAudioEngine.playClick();
                 return;
             }
-            if (inspectedModule != null) {
+            if (this.expandedColorSetting != null) {
+                this.expandedColorSetting = null;
+                this.activeColorDragChannel = -1;
+                MashAudioEngine.playClick();
+                return;
+            }
+            if (this.inspectedModule != null) {
                 openInspector(null);
-                playClick();
+                MashAudioEngine.playClick();
                 return;
             }
-            if (hudCanvasMode) {
+            if (this.hudCanvasMode) {
                 exitHudCanvasMode();
-                playClick();
+                MashAudioEngine.playClick();
                 return;
             }
-            if (!searchQuery.isEmpty()) {
+            if (!this.searchQuery.isEmpty()) {
                 clearSearchQuery(false);
-                playClick();
+                MashAudioEngine.playClick();
                 return;
             }
-            this.mc.displayGuiScreen(this.parentScreen);
+            closeMenu();
             return;
         }
+
         if (keyCode == Keyboard.KEY_RSHIFT) {
             if (!Keyboard.isRepeatEvent()) {
-                this.mc.displayGuiScreen(this.parentScreen);
+                closeMenu();
             }
             return;
         }
 
-        if (!searchFocused && selectedHud != null && selectedHud.isEnabled()) {
+        if (!this.searchFocused && this.selectedHud != null && this.selectedHud.isEnabled()) {
             float step = isShiftKeyDown() ? 5.0F : 1.0F;
             if (keyCode == Keyboard.KEY_LEFT) {
-                selectedHud.setHudPos(Math.max(1.0F, selectedHud.getHudX() - step), selectedHud.getHudY());
+                this.selectedHud.setHudPos(Math.max(1.0F, this.selectedHud.getHudX() - step), this.selectedHud.getHudY());
                 return;
             }
             if (keyCode == Keyboard.KEY_RIGHT) {
-                float maxX = Math.max(1.0F, this.width - selectedHud.getScaledHudW() - 1.0F);
-                selectedHud.setHudPos(Math.min(maxX, selectedHud.getHudX() + step), selectedHud.getHudY());
+                float maxX = Math.max(1.0F, this.width - this.selectedHud.getScaledHudW() - 1.0F);
+                this.selectedHud.setHudPos(Math.min(maxX, this.selectedHud.getHudX() + step), this.selectedHud.getHudY());
                 return;
             }
             if (keyCode == Keyboard.KEY_UP) {
-                selectedHud.setHudPos(selectedHud.getHudX(), Math.max(1.0F, selectedHud.getHudY() - step));
+                this.selectedHud.setHudPos(this.selectedHud.getHudX(), Math.max(1.0F, this.selectedHud.getHudY() - step));
                 return;
             }
             if (keyCode == Keyboard.KEY_DOWN) {
-                float maxY = Math.max(1.0F, this.height - selectedHud.getScaledHudH() - 1.0F);
-                selectedHud.setHudPos(selectedHud.getHudX(), Math.min(maxY, selectedHud.getHudY() + step));
+                float maxY = Math.max(1.0F, this.height - this.selectedHud.getScaledHudH() - 1.0F);
+                this.selectedHud.setHudPos(this.selectedHud.getHudX(), Math.min(maxY, this.selectedHud.getHudY() + step));
                 return;
             }
         }
 
-        if (!hudCanvasMode) {
+        if (!this.hudCanvasMode) {
+            // Raccourci '/' style Opti Client : focus immédiat sur la barre de recherche
+            if (!this.searchFocused && typedChar == '/' && !Keyboard.isRepeatEvent()) {
+                this.themePopoverOpen = false;
+                this.searchFocused = true;
+                MashAudioEngine.playClick();
+                return;
+            }
             if (isCtrlShortcutHeld()) {
                 if (keyCode == Keyboard.KEY_F) {
-                    if (inspectedModule != null) {
-                        openInspector(null);
-                    }
+                    this.themePopoverOpen = false;
                     this.searchFocused = true;
                     if (!Keyboard.isRepeatEvent()) {
-                        playClick();
+                        MashAudioEngine.playClick();
                     }
                     return;
                 }
                 if (keyCode == Keyboard.KEY_A || keyCode == Keyboard.KEY_BACK || keyCode == Keyboard.KEY_DELETE) {
-                    if (inspectedModule != null) {
-                        openInspector(null);
-                    }
-                    if (!searchQuery.isEmpty()) {
+                    if (!this.searchQuery.isEmpty()) {
                         clearSearchQuery(true);
                         if (!Keyboard.isRepeatEvent()) {
-                            playClick();
+                            MashAudioEngine.playClick();
                         }
                     } else {
                         this.searchFocused = true;
@@ -1689,21 +2136,22 @@ public class GuiMashClientMenu extends GuiScreen {
                 return;
             }
             if (keyCode == Keyboard.KEY_BACK) {
-                if ((searchFocused || !Keyboard.isRepeatEvent()) && !searchQuery.isEmpty()) {
-                    searchFocused = true;
-                    searchQuery = searchQuery.substring(0, searchQuery.length() - 1);
+                if ((this.searchFocused || !Keyboard.isRepeatEvent()) && !this.searchQuery.isEmpty()) {
+                    this.searchFocused = true;
+                    this.searchQuery = this.searchQuery.substring(0, this.searchQuery.length() - 1);
                     rebuildFilteredList();
                 }
                 return;
             }
             // Empêche les touches de déplacement maintenues (ZQSD) à l'ouverture du menu RSHIFT d'écrire dans la recherche
-            if (!searchFocused && (Keyboard.isRepeatEvent() || (System.currentTimeMillis() - this.openedAtMs) < 120L)) {
+            if (!this.searchFocused && (Keyboard.isRepeatEvent() || (System.currentTimeMillis() - this.openedAtMs) < 120L)) {
                 return;
             }
             if (ChatAllowedCharacters.isAllowedCharacter(typedChar) && typedChar >= 32) {
-                searchFocused = true;
-                if (searchQuery.length() < 42) {
-                    searchQuery += typedChar;
+                this.themePopoverOpen = false;
+                this.searchFocused = true;
+                if (this.searchQuery.length() < 42) {
+                    this.searchQuery += typedChar;
                     rebuildFilteredList();
                 }
                 return;
@@ -1729,13 +2177,5 @@ public class GuiMashClientMenu extends GuiScreen {
             }
         }
         return null;
-    }
-
-    private float getInspectorX() {
-        return panelX + panelW - INSPECTOR_W;
-    }
-
-    private void playClick() {
-        MashAudioEngine.playClick();
     }
 }

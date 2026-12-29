@@ -685,8 +685,9 @@ public class PureFPSCoreTest {
             java.util.List<dev.purefps.module.MashModule> all = dev.purefps.module.MashModules.getAll();
             java.util.List<dev.purefps.module.MashModule> huds = dev.purefps.module.MashModules.getHudModules();
 
-            assertEquals("MashClient 4.5.7 must expose exactly 205 modules", 205, all.size());
-            assertEquals("MashClient 4.0 must expose 65 draggable HUD widgets", 65, huds.size());
+            assertEquals("MashClient must expose exactly 165 modules (65 HUD + 100 real non-HUD)", 165, all.size());
+            assertEquals("MashClient must expose 65 draggable HUD widgets", 65, huds.size());
+            assertEquals("MashClient must expose 100 real non-HUD modules", 100, all.size() - huds.size());
 
             for (dev.purefps.module.MashModule mod : all) {
                 assertFalse("Every module must have right-click sub-settings: " + mod.getId(), mod.getSettings().isEmpty());
@@ -805,7 +806,7 @@ public class PureFPSCoreTest {
         dev.purefps.module.MashModules.init(tempDir);
 
         java.util.List<dev.purefps.module.MashModule> all = dev.purefps.module.MashModules.getAll();
-        assertEquals(205, all.size());
+        assertEquals(165, all.size());
         for (dev.purefps.module.MashModule mod : all) {
             dev.purefps.module.MashEnglishCatalog.Entry entry = dev.purefps.module.MashEnglishCatalog.lookup(mod.getId());
             assertNotNull("Catalogue anglais manquant pour " + mod.getId(), entry);
@@ -3220,6 +3221,517 @@ public class PureFPSCoreTest {
         lock.readLockCount.set(0);
         assertSame(healed2, mGetWatched.invoke(dw, 16));
         assertEquals(0, lock.readLockCount.get());
+    }
+
+    @Test
+    public void testUiThemePaletteNormalizationAndConfigPersistenceRoundTrip() throws Exception {
+        dev.purefps.client.ui.UiThemePalette[] expectedThemes = {
+                dev.purefps.client.ui.UiThemePalette.CARBON,
+                dev.purefps.client.ui.UiThemePalette.OBSIDIAN_GOLD,
+                dev.purefps.client.ui.UiThemePalette.NORD_SLATE,
+                dev.purefps.client.ui.UiThemePalette.CRIMSON_NOIR,
+                dev.purefps.client.ui.UiThemePalette.EMERALD_MATTE,
+                dev.purefps.client.ui.UiThemePalette.ARCTIC_LIGHT
+        };
+        String[] expectedIds = {
+                "carbon", "obsidian_gold", "nord_slate", "crimson_noir", "emerald_matte", "arctic_light"
+        };
+
+        assertEquals("Expected exactly 6 UI themes", 6, dev.purefps.client.ui.UiThemePalette.ALL.length);
+        java.util.Set<String> seenNames = new java.util.HashSet<String>();
+        for (int i = 0; i < expectedThemes.length; i++) {
+            dev.purefps.client.ui.UiThemePalette pal = dev.purefps.client.ui.UiThemePalette.ALL[i];
+            assertSame(expectedThemes[i], pal);
+            assertEquals(expectedIds[i], pal.id);
+            assertSame(pal, dev.purefps.client.ui.UiThemePalette.byId(expectedIds[i]));
+            assertEquals("arctic_light".equals(expectedIds[i]), pal.light);
+            assertTrue("Display name must be unique: " + pal.displayName, seenNames.add(pal.displayName));
+            assertFalse(pal.displayName.trim().isEmpty());
+            assertTrue(pal.shaderTintR >= 0.0F && pal.shaderTintR <= 1.0F);
+            assertTrue(pal.shaderTintG >= 0.0F && pal.shaderTintG <= 1.0F);
+            assertTrue(pal.shaderTintB >= 0.0F && pal.shaderTintB <= 1.0F);
+        }
+
+        // Normalisation des alias, casse et valeurs invalides
+        assertEquals("carbon", PureFPSConfig.normalizeUiTheme(null));
+        assertEquals("carbon", PureFPSConfig.normalizeUiTheme(""));
+        assertEquals("carbon", PureFPSConfig.normalizeUiTheme("unknown_theme"));
+        assertEquals("carbon", PureFPSConfig.normalizeUiTheme(" CARBON "));
+        assertEquals("obsidian_gold", PureFPSConfig.normalizeUiTheme("OBSIDIAN-GOLD"));
+        assertEquals("obsidian_gold", PureFPSConfig.normalizeUiTheme("gold"));
+        assertEquals("nord_slate", PureFPSConfig.normalizeUiTheme("Nord-Slate"));
+        assertEquals("nord_slate", PureFPSConfig.normalizeUiTheme("nord"));
+        assertEquals("crimson_noir", PureFPSConfig.normalizeUiTheme("CRIMSON-NOIR"));
+        assertEquals("crimson_noir", PureFPSConfig.normalizeUiTheme("crimson"));
+        assertEquals("emerald_matte", PureFPSConfig.normalizeUiTheme("emerald-matte"));
+        assertEquals("emerald_matte", PureFPSConfig.normalizeUiTheme("emerald"));
+        assertEquals("arctic_light", PureFPSConfig.normalizeUiTheme("ARCTIC-LIGHT"));
+        assertEquals("arctic_light", PureFPSConfig.normalizeUiTheme("arctic"));
+        assertEquals("arctic_light", PureFPSConfig.normalizeUiTheme("light"));
+
+        java.lang.reflect.Field fInit = PureFPSConfig.class.getDeclaredField("initialized");
+        java.lang.reflect.Field fConfigFile = PureFPSConfig.class.getDeclaredField("configFile");
+        java.lang.reflect.Field fLastMod = PureFPSConfig.class.getDeclaredField("loadedFileLastModified");
+        fInit.setAccessible(true);
+        fConfigFile.setAccessible(true);
+        fLastMod.setAccessible(true);
+
+        boolean prevInit = fInit.getBoolean(null);
+        File prevConfigFile = (File) fConfigFile.get(null);
+        long prevLastMod = fLastMod.getLong(null);
+        String prevTheme = PureFPSConfig.uiTheme;
+
+        File tmpDir = java.nio.file.Files.createTempDirectory("purefps-theme-test-").toFile();
+        File cfgDir = new File(tmpDir, "config");
+        File cfgFile = new File(cfgDir, "purefps.properties");
+        try {
+            fInit.setBoolean(null, false);
+            fConfigFile.set(null, null);
+            fLastMod.setLong(null, 0L);
+
+            PureFPSConfig.uiTheme = "carbon";
+            PureFPSConfig.init(tmpDir);
+            assertSame(dev.purefps.client.ui.UiThemePalette.CARBON, dev.purefps.client.ui.UiThemePalette.current());
+
+            // Cycle complet nextTheme() sur les 6 thèmes puis retour à CARBON
+            for (int i = 1; i <= expectedThemes.length; i++) {
+                dev.purefps.client.ui.UiThemePalette next = dev.purefps.client.ui.UiThemePalette.nextTheme();
+                assertSame(expectedThemes[i % expectedThemes.length], next);
+                assertEquals(next.id, PureFPSConfig.uiTheme);
+            }
+
+            // Round-trip disque pour un thème sombre et le thème clair
+            for (String targetTheme : new String[]{"nord_slate", "arctic_light"}) {
+                PureFPSConfig.uiTheme = targetTheme;
+                PureFPSConfig.save();
+                assertTrue(cfgFile.isFile());
+                String propsText = new String(
+                        java.nio.file.Files.readAllBytes(cfgFile.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8
+                );
+                assertTrue("purefps.properties must persist uiTheme=" + targetTheme,
+                        propsText.contains("uiTheme=" + targetTheme));
+
+                PureFPSConfig.uiTheme = "carbon";
+                PureFPSConfig.load();
+                assertEquals(targetTheme, PureFPSConfig.uiTheme);
+                assertSame(dev.purefps.client.ui.UiThemePalette.byId(targetTheme),
+                        dev.purefps.client.ui.UiThemePalette.current());
+            }
+        } finally {
+            PureFPSConfig.uiTheme = prevTheme;
+            PureFPSConfig.consumeDirty();
+            fInit.setBoolean(null, prevInit);
+            fConfigFile.set(null, prevConfigFile);
+            fLastMod.setLong(null, prevLastMod);
+            PureFPSIo.deleteQuietly(cfgFile);
+            PureFPSIo.deleteQuietly(cfgDir);
+            PureFPSIo.deleteQuietly(tmpDir);
+        }
+    }
+
+    @Test
+    public void testMashModulesSyncDecouplingFreelookModeAndZeroPlacebos() {
+        dev.purefps.module.MashModules.ensureRegistered();
+        String prevSnapshot = dev.purefps.module.MashModules.serializeToJsonString();
+        PureFPSProfile prevProfile = PureFPSConfig.activeProfile;
+        boolean prevEntDist = PureFPSConfig.entityDistanceCulling;
+        boolean prevEntOcc = PureFPSConfig.entityOcclusionCulling;
+        boolean prevNoHurtCam = PureFPSConfig.noHurtCam;
+        boolean prevToggleSprint = PureFPSConfig.toggleSprint;
+        int prevMaxParticles = PureFPSConfig.maxParticlesPerLayer;
+
+        try {
+            // 1. eng_entity_culling OFF reste OFF même après modification d'un réglage d'un autre module
+            dev.purefps.module.MashModule entCull = dev.purefps.module.MashModules.getById("eng_entity_culling");
+            dev.purefps.module.MashModule partMod = dev.purefps.module.MashModules.getById("eng_particle_engine");
+            assertNotNull(entCull);
+            assertNotNull(partMod);
+
+            entCull.setEnabled(false);
+            assertFalse(entCull.isEnabled());
+            assertFalse(PureFPSConfig.entityDistanceCulling);
+            assertFalse(PureFPSConfig.entityOcclusionCulling);
+
+            dev.purefps.module.MashSetting.NumberSetting maxPart =
+                    (dev.purefps.module.MashSetting.NumberSetting) partMod.findSetting("max_particles");
+            assertNotNull(maxPart);
+            maxPart.set(maxPart.get() >= 1000.0F ? 800.0F : 1200.0F);
+
+            assertFalse("eng_entity_culling must stay OFF after mutating another module's setting",
+                    entCull.isEnabled());
+            assertFalse("entityDistanceCulling must stay false", PureFPSConfig.entityDistanceCulling);
+            assertFalse("entityOcclusionCulling must not re-enable while eng_entity_culling is OFF",
+                    PureFPSConfig.entityOcclusionCulling);
+            dev.purefps.module.MashModules.syncFromPureConfig();
+            assertFalse("eng_entity_culling must stay OFF after syncFromPureConfig()", entCull.isEnabled());
+
+            // 2. pvp_no_hurtcam (shake_pct = 50%) et pvp_toggle_sprint (sprint_on=false, sneak_on=true)
+            // ne doivent PAS être auto-désactivés par syncFromPureConfig()
+            dev.purefps.module.MashModule hurtCam = dev.purefps.module.MashModules.MOD_NO_HURTCAM;
+            dev.purefps.module.MashSetting.NumberSetting shakePct =
+                    (dev.purefps.module.MashSetting.NumberSetting) hurtCam.findSetting("shake_pct");
+            assertNotNull(shakePct);
+            hurtCam.setEnabled(true);
+            shakePct.set(50.0F);
+            assertFalse("noHurtCam legacy boolean is false when shake_pct=50%", PureFPSConfig.noHurtCam);
+            assertTrue(dev.purefps.module.MashFlags.hurtCamCustom);
+            assertEquals(0.50F, dev.purefps.module.MashFlags.hurtCamIntensity, 1e-4F);
+
+            dev.purefps.module.MashModule toggleSprint = dev.purefps.module.MashModules.MOD_TOGGLE_SPRINT;
+            dev.purefps.module.MashSetting.BooleanSetting sprintOn =
+                    (dev.purefps.module.MashSetting.BooleanSetting) toggleSprint.findSetting("sprint_on");
+            dev.purefps.module.MashSetting.BooleanSetting sneakOn =
+                    (dev.purefps.module.MashSetting.BooleanSetting) toggleSprint.findSetting("sneak_on");
+            assertNotNull(sprintOn);
+            assertNotNull(sneakOn);
+            toggleSprint.setEnabled(true);
+            sprintOn.set(false);
+            sneakOn.set(true);
+            assertFalse("toggleSprint legacy boolean is false when sprint_on=false", PureFPSConfig.toggleSprint);
+            assertFalse(dev.purefps.module.MashFlags.toggleSprintEnabled);
+            assertTrue(dev.purefps.module.MashFlags.toggleSneakEnabled);
+
+            dev.purefps.module.MashModules.syncFromPureConfig();
+            assertTrue("pvp_no_hurtcam (shake_pct=50%) must NOT be auto-disabled by syncFromPureConfig()",
+                    hurtCam.isEnabled());
+            assertTrue(dev.purefps.module.MashFlags.hurtCamCustom);
+            assertEquals(0.50F, dev.purefps.module.MashFlags.hurtCamIntensity, 1e-4F);
+            assertTrue("pvp_toggle_sprint (sneak-only) must NOT be auto-disabled by syncFromPureConfig()",
+                    toggleSprint.isEnabled());
+            assertTrue(dev.purefps.module.MashFlags.toggleSneakEnabled);
+            assertFalse(dev.purefps.module.MashFlags.toggleSprintEnabled);
+
+            // 3. pvp_freelook possède le réglage mode (Hold / Toggle) et MashFlags.freelookToggleMode suit
+            dev.purefps.module.MashModule freelook = dev.purefps.module.MashModules.MOD_FREELOOK;
+            assertNotNull(freelook);
+            dev.purefps.module.MashSetting modeRaw = freelook.findSetting("mode");
+            assertTrue("pvp_freelook must expose ModeSetting 'mode'",
+                    modeRaw instanceof dev.purefps.module.MashSetting.ModeSetting);
+            dev.purefps.module.MashSetting.ModeSetting freelookMode =
+                    (dev.purefps.module.MashSetting.ModeSetting) modeRaw;
+            assertEquals(2, freelookMode.getOptions().length);
+            freelookMode.setIndex(0);
+            assertFalse("Hold mode (index 0) must set freelookToggleMode=false",
+                    dev.purefps.module.MashFlags.freelookToggleMode);
+            freelookMode.setIndex(1);
+            assertTrue("Toggle mode (index 1) must set freelookToggleMode=true",
+                    dev.purefps.module.MashFlags.freelookToggleMode);
+            freelookMode.setIndex(0);
+            assertFalse(dev.purefps.module.MashFlags.freelookToggleMode);
+
+            // 4. Aucun des 40 anciens modules placebo dans MashModules.getAll()
+            String[] removedPlacebos = {
+                    "pvp_shield_sword_pos", "pvp_rod_tracer_vis", "pvp_potion_glint_col", "pvp_tall_grass_clear",
+                    "pvp_team_marker", "pvp_respawn_fast_ui", "pvp_hotbar_lock", "pvp_low_shield_fire_ext",
+                    "vis_motion_blur", "vis_menu_blur", "vis_scrollable_tooltips", "vis_clear_glass",
+                    "vis_hurt_flash_sky", "vis_void_tint", "vis_glint_particles", "vis_saturation_color",
+                    "vis_hotbar_style", "vis_xp_bar_clean", "vis_beacon_beam", "vis_falling_blocks",
+                    "hyp_autotip_reminder", "hyp_bedwars_team_color", "hyp_skywars_perk_timer", "hyp_bridge_goal_alert",
+                    "hyp_chat_copy", "hyp_friend_highlight", "hyp_party_chat_badge", "hyp_bed_destroy_alert",
+                    "hyp_sumo_border_warn", "hyp_quick_play_menu", "hyp_kill_counter", "hyp_winstreak_tracker",
+                    "hyp_chat_search", "hyp_anti_portal_trap_ui",
+                    "wld_waypoints_local", "wld_lighting_debug", "wld_horse_stats", "wld_book_page_num",
+                    "wld_sign_search", "wld_disconnect_confirm"
+            };
+            assertEquals(40, removedPlacebos.length);
+
+            java.util.Set<String> allIds = new java.util.HashSet<String>();
+            for (dev.purefps.module.MashModule mod : dev.purefps.module.MashModules.getAll()) {
+                assertTrue("Duplicate module ID: " + mod.getId(), allIds.add(mod.getId()));
+            }
+            assertEquals(165, allIds.size());
+            assertEquals(65, dev.purefps.module.MashModules.getHudModules().size());
+            for (String placeboId : removedPlacebos) {
+                assertNull("Removed placebo module must not be registered: " + placeboId,
+                        dev.purefps.module.MashModules.getById(placeboId));
+                assertFalse("Removed placebo module must not appear in getAll(): " + placeboId,
+                        allIds.contains(placeboId));
+            }
+        } finally {
+            dev.purefps.module.MashModules.deserializeFromJsonStringForTest(prevSnapshot);
+            PureFPSConfig.entityDistanceCulling = prevEntDist;
+            PureFPSConfig.entityOcclusionCulling = prevEntOcc;
+            PureFPSConfig.noHurtCam = prevNoHurtCam;
+            PureFPSConfig.toggleSprint = prevToggleSprint;
+            PureFPSConfig.maxParticlesPerLayer = prevMaxParticles;
+            PureFPSConfig.activeProfile = prevProfile;
+            PureFPSConfig.consumeDirty();
+        }
+    }
+
+    @Test
+    public void testLauncherUiHtmlMashCatalogParity165() throws Exception {
+        File uiHtml = new File("launcher/src/ui.html");
+        if (!uiHtml.isFile()) {
+            return;
+        }
+        String html = new String(
+                java.nio.file.Files.readAllBytes(uiHtml.toPath()),
+                java.nio.charset.StandardCharsets.UTF_8
+        );
+        int marker = html.indexOf("const MASH_CATALOG =");
+        assertTrue("MASH_CATALOG declaration missing in launcher/src/ui.html", marker >= 0);
+        int objStart = html.indexOf('{', marker);
+        assertTrue("MASH_CATALOG JSON object start missing", objStart > marker);
+
+        int depth = 0;
+        boolean inStr = false;
+        boolean escaped = false;
+        int objEnd = -1;
+        for (int i = objStart; i < html.length(); i++) {
+            char c = html.charAt(i);
+            if (inStr) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inStr = false;
+                }
+            } else {
+                if (c == '"') {
+                    inStr = true;
+                } else if (c == '{') {
+                    depth++;
+                } else if (c == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        objEnd = i;
+                        break;
+                    }
+                }
+            }
+        }
+        assertTrue("MASH_CATALOG JSON object end missing", objEnd > objStart);
+
+        com.google.gson.JsonObject catalog = new com.google.gson.JsonParser()
+                .parse(html.substring(objStart, objEnd + 1))
+                .getAsJsonObject();
+        com.google.gson.JsonArray uiMods = catalog.getAsJsonArray("modules");
+        assertNotNull("MASH_CATALOG.modules array missing", uiMods);
+
+        java.util.Set<String> uiIds = new java.util.LinkedHashSet<String>();
+        for (int i = 0; i < uiMods.size(); i++) {
+            String id = uiMods.get(i).getAsJsonObject().get("id").getAsString();
+            assertTrue("Duplicate module ID in launcher MASH_CATALOG: " + id, uiIds.add(id));
+        }
+
+        dev.purefps.module.MashModules.ensureRegistered();
+        java.util.Set<String> javaIds = new java.util.LinkedHashSet<String>();
+        for (dev.purefps.module.MashModule mod : dev.purefps.module.MashModules.getAll()) {
+            assertTrue("Duplicate module ID in Java MashModules: " + mod.getId(), javaIds.add(mod.getId()));
+        }
+
+        assertEquals("Java MashModules must expose 165 IDs", 165, javaIds.size());
+        assertEquals("Launcher MASH_CATALOG must expose 165 IDs", 165, uiIds.size());
+
+        java.util.Set<String> missingInUi = new java.util.LinkedHashSet<String>(javaIds);
+        missingInUi.removeAll(uiIds);
+        java.util.Set<String> extraInUi = new java.util.LinkedHashSet<String>(uiIds);
+        extraInUi.removeAll(javaIds);
+        assertTrue("Modules missing from launcher/src/ui.html MASH_CATALOG: " + missingInUi, missingInUi.isEmpty());
+        assertTrue("Stale/extra modules in launcher/src/ui.html MASH_CATALOG: " + extraInUi, extraInUi.isEmpty());
+    }
+
+    @Test
+    public void testChunkRegionComputeVisibleFaceMaskJumpMargin205() {
+        assertEquals(2.05D, ChunkRegionManager.FACE_CULL_MARGIN, 1e-9D);
+
+        final int minX = 0;
+        final int minY = 64;
+        final int minZ = 0;
+        final int upBit = 1 << ChunkRegionManager.FACE_UP;
+        final int downBit = 1 << ChunkRegionManager.FACE_DOWN;
+        final int unassignedBit = 1 << ChunkRegionManager.FACE_UNASSIGNED;
+
+        // En saut : pieds à y=63.2 sous minY=64, yeux camY=64.82 au-dessus d'un bloc à y=64 -> FACE_UP visible
+        int maskJumpingAboveMin = ChunkRegionManager.computeVisibleFaceMask(8.0D, 64.82D, 8.0D, minX, minY, minZ);
+        assertTrue("FACE_UP must stay visible when camY is above block during jump", (maskJumpingAboveMin & upBit) != 0);
+        assertTrue("FACE_UNASSIGNED must always be visible", (maskJumpingAboveMin & unassignedBit) != 0);
+
+        // Sous minY=64 mais dans la marge conservatrice 2.05D (ex: saut / débordement modèle 3D JSON, camY=62.00 > 61.95)
+        int maskWithinMargin = ChunkRegionManager.computeVisibleFaceMask(8.0D, 62.00D, 8.0D, minX, minY, minZ);
+        assertTrue("FACE_UP must remain visible within the 2.05D margin below minY", (maskWithinMargin & upBit) != 0);
+        assertTrue((maskWithinMargin & downBit) != 0);
+
+        // Nettement sous minY - 2.05D (camY=61.90 < 61.95) -> FACE_UP peut être cullé en sécurité
+        int maskBelowMargin = ChunkRegionManager.computeVisibleFaceMask(8.0D, 61.90D, 8.0D, minX, minY, minZ);
+        assertEquals("FACE_UP must be culled below minY - 2.05D", 0, maskBelowMargin & upBit);
+        assertTrue((maskBelowMargin & downBit) != 0);
+        assertTrue((maskBelowMargin & unassignedBit) != 0);
+
+        // Marge supérieure 2.05D au-dessus de minY+16=80 : visible à 82.00, cullé à 82.10
+        int maskTopWithinMargin = ChunkRegionManager.computeVisibleFaceMask(8.0D, 82.00D, 8.0D, minX, minY, minZ);
+        assertTrue("FACE_DOWN must remain visible within 2.05D above minY+16", (maskTopWithinMargin & downBit) != 0);
+        int maskTopBeyondMargin = ChunkRegionManager.computeVisibleFaceMask(8.0D, 82.10D, 8.0D, minX, minY, minZ);
+        assertEquals("FACE_DOWN must be culled above minY+16 + 2.05D", 0, maskTopBeyondMargin & downBit);
+        assertTrue((maskTopBeyondMargin & upBit) != 0);
+
+        // Fail-open si NaN / Infinity
+        assertEquals(0x7F, ChunkRegionManager.computeVisibleFaceMask(Double.NaN, 64.0D, 0.0D, minX, minY, minZ));
+    }
+
+    private static class SolidCountingWorld extends net.minecraft.client.multiplayer.WorldClient {
+        int blockLookups = 0;
+        net.minecraft.block.state.IBlockState solidState;
+
+        SolidCountingWorld() {
+            super(null, null, 0, null, null);
+        }
+
+        @Override
+        public boolean isBlockLoaded(BlockPos pos, boolean allowEmpty) {
+            return true;
+        }
+
+        @Override
+        public net.minecraft.block.state.IBlockState getBlockState(BlockPos pos) {
+            this.blockLookups++;
+            return this.solidState;
+        }
+    }
+
+    @Test
+    public void testOcclusionCullerFlatGroundNonSelfOcclusionAndMinDistanceGuard() throws Exception {
+        // 1. Sol plat (by <= 63 opaque) : regard descendant (dy < 0) depuis camY=65.62 vers pieds cible y=64.05
+        OcclusionCuller.VoxelOpaquePredicate flatFloor = new OcclusionCuller.VoxelOpaquePredicate() {
+            @Override
+            public boolean isOpaqueFullCube(int bx, int by, int bz) {
+                return by <= 63;
+            }
+        };
+        assertFalse("Flat floor ray with dy < 0 above ground must never self-occlude",
+                OcclusionCuller.traceDda3D(0.5D, 65.62D, 0.5D, 25.5D, 64.05D, 0.5D, flatFloor));
+
+        // 2. Caméra exactement sur frontière entière (startY = 64.0D, bloc opaque sous le bord (0, 63, 0))
+        // avec dy < 0 vers l'air libre au-delà du rebord -> START_BOUNDARY_EPSILON empêche toute auto-occlusion
+        OcclusionCuller.VoxelOpaquePredicate ledgeUnderCamera = new OcclusionCuller.VoxelOpaquePredicate() {
+            @Override
+            public boolean isOpaqueFullCube(int bx, int by, int bz) {
+                return bx == 0 && by == 63 && bz == 0;
+            }
+        };
+        assertFalse("Camera on exact integer boundary with dy < 0 must not self-occlude on starting face",
+                OcclusionCuller.traceDda3D(0.5D, 64.0D, 0.5D, 15.5D, 63.2D, 0.5D, ledgeUnderCamera));
+        assertFalse("Camera on exact integer corner (0.0, 64.0, 0.0) with dy < 0 must not self-occlude",
+                OcclusionCuller.traceDda3D(0.0D, 64.0D, 0.0D, 14.5D, 63.1D, 14.5D, ledgeUnderCamera));
+
+        // 3. Garde distance minimale (<= 10.0 blocs jamais occulté dans isEntityOccluded, même derrière un mur 100% solide)
+        if (!net.minecraft.init.Bootstrap.isRegistered()) {
+            java.lang.reflect.Field fReg = net.minecraft.init.Bootstrap.class.getDeclaredField("alreadyRegistered");
+            fReg.setAccessible(true);
+            fReg.setBoolean(null, true);
+            net.minecraft.block.Block.registerBlocks();
+        }
+        SolidCountingWorld solidWorld = allocateInstanceForTest(SolidCountingWorld.class);
+        assertFalse(solidWorld.isRemote);
+        solidWorld.solidState = net.minecraft.init.Blocks.stone.getDefaultState();
+
+        net.minecraft.entity.passive.EntityPig target = allocateInstanceForTest(net.minecraft.entity.passive.EntityPig.class);
+        target.height = 1.8F;
+        target.posX = 10.0D;
+        target.posY = 64.0D;
+        target.posZ = 0.0D;
+        target.lastTickPosX = target.posX;
+        target.lastTickPosY = target.posY;
+        target.lastTickPosZ = target.posZ;
+        target.prevPosX = target.posX;
+        target.prevPosY = target.posY;
+        target.prevPosZ = target.posZ;
+        target.setEntityBoundingBox(new net.minecraft.util.AxisAlignedBB(9.7D, 64.0D, -0.3D, 10.3D, 65.8D, 0.3D));
+
+        // Exactement à 10.0 blocs (distSq == 100.0 <= MIN_OCCLUSION_DIST_SQ) -> jamais occulté, 0 lookup monde
+        assertFalse("Entity within 10.0 blocks must never be occluded",
+                OcclusionCuller.isEntityOccluded(solidWorld, 0.0D, 64.9D, 0.0D, target));
+        assertEquals("Min distance guard must short-circuit before scanning voxels", 0, solidWorld.blockLookups);
+
+        // À 15.0 blocs (> 10.0) derrière un monde 100% pierre opaque -> occulté
+        target.posX = 15.0D;
+        target.lastTickPosX = 15.0D;
+        target.prevPosX = 15.0D;
+        target.setEntityBoundingBox(new net.minecraft.util.AxisAlignedBB(14.7D, 64.0D, -0.3D, 15.3D, 65.8D, 0.3D));
+        assertTrue("Entity beyond 10.0 blocks behind solid wall must be occluded",
+                OcclusionCuller.isEntityOccluded(solidWorld, 0.0D, 64.9D, 0.0D, target));
+        assertTrue(solidWorld.blockLookups > 0);
+    }
+
+    private static short readLeSample16(byte[] pcm, int frameIdx, int channel) {
+        int o = frameIdx * 4 + channel * 2;
+        return (short) ((pcm[o] & 0xFF) | ((pcm[o + 1] & 0xFF) << 8));
+    }
+
+    private static void assertCleanPcmContract(String label, byte[] pcm, boolean checkZeroStartEnd) {
+        assertNotNull(label + " PCM must not be null", pcm);
+        assertTrue(label + " PCM must not be empty", pcm.length >= 16);
+        assertEquals(label + " PCM must be 16-bit stereo aligned (4 bytes/frame)", 0, pcm.length % 4);
+        int frames = pcm.length / 4;
+        long sumL = 0L;
+        long sumR = 0L;
+        int peak = 0;
+        for (int i = 0; i < frames; i++) {
+            int l = readLeSample16(pcm, i, 0);
+            int r = readLeSample16(pcm, i, 1);
+            sumL += l;
+            sumR += r;
+            int absL = Math.abs(l);
+            int absR = Math.abs(r);
+            if (absL > peak) peak = absL;
+            if (absR > peak) peak = absR;
+        }
+        assertTrue(label + " must not be silent (peak=" + peak + ")", peak > 100);
+        assertTrue(label + " must not hard-clip (peak=" + peak + ")", peak < 32000);
+        double dcL = Math.abs((double) sumL / (double) frames);
+        double dcR = Math.abs((double) sumR / (double) frames);
+        assertTrue(label + " left DC offset too high: " + dcL, dcL < 256.0D);
+        assertTrue(label + " right DC offset too high: " + dcR, dcR < 256.0D);
+
+        if (checkZeroStartEnd) {
+            assertTrue(label + " must start cleanly near zero (L)", Math.abs(readLeSample16(pcm, 0, 0)) <= 2);
+            assertTrue(label + " must start cleanly near zero (R)", Math.abs(readLeSample16(pcm, 0, 1)) <= 2);
+            assertTrue(label + " must end cleanly at zero (L)", Math.abs(readLeSample16(pcm, frames - 1, 0)) <= 2);
+            assertTrue(label + " must end cleanly at zero (R)", Math.abs(readLeSample16(pcm, frames - 1, 1)) <= 2);
+        }
+    }
+
+    @Test
+    public void testMashAudioEngineDspContracts() throws Exception {
+        // 1. Boucle ambiante : durée exacte 6.00 s (44100 * 6 * 4), continuité de bouclage sans clic, DC ~ 0
+        byte[] ambient = dev.purefps.client.audio.MashAudioEngine.synthBlackHoleAmbientLoop();
+        assertEquals("Ambient loop must be exactly 6.00 s stereo 16-bit PCM", 44100 * 6 * 4, ambient.length);
+        assertCleanPcmContract("ambientLoop", ambient, false);
+        int ambFrames = ambient.length / 4;
+        int wrapDeltaL = Math.abs(readLeSample16(ambient, 0, 0) - readLeSample16(ambient, ambFrames - 1, 0));
+        int wrapDeltaR = Math.abs(readLeSample16(ambient, 0, 1) - readLeSample16(ambient, ambFrames - 1, 1));
+        assertTrue("Ambient loop seam L must be click-free (delta=" + wrapDeltaL + ")", wrapDeltaL <= 128);
+        assertTrue("Ambient loop seam R must be click-free (delta=" + wrapDeltaR + ")", wrapDeltaR <= 128);
+
+        // 2. Émergence Trou Noir : > 400 KB, attaque douce depuis 0, fade-out exact à 0, DC ~ 0
+        byte[] emergence = dev.purefps.client.audio.MashAudioEngine.synthBlackHoleEmergence();
+        assertTrue("Emergence PCM must exceed 400 KB, got " + emergence.length, emergence.length > 400_000);
+        assertCleanPcmContract("emergence", emergence, true);
+
+        // 3. Tous les clips UI one-shot : début/fin propres à 0 sans clic DC
+        String[] noArgSynths = {"synthHover", "synthClick", "synthMenuOpen", "synthMenuClose", "synthJoin"};
+        for (String name : noArgSynths) {
+            java.lang.reflect.Method m = dev.purefps.client.audio.MashAudioEngine.class.getDeclaredMethod(name);
+            m.setAccessible(true);
+            byte[] pcm = (byte[]) m.invoke(null);
+            assertCleanPcmContract(name, pcm, true);
+        }
+        java.lang.reflect.Method mToggle = dev.purefps.client.audio.MashAudioEngine.class
+                .getDeclaredMethod("synthToggle", boolean.class);
+        mToggle.setAccessible(true);
+        assertCleanPcmContract("synthToggle(true)", (byte[]) mToggle.invoke(null, Boolean.TRUE), true);
+        assertCleanPcmContract("synthToggle(false)", (byte[]) mToggle.invoke(null, Boolean.FALSE), true);
+
+        // 4. clampVolume sécurité NaN / Infini
+        assertEquals(0.0F, dev.purefps.client.audio.MashAudioEngine.clampVolume(Float.NaN), 1e-6F);
+        assertEquals(0.0F, dev.purefps.client.audio.MashAudioEngine.clampVolume(-1.0F), 1e-6F);
+        assertEquals(0.0F, dev.purefps.client.audio.MashAudioEngine.clampVolume(Float.NEGATIVE_INFINITY), 1e-6F);
+        assertEquals(0.45F, dev.purefps.client.audio.MashAudioEngine.clampVolume(0.45F), 1e-6F);
+        assertEquals(1.0F, dev.purefps.client.audio.MashAudioEngine.clampVolume(2.5F), 1e-6F);
+        assertEquals(1.0F, dev.purefps.client.audio.MashAudioEngine.clampVolume(Float.POSITIVE_INFINITY), 1e-6F);
     }
 }
 

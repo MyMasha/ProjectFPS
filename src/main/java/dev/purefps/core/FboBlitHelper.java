@@ -1,5 +1,6 @@
 package dev.purefps.core;
 
+import dev.purefps.module.MashFlags;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import org.lwjgl.BufferUtils;
@@ -202,6 +203,11 @@ public final class FboBlitHelper {
         GlStateManager.setActiveTexture(OpenGlHelper.defaultTexUnit);
         GlStateManager.enableTexture2D();
         GlStateManager.bindTexture(fboTexId);
+        boolean linearOverride = !MashFlags.fboLinearScale && (srcW != dstW || srcH != dstH);
+        if (linearOverride) {
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+        }
 
         float uScale = (float) srcW / (float) texW;
         float vScale = (float) srcH / (float) texH;
@@ -240,15 +246,19 @@ public final class FboBlitHelper {
                 OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             }
             GL20.glUseProgram(0);
-            GlStateManager.enableAlpha();
-            GlStateManager.depthMask(true);
-            GlStateManager.colorMask(true, true, true, true);
+            if (linearOverride) {
+                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+            }
+            GlStateManager.bindTexture(0);
+            applyVanillaPostRenderState(dstW, dstH);
         }
         return true;
     }
 
     /**
-     * Copie matérielle directe GL30.glBlitFramebuffer vers Backbuffer 0 (chemin ultra-rapide OpenGL natif).
+     * Copie matérielle directe GL30.glBlitFramebuffer vers Backbuffer 0 (chemin ultra-rapide OpenGL natif)
+     * avec préservation Alpha = 1.0 sur le Backbuffer 0 et respect de {@link MashFlags#fboLinearScale}.
      */
     public static boolean blitToBackbuffer(int fboId, int srcW, int srcH, int dstW, int dstH) {
         if (fboId <= 0 || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 || !canHardwareBlit()) {
@@ -260,13 +270,45 @@ public final class FboBlitHelper {
         try {
             GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, fboId);
             GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, 0);
-            int filter = (srcW == dstW && srcH == dstH) ? GL11.GL_NEAREST : GL11.GL_LINEAR;
+            // MashFlags.fboLinearScale == true ("Rendu net / Crisp Scaling") -> GL_NEAREST sans flou ;
+            // false -> GL_LINEAR lors d'un redimensionnement.
+            int filter = (srcW == dstW && srcH == dstH)
+                    ? GL11.GL_NEAREST
+                    : (MashFlags.fboLinearScale ? GL11.GL_NEAREST : GL11.GL_LINEAR);
             GL30.glBlitFramebuffer(0, 0, srcW, srcH, 0, 0, dstW, dstH, GL11.GL_COLOR_BUFFER_BIT, filter);
         } finally {
             GlStateCache.invalidateFramebuffer();
             OpenGlHelper.glBindFramebuffer(OpenGlHelper.GL_FRAMEBUFFER, 0);
+            // glBlitFramebuffer ignore glColorMask selon la spec OpenGL et copie les alphas < 1.0 du HUD/Scoreboard :
+            // force uniquement le canal Alpha du Backbuffer 0 à 1.0 sans toucher au RGB.
+            GlStateManager.colorMask(false, false, false, true);
+            GlStateManager.clearColor(0.0F, 0.0F, 0.0F, 1.0F);
+            GlStateManager.clear(GL11.GL_COLOR_BUFFER_BIT);
+            applyVanillaPostRenderState(dstW, dstH);
         }
         return true;
+    }
+
+    /**
+     * Aligne l'état OpenGL de sortie sur {@code Framebuffer.framebufferRenderExt(width, height, true)} Vanilla.
+     */
+    private static void applyVanillaPostRenderState(int dstW, int dstH) {
+        GlStateManager.disableDepth();
+        GlStateManager.depthMask(true);
+        GlStateManager.matrixMode(GL11.GL_PROJECTION);
+        GlStateManager.loadIdentity();
+        GlStateManager.ortho(0.0D, (double) dstW, (double) dstH, 0.0D, 1000.0D, 3000.0D);
+        GlStateManager.matrixMode(GL11.GL_MODELVIEW);
+        GlStateManager.loadIdentity();
+        GlStateManager.translate(0.0F, 0.0F, -2000.0F);
+        GlStateManager.viewport(0, 0, dstW, dstH);
+        GlStateManager.enableTexture2D();
+        GlStateManager.disableLighting();
+        GlStateManager.disableAlpha();
+        GlStateManager.disableBlend();
+        GlStateManager.enableColorMaterial();
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        GlStateManager.colorMask(true, true, true, true);
     }
 
     public static void release() {

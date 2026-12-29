@@ -1,12 +1,14 @@
 package dev.purefps.core;
 
 import dev.purefps.module.MashFlags;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
+import net.minecraft.client.resources.ResourcePackRepository;
 import net.minecraft.scoreboard.Score;
 import net.minecraft.scoreboard.ScoreObjective;
 import net.minecraft.scoreboard.ScorePlayerTeam;
@@ -16,13 +18,15 @@ import org.lwjgl.opengl.GL11;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Rendu ultra-rapide du Scoreboard Hypixel (MashClient 4.5.15) :
  * - Cache intégral des 15 lignes triées/formatées, de leurs largeurs et de la largeur maximale,
- *   invalidé uniquement sur mutation réelle via le compteur de révision de MixinScoreboard.
+ *   invalidé uniquement sur mutation réelle via le compteur de révision de MixinScoreboard,
+ *   ou sur changement de resource pack / drapeau Unicode / métriques de police.
  * - Table statique RED_POINTS_LUT[0..99] (zéro concaténation `"\u00a7c" + pts`).
  * - Fusionne les 17 appels Gui.drawRect en 1 seul draw 2-quads + 1 seul lot FastFontBatcher.
  * - Nettoie toutes les références Score/ScoreObjective via clearCache() au changement de monde.
@@ -35,13 +39,16 @@ public final class FastScoreboardRenderer {
     private static final Score[] FILTERED_BUFFER = new Score[MAX_LINES];
     private static final AtomicInteger SCOREBOARD_REVISION = new AtomicInteger(1);
 
-    // Cache des lignes pré-calculées (valide tant que le scoreboard ne change pas)
+    // Cache des lignes pré-calculées (valide tant que le scoreboard, le pack et la police ne changent pas)
     private static int cachedRevision = -1;
     private static ScoreObjective cachedObjective = null;
     private static FontRenderer cachedFont = null;
     private static boolean cachedHideNumbers = false;
     private static boolean cachedNickHider = false;
     private static String cachedNickReplacement = null;
+    private static boolean cachedUnicodeFlag = false;
+    private static int cachedFontMetricSig = 0;
+    private static int cachedPackSig = 0;
 
     private static int cachedCount = 0;
     private static String cachedTitle = "";
@@ -94,6 +101,9 @@ public final class FastScoreboardRenderer {
         cachedHideNumbers = false;
         cachedNickHider = false;
         cachedNickReplacement = null;
+        cachedUnicodeFlag = false;
+        cachedFontMetricSig = 0;
+        cachedPackSig = 0;
         Arrays.fill(FILTERED_BUFFER, null);
         resetLineCache();
     }
@@ -110,6 +120,35 @@ public final class FastScoreboardRenderer {
         return false;
     }
 
+    private static int computeFontMetricSignature(FontRenderer font) {
+        int h = font.FONT_HEIGHT;
+        int wW = font.getCharWidth('W');
+        int w0 = font.getCharWidth('0');
+        int wa = font.getCharWidth('a');
+        int wc = font.getCharWidth(':');
+        return (h << 24) ^ (wW << 16) ^ (w0 << 8) ^ (wc << 4) ^ wa;
+    }
+
+    private static int computeActiveResourcePackSignature() {
+        try {
+            Minecraft mc = Minecraft.getMinecraft();
+            if (mc == null || mc.getResourcePackRepository() == null) {
+                return 0;
+            }
+            List<ResourcePackRepository.Entry> entries = mc.getResourcePackRepository().getRepositoryEntries();
+            if (entries == null || entries.isEmpty()) {
+                return 1;
+            }
+            int sig = 31 + entries.size();
+            for (int i = 0, n = entries.size(); i < n; i++) {
+                sig = sig * 31 + System.identityHashCode(entries.get(i));
+            }
+            return sig;
+        } catch (Exception | LinkageError ignored) {
+            return 0;
+        }
+    }
+
     public static void render(ScoreObjective objective, ScaledResolution scaledRes, FontRenderer font) {
         if (MashFlags.scoreboardHidden || objective == null || scaledRes == null || font == null) {
             return;
@@ -119,16 +158,22 @@ public final class FastScoreboardRenderer {
         boolean nickOn = MashFlags.nickHiderEnabled;
         String nickName = nickOn ? MashFlags.nickReplacement : null;
         int rev = SCOREBOARD_REVISION.get();
+        boolean unicodeFlag = font.getUnicodeFlag();
+        int fontMetricSig = computeFontMetricSignature(font);
+        int packSig = computeActiveResourcePackSignature();
 
         boolean cacheHit = (rev == cachedRevision)
                 && (objective == cachedObjective)
                 && (font == cachedFont)
                 && (hideNumbers == cachedHideNumbers)
                 && (nickOn == cachedNickHider)
+                && (unicodeFlag == cachedUnicodeFlag)
+                && (fontMetricSig == cachedFontMetricSig)
+                && (packSig == cachedPackSig)
                 && Objects.equals(nickName, cachedNickReplacement);
 
         if (!cacheHit) {
-            rebuildCache(objective, font, hideNumbers, nickOn, nickName, rev);
+            rebuildCache(objective, font, hideNumbers, nickOn, nickName, rev, unicodeFlag, fontMetricSig, packSig);
         }
 
         int count = cachedCount;
@@ -139,7 +184,10 @@ public final class FastScoreboardRenderer {
         int maxWidth = cachedMaxWidth;
         int fontHeight = Math.max(1, font.FONT_HEIGHT);
         int bodyHeight = count * fontHeight;
-        int bottomY = scaledRes.getScaledHeight() / 2 + bodyHeight / 3 + MashFlags.scoreboardOffsetY;
+        int minBottomY = bodyHeight + fontHeight + 2;
+        int maxBottomY = Math.max(minBottomY, scaledRes.getScaledHeight() - 2);
+        int rawBottomY = scaledRes.getScaledHeight() / 2 + bodyHeight / 3 + MashFlags.scoreboardOffsetY;
+        int bottomY = Math.max(minBottomY, Math.min(maxBottomY, rawBottomY));
         int rightMargin = 3;
         int leftX = scaledRes.getScaledWidth() - maxWidth - rightMargin;
         int rightX = scaledRes.getScaledWidth() - rightMargin + 2;
@@ -151,6 +199,11 @@ public final class FastScoreboardRenderer {
         drawScoreboardBackground(bgLeftX, headerTopY, headerBottomY, rightX, bottomY);
 
         int titleX = leftX + maxWidth / 2 - cachedTitleWidth / 2;
+        GlStateManager.enableAlpha();
+        GlStateManager.enableBlend();
+        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+        GlStateManager.enableTexture2D();
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         FastFontBatcher.beginOuterBatch();
         try {
             if (cachedTitle != null) {
@@ -171,7 +224,13 @@ public final class FastScoreboardRenderer {
                 }
             }
         } finally {
-            FastFontBatcher.endOuterBatch();
+            try {
+                FastFontBatcher.endOuterBatch();
+            } finally {
+                GlStateManager.disableBlend();
+                GlStateManager.enableAlpha();
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            }
         }
     }
 
@@ -181,7 +240,10 @@ public final class FastScoreboardRenderer {
             boolean hideNumbers,
             boolean nickOn,
             String nickName,
-            int rev
+            int rev,
+            boolean unicodeFlag,
+            int fontMetricSig,
+            int packSig
     ) {
         cachedRevision = rev;
         cachedObjective = objective;
@@ -189,6 +251,9 @@ public final class FastScoreboardRenderer {
         cachedHideNumbers = hideNumbers;
         cachedNickHider = nickOn;
         cachedNickReplacement = nickName;
+        cachedUnicodeFlag = unicodeFlag;
+        cachedFontMetricSig = fontMetricSig;
+        cachedPackSig = packSig;
 
         Scoreboard scoreboard = objective.getScoreboard();
         Collection<Score> sorted = (scoreboard != null) ? scoreboard.getSortedScores(objective) : null;

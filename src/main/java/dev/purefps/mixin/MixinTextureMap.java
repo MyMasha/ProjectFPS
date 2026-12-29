@@ -6,10 +6,14 @@ import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.renderer.texture.TextureMap;
+import net.minecraft.client.resources.IResourceManager;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.List;
 
@@ -27,6 +31,13 @@ public abstract class MixinTextureMap extends AbstractTexture {
     @Shadow
     @Final
     private String basePath;
+
+    @Inject(method = "loadTextureAtlas", at = @At("RETURN"))
+    private void purefps$syncAnimatedSpritesAfterStitch(IResourceManager resourceManager, CallbackInfo ci) {
+        if ("textures".equals(this.basePath) && this.listAnimatedSprites != null) {
+            SmartAnimations.syncAnimatedSprites(this.listAnimatedSprites);
+        }
+    }
 
     /**
      * @author MashClient

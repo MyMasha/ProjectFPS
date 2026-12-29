@@ -131,6 +131,7 @@ public abstract class MixinVboRenderList extends MixinChunkRenderContainer {
                 }
             }
         } finally {
+            dev.purefps.core.GlStateCache.unbindVertexArray();
             OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
             GlStateManager.resetColor();
             dev.purefps.core.GlStateCache.invalidateLightmap();

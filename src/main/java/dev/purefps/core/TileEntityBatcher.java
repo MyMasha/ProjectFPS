@@ -211,6 +211,7 @@ public final class TileEntityBatcher {
         int lastAppliedLight = -1;
         boolean lightChanged = false;
 
+        FastFontBatcher.flushIfPending();
         GlStateManager.depthMask(false);
         GlStateManager.disableLighting();
         GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
@@ -287,6 +288,8 @@ public final class TileEntityBatcher {
         } finally {
             FastFontBatcher.clearCpuBasis3D();
             FastFontBatcher.endOuterBatch();
+            FastFontBatcher.flushIfPending();
+            GlStateCache.unbindVertexArray();
             if (lightChanged) {
                 OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, prevLightX, prevLightY);
             }

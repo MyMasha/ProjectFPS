@@ -1,9 +1,9 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
-import dev.purefps.config.PureFPSProfile;
 import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.FastFontBatcher;
+import dev.purefps.core.GlStateCache;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.TileEntityBatcher;
 import dev.purefps.module.MashFlags;
@@ -74,12 +74,10 @@ public abstract class MixinTileEntitySignRenderer extends TileEntitySpecialRende
         }
 
         boolean skipDistantText = false;
-        if ((PureFPSConfig.fastSignText || MashFlags.signTextLimitEnabled) && te.lineBeingEdited < 0) {
+        if (MashFlags.signTextLimitEnabled && te.lineBeingEdited < 0) {
             double distSq = x * x + y * y + z * z;
-            double textMaxSq = MashFlags.signTextLimitEnabled
-                    ? MashFlags.signTextMaxDistSq
-                    : ((PureFPSConfig.activeProfile == PureFPSProfile.FPS) ? 576.0D : 1024.0D);
-            if (distSq > textMaxSq) {
+            double textMaxSq = MashFlags.signTextMaxDistSq;
+            if (textMaxSq > 0.0D && distSq > textMaxSq) {
                 skipDistantText = true;
             }
         }
@@ -99,6 +97,7 @@ public abstract class MixinTileEntitySignRenderer extends TileEntitySpecialRende
                 } else {
                     FontRenderer fontRenderer = this.getFontRenderer();
                     if (fontRenderer != null) {
+                        FastFontBatcher.flushIfPending();
                         float signScale = 0.6666667F;
                         float textScale = 0.015625F * signScale;
                         GlStateManager.translate(0.0F, 0.5F * signScale, 0.07F * signScale);
@@ -139,12 +138,15 @@ public abstract class MixinTileEntitySignRenderer extends TileEntitySpecialRende
                             if (outerStarted) {
                                 FastFontBatcher.endOuterBatch();
                             }
+                            FastFontBatcher.flushIfPending();
+                            GlStateCache.unbindVertexArray();
                             GlStateManager.depthMask(true);
                         }
                     }
                 }
             }
         } finally {
+            FastFontBatcher.flushIfPending();
             GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
             GlStateManager.popMatrix();
         }

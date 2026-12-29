@@ -104,12 +104,15 @@ public abstract class MixinSoundManager {
     private float purefps$lastListYaw;
     @Unique
     private float purefps$lastListPitch;
+    @Unique
+    private float purefps$lastSyncedMasterVol = -1.0F;
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void purefps$configureOpenALBeforeInit(SoundHandler handler, GameSettings settings, CallbackInfo ci) {
         Minecraft mc = Minecraft.getMinecraft();
         LowLatencyAudioConfigurator.applyBeforeOpenALInit(mc != null ? mc.mcDataDir : null);
         purefps$applyChannelLimits();
+        purefps$syncMasterVolumeFrom(settings);
     }
 
     @Inject(method = "loadSoundSystem", at = @At("HEAD"))
@@ -119,6 +122,7 @@ public abstract class MixinSoundManager {
         purefps$applyChannelLimits();
         this.purefps$engineTuned = false;
         this.purefps$hasLastListener = false;
+        this.purefps$lastSyncedMasterVol = -1.0F;
         this.purefps$prewarmQueue.clear();
     }
 
@@ -129,11 +133,13 @@ public abstract class MixinSoundManager {
         LowLatencyAudioConfigurator.resetLimiterState();
         this.purefps$engineTuned = false;
         this.purefps$hasLastListener = false;
+        this.purefps$lastSyncedMasterVol = -1.0F;
         this.purefps$prewarmQueue.clear();
     }
 
     @Inject(method = "updateAllSounds", at = @At("HEAD"))
     private void purefps$onUpdateAllSoundsHead(CallbackInfo ci) {
+        purefps$syncMasterVolume();
         LowLatencyAudioConfigurator.onSoundTick(this.playTime + 1);
         dev.purefps.core.FastResourcePackReload.setOpenAlLoaded(this.loaded);
         if (!this.loaded) {
@@ -252,6 +258,28 @@ public abstract class MixinSoundManager {
         this.purefps$lastListZ = z;
         this.purefps$lastListYaw = yaw;
         this.purefps$lastListPitch = pitch;
+    }
+
+    @Unique
+    private void purefps$syncMasterVolume() {
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc == null || mc.gameSettings == null) {
+            return;
+        }
+        purefps$syncMasterVolumeFrom(mc.gameSettings);
+    }
+
+    @Unique
+    private void purefps$syncMasterVolumeFrom(GameSettings settings) {
+        if (settings == null) {
+            return;
+        }
+        float masterVol = MashAudioEngine.clampVolume(settings.getSoundLevel(SoundCategory.MASTER));
+        if (this.purefps$lastSyncedMasterVol < 0.0F
+                || Math.abs(masterVol - this.purefps$lastSyncedMasterVol) > 1.0E-4F) {
+            this.purefps$lastSyncedMasterVol = masterVol;
+            MashAudioEngine.setMasterVolume(masterVol);
+        }
     }
 
     @Unique

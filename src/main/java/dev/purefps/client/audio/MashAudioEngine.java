@@ -20,6 +20,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -54,7 +55,9 @@ public final class MashAudioEngine {
     private static final int CLIP_JOIN = 5;
     private static final int CLIP_EMERGENCE = 6;
     private static final int CLIP_AMBIENT_LOOP = 7;
-    private static final int CLIP_COUNT = 8;
+    private static final int CLIP_MENU_CLOSE = 8;
+    private static final int CLIP_COUNT = 9;
+    private static final long HOVER_COOLDOWN_NS = 75_000_000L;
     private static final int UI_SOURCE_POOL_SIZE = 6;
     private static final int MAX_FALLBACK_ONESHOTS = 4;
     private static final int AUDIO_QUEUE_CAPACITY = 64;
@@ -159,12 +162,26 @@ public final class MashAudioEngine {
         float clamped = clampVolume(volume);
         masterVolume = clamped;
         synchronized (OPENAL_LOCK) {
-            if (alAmbientSource != 0 && isOpenALReady()) {
-                try {
-                    if (AL10.alIsSource(alAmbientSource)) {
-                        AL10.alSourcef(alAmbientSource, AL10.AL_GAIN, clamped);
+            if (isOpenALReady()) {
+                if (alAmbientSource != 0) {
+                    try {
+                        if (AL10.alIsSource(alAmbientSource)) {
+                            AL10.alSourcef(alAmbientSource, AL10.AL_GAIN, clamped);
+                        }
+                    } catch (Exception | LinkageError ignored) {
                     }
-                } catch (Exception | LinkageError ignored) {
+                }
+                for (int i = 0; i < UI_SOURCE_POOL_SIZE; i++) {
+                    int src = alUiSources[i];
+                    if (src != 0) {
+                        try {
+                            if (AL10.alIsSource(src)
+                                    && AL10.alGetSourcei(src, AL10.AL_SOURCE_STATE) == AL10.AL_PLAYING) {
+                                AL10.alSourcef(src, AL10.AL_GAIN, clamped);
+                            }
+                        } catch (Exception | LinkageError ignored) {
+                        }
+                    }
                 }
             }
         }
@@ -546,7 +563,14 @@ public final class MashAudioEngine {
     }
 
     public static void playBlackHoleEmergenceOnce() {
-        if (SHUTTING_DOWN.get() || !PureFPSConfig.sfxEnabled || !EMERGENCE_PLAYED.compareAndSet(false, true)) {
+        if (SHUTTING_DOWN.get()
+                || !PureFPSConfig.enabled
+                || !PureFPSConfig.sfxEnabled
+                || !PureFPSConfig.blackHoleMenuSound
+                || getMasterVolume() <= 0.0F) {
+            return;
+        }
+        if (!EMERGENCE_PLAYED.compareAndSet(false, true)) {
             return;
         }
         playOneShot(CLIP_EMERGENCE);
@@ -558,7 +582,7 @@ public final class MashAudioEngine {
         }
         long now = System.nanoTime();
         long prev = LAST_HOVER_NS.get();
-        if (prev != 0L && (now - prev) < 48_000_000L) {
+        if (prev != 0L && (now - prev) < HOVER_COOLDOWN_NS) {
             return;
         }
         if (!LAST_HOVER_NS.compareAndSet(prev, now)) {
@@ -592,12 +616,18 @@ public final class MashAudioEngine {
         playOneShot(CLIP_MENU_OPEN);
     }
 
+    public static void playMenuClose() {
+        playOneShot(CLIP_MENU_CLOSE);
+    }
+
     public static void playJoinAction() {
         playOneShot(CLIP_JOIN);
     }
 
     private static void bakeInteractiveClips() {
-        if (PCM_CLIPS.get(CLIP_EMERGENCE) != null && PCM_CLIPS.get(CLIP_CLICK) != null) {
+        if (PCM_CLIPS.get(CLIP_EMERGENCE) != null
+                && PCM_CLIPS.get(CLIP_CLICK) != null
+                && PCM_CLIPS.get(CLIP_MENU_CLOSE) != null) {
             return;
         }
         synchronized (BAKE_INTERACTIVE_LOCK) {
@@ -606,6 +636,7 @@ public final class MashAudioEngine {
             if (PCM_CLIPS.get(CLIP_TOGGLE_ON) == null) PCM_CLIPS.set(CLIP_TOGGLE_ON, synthToggle(true));
             if (PCM_CLIPS.get(CLIP_TOGGLE_OFF) == null) PCM_CLIPS.set(CLIP_TOGGLE_OFF, synthToggle(false));
             if (PCM_CLIPS.get(CLIP_MENU_OPEN) == null) PCM_CLIPS.set(CLIP_MENU_OPEN, synthMenuOpen());
+            if (PCM_CLIPS.get(CLIP_MENU_CLOSE) == null) PCM_CLIPS.set(CLIP_MENU_CLOSE, synthMenuClose());
             if (PCM_CLIPS.get(CLIP_JOIN) == null) PCM_CLIPS.set(CLIP_JOIN, synthJoin());
             if (PCM_CLIPS.get(CLIP_EMERGENCE) == null) PCM_CLIPS.set(CLIP_EMERGENCE, synthBlackHoleEmergence());
         }
@@ -626,6 +657,9 @@ public final class MashAudioEngine {
         if (SHUTTING_DOWN.get() || pcm == null || pcm.length == 0 || !PureFPSConfig.sfxEnabled || getMasterVolume() <= 0.0F) {
             return;
         }
+        if (clipIdx == CLIP_EMERGENCE && (!PureFPSConfig.enabled || !PureFPSConfig.blackHoleMenuSound)) {
+            return;
+        }
         if (isOpenALReady()) {
             playOpenALOneShotImmediate(clipIdx, pcm);
             return;
@@ -639,6 +673,9 @@ public final class MashAudioEngine {
         }
         if (clipIdx < 0 || clipIdx >= CLIP_COUNT) {
             return false;
+        }
+        if (clipIdx == CLIP_EMERGENCE && (!PureFPSConfig.enabled || !PureFPSConfig.blackHoleMenuSound)) {
+            return true;
         }
         float gain = getMasterVolume();
         if (gain <= 0.0F) {
@@ -657,11 +694,18 @@ public final class MashAudioEngine {
                 if (src == 0) {
                     return false;
                 }
+                float pitch = 1.0F;
+                float effectiveGain = gain;
+                if (clipIdx != CLIP_EMERGENCE && clipIdx != CLIP_AMBIENT_LOOP) {
+                    ThreadLocalRandom tlr = ThreadLocalRandom.current();
+                    pitch = 0.975F + tlr.nextFloat() * 0.050F; // Humanisation organique ±2.5 %
+                    effectiveGain = gain * (0.95F + tlr.nextFloat() * 0.05F);
+                }
                 AL10.alSourceStop(src);
                 AL10.alSourcei(src, AL10.AL_BUFFER, buf);
                 AL10.alSourcei(src, AL10.AL_LOOPING, AL10.AL_FALSE);
-                AL10.alSourcef(src, AL10.AL_PITCH, 1.0F);
-                AL10.alSourcef(src, AL10.AL_GAIN, gain);
+                AL10.alSourcef(src, AL10.AL_PITCH, pitch);
+                AL10.alSourcef(src, AL10.AL_GAIN, effectiveGain);
                 AL10.alSourcePlay(src);
                 return true;
             } catch (Exception | LinkageError ignored) {
@@ -786,219 +830,522 @@ public final class MashAudioEngine {
         }
     }
 
+    private static final class Biquad {
+        private double b0, b1, b2, a1, a2;
+        private double z1, z2;
+
+        private static double clampFreq(double fcHz) {
+            double maxFc = SAMPLE_RATE * 0.45D;
+            if (fcHz < 20.0D) return 20.0D;
+            return fcHz > maxFc ? maxFc : fcHz;
+        }
+
+        void setBandPass(double fcHz, double q) {
+            double w0 = TWO_PI_OVER_SR * clampFreq(fcHz);
+            double sinW0 = Math.sin(w0);
+            double cosW0 = Math.cos(w0);
+            double alpha = sinW0 / (2.0D * Math.max(0.1D, q));
+            double invA0 = 1.0D / (1.0D + alpha);
+            this.b0 = alpha * invA0;
+            this.b1 = 0.0D;
+            this.b2 = -alpha * invA0;
+            this.a1 = (-2.0D * cosW0) * invA0;
+            this.a2 = (1.0D - alpha) * invA0;
+        }
+
+        void setLowPass(double fcHz, double q) {
+            double w0 = TWO_PI_OVER_SR * clampFreq(fcHz);
+            double sinW0 = Math.sin(w0);
+            double cosW0 = Math.cos(w0);
+            double alpha = sinW0 / (2.0D * Math.max(0.1D, q));
+            double invA0 = 1.0D / (1.0D + alpha);
+            double oneMinusCos = 1.0D - cosW0;
+            this.b0 = (0.5D * oneMinusCos) * invA0;
+            this.b1 = oneMinusCos * invA0;
+            this.b2 = this.b0;
+            this.a1 = (-2.0D * cosW0) * invA0;
+            this.a2 = (1.0D - alpha) * invA0;
+        }
+
+        double process(double x) {
+            double y = this.b0 * x + this.z1;
+            this.z1 = this.b1 * x - this.a1 * y + this.z2;
+            this.z2 = this.b2 * x - this.a2 * y;
+            return y;
+        }
+    }
+
+    private static final class PinkNoise {
+        private double b0, b1, b2, b3, b4, b5, b6;
+
+        double next(double white) {
+            b0 = 0.99886D * b0 + white * 0.0555179D;
+            b1 = 0.99332D * b1 + white * 0.0750759D;
+            b2 = 0.96900D * b2 + white * 0.1538520D;
+            b3 = 0.86650D * b3 + white * 0.3104856D;
+            b4 = 0.55000D * b4 + white * 0.5329522D;
+            b5 = -0.76160D * b5 - white * 0.0168980D;
+            double pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362D;
+            b6 = white * 0.115926D;
+            return pink * 0.11D;
+        }
+    }
+
+    private static void prewarmBiquad(Biquad filter, Random rng, int samples) {
+        for (int i = 0; i < samples; i++) {
+            filter.process(rng.nextDouble() * 2.0D - 1.0D);
+        }
+    }
+
+    private static double softSat(double x, double drive) {
+        return Math.tanh(x * drive) / drive;
+    }
+
+    private static double tailFade(int i, int frames, int fadeFrames) {
+        int start = frames - fadeFrames;
+        if (i < start) {
+            return 1.0D;
+        }
+        if (fadeFrames <= 1) {
+            return 0.0D;
+        }
+        double u = (double) (i - start) / (double) (fadeFrames - 1);
+        if (u >= 1.0D) {
+            return 0.0D;
+        }
+        return 0.5D * (1.0D + Math.cos(Math.PI * u));
+    }
+
     /**
-     * Boucle gravitationnelle spatiale du Trou Noir (6.00 s, stéréo sans couture — phase exacte sur multiples entiers) :
-     * - Onde sub-grave d'horizon (36 Hz / 54 Hz) + résonance chaude du disque d'accrétion (72 Hz / 108 Hz / 162 Hz)
-     * - Souffle relativiste filtré circulaire garantissant 0 clic lors du bouclage continu.
+     * Lit d'air organique sub-grave du Trou Noir (6.00 s exactes, stéréo décorrélée sans couture) :
+     * - Bruit brun/rose stéréo décorrélé filtré passe-bas circulaire (70–122 Hz) sans pile de sinusoïdes en quintes
+     * - Très légère couche d'air chaud (~210 Hz) + trace sub-harmonique douce saturée tanh (38 Hz).
      */
     public static byte[] synthBlackHoleAmbientLoop() {
         final int frames = SAMPLE_RATE_HZ * 6; // Exactement 6.00 secondes = 264 600 échantillons
         byte[] out = new byte[frames * 4];
         Random rng = new Random(0x50555245465053L);
 
-        float[] noiseL = new float[frames];
-        float[] noiseR = new float[frames];
+        float[] whiteL = new float[frames];
+        float[] whiteR = new float[frames];
         for (int i = 0; i < frames; i++) {
-            noiseL[i] = (float) (rng.nextDouble() * 2.0 - 1.0);
-            noiseR[i] = (float) (rng.nextDouble() * 2.0 - 1.0);
+            double mid = rng.nextDouble() * 2.0D - 1.0D;
+            double sideL = rng.nextDouble() * 2.0D - 1.0D;
+            double sideR = rng.nextDouble() * 2.0D - 1.0D;
+            whiteL[i] = (float) (0.22D * mid + 0.78D * sideL);
+            whiteR[i] = (float) (0.22D * mid + 0.78D * sideR);
         }
 
-        double twoPiOverN = TWO_PI / (double) frames;
+        final double twoPiOverN = TWO_PI / (double) frames;
+        final int warmup = 16384;
 
-        // Pré-chauffage circulaire du filtre passe-bas sur les 4 096 derniers échantillons pour zéro discontinuité
-        double lp1L = 0.0, lp1R = 0.0;
-        double lp2L = 0.0, lp2R = 0.0;
-        for (int w = frames - 4096; w < frames; w++) {
-            double cutoff = 115.0 + 95.0 * (0.5 + 0.5 * Math.sin(twoPiOverN * w));
+        PinkNoise pinkL = new PinkNoise();
+        PinkNoise pinkR = new PinkNoise();
+        double brownL = 0.0D, brownR = 0.0D;
+        double lp1L = 0.0D, lp1R = 0.0D;
+        double lp2L = 0.0D, lp2R = 0.0D;
+        Biquad airBpL = new Biquad();
+        Biquad airBpR = new Biquad();
+        airBpL.setBandPass(210.0D, 0.72D);
+        airBpR.setBandPass(210.0D, 0.72D);
+
+        // Pré-chauffage circulaire complet sur les 16 384 derniers échantillons -> continuité < 2 LSB au bouclage
+        for (int w = frames - warmup; w < frames; w++) {
+            double u = twoPiOverN * w;
+            double wL = whiteL[w];
+            double wR = whiteR[w];
+            double pL = pinkL.next(wL);
+            double pR = pinkR.next(wR);
+            brownL = 0.992D * brownL + 0.08D * wL;
+            brownR = 0.992D * brownR + 0.08D * wR;
+
+            double bedL = 0.65D * brownL + 0.35D * pL;
+            double bedR = 0.65D * brownR + 0.35D * pR;
+            double cutoff = 96.0D + 26.0D * Math.sin(u); // 70..122 Hz
             double alpha = INV_SR / (INV_TWO_PI / cutoff + INV_SR);
-            lp1L += alpha * (noiseL[w] * 0.16 - lp1L);
-            lp1R += alpha * (noiseR[w] * 0.16 - lp1R);
+            lp1L += alpha * (bedL - lp1L);
+            lp1R += alpha * (bedR - lp1R);
             lp2L += alpha * (lp1L - lp2L);
             lp2R += alpha * (lp1R - lp2R);
+            airBpL.process(pL);
+            airBpR.process(pR);
         }
 
         for (int i = 0; i < frames; i++) {
             double u = twoPiOverN * i;
             double sinU = Math.sin(u);
-            double cosU = Math.cos(u);
+            double breath = 0.92D + 0.08D * Math.sin(u + 0.8D);
 
-            // LFO lents de respiration gravitationnelle (1 et 2 cycles exacts sur 6 secondes)
-            double breath1 = 0.78 + 0.22 * sinU;
-            double breath2 = 0.82 + 0.18 * (1.0 - 2.0 * sinU * sinU);
-            double hiScale = 0.011 * (1.0 - 0.5 * cosU);
+            double wL = whiteL[i];
+            double wR = whiteR[i];
+            double pL = pinkL.next(wL);
+            double pR = pinkR.next(wR);
+            brownL = 0.992D * brownL + 0.08D * wL;
+            brownR = 0.992D * brownR + 0.08D * wR;
 
-            // Harmoniques exactes (k cycles sur 6.0 s -> continuité C-infinie au point de bouclage)
-            // 216/6 = 36 Hz, 324/6 = 54 Hz, 432/6 = 72 Hz, 648/6 = 108 Hz, 972/6 = 162 Hz
-            double subL = Math.sin(216.0 * u) * 0.068 + Math.sin(324.0 * u) * 0.036;
-            double subR = Math.sin(217.0 * u) * 0.068 + Math.sin(323.0 * u) * 0.036;
-
-            double droneL = (Math.sin(432.0 * u) * 0.044
-                    + Math.sin(648.0 * u) * 0.025 * breath2
-                    + Math.sin(972.0 * u) * hiScale) * breath1;
-            double droneR = (Math.sin(433.0 * u) * 0.044
-                    + Math.sin(647.0 * u) * 0.025 * breath2
-                    + Math.sin(971.0 * u) * hiScale) * breath1;
-
-            double cutoff = 115.0 + 95.0 * (0.5 + 0.5 * sinU);
+            double bedL = 0.65D * brownL + 0.35D * pL;
+            double bedR = 0.65D * brownR + 0.35D * pR;
+            double cutoff = 96.0D + 26.0D * sinU; // 70..122 Hz
             double alpha = INV_SR / (INV_TWO_PI / cutoff + INV_SR);
-
-            lp1L += alpha * (noiseL[i] * 0.16 - lp1L);
-            lp1R += alpha * (noiseR[i] * 0.16 - lp1R);
+            lp1L += alpha * (bedL - lp1L);
+            lp1R += alpha * (bedR - lp1R);
             lp2L += alpha * (lp1L - lp2L);
             lp2R += alpha * (lp1R - lp2R);
 
-            writeStereoFrame(out, i, subL + droneL + lp2L * 0.52, subR + droneR + lp2R * 0.52);
+            double airL = airBpL.process(pL) * 0.042D;
+            double airR = airBpR.process(pR) * 0.042D;
+
+            // Unique fondation sub ultra-douce (228 cycles / 6 s = 38 Hz exact, saturée tanh)
+            double sub = softSat(Math.sin(228.0D * u), 1.55D) * 0.014D * breath;
+
+            double outL = softSat((lp2L * 0.062D * breath) + airL + sub, 1.20D);
+            double outR = softSat((lp2R * 0.062D * breath) + airR + sub, 1.20D);
+            writeStereoFrame(out, i, outL, outR);
         }
         return out;
     }
 
     /**
-     * Émergence cinématique hors de l'Horizon des Événements (3.05 s, stéréo spatiale).
+     * Émergence organique sub-grave hors de l'Horizon des Événements (2.45 s = 432 180 octets > 400 Ko, stéréo) :
+     * - Bruit brun/rose stéréo décorrélé filtré passe-bas doux <= 270 Hz (zéro sifflement 2 kHz, zéro accord synthé)
+     * - Sous-basse douce saturée tanh + fade-out demi-cosinus exact à 0.
      */
     public static byte[] synthBlackHoleEmergence() {
-        int frames = (int) (SAMPLE_RATE * 3.05F);
+        final int frames = (int) (SAMPLE_RATE * 2.45F); // 108 045 frames = 432 180 octets (> 400 KB)
+        final int fadeOutFrames = (int) (SAMPLE_RATE * 0.045F);
         byte[] out = new byte[frames * 4];
         Random rng = new Random(0x4D415348L);
-        double invFrames = 1.0 / (double) frames;
-        final double dH1L = TWO_PI_OVER_SR * 73.42, dH1R = TWO_PI_OVER_SR * 73.68;
-        final double dH2L = TWO_PI_OVER_SR * 110.00, dH2R = TWO_PI_OVER_SR * 109.65;
-        final double dH3L = TWO_PI_OVER_SR * 164.81, dH3R = TWO_PI_OVER_SR * 165.22;
-        final double dH4L = TWO_PI_OVER_SR * 220.00, dH4R = TWO_PI_OVER_SR * 219.45;
-        final double invBellSigma = 1.0 / 0.58;
 
-        double subPhase = 0.0;
-        double h1L = 0.0, h1R = 0.0, h2L = 0.0, h2R = 0.0;
-        double h3L = 0.0, h3R = 0.0, h4L = 0.0, h4R = 0.0;
-        double lpL = 0.0, lpR = 0.0, lp2L = 0.0, lp2R = 0.0;
+        PinkNoise pinkL = new PinkNoise();
+        PinkNoise pinkR = new PinkNoise();
+        Biquad lpL = new Biquad();
+        Biquad lpR = new Biquad();
+        lpL.setLowPass(68.0D, 0.707D);
+        lpR.setLowPass(68.0D, 0.707D);
+
+        double brownL = 0.0D, brownR = 0.0D;
+        double smoothL = 0.0D, smoothR = 0.0D;
+        double subPhase = 0.0D;
+        final double smoothAlpha = INV_SR / (INV_TWO_PI / 300.0D + INV_SR);
+
+        // Pré-chauffage bref des générateurs de bruit pour texture organique immédiate sans clic
+        for (int w = 0; w < 256; w++) {
+            double mid = rng.nextDouble() * 2.0D - 1.0D;
+            double wL = 0.30D * mid + 0.70D * (rng.nextDouble() * 2.0D - 1.0D);
+            double wR = 0.30D * mid + 0.70D * (rng.nextDouble() * 2.0D - 1.0D);
+            pinkL.next(wL);
+            pinkR.next(wR);
+            brownL = 0.992D * brownL + 0.08D * wL;
+            brownR = 0.992D * brownR + 0.08D * wR;
+        }
 
         for (int i = 0; i < frames; i++) {
             double t = i * INV_SR;
-            double p = i * invFrames;
+            double attack = smoothstep(0.0D, 0.24D, t);
+            double release = 1.0D - smoothstep(1.38D, 2.40D, t);
+            double masterEnv = attack * release;
 
-            double masterEnv = smoothstep(0.0, 0.30, t) * (1.0 - smoothstep(1.85, 3.05, t));
-            double subFreq = 31.0 + 24.0 * smoothstep(0.0, 1.8, t);
+            // Ouverture grave veloutée strictement <= 270 Hz (jamais de souffle aigu)
+            double swell = smoothstep(0.04D, 0.85D, t) * (1.0D - 0.82D * smoothstep(1.12D, 2.38D, t));
+            double cutoffHz = 65.0D + 205.0D * swell; // 65 -> 270 -> 102 Hz
+            lpL.setLowPass(cutoffHz, 0.707D);
+            lpR.setLowPass(cutoffHz, 0.707D);
+
+            double mid = rng.nextDouble() * 2.0D - 1.0D;
+            double wL = 0.30D * mid + 0.70D * (rng.nextDouble() * 2.0D - 1.0D);
+            double wR = 0.30D * mid + 0.70D * (rng.nextDouble() * 2.0D - 1.0D);
+            double pL = pinkL.next(wL);
+            double pR = pinkR.next(wR);
+            brownL = 0.992D * brownL + 0.08D * wL;
+            brownR = 0.992D * brownR + 0.08D * wR;
+
+            double rumbleL = lpL.process(0.60D * brownL + 0.40D * pL);
+            double rumbleR = lpR.process(0.60D * brownR + 0.40D * pR);
+            smoothL += smoothAlpha * (rumbleL - smoothL);
+            smoothR += smoothAlpha * (rumbleR - smoothR);
+
+            // Pression sub très calme (36 -> 46 -> 34 Hz), zéro glissando d'octave
+            double subFreq = 36.0D + 10.0D * swell - 2.0D * smoothstep(1.10D, 2.40D, t);
             subPhase += TWO_PI_OVER_SR * subFreq;
-            double sub = Math.sin(subPhase) * 0.24 * (1.0 - 0.35 * p);
+            double sub = softSat(Math.sin(subPhase), 1.50D) * 0.095D;
 
-            double swell = smoothstep(0.18, 1.35, t);
-            h1L += dH1L; h1R += dH1R;
-            h2L += dH2L; h2R += dH2R;
-            h3L += dH3L; h3R += dH3R;
-            h4L += dH4L; h4R += dH4R;
-
-            double padL = (Math.sin(h1L) * 0.14 + Math.sin(h2L) * 0.11 + Math.sin(h3L) * 0.065 + Math.sin(h4L) * 0.045) * swell;
-            double padR = (Math.sin(h1R) * 0.14 + Math.sin(h2R) * 0.11 + Math.sin(h3R) * 0.065 + Math.sin(h4R) * 0.045) * swell;
-
-            double bellArg = (t - 0.82) * invBellSigma;
-            double airGain = 0.13 * Math.exp(-(bellArg * bellArg));
-            double whiteL = (rng.nextDouble() * 2.0 - 1.0) * airGain;
-            double whiteR = (rng.nextDouble() * 2.0 - 1.0) * airGain;
-
-            double cutoffHz = 90.0 + 1950.0 * smoothstep(0.05, 1.45, t);
-            double alpha = INV_SR / (INV_TWO_PI / cutoffHz + INV_SR);
-
-            lpL += alpha * ((padL + whiteL) - lpL);
-            lpR += alpha * ((padR + whiteR) - lpR);
-            lp2L += alpha * (lpL - lp2L);
-            lp2R += alpha * (lpR - lp2R);
-
-            double envScale = masterEnv * 0.72;
-            writeStereoFrame(out, i, (sub + lp2L) * envScale, (sub + lp2R) * envScale);
+            double fade = tailFade(i, frames, fadeOutFrames);
+            double outL = softSat((smoothL * 0.22D + sub) * masterEnv, 1.15D) * fade;
+            double outR = softSat((smoothR * 0.22D + sub) * masterEnv, 1.15D) * fade;
+            writeStereoFrame(out, i, outL, outR);
         }
         return out;
     }
 
+    /**
+     * Micro-tick feutré au survol (11 ms) : pur transitoire de bruit passe-bande amorti (2.4 kHz, tau 1.8 ms).
+     */
     private static byte[] synthHover() {
-        int frames = (int) (SAMPLE_RATE * 0.022F);
+        final int frames = (int) (SAMPLE_RATE * 0.011F); // 485 frames
+        final int fadeOutFrames = (int) (SAMPLE_RATE * 0.0025F);
         byte[] out = new byte[frames * 4];
-        double invFrames = 1.0 / (double) frames;
-        double phase = 0.0;
+        Random rng = new Random(0x484F564552L);
+
+        Biquad bp = new Biquad();
+        bp.setBandPass(2400.0D, 1.05D);
+        prewarmBiquad(bp, rng, 64);
+
+        Biquad lp = new Biquad();
+        lp.setLowPass(3800.0D, 0.707D);
+
+        double bodyPhase = 0.0D;
         for (int i = 0; i < frames; i++) {
             double t = i * INV_SR;
-            double freq = 1320.0 - 420.0 * (i * invFrames);
-            phase += TWO_PI_OVER_SR * freq;
-            double env = Math.sin(0.5 * Math.PI * Math.min(1.0, i / 45.0)) * Math.exp(-t * 210.0);
-            double s = Math.sin(phase) * env * 0.042;
+            double att = smoothstep(0.0D, 0.0004D, t);
+            double white = rng.nextDouble() * 2.0D - 1.0D;
+            double contact = bp.process(white) * att * Math.exp(-t / 0.0018D) * 0.076D;
+
+            bodyPhase += TWO_PI_OVER_SR * 215.0D;
+            double body = Math.sin(bodyPhase) * att * Math.exp(-t / 0.0020D) * 0.009D;
+
+            double s = lp.process(contact + body) * tailFade(i, frames, fadeOutFrames);
             writeStereoFrame(out, i, s, s);
         }
         return out;
     }
 
+    /**
+     * Micro-clic mécanique lubrifié (20 ms) : transitoire BP 2.75 kHz (tau 1.9 ms) + corps thock 135 Hz (tau 5.2 ms).
+     */
     private static byte[] synthClick() {
-        int frames = (int) (SAMPLE_RATE * 0.046F);
+        final int frames = (int) (SAMPLE_RATE * 0.020F); // 882 frames
+        final int fadeOutFrames = (int) (SAMPLE_RATE * 0.0035F);
         byte[] out = new byte[frames * 4];
-        final double dP2 = TWO_PI_OVER_SR * 1680.0;
-        double p1 = 0.0, p2 = 0.0;
+        Random rng = new Random(0x434C49434BL);
+
+        Biquad bp = new Biquad();
+        bp.setBandPass(2750.0D, 0.95D);
+        prewarmBiquad(bp, rng, 64);
+
+        Biquad lp = new Biquad();
+        lp.setLowPass(4200.0D, 0.707D);
+
+        double bodyPhase = 0.0D;
         for (int i = 0; i < frames; i++) {
             double t = i * INV_SR;
-            double fBody = 310.0 * Math.exp(-t * 48.0) + 95.0;
-            p1 += TWO_PI_OVER_SR * fBody;
-            p2 += dP2;
-            double att = Math.min(1.0, i / 32.0);
-            double s = (Math.sin(p1) * Math.exp(-t * 95.0) * 0.13 + Math.sin(p2) * Math.exp(-t * 260.0) * 0.045) * att;
+            double white = rng.nextDouble() * 2.0D - 1.0D;
+            double contact = bp.process(white) * smoothstep(0.0D, 0.00025D, t) * Math.exp(-t / 0.0019D) * 0.092D;
+
+            double fBody = 135.0D + 60.0D * Math.exp(-t * 240.0D);
+            bodyPhase += TWO_PI_OVER_SR * fBody;
+            double body = Math.sin(bodyPhase) * smoothstep(0.0D, 0.00035D, t) * Math.exp(-t / 0.0052D) * 0.080D;
+
+            double s = lp.process(softSat(contact + body, 1.25D)) * tailFade(i, frames, fadeOutFrames);
             writeStereoFrame(out, i, s, s);
         }
         return out;
     }
 
+    /**
+     * Relais mécanique double micro-impulsion (32 ms, ZÉRO glissando sinusoïdal) :
+     * - ON : pré-contact 1.8 kHz puis verrouillage sec 3.15 kHz + corps boisé clair 285 Hz.
+     * - OFF : décrochage 2.25 kHz puis repos mat 1.28 kHz + corps sourd 158 Hz.
+     */
     private static byte[] synthToggle(boolean on) {
-        int frames = (int) (SAMPLE_RATE * 0.072F);
+        final int frames = (int) (SAMPLE_RATE * 0.032F); // 1411 frames
+        final int fadeOutFrames = (int) (SAMPLE_RATE * 0.0045F);
         byte[] out = new byte[frames * 4];
-        double p1 = 0.0, p2 = 0.0;
-        double fStart = on ? 440.0 : 587.33;
-        double fDelta = (on ? 659.25 : 392.00) - fStart;
+        Random rng = new Random(on ? 0x544F474F4EL : 0x544F474F46L);
+
+        Biquad bp1 = new Biquad();
+        bp1.setBandPass(on ? 1800.0D : 2250.0D, 1.00D);
+        prewarmBiquad(bp1, rng, 64);
+
+        Biquad bp2 = new Biquad();
+        bp2.setBandPass(on ? 3150.0D : 1280.0D, on ? 0.95D : 0.90D);
+        prewarmBiquad(bp2, rng, 64);
+
+        Biquad lp = new Biquad();
+        lp.setLowPass(on ? 4600.0D : 2600.0D, 0.707D);
+
+        final double tLatch = on ? 0.009D : 0.010D;
+        final double bodyBaseHz = on ? 285.0D : 158.0D;
+        final double bodyKickHz = on ? 35.0D : 24.0D;
+        final double bodyTau = on ? 0.0050D : 0.0058D;
+        final double bodyGain = on ? 0.070D : 0.076D;
+        final double latchNoiseTau = on ? 0.0020D : 0.0023D;
+        final double latchNoiseGain = on ? 0.096D : 0.084D;
+
+        double bodyPhase = 0.0D;
         for (int i = 0; i < frames; i++) {
             double t = i * INV_SR;
-            double f = fStart + fDelta * smoothstep(0.0, 0.032, t);
-            double step = TWO_PI_OVER_SR * f;
-            p1 += step;
-            p2 += step * 2.0;
-            double env = Math.min(1.0, i / 40.0) * Math.exp(-t * 58.0);
-            double s = (Math.sin(p1) * 0.11 + Math.sin(p2) * 0.03) * env;
-            writeStereoFrame(out, i, s * 0.96, s * 1.04);
+            double w1 = rng.nextDouble() * 2.0D - 1.0D;
+            double w2 = rng.nextDouble() * 2.0D - 1.0D;
+
+            double preClick = bp1.process(w1) * smoothstep(0.0D, 0.00025D, t) * Math.exp(-t / 0.0014D) * (on ? 0.044D : 0.040D);
+
+            double latchClick = 0.0D;
+            double latchBody = 0.0D;
+            if (t >= tLatch) {
+                double dt = t - tLatch;
+                latchClick = bp2.process(w2) * smoothstep(0.0D, 0.00025D, dt) * Math.exp(-dt / latchNoiseTau) * latchNoiseGain;
+                double fBody = bodyBaseHz + bodyKickHz * Math.exp(-dt * 280.0D);
+                bodyPhase += TWO_PI_OVER_SR * fBody;
+                latchBody = Math.sin(bodyPhase) * smoothstep(0.0D, 0.00032D, dt) * Math.exp(-dt / bodyTau) * bodyGain;
+            } else {
+                bp2.process(w2);
+            }
+
+            double s = lp.process(softSat(preClick + latchClick + latchBody, 1.25D)) * tailFade(i, frames, fadeOutFrames);
+            writeStereoFrame(out, i, s, s);
         }
         return out;
     }
 
+    /**
+     * Ouverture de menu feutrée (56 ms) : micro-thock d'ancrage 165 Hz + souffle rose discret (zéro glissando dissonant).
+     */
     private static byte[] synthMenuOpen() {
-        int frames = (int) (SAMPLE_RATE * 0.14F);
+        final int frames = (int) (SAMPLE_RATE * 0.056F); // 2469 frames
+        final int fadeOutFrames = (int) (SAMPLE_RATE * 0.007F);
+        final double dur = frames * INV_SR;
         byte[] out = new byte[frames * 4];
-        final double dP2 = TWO_PI_OVER_SR * 587.33;
-        double p1 = 0.0, p2 = 0.0;
+        Random rng = new Random(0x4D454E554FL);
+
+        Biquad bpTick = new Biquad();
+        bpTick.setBandPass(2100.0D, 0.95D);
+        prewarmBiquad(bpTick, rng, 64);
+
+        PinkNoise pink = new PinkNoise();
+        Biquad bpAir = new Biquad();
+        bpAir.setBandPass(460.0D, 0.65D);
+        for (int w = 0; w < 64; w++) {
+            bpAir.process(pink.next(rng.nextDouble() * 2.0D - 1.0D));
+        }
+
+        Biquad lp = new Biquad();
+        lp.setLowPass(3400.0D, 0.707D);
+
+        double bodyPhase = 0.0D;
         for (int i = 0; i < frames; i++) {
             double t = i * INV_SR;
-            p1 += TWO_PI_OVER_SR * (293.66 + 80.0 * smoothstep(0.0, 0.10, t));
-            p2 += dP2;
-            double env = smoothstep(0.0, 0.018, t) * Math.exp(-t * 28.0);
-            double s = (Math.sin(p1) * 0.085 + Math.sin(p2) * 0.035) * env;
-            writeStereoFrame(out, i, s * 0.94, s * 1.06);
+            double progress = t / dur;
+            double w1 = rng.nextDouble() * 2.0D - 1.0D;
+            double w2 = rng.nextDouble() * 2.0D - 1.0D;
+
+            double att = smoothstep(0.0D, 0.0004D, t);
+            double tick = bpTick.process(w1) * att * Math.exp(-t / 0.0018D) * 0.036D;
+
+            double fBody = 165.0D + 28.0D * Math.exp(-t * 220.0D);
+            bodyPhase += TWO_PI_OVER_SR * fBody;
+            double body = Math.sin(bodyPhase) * att * Math.exp(-t / 0.0058D) * 0.044D;
+
+            bpAir.setBandPass(460.0D + 620.0D * progress, 0.65D);
+            double sinEnv = Math.sin(Math.PI * progress);
+            double air = bpAir.process(pink.next(w2)) * (sinEnv * sinEnv) * 0.10D;
+
+            double s = lp.process(softSat(tick + body + air, 1.15D)) * tailFade(i, frames, fadeOutFrames);
+            writeStereoFrame(out, i, s, s);
         }
         return out;
     }
 
-    private static byte[] synthJoin() {
-        int frames = (int) (SAMPLE_RATE * 0.24F);
+    /**
+     * Fermeture de menu mate (46 ms) : souffle rose descendant discret + amorti grave 142 Hz.
+     */
+    private static byte[] synthMenuClose() {
+        final int frames = (int) (SAMPLE_RATE * 0.046F); // 2028 frames
+        final int fadeOutFrames = (int) (SAMPLE_RATE * 0.006F);
+        final double dur = frames * INV_SR;
         byte[] out = new byte[frames * 4];
-        final double dP1 = TWO_PI_OVER_SR * 440.0;
-        final double dP2 = TWO_PI_OVER_SR * 554.37;
-        final double dP3 = TWO_PI_OVER_SR * 659.25;
-        double p1 = 0.0, p2 = 0.0, p3 = 0.0;
+        Random rng = new Random(0x4D454E5543L);
+
+        Biquad bpTick = new Biquad();
+        bpTick.setBandPass(1450.0D, 0.95D);
+        prewarmBiquad(bpTick, rng, 64);
+
+        PinkNoise pink = new PinkNoise();
+        Biquad bpAir = new Biquad();
+        bpAir.setBandPass(920.0D, 0.65D);
+        for (int w = 0; w < 64; w++) {
+            bpAir.process(pink.next(rng.nextDouble() * 2.0D - 1.0D));
+        }
+
+        Biquad lp = new Biquad();
+        lp.setLowPass(2600.0D, 0.707D);
+
+        final double tSettle = 0.004D;
+        double bodyPhase = 0.0D;
         for (int i = 0; i < frames; i++) {
             double t = i * INV_SR;
-            p1 += dP1;
-            p2 += dP2;
-            p3 += dP3;
-            double s1 = Math.sin(p1);
-            double s2 = Math.sin(p2);
-            double s3 = Math.sin(p3);
-            double env1 = smoothstep(0.0, 0.012, t) * Math.exp(-t * 18.0);
-            double env2 = smoothstep(0.035, 0.055, t) * Math.exp(-Math.max(0.0, t - 0.035) * 16.0);
-            writeStereoFrame(
-                    out,
-                    i,
-                    s1 * 0.09 * env1 + s2 * 0.06 * env1 + s3 * 0.08 * env2,
-                    s1 * 0.08 * env1 + s2 * 0.07 * env1 + s3 * 0.09 * env2
-            );
+            double progress = t / dur;
+            double w1 = rng.nextDouble() * 2.0D - 1.0D;
+            double w2 = rng.nextDouble() * 2.0D - 1.0D;
+
+            bpAir.setBandPass(920.0D - 520.0D * progress, 0.65D);
+            double sinEnv = Math.sin(Math.PI * progress);
+            double air = bpAir.process(pink.next(w2)) * (sinEnv * sinEnv) * 0.085D;
+
+            double tick = 0.0D;
+            double body = 0.0D;
+            if (t >= tSettle) {
+                double dt = t - tSettle;
+                double att = smoothstep(0.0D, 0.00035D, dt);
+                tick = bpTick.process(w1) * att * Math.exp(-dt / 0.0017D) * 0.032D;
+                double fBody = 142.0D + 22.0D * Math.exp(-dt * 230.0D);
+                bodyPhase += TWO_PI_OVER_SR * fBody;
+                body = Math.sin(bodyPhase) * att * Math.exp(-dt / 0.0052D) * 0.044D;
+            } else {
+                bpTick.process(w1);
+            }
+
+            double s = lp.process(softSat(tick + body + air, 1.15D)) * tailFade(i, frames, fadeOutFrames);
+            writeStereoFrame(out, i, s, s);
+        }
+        return out;
+    }
+
+    /**
+     * Confirmation ferme d'action / connexion (68 ms) : double thock mécanique profond (ZÉRO carillon accord majeur).
+     */
+    private static byte[] synthJoin() {
+        final int frames = (int) (SAMPLE_RATE * 0.068F); // 2998 frames
+        final int fadeOutFrames = (int) (SAMPLE_RATE * 0.009F);
+        byte[] out = new byte[frames * 4];
+        Random rng = new Random(0x4A4F494EL);
+
+        Biquad bp1 = new Biquad();
+        bp1.setBandPass(2500.0D, 0.95D);
+        prewarmBiquad(bp1, rng, 64);
+
+        Biquad bp2 = new Biquad();
+        bp2.setBandPass(1650.0D, 0.95D);
+        prewarmBiquad(bp2, rng, 64);
+
+        Biquad lp = new Biquad();
+        lp.setLowPass(3500.0D, 0.707D);
+
+        final double tSecond = 0.022D;
+        double p1 = 0.0D, p2 = 0.0D;
+        for (int i = 0; i < frames; i++) {
+            double t = i * INV_SR;
+            double w1 = rng.nextDouble() * 2.0D - 1.0D;
+            double w2 = rng.nextDouble() * 2.0D - 1.0D;
+
+            double click1 = bp1.process(w1) * smoothstep(0.0D, 0.00025D, t) * Math.exp(-t / 0.0019D) * 0.094D;
+            double f1 = 140.0D + 45.0D * Math.exp(-t * 220.0D);
+            p1 += TWO_PI_OVER_SR * f1;
+            double body1 = Math.sin(p1) * smoothstep(0.0D, 0.00035D, t) * Math.exp(-t / 0.0105D) * 0.092D;
+
+            double click2 = 0.0D;
+            double body2 = 0.0D;
+            if (t >= tSecond) {
+                double dt = t - tSecond;
+                click2 = bp2.process(w2) * smoothstep(0.0D, 0.00030D, dt) * Math.exp(-dt / 0.0024D) * 0.056D;
+                double f2 = 192.0D + 24.0D * Math.exp(-dt * 240.0D);
+                p2 += TWO_PI_OVER_SR * f2;
+                body2 = Math.sin(p2) * smoothstep(0.0D, 0.00040D, dt) * Math.exp(-dt / 0.0110D) * 0.054D;
+            } else {
+                bp2.process(w2);
+            }
+
+            double s = lp.process(softSat(click1 + body1 + click2 + body2, 1.20D)) * tailFade(i, frames, fadeOutFrames);
+            writeStereoFrame(out, i, s, s);
         }
         return out;
     }

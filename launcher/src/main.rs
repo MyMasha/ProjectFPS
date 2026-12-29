@@ -107,21 +107,36 @@ fn is_safe_crash_report_path(raw_path: &str, game_dir: &str) -> Option<PathBuf> 
     None
 }
 
-fn validate_java_executable_path(raw: &str) -> Result<String, String> {
+fn validate_java_executable_path(raw: &str, is_fr: bool) -> Result<String, String> {
     let clean = raw.trim();
     if clean.is_empty() || is_unc_or_control_path(clean) {
-        return Err("Chemin Java invalide (les chemins réseau UNC sont refusés).".to_owned());
+        return Err(if is_fr {
+            "Chemin Java invalide (les chemins réseau UNC sont refusés)."
+        } else {
+            "Invalid Java path (UNC network paths are not allowed)."
+        }
+        .to_owned());
     }
     let p = Path::new(clean);
     if !p.is_absolute() || !p.is_file() {
-        return Err("Le chemin Java doit pointer vers un exécutable local existant.".to_owned());
+        return Err(if is_fr {
+            "Le chemin Java doit pointer vers un exécutable local existant."
+        } else {
+            "Java path must point to an existing local executable."
+        }
+        .to_owned());
     }
     let fname = p
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if !matches!(fname.as_str(), "javaw.exe" | "java.exe" | "javaw" | "java") {
-        return Err("Seuls les exécutables Java (javaw.exe / java.exe) sont autorisés.".to_owned());
+        return Err(if is_fr {
+            "Seuls les exécutables Java (javaw.exe / java.exe) sont autorisés."
+        } else {
+            "Only Java executables (javaw.exe / java.exe) are allowed."
+        }
+        .to_owned());
     }
     let probe = runtimes::probe_java8_executable(p);
     let has_rt_jar = p.parent().and_then(|b| b.parent()).is_some_and(|root| {
@@ -129,7 +144,12 @@ fn validate_java_executable_path(raw: &str) -> Result<String, String> {
             || root.join("jre").join("lib").join("rt.jar").is_file()
     });
     if !probe.is_java8 && !has_rt_jar {
-        return Err("L'exécutable sélectionné n'est pas un runtime Java 8 valide.".to_owned());
+        return Err(if is_fr {
+            "L'exécutable sélectionné n'est pas un runtime Java 8 valide."
+        } else {
+            "The selected executable is not a valid Java 8 runtime."
+        }
+        .to_owned());
     }
     Ok(clean.to_owned())
 }
@@ -141,7 +161,12 @@ fn path_matches_prefix(path: &str, prefix: &str, sep: u8) -> bool {
             .is_some_and(|rest| rest.as_bytes().first() == Some(&sep))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn validate_game_dir_path(raw: &str) -> Result<String, String> {
+    validate_game_dir_path_localized(raw, false)
+}
+
+fn validate_game_dir_path_localized(raw: &str, is_fr: bool) -> Result<String, String> {
     const FORBIDDEN_WIN_PREFIXES: &[&str] = &[
         r"c:\windows",
         r"c:\program files",
@@ -155,11 +180,21 @@ fn validate_game_dir_path(raw: &str) -> Result<String, String> {
 
     let clean = raw.trim();
     if clean.is_empty() || is_unc_or_control_path(clean) {
-        return Err("Chemin du dossier de jeu invalide.".to_owned());
+        return Err(if is_fr {
+            "Chemin du dossier de jeu invalide."
+        } else {
+            "Invalid game directory path."
+        }
+        .to_owned());
     }
     let p = Path::new(clean);
     if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err("Le dossier de jeu doit être un chemin absolu sans '..'.".to_owned());
+        return Err(if is_fr {
+            "Le dossier de jeu doit être un chemin absolu sans '..'."
+        } else {
+            "Game directory must be an absolute path without '..'."
+        }
+        .to_owned());
     }
     let norm = clean.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
     let is_drive_root = norm.len() == 2 && norm.ends_with(':');
@@ -183,7 +218,12 @@ fn validate_game_dir_path(raw: &str) -> Result<String, String> {
             .is_some_and(|pre| path_matches_prefix(&norm, pre, b'\\'));
 
     if is_drive_root || norm.is_empty() || norm == "\\" || is_forbidden_win || is_forbidden_unix {
-        return Err("Dossier système refusé comme répertoire de jeu Minecraft.".to_owned());
+        return Err(if is_fr {
+            "Dossier système refusé comme répertoire de jeu Minecraft."
+        } else {
+            "System directory cannot be used as the Minecraft game directory."
+        }
+        .to_owned());
     }
     Ok(clean.to_owned())
 }
@@ -425,7 +465,7 @@ impl Controller {
         let (mut settings, modules_json) = load_synced_configs(&active_dir);
         if settings.language != prefs.language {
             settings.language = prefs.language.clone();
-            let _ = settings.save_to_game_dir(&active_dir);
+            let _ = save_all_client_configs(&active_dir, &settings, &modules_json);
         }
         let cfg_dir = Path::new(&active_dir).join("config");
         if cfg_dir.join("purefps.properties").is_file()
@@ -493,8 +533,12 @@ impl Controller {
         }
     }
 
+    fn is_fr(&self) -> bool {
+        self.prefs.language == "fr"
+    }
+
     fn tr<'a>(&self, fr: &'a str, en: &'a str) -> &'a str {
-        if self.prefs.language == "fr" { fr } else { en }
+        if self.is_fr() { fr } else { en }
     }
 
     fn is_session_busy(&self) -> bool {
@@ -530,13 +574,20 @@ impl Controller {
     fn collect_env_diagnostic_lines(&self) -> Vec<String> {
         let hw = platform::collect_system_hardware_info();
         vec![
-            format!("Système : {}", hw.os_label),
-            format!("Carte graphique : {}", hw.gpu_name),
-            format!(
-                "Mémoire RAM : {} Mo libres / {} Mo total",
-                hw.avail_ram_mb, hw.total_ram_mb
-            ),
-            format!("Runtime Java : {}", self.java_status_label),
+            format!("{}: {}", self.tr("Système ", "System"), hw.os_label),
+            format!("{}: {}", self.tr("Carte graphique ", "Graphics card"), hw.gpu_name),
+            if self.is_fr() {
+                format!(
+                    "Mémoire RAM : {} Mo libres / {} Mo total",
+                    hw.avail_ram_mb, hw.total_ram_mb
+                )
+            } else {
+                format!(
+                    "RAM: {} MB free / {} MB total",
+                    hw.avail_ram_mb, hw.total_ram_mb
+                )
+            },
+            format!("{}: {}", self.tr("Runtime Java ", "Java Runtime"), self.java_status_label),
         ]
     }
 
@@ -544,7 +595,8 @@ impl Controller {
         &mut self,
         profile: CustomProfile,
         refresh_list: bool,
-        toast_suffix: &str,
+        toast_suffix_fr: &str,
+        toast_suffix_en: &str,
         webview: &wry::WebView,
     ) {
         self.settings = profile.settings;
@@ -559,11 +611,12 @@ impl Controller {
             self.refresh_custom_profiles_cache();
         }
         let _ = self.save_active_configs();
-        Self::push_toast(
-            webview,
-            &format!("Profil '{}' {toast_suffix}.", profile.name),
-            false,
-        );
+        let toast_msg = if self.is_fr() {
+            format!("Profil '{}' {toast_suffix_fr}.", profile.name)
+        } else {
+            format!("Profile '{}' {toast_suffix_en}.", profile.name)
+        };
+        Self::push_toast(webview, &toast_msg, false);
         self.push_full_state(webview);
     }
 
@@ -623,7 +676,7 @@ impl Controller {
         let (mut settings, modules_json) = load_synced_configs(&active_dir);
         if settings.language != self.prefs.language {
             settings.language = self.prefs.language.clone();
-            let _ = settings.save_to_game_dir(&active_dir);
+            let _ = save_all_client_configs(&active_dir, &settings, &modules_json);
         }
         self.settings = settings;
         self.modules_json = modules_json;
@@ -680,10 +733,17 @@ impl Controller {
             return;
         }
         self.update_view.status = "checking".to_owned();
-        self.update_view.message = format!(
-            "Vérification des GitHub Releases sur {}...",
-            self.prefs.github_repo
-        );
+        self.update_view.message = if self.is_fr() {
+            format!(
+                "Vérification des GitHub Releases sur {}...",
+                self.prefs.github_repo
+            )
+        } else {
+            format!(
+                "Checking GitHub Releases on {}...",
+                self.prefs.github_repo
+            )
+        };
         self.push_full_state(webview);
 
         let repo = self.prefs.github_repo.clone();
@@ -1006,11 +1066,20 @@ fn begin_singularity_launch_now(
                         "Validating Microsoft session"
                     }
                     .to_owned(),
-                    detail: format!("Vérification du jeton Xbox Live pour {}...", acc.username),
+                    detail: if is_fr {
+                        format!("Vérification du jeton Xbox Live pour {}...", acc.username)
+                    } else {
+                        format!("Verifying Xbox Live token for {}...", acc.username)
+                    },
                     elapsed_secs: 0,
                     is_stalled: false,
                     stall_reason: None,
-                    recent_steps: vec!["[AUTH] Rafraîchissement session Microsoft...".to_owned()],
+                    recent_steps: vec![if is_fr {
+                        "[AUTH] Rafraîchissement session Microsoft..."
+                    } else {
+                        "[AUTH] Refreshing Microsoft session..."
+                    }
+                    .to_owned()],
                 }));
                 // Double tentative de rafraîchissement OAuth2 Xbox/Minecraft pour éviter toute session expirée sur Hypixel
                 let refreshed = refresh_microsoft_session(&acc).or_else(|_| {
@@ -1024,9 +1093,15 @@ fn begin_singularity_launch_now(
                     }
                     Err(err_msg) => {
                         if auth::is_cached_mc_token_usable(&acc) {
-                            let _ = p.send_event(AppEvent::LogLine(format!(
-                                "[MashClient] Avertissement session Microsoft (jeton en cache encore valide) : {err_msg}"
-                            )));
+                            let _ = p.send_event(AppEvent::LogLine(if is_fr {
+                                format!(
+                                    "[MashClient] Avertissement session Microsoft (jeton en cache encore valide) : {err_msg}"
+                                )
+                            } else {
+                                format!(
+                                    "[MashClient] Microsoft session warning (cached token still valid): {err_msg}"
+                                )
+                            }));
                             acc
                         } else {
                             let abort_msg = if is_fr {
@@ -1156,14 +1231,31 @@ fn try_trigger_game_launch(
                     "Preparing MashClient engine",
                 )
                 .to_owned(),
-            detail: "Synchronisation de purefps-*.jar...".to_owned(),
+            detail: ctrl
+                .tr(
+                    "Synchronisation de purefps-*.jar...",
+                    "Syncing purefps-*.jar...",
+                )
+                .to_owned(),
             elapsed_secs: 0,
             is_stalled: false,
             stall_reason: None,
-            recent_steps: vec!["[MOD] Vérification du mod MashClient...".to_owned()],
+            recent_steps: vec![ctrl
+                .tr(
+                    "[MOD] Vérification du mod MashClient...",
+                    "[MOD] Checking MashClient mod...",
+                )
+                .to_owned()],
         };
         ctrl.push_launch_progress(webview);
-        Controller::push_toast(webview, "Préparation du moteur MashClient...", false);
+        Controller::push_toast(
+            webview,
+            ctrl.tr(
+                "Préparation du moteur MashClient...",
+                "Preparing MashClient engine...",
+            ),
+            false,
+        );
         let prefs_clone = ctrl.prefs.clone();
         let p = proxy.clone();
         std::thread::spawn(move || {
@@ -1278,11 +1370,13 @@ impl IpcContext<'_> {
         if let Err(e) = self.ctrl.save_active_configs() {
             Controller::push_toast(self.webview, &e, true);
         } else {
-            Controller::push_toast(
-                self.webview,
-                &format!("Profil '{}' synchronisé.", target.id().to_uppercase()),
-                false,
-            );
+            let prof_label = target.id().to_uppercase();
+            let msg = if self.ctrl.is_fr() {
+                format!("Profil '{prof_label}' synchronisé.")
+            } else {
+                format!("Profile '{prof_label}' synced.")
+            };
+            Controller::push_toast(self.webview, &msg, false);
         }
         self.ctrl.push_full_state(self.webview);
         IpcOutcome::Continue
@@ -1295,11 +1389,12 @@ impl IpcContext<'_> {
                 self.ctrl.active_custom_profile_id = Some(saved.id);
                 self.ctrl.refresh_custom_profiles_cache();
                 let _ = self.ctrl.save_active_configs();
-                Controller::push_toast(
-                    self.webview,
-                    &format!("Profil '{}' enregistré.", saved.name),
-                    false,
-                );
+                let msg = if self.ctrl.is_fr() {
+                    format!("Profil '{}' enregistré.", saved.name)
+                } else {
+                    format!("Profile '{}' saved.", saved.name)
+                };
+                Controller::push_toast(self.webview, &msg, false);
                 self.ctrl.push_full_state(self.webview);
             }
             Err(e) => Controller::push_toast(self.webview, &e, true),
@@ -1310,7 +1405,7 @@ impl IpcContext<'_> {
     fn on_apply_custom_profile(&mut self, id: String) -> IpcOutcome {
         if let Some(found) = load_custom_profiles().into_iter().find(|p| p.id == id) {
             self.ctrl
-                .activate_custom_profile(found, false, "appliqué", self.webview);
+                .activate_custom_profile(found, false, "appliqué", "applied", self.webview);
         }
         IpcOutcome::Continue
     }
@@ -1323,7 +1418,12 @@ impl IpcContext<'_> {
                 self.ctrl.active_custom_profile_id = None;
             }
             self.ctrl.refresh_custom_profiles_cache();
-            Controller::push_toast(self.webview, "Profil personnalisé supprimé.", false);
+            Controller::push_toast(
+                self.webview,
+                self.ctrl
+                    .tr("Profil personnalisé supprimé.", "Custom profile deleted."),
+                false,
+            );
             self.ctrl.push_full_state(self.webview);
         }
         IpcOutcome::Continue
@@ -1333,12 +1433,18 @@ impl IpcContext<'_> {
         let Some(dlg_guard) = AtomicFlagGuard::try_acquire(&self.ctrl.dialog_open) else {
             return IpcOutcome::Continue;
         };
+        let is_fr = self.ctrl.is_fr();
+        let default_profile_stem = if is_fr {
+            "MashClient_Profil"
+        } else {
+            "MashClient_Profile"
+        };
         let (prof_name, prof_settings, prof_modules) = if let Some(target_id) = id {
             if let Some(p) = load_custom_profiles().into_iter().find(|x| x.id == target_id) {
                 (p.name, p.settings, p.modules)
             } else {
                 (
-                    "MashClient_Profil".to_owned(),
+                    default_profile_stem.to_owned(),
                     self.ctrl.settings.clone(),
                     self.ctrl.modules_json.clone(),
                 )
@@ -1377,7 +1483,7 @@ impl IpcContext<'_> {
         let suggested_file = format!(
             "{}.json",
             if clean_stem.is_empty() {
-                "MashClient_Profil"
+                default_profile_stem
             } else {
                 clean_stem
             }
@@ -1392,7 +1498,14 @@ impl IpcContext<'_> {
                     &prof_settings,
                     &prof_modules,
                 ) {
-                    Ok(()) => (format!("Profil exporté : {}", dest.display()), false),
+                    Ok(()) => (
+                        if is_fr {
+                            format!("Profil exporté : {}", dest.display())
+                        } else {
+                            format!("Profile exported: {}", dest.display())
+                        },
+                        false,
+                    ),
                     Err(e) => (e, true),
                 };
                 let _ = p.send_event(AppEvent::Toast { message, is_error });
@@ -1424,6 +1537,8 @@ impl IpcContext<'_> {
             if key == "language" {
                 self.ctrl.prefs.language = self.ctrl.settings.language.clone();
                 let _ = save_launcher_prefs(&self.ctrl.prefs);
+                platform::ui::set_ui_language(&self.ctrl.prefs.language);
+                self.tray.set_language(&self.ctrl.prefs.language);
             }
             if matches!(
                 key.as_str(),
@@ -1471,13 +1586,17 @@ impl IpcContext<'_> {
         default_entry: serde_json::Value,
         setting_key: Option<String>,
     ) -> IpcOutcome {
+        let toast = self.ctrl.tr(
+            "Réglages du module réinitialisés.",
+            "Module settings reset.",
+        );
         self.ctrl.apply_module_update(
             self.webview,
             &mod_id,
             &default_entry,
             setting_key.as_deref(),
             true,
-            Some("Réglages du module réinitialisés."),
+            Some(toast),
         );
         IpcOutcome::Continue
     }
@@ -1494,11 +1613,12 @@ impl IpcContext<'_> {
         &mut self,
         defaults: std::collections::BTreeMap<String, [f32; 2]>,
     ) -> IpcOutcome {
-        self.ctrl.apply_hud_layout(
-            self.webview,
-            &defaults,
-            Some("Positions du HUD réinitialisées."),
+        let toast = self.ctrl.tr(
+            "Positions du HUD réinitialisées.",
+            "HUD positions reset.",
         );
+        self.ctrl
+            .apply_hud_layout(self.webview, &defaults, Some(toast));
         IpcOutcome::Continue
     }
 
@@ -1532,11 +1652,12 @@ impl IpcContext<'_> {
         match mods_manager::toggle_mod_file(&active_dir, &file_name) {
             Ok((_, now_enabled)) => {
                 self.ctrl.installed_mods = mods_manager::list_installed_mods(&active_dir);
-                Controller::push_toast(
-                    self.webview,
-                    if now_enabled { "Mod activé." } else { "Mod désactivé." },
-                    false,
-                );
+                let msg = if now_enabled {
+                    self.ctrl.tr("Mod activé.", "Mod enabled.")
+                } else {
+                    self.ctrl.tr("Mod désactivé.", "Mod disabled.")
+                };
+                Controller::push_toast(self.webview, msg, false);
                 self.ctrl.push_full_state(self.webview);
             }
             Err(e) => Controller::push_toast(self.webview, &e, true),
@@ -1549,7 +1670,14 @@ impl IpcContext<'_> {
         match mods_manager::delete_mod_file(&active_dir, &file_name) {
             Ok(()) => {
                 self.ctrl.installed_mods = mods_manager::list_installed_mods(&active_dir);
-                Controller::push_toast(self.webview, "Mod supprimé du dossier mods/.", false);
+                Controller::push_toast(
+                    self.webview,
+                    self.ctrl.tr(
+                        "Mod supprimé du dossier mods/.",
+                        "Mod removed from mods/ folder.",
+                    ),
+                    false,
+                );
                 self.ctrl.push_full_state(self.webview);
             }
             Err(e) => Controller::push_toast(self.webview, &e, true),
@@ -1580,7 +1708,10 @@ impl IpcContext<'_> {
         } else {
             Controller::push_toast(
                 self.webview,
-                "Chemin de rapport de crash refusé par sécurité.",
+                self.ctrl.tr(
+                    "Chemin de rapport de crash refusé par sécurité.",
+                    "Crash report path rejected for security.",
+                ),
                 true,
             );
         }
@@ -1594,15 +1725,19 @@ impl IpcContext<'_> {
         self.ctrl
             .restore_normal_window(self.window, self.webview, self.tray);
         if killed {
-            Controller::push_toast(
-                self.webview,
-                &format!("Processus Minecraft (PID {pid}) arrêté de force."),
-                false,
-            );
+            let msg = if self.ctrl.is_fr() {
+                format!("Processus Minecraft (PID {pid}) arrêté de force.")
+            } else {
+                format!("Minecraft process (PID {pid}) force-terminated.")
+            };
+            Controller::push_toast(self.webview, &msg, false);
         } else {
             Controller::push_toast(
                 self.webview,
-                "Aucun processus Minecraft actif à arrêter.",
+                self.ctrl.tr(
+                    "Aucun processus Minecraft actif à arrêter.",
+                    "No active Minecraft process to terminate.",
+                ),
                 false,
             );
         }
@@ -1614,7 +1749,10 @@ impl IpcContext<'_> {
             self.ctrl.manual_diag_flag.store(true, Ordering::Release);
             Controller::push_toast(
                 self.webview,
-                "Collecte du diagnostic détaillé en cours...",
+                self.ctrl.tr(
+                    "Collecte du diagnostic détaillé en cours...",
+                    "Collecting detailed diagnostic...",
+                ),
                 false,
             );
             return IpcOutcome::Continue;
@@ -1640,17 +1778,34 @@ impl IpcContext<'_> {
         } else {
             format!("{stage} → {detail}")
         };
+        let is_fr = self.ctrl.is_fr();
         self.ctrl
             .restore_normal_window(self.window, self.webview, self.tray);
         Controller::push_crash(
             self.webview,
             &CrashReportInfo {
-                title: "Diagnostic de lancement".to_owned(),
-                summary: format!("Étape en cours au moment du diagnostic : {loc}"),
-                details: format!(
-                    "Étape : {stage}\nDétail : {detail}\n\n{}",
-                    env_lines.join("\n")
-                ),
+                title: if is_fr {
+                    "Diagnostic de lancement"
+                } else {
+                    "Launch Diagnostic"
+                }
+                .to_owned(),
+                summary: if is_fr {
+                    format!("Étape en cours au moment du diagnostic : {loc}")
+                } else {
+                    format!("Active step during diagnostic: {loc}")
+                },
+                details: if is_fr {
+                    format!(
+                        "Étape : {stage}\nDétail : {detail}\n\n{}",
+                        env_lines.join("\n")
+                    )
+                } else {
+                    format!(
+                        "Stage: {stage}\nDetail: {detail}\n\n{}",
+                        env_lines.join("\n")
+                    )
+                },
                 exit_code: None,
                 report_path: None,
                 suspected_mod_file: None,
@@ -1687,8 +1842,14 @@ impl IpcContext<'_> {
         let _ = save_launcher_prefs(&self.ctrl.prefs);
         self.ctrl.reload_active_instance_state();
         let label = match flavor {
-            InstanceFlavor::Standard => "Instance 1.8.9 PureFPS active.",
-            InstanceFlavor::VulkanBeta => "Instance 1.8.9 PureFPS Vulkan (Bêta) active.",
+            InstanceFlavor::Standard => self.ctrl.tr(
+                "Instance 1.8.9 PureFPS active.",
+                "1.8.9 PureFPS Standard instance active.",
+            ),
+            InstanceFlavor::VulkanBeta => self.ctrl.tr(
+                "Instance 1.8.9 PureFPS Vulkan (Bêta) active.",
+                "1.8.9 PureFPS Vulkan (Beta) instance active.",
+            ),
         };
         Controller::push_toast(self.webview, label, false);
         self.ctrl.push_full_state(self.webview);
@@ -1723,7 +1884,7 @@ impl IpcContext<'_> {
     }
 
     fn on_set_java_path(&mut self, path: String) -> IpcOutcome {
-        match validate_java_executable_path(&path) {
+        match validate_java_executable_path(&path, self.ctrl.is_fr()) {
             Ok(valid_java) => {
                 self.ctrl.prefs.java_path = valid_java;
                 self.ctrl.refresh_java_probe();
@@ -1743,7 +1904,10 @@ impl IpcContext<'_> {
         self.ctrl.push_full_state(self.webview);
         Controller::push_toast(
             self.webview,
-            "Téléchargement d'Eclipse Temurin Java 8 64-bit...",
+            self.ctrl.tr(
+                "Téléchargement d'Eclipse Temurin Java 8 64-bit...",
+                "Downloading Eclipse Temurin Java 8 64-bit...",
+            ),
             false,
         );
         let p = self.proxy.clone();
@@ -1767,7 +1931,7 @@ impl IpcContext<'_> {
             self.ctrl.push_full_state(self.webview);
             return IpcOutcome::Continue;
         }
-        match validate_game_dir_path(&path) {
+        match validate_game_dir_path_localized(&path, self.ctrl.is_fr()) {
             Ok(valid_dir) => {
                 let p = Path::new(&valid_dir);
                 self.ctrl.prefs.libraries_dir = p.join("libraries").to_string_lossy().into_owned();
@@ -1798,6 +1962,8 @@ impl IpcContext<'_> {
         let is_fr = norm == "fr";
         self.ctrl.prefs.language = norm.clone();
         self.ctrl.settings.language = norm;
+        platform::ui::set_ui_language(&self.ctrl.prefs.language);
+        self.tray.set_language(&self.ctrl.prefs.language);
         let _ = save_launcher_prefs(&self.ctrl.prefs);
         let _ = self.ctrl.save_active_configs();
         let msg = if is_fr {
@@ -1806,6 +1972,24 @@ impl IpcContext<'_> {
             "Language switched to English"
         };
         Controller::push_toast(self.webview, msg, false);
+        self.ctrl.push_full_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_set_theme(&mut self, theme: String) -> IpcOutcome {
+        let Some(norm) = config::parse_ui_theme(&theme) else {
+            Controller::push_toast(
+                self.webview,
+                self.ctrl
+                    .tr("Thème d'interface invalide.", "Invalid UI theme."),
+                true,
+            );
+            return IpcOutcome::Continue;
+        };
+        self.ctrl.settings.ui_theme = norm.to_owned();
+        if let Err(e) = self.ctrl.save_active_configs() {
+            Controller::push_toast(self.webview, &e, true);
+        }
         self.ctrl.push_full_state(self.webview);
         IpcOutcome::Continue
     }
@@ -1872,7 +2056,14 @@ impl IpcContext<'_> {
         address: String,
     ) -> IpcOutcome {
         let Some(clean_addr) = sanitize_server_address(&address) else {
-            Controller::push_toast(self.webview, "Adresse IP du serveur invalide.", true);
+            Controller::push_toast(
+                self.webview,
+                self.ctrl.tr(
+                    "Adresse IP du serveur invalide.",
+                    "Invalid server IP address.",
+                ),
+                true,
+            );
             return IpcOutcome::Continue;
         };
         let clean_name = sanitize_server_name(&name, &clean_addr);
@@ -1890,15 +2081,23 @@ impl IpcContext<'_> {
 
     fn on_add_custom_server(&mut self, name: String, address: String) -> IpcOutcome {
         if self.ctrl.prefs.custom_servers.len() >= MAX_CUSTOM_SERVERS {
-            Controller::push_toast(
-                self.webview,
-                &format!("Limite maximale de {MAX_CUSTOM_SERVERS} serveurs atteinte."),
-                true,
-            );
+            let msg = if self.ctrl.is_fr() {
+                format!("Limite maximale de {MAX_CUSTOM_SERVERS} serveurs atteinte.")
+            } else {
+                format!("Maximum limit of {MAX_CUSTOM_SERVERS} custom servers reached.")
+            };
+            Controller::push_toast(self.webview, &msg, true);
             return IpcOutcome::Continue;
         }
         let Some(clean_addr) = sanitize_server_address(&address) else {
-            Controller::push_toast(self.webview, "Adresse IP du serveur invalide.", true);
+            Controller::push_toast(
+                self.webview,
+                self.ctrl.tr(
+                    "Adresse IP du serveur invalide.",
+                    "Invalid server IP address.",
+                ),
+                true,
+            );
             return IpcOutcome::Continue;
         };
         let clean_name = sanitize_server_name(&name, &clean_addr);
@@ -1931,7 +2130,11 @@ impl IpcContext<'_> {
             }
             seq = seq.saturating_add(1);
         };
-        let toast_msg = format!("Serveur '{clean_name}' ajouté.");
+        let toast_msg = if self.ctrl.is_fr() {
+            format!("Serveur '{clean_name}' ajouté.")
+        } else {
+            format!("Server '{clean_name}' added.")
+        };
         let entry = QuickServerEntry {
             id,
             name: clean_name,
@@ -1971,7 +2174,10 @@ impl IpcContext<'_> {
         let p = self.proxy.clone();
         Controller::push_toast(
             self.webview,
-            "Génération du code de connexion Microsoft sécurisé...",
+            self.ctrl.tr(
+                "Génération du code de connexion Microsoft sécurisé...",
+                "Generating secure Microsoft sign-in code...",
+            ),
             false,
         );
         std::thread::spawn(move || {
@@ -2010,7 +2216,10 @@ impl IpcContext<'_> {
             let p = self.proxy.clone();
             Controller::push_toast(
                 self.webview,
-                "Rafraîchissement de la session Microsoft...",
+                self.ctrl.tr(
+                    "Rafraîchissement de la session Microsoft...",
+                    "Refreshing Microsoft session...",
+                ),
                 false,
             );
             std::thread::spawn(move || {
@@ -2032,11 +2241,12 @@ impl IpcContext<'_> {
                     self.ctrl.prefs.launch_mode = LaunchMode::DirectMicrosoft;
                     let _ = save_launcher_prefs(&self.ctrl.prefs);
                 }
-                Controller::push_toast(
-                    self.webview,
-                    &format!("Compte Microsoft actif : {}", switched.username),
-                    false,
-                );
+                let msg = if self.ctrl.is_fr() {
+                    format!("Compte Microsoft actif : {}", switched.username)
+                } else {
+                    format!("Active Microsoft account: {}", switched.username)
+                };
+                Controller::push_toast(self.webview, &msg, false);
                 self.ctrl.push_full_state(self.webview);
             }
             Err(e) => Controller::push_toast(self.webview, &e, true),
@@ -2048,7 +2258,12 @@ impl IpcContext<'_> {
         match remove_microsoft_account(&uuid) {
             Ok(_) => {
                 self.ctrl.refresh_accounts_cache();
-                Controller::push_toast(self.webview, "Compte Microsoft retiré.", false);
+                Controller::push_toast(
+                    self.webview,
+                    self.ctrl
+                        .tr("Compte Microsoft retiré.", "Microsoft account removed."),
+                    false,
+                );
                 self.ctrl.push_full_state(self.webview);
             }
             Err(e) => Controller::push_toast(self.webview, &e, true),
@@ -2059,7 +2274,14 @@ impl IpcContext<'_> {
     fn on_logout_ms(&mut self) -> IpcOutcome {
         clear_microsoft_account();
         self.ctrl.refresh_accounts_cache();
-        Controller::push_toast(self.webview, "Compte Microsoft déconnecté.", false);
+        Controller::push_toast(
+            self.webview,
+            self.ctrl.tr(
+                "Compte Microsoft déconnecté.",
+                "Microsoft account signed out.",
+            ),
+            false,
+        );
         self.ctrl.push_full_state(self.webview);
         IpcOutcome::Continue
     }
@@ -2076,12 +2298,21 @@ impl IpcContext<'_> {
             return IpcOutcome::Continue;
         }
         let Some(plan) = self.ctrl.pending_update.clone() else {
-            Controller::push_toast(self.webview, "Aucune mise à jour en attente.", false);
+            Controller::push_toast(
+                self.webview,
+                self.ctrl
+                    .tr("Aucune mise à jour en attente.", "No pending update."),
+                false,
+            );
             return IpcOutcome::Continue;
         };
         self.ctrl.update_view.status = "downloading".to_owned();
         self.ctrl.update_view.download_percent = 0;
-        self.ctrl.update_view.message = format!("Téléchargement de MashClient v{}...", plan.version);
+        self.ctrl.update_view.message = if self.ctrl.is_fr() {
+            format!("Téléchargement de MashClient v{}...", plan.version)
+        } else {
+            format!("Downloading MashClient v{}...", plan.version)
+        };
         self.ctrl.push_full_state(self.webview);
 
         let game_dir = self.ctrl.active_game_dir();
@@ -2207,6 +2438,7 @@ fn dispatch_ipc(cmd: IpcCommand, ctx: &mut IpcContext<'_>) -> IpcOutcome {
         IpcCommand::SetGameDir { path } => ctx.on_set_game_dir(path),
         IpcCommand::SetLaunchMode { mode } => ctx.on_set_launch_mode(mode),
         IpcCommand::SetLanguage { language } => ctx.on_set_language(language),
+        IpcCommand::SetTheme { theme } => ctx.on_set_theme(theme),
         IpcCommand::SetDisplayMode { mode } => ctx.on_set_display_mode(mode),
         IpcCommand::SetBorderlessDwmSafe { enabled } => ctx.on_set_borderless_dwm_safe(enabled),
 
@@ -2343,6 +2575,10 @@ fn main() -> wry::Result<()> {
     let ui_watchdog = UiHangWatchdog::start(proxy.clone());
     ui_watchdog.set_op("Initialisation du System Tray et de la fenêtre");
 
+    let boot_prefs = config::load_launcher_prefs_readonly(&app_storage_dir());
+    let boot_is_fr = boot_prefs.language == "fr";
+    platform::ui::set_ui_language(&boot_prefs.language);
+
     let mut tray = SystemTray::new(proxy.clone());
     let win_icon = Icon::from_rgba(WINDOW_ICON_64_RGBA.to_vec(), 64, 64).ok();
 
@@ -2360,8 +2596,16 @@ fn main() -> wry::Result<()> {
             ui_watchdog.stop();
             tray.shutdown();
             platform::show_native_error_box(
-                "MashClient — Erreur fenêtre",
-                &format!("Impossible de créer la fenêtre principale de MashClient : {e}"),
+                if boot_is_fr {
+                    "MashClient — Erreur fenêtre"
+                } else {
+                    "MashClient — Window Error"
+                },
+                &if boot_is_fr {
+                    format!("Impossible de créer la fenêtre principale de MashClient : {e}")
+                } else {
+                    format!("Failed to create the main MashClient window: {e}")
+                },
             );
             return Ok(());
         }
@@ -2394,21 +2638,40 @@ fn main() -> wry::Result<()> {
                     let wv2_present = platform::is_webview2_runtime_installed();
                     let os_name = platform::detect_windows_version().display_name;
                     let msg = if !wv2_present {
-                        format!(
-                            "MashClient nécessite le composant Microsoft Edge WebView2 Runtime sur {os_name}.\n\n\
-                             Téléchargez et installez « Evergreen Standalone Installer (x64) » depuis :\n\
-                             https://developer.microsoft.com/microsoft-edge/webview2/\n\n\
-                             Détail technique : {first_err} / {second_err}"
-                        )
-                    } else {
+                        if boot_is_fr {
+                            format!(
+                                "MashClient nécessite le composant Microsoft Edge WebView2 Runtime sur {os_name}.\n\n\
+                                 Téléchargez et installez « Evergreen Standalone Installer (x64) » depuis :\n\
+                                 https://developer.microsoft.com/microsoft-edge/webview2/\n\n\
+                                 Détail technique : {first_err} / {second_err}"
+                            )
+                        } else {
+                            format!(
+                                "MashClient requires Microsoft Edge WebView2 Runtime on {os_name}.\n\n\
+                                 Download and install the Evergreen Standalone Installer (x64) from:\n\
+                                 https://developer.microsoft.com/microsoft-edge/webview2/\n\n\
+                                 Technical details: {first_err} / {second_err}"
+                            )
+                        }
+                    } else if boot_is_fr {
                         format!(
                             "Impossible d'initialiser l'interface WebView2 de MashClient sur {os_name}.\n\n\
                              Vérifiez qu'aucun antivirus ne bloque msedgewebview2.exe puis relancez.\n\n\
                              Détail technique : {first_err} / {second_err}"
                         )
+                    } else {
+                        format!(
+                            "Failed to initialize the MashClient WebView2 interface on {os_name}.\n\n\
+                             Ensure no antivirus blocks msedgewebview2.exe, then relaunch.\n\n\
+                             Technical details: {first_err} / {second_err}"
+                        )
                     };
                     platform::show_native_error_box(
-                        "MashClient — Compatibilité Windows 10/11",
+                        if boot_is_fr {
+                            "MashClient — Compatibilité Windows 10/11"
+                        } else {
+                            "MashClient — Windows 10/11 Compatibility"
+                        },
                         &msg,
                     );
                     return Err(second_err);
@@ -2420,6 +2683,8 @@ fn main() -> wry::Result<()> {
 
     ui_watchdog.set_op("Chargement de la configuration et des mods");
     let mut ctrl = Controller::new();
+    platform::ui::set_ui_language(&ctrl.prefs.language);
+    tray.set_language(&ctrl.prefs.language);
     ui_watchdog.set_op("Boucle principale UI prête");
 
     window.set_visible(true);
@@ -2551,10 +2816,12 @@ fn main() -> wry::Result<()> {
                         ui_watchdog.set_op("Boucle principale UI active");
                     }
                     Err(err) => {
-                        ctrl.append_or_buffer_log(
-                            &webview,
-                            format!("[IPC] Requête invalide ignorée : {err}"),
-                        );
+                        let line = if ctrl.is_fr() {
+                            format!("[IPC] Requête invalide ignorée : {err}")
+                        } else {
+                            format!("[IPC] Invalid request ignored: {err}")
+                        };
+                        ctrl.append_or_buffer_log(&webview, line);
                     }
                 },
                 AppEvent::PreLaunchModSynced => {
@@ -2575,11 +2842,12 @@ fn main() -> wry::Result<()> {
                             ctrl.prefs.java_path = javaw_path;
                             ctrl.refresh_java_probe();
                             let _ = save_launcher_prefs(&ctrl.prefs);
-                            Controller::push_toast(
-                                &webview,
-                                &format!("{label} configuré automatiquement."),
-                                false,
-                            );
+                            let msg = if ctrl.is_fr() {
+                                format!("{label} configuré automatiquement.")
+                            } else {
+                                format!("{label} configured automatically.")
+                            };
+                            Controller::push_toast(&webview, &msg, false);
                         }
                         Err(e) => Controller::push_toast(&webview, &e, true),
                     }
@@ -2590,11 +2858,14 @@ fn main() -> wry::Result<()> {
                         ctrl.installed_mods =
                             mods_manager::list_installed_mods(&ctrl.active_game_dir());
                         if count > 0 {
-                            Controller::push_toast(
-                                &webview,
-                                &format!("{count} mod(s) .jar importé(s)."),
-                                false,
-                            );
+                            let msg = if ctrl.is_fr() {
+                                format!("{count} mod(s) .jar importé(s).")
+                            } else if count == 1 {
+                                "1 .jar mod imported.".to_owned()
+                            } else {
+                                format!("{count} .jar mods imported.")
+                            };
+                            Controller::push_toast(&webview, &msg, false);
                         }
                         ctrl.push_full_state(&webview);
                     }
@@ -2602,7 +2873,13 @@ fn main() -> wry::Result<()> {
                 },
                 AppEvent::ProfileImported(res) => match res {
                     Ok(imported) => {
-                        ctrl.activate_custom_profile(imported, true, "importé et activé", &webview);
+                        ctrl.activate_custom_profile(
+                            imported,
+                            true,
+                            "importé et activé",
+                            "imported and activated",
+                            &webview,
+                        );
                     }
                     Err(e) => Controller::push_toast(&webview, &e, true),
                 },
@@ -2642,24 +2919,26 @@ fn main() -> wry::Result<()> {
                             ctrl.prefs.launch_mode = LaunchMode::DirectMicrosoft;
                             let _ = save_launcher_prefs(&ctrl.prefs);
                             ctrl.push_full_state(&webview);
-                            Controller::push_toast(
-                                &webview,
-                                &format!("Connecté à Microsoft : {}", acc.username),
-                                false,
-                            );
+                            let msg = if ctrl.is_fr() {
+                                format!("Connecté à Microsoft : {}", acc.username)
+                            } else {
+                                format!("Signed in to Microsoft: {}", acc.username)
+                            };
+                            Controller::push_toast(&webview, &msg, false);
                         }
                         Err(e) => {
                             if flow_id.is_some() {
                                 ctrl.active_challenge = None;
                                 ctrl.push_full_state(&webview);
                             }
-                            if !e.contains("annulée") {
+                            if !e.contains("annulée") && !e.to_ascii_lowercase().contains("cancel") {
                                 Controller::push_toast(&webview, &e, true);
                             }
                         }
                     }
                 }
                 AppEvent::UpdateChecked { manual, result } => {
+                    let is_fr = ctrl.is_fr();
                     match result {
                         Ok(UpdateCheckOutcome::UpToDate {
                             latest_version,
@@ -2671,20 +2950,30 @@ fn main() -> wry::Result<()> {
                             ctrl.update_view.has_exe_update = false;
                             ctrl.update_view.has_jar_update = false;
                             ctrl.update_view.download_percent = 0;
-                            ctrl.update_view.message =
-                                format!("MashClient est à jour (v{latest_version}).");
+                            ctrl.update_view.message = if is_fr {
+                                format!("MashClient est à jour (v{latest_version}).")
+                            } else {
+                                format!("MashClient is up to date (v{latest_version}).")
+                            };
                             ctrl.append_or_buffer_log(
                                 &webview,
-                                format!(
-                                    "[Auto-Updater] À jour sur GitHub Releases (v{latest_version})."
-                                ),
+                                if is_fr {
+                                    format!(
+                                        "[Auto-Updater] À jour sur GitHub Releases (v{latest_version})."
+                                    )
+                                } else {
+                                    format!(
+                                        "[Auto-Updater] Up to date on GitHub Releases (v{latest_version})."
+                                    )
+                                },
                             );
                             if manual {
-                                Controller::push_toast(
-                                    &webview,
-                                    &format!("MashClient v{latest_version} est déjà à jour."),
-                                    false,
-                                );
+                                let msg = if is_fr {
+                                    format!("MashClient v{latest_version} est déjà à jour.")
+                                } else {
+                                    format!("MashClient v{latest_version} is already up to date.")
+                                };
+                                Controller::push_toast(&webview, &msg, false);
                             }
                             ctrl.update_view.latest_version = Some(latest_version);
                         }
@@ -2695,23 +2984,34 @@ fn main() -> wry::Result<()> {
                             ctrl.update_view.has_exe_update = false;
                             ctrl.update_view.has_jar_update = false;
                             ctrl.update_view.download_percent = 0;
-                            ctrl.update_view.message = format!(
-                                "Aucune GitHub Release publiée sur {repo} pour l'instant."
-                            );
+                            ctrl.update_view.message = if is_fr {
+                                format!(
+                                    "Aucune GitHub Release publiée sur {repo} pour l'instant."
+                                )
+                            } else {
+                                format!("No GitHub Release published on {repo} yet.")
+                            };
                             ctrl.append_or_buffer_log(
                                 &webview,
-                                format!(
-                                    "[Auto-Updater] Dépôt {repo} joint (aucune Release publiée pour l'instant)."
-                                ),
+                                if is_fr {
+                                    format!(
+                                        "[Auto-Updater] Dépôt {repo} joint (aucune Release publiée pour l'instant)."
+                                    )
+                                } else {
+                                    format!(
+                                        "[Auto-Updater] Reached repo {repo} (no Release published yet)."
+                                    )
+                                },
                             );
                             if manual {
-                                Controller::push_toast(
-                                    &webview,
-                                    &format!(
+                                let msg = if is_fr {
+                                    format!(
                                         "Dépôt {repo} joint : aucune Release publiée pour l'instant."
-                                    ),
-                                    false,
-                                );
+                                    )
+                                } else {
+                                    format!("Reached repo {repo}: no Release published yet.")
+                                };
+                                Controller::push_toast(&webview, &msg, false);
                             }
                         }
                         Ok(UpdateCheckOutcome::Available(plan)) => {
@@ -2723,12 +3023,23 @@ fn main() -> wry::Result<()> {
                             ctrl.update_view.has_exe_update = plan.exe_asset.is_some();
                             ctrl.update_view.has_jar_update = plan.jar_asset.is_some();
                             ctrl.update_view.download_percent = 0;
-                            ctrl.update_view.message = format!(
-                                "Nouvelle version v{ver} disponible sur GitHub Releases."
-                            );
-                            let log_msg =
-                                format!("[Auto-Updater] Mise à jour disponible : v{ver}.");
-                            let toast_msg = format!("Mise à jour MashClient v{ver} disponible.");
+                            ctrl.update_view.message = if is_fr {
+                                format!(
+                                    "Nouvelle version v{ver} disponible sur GitHub Releases."
+                                )
+                            } else {
+                                format!("New version v{ver} available on GitHub Releases.")
+                            };
+                            let log_msg = if is_fr {
+                                format!("[Auto-Updater] Mise à jour disponible : v{ver}.")
+                            } else {
+                                format!("[Auto-Updater] Update available: v{ver}.")
+                            };
+                            let toast_msg = if is_fr {
+                                format!("Mise à jour MashClient v{ver} disponible.")
+                            } else {
+                                format!("MashClient v{ver} update available.")
+                            };
                             ctrl.pending_update = Some(plan);
                             ctrl.append_or_buffer_log(&webview, log_msg);
                             Controller::push_toast(&webview, &toast_msg, false);
@@ -2737,7 +3048,11 @@ fn main() -> wry::Result<()> {
                             ctrl.update_view.status = "error".to_owned();
                             ctrl.append_or_buffer_log(
                                 &webview,
-                                format!("[Auto-Updater] Erreur : {err_msg}"),
+                                if is_fr {
+                                    format!("[Auto-Updater] Erreur : {err_msg}")
+                                } else {
+                                    format!("[Auto-Updater] Error: {err_msg}")
+                                },
                             );
                             if manual {
                                 Controller::push_toast(&webview, &err_msg, true);
@@ -2754,6 +3069,7 @@ fn main() -> wry::Result<()> {
                     ctrl.push_full_state(&webview);
                 }
                 AppEvent::UpdateInstalled(res) => {
+                    let is_fr = ctrl.is_fr();
                     match res {
                         Ok(outcome) => {
                             ctrl.pending_update = None;
@@ -2765,48 +3081,80 @@ fn main() -> wry::Result<()> {
                             if let Some(ref jar_name) = outcome.jar_installed {
                                 ctrl.append_or_buffer_log(
                                     &webview,
-                                    format!(
-                                        "[Auto-Updater] Archive {jar_name} déployée dans mods/."
-                                    ),
+                                    if is_fr {
+                                        format!(
+                                            "[Auto-Updater] Archive {jar_name} déployée dans mods/."
+                                        )
+                                    } else {
+                                        format!(
+                                            "[Auto-Updater] Archive {jar_name} deployed to mods/."
+                                        )
+                                    },
                                 );
                             }
                             if outcome.exe_staged_for_restart {
                                 ctrl.update_view.status = "ready_restart".to_owned();
-                                ctrl.update_view.message = format!(
-                                    "Mise à jour v{} prête — relancez MashClient pour activer le nouvel exécutable.",
-                                    outcome.version
-                                );
-                                Controller::push_toast(
-                                    &webview,
-                                    &format!(
+                                ctrl.update_view.message = if is_fr {
+                                    format!(
+                                        "Mise à jour v{} prête — relancez MashClient pour activer le nouvel exécutable.",
+                                        outcome.version
+                                    )
+                                } else {
+                                    format!(
+                                        "Update v{} ready — restart MashClient to activate the new executable.",
+                                        outcome.version
+                                    )
+                                };
+                                let toast_msg = if is_fr {
+                                    format!(
                                         "MashClient v{} installé. Cliquez sur Relancer.",
                                         outcome.version
-                                    ),
-                                    false,
-                                );
+                                    )
+                                } else {
+                                    format!(
+                                        "MashClient v{} installed. Click Restart.",
+                                        outcome.version
+                                    )
+                                };
+                                Controller::push_toast(&webview, &toast_msg, false);
                             } else {
                                 ctrl.update_view.status = "up_to_date".to_owned();
                                 ctrl.update_view.has_jar_update = false;
                                 ctrl.update_view.has_exe_update = false;
-                                ctrl.update_view.message = format!(
-                                    "Mod MashClient v{} installé dans mods/.",
-                                    outcome.version
-                                );
-                                Controller::push_toast(
-                                    &webview,
-                                    &format!(
+                                ctrl.update_view.message = if is_fr {
+                                    format!(
+                                        "Mod MashClient v{} installé dans mods/.",
+                                        outcome.version
+                                    )
+                                } else {
+                                    format!(
+                                        "MashClient mod v{} installed in mods/.",
+                                        outcome.version
+                                    )
+                                };
+                                let toast_msg = if is_fr {
+                                    format!(
                                         "Mod MashClient v{} mis à jour.",
                                         outcome.version
-                                    ),
-                                    false,
-                                );
+                                    )
+                                } else {
+                                    format!(
+                                        "MashClient mod v{} updated.",
+                                        outcome.version
+                                    )
+                                };
+                                Controller::push_toast(&webview, &toast_msg, false);
                             }
                         }
                         Err(err_msg) => {
                             ctrl.update_view.status = "error".to_owned();
                             ctrl.append_or_buffer_log(
                                 &webview,
-                                format!("[Auto-Updater] Échec installation : {err_msg}"),
+                                if is_fr {
+                                    format!("[Auto-Updater] Échec installation : {err_msg}")
+                                } else {
+                                    format!("[Auto-Updater] Install failed: {err_msg}")
+                                },
                             );
                             Controller::push_toast(&webview, &err_msg, true);
                             ctrl.update_view.message = err_msg;
@@ -2825,6 +3173,8 @@ fn main() -> wry::Result<()> {
                         ctrl.launch_progress = LaunchProgressInfo::inactive();
                         ctrl.refresh_accounts_cache();
                         ctrl.pull_newer_watched_configs_and_reload();
+                        platform::ui::set_ui_language(&ctrl.prefs.language);
+                        tray.set_language(&ctrl.prefs.language);
                         if ctrl.curtain_active
                             || ctrl.hidden_in_tray
                             || window.is_minimized()
@@ -2840,11 +3190,18 @@ fn main() -> wry::Result<()> {
                     ctrl.launch_progress = LaunchProgressInfo::inactive();
                     ctrl.refresh_accounts_cache();
                     ctrl.pull_newer_watched_configs_and_reload();
+                    platform::ui::set_ui_language(&ctrl.prefs.language);
+                    tray.set_language(&ctrl.prefs.language);
                     ctrl.restore_normal_window(&window, &webview, &tray);
                     ctrl.push_full_state(&webview);
                     Controller::push_log(
                         &webview,
-                        &format!("[ERREUR] {} : {}", report.title, report.summary),
+                        &format!(
+                            "[{}] {} : {}",
+                            ctrl.tr("ERREUR", "ERROR"),
+                            report.title,
+                            report.summary
+                        ),
                     );
                     Controller::push_crash(&webview, &report);
                 }

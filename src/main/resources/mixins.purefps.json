@@ -93,6 +93,7 @@
     "MixinVisGraph",
     "MixinWorld",
     "MixinWorldClient",
+    "MixinWorldProvider",
     "MixinWorldRenderer",
     "MixinWorldVertexBufferUploader"
   ]

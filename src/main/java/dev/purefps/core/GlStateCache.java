@@ -2,6 +2,7 @@ package dev.purefps.core;
 
 import dev.purefps.config.PureFPSConfig;
 import net.minecraft.client.renderer.OpenGlHelper;
+import org.lwjgl.opengl.ARBVertexArrayObject;
 import org.lwjgl.opengl.ContextCapabilities;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL20;
@@ -22,7 +23,7 @@ public final class GlStateCache {
     public static int clientActiveTexture = -1;
     public static int boundFramebuffer = -1;
 
-    private static volatile int gl30VaoState = 0; // 0 = inconnu, 1 = supporté, -1 = non supporté
+    private static volatile int vaoCapsState = 0; // 0 = inconnu, 1 = OpenGL30, 2 = ARB_vertex_array_object, -1 = non supporté
     private static int lightmapEnabled = -1;      // tristate : -1 = inconnu, 0 = désactivé, 1 = activé
     private static boolean lightmapMatrixReady = false;
 
@@ -59,21 +60,28 @@ public final class GlStateCache {
         }
     }
 
-    private static boolean hasGl30Vao() {
-        int s = gl30VaoState;
+    private static int resolveVaoCaps() {
+        int s = vaoCapsState;
         if (s != 0) {
-            return s > 0;
+            return s;
         }
         try {
             ContextCapabilities caps = GLContext.getCapabilities();
             if (caps == null) {
-                return false;
+                return -1;
             }
-            boolean ok = caps.OpenGL30;
-            gl30VaoState = ok ? 1 : -1;
-            return ok;
+            if (caps.OpenGL30) {
+                vaoCapsState = 1;
+                return 1;
+            }
+            if (caps.GL_ARB_vertex_array_object) {
+                vaoCapsState = 2;
+                return 2;
+            }
+            vaoCapsState = -1;
+            return -1;
         } catch (Exception | LinkageError ignored) {
-            return false;
+            return -1;
         }
     }
 
@@ -84,16 +92,35 @@ public final class GlStateCache {
         if (PureFPSConfig.enabled && boundVao == vaoId) {
             return;
         }
-        if (!hasGl30Vao()) {
-            return;
+        int caps = resolveVaoCaps();
+        if (caps == 1) {
+            GL30.glBindVertexArray(vaoId);
+            boundVao = vaoId;
+        } else if (caps == 2) {
+            ARBVertexArrayObject.glBindVertexArray(vaoId);
+            boundVao = vaoId;
         }
-        GL30.glBindVertexArray(vaoId);
-        boundVao = vaoId;
     }
 
     public static void unbindVertexArray() {
-        if (boundVao != 0) {
-            bindVertexArray(0);
+        if (PureFPSConfig.enabled && boundVao == 0) {
+            return;
+        }
+        int caps = resolveVaoCaps();
+        if (caps == 1) {
+            try {
+                GL30.glBindVertexArray(0);
+                boundVao = 0;
+            } catch (Exception | LinkageError ignored) {
+                boundVao = -1;
+            }
+        } else if (caps == 2) {
+            try {
+                ARBVertexArrayObject.glBindVertexArray(0);
+                boundVao = 0;
+            } catch (Exception | LinkageError ignored) {
+                boundVao = -1;
+            }
         }
     }
 
@@ -144,6 +171,7 @@ public final class GlStateCache {
         vpY = Integer.MIN_VALUE;
         vpW = -1;
         vpH = -1;
+        matrixMode = GL11.GL_MODELVIEW;
         matrixModeKnown = false;
         clientActiveTexture = -1;
         fogR = Float.NaN;
@@ -178,7 +206,7 @@ public final class GlStateCache {
         boundFramebuffer = -1;
         lightmapEnabled = -1;
         lightmapMatrixReady = false;
-        gl30VaoState = 0;
+        vaoCapsState = 0;
         matrixMode = GL11.GL_MODELVIEW;
         invalidateViewportAndMatrixMode();
     }
@@ -299,7 +327,12 @@ public final class GlStateCache {
         if (vaoId > 0) {
             onVaoDeleted(vaoId);
             try {
-                GL30.glDeleteVertexArrays(vaoId);
+                int caps = resolveVaoCaps();
+                if (caps == 1) {
+                    GL30.glDeleteVertexArrays(vaoId);
+                } else if (caps == 2) {
+                    ARBVertexArrayObject.glDeleteVertexArrays(vaoId);
+                }
             } catch (Exception | LinkageError ignored) {
             }
         }

@@ -42,6 +42,7 @@ public final class HypixelChatTabsHelper {
 
     private static int activeChannel = CHANNEL_ALL;
     private static String lastSessionKey = null;
+    private static volatile boolean teamGameDetected = false;
 
     private HypixelChatTabsHelper() {
     }
@@ -75,6 +76,7 @@ public final class HypixelChatTabsHelper {
         activeChannel = CHANNEL_ALL;
         Arrays.fill(UNREAD_COUNTS, 0);
         lastSessionKey = null;
+        teamGameDetected = false;
     }
 
     /**
@@ -84,6 +86,7 @@ public final class HypixelChatTabsHelper {
         activeChannel = CHANNEL_ALL;
         Arrays.fill(UNREAD_COUNTS, 0);
         lastSessionKey = SESSION_DISCONNECTED;
+        teamGameDetected = false;
     }
 
     /**
@@ -102,6 +105,7 @@ public final class HypixelChatTabsHelper {
             activeChannel = CHANNEL_ALL;
             Arrays.fill(UNREAD_COUNTS, 0);
             lastSessionKey = normalized;
+            teamGameDetected = false;
         }
     }
 
@@ -129,6 +133,18 @@ public final class HypixelChatTabsHelper {
         syncSessionState(safeGetMinecraft());
         if (!isModuleActive() || unformattedText == null || unformattedText.trim().isEmpty()) {
             return;
+        }
+        String low = normalizeChatLine(unformattedText);
+        if (!low.isEmpty()) {
+            if (isExplicitTeamMessage(low) || low.startsWith("[shout]")) {
+                teamGameDetected = true;
+            } else if (low.contains("joined the lobby!")
+                    || low.contains("a rejoint le lobby !")
+                    || low.startsWith("sending you to mini")
+                    || low.startsWith("sending you to lobby")
+                    || low.startsWith("welcome to hypixel")) {
+                teamGameDetected = false;
+            }
         }
         int current = sanitizeChannel(activeChannel);
         if (current == CHANNEL_ALL) {
@@ -187,11 +203,15 @@ public final class HypixelChatTabsHelper {
         if (!isModuleActive() || font == null || screenWidth <= 0 || screenHeight <= 0) {
             return;
         }
-        syncSessionState(safeGetMinecraft());
+        Minecraft mc = safeGetMinecraft();
+        syncSessionState(mc);
         int current = sanitizeChannel(activeChannel);
+        UiThemePalette theme = UiThemePalette.current();
+        boolean hypixel = isOnHypixelServer(mc);
 
         GlStateManager.pushMatrix();
         try {
+            GlStateManager.enableAlpha();
             GlStateManager.enableBlend();
             GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
             GlStateManager.enableTexture2D();
@@ -201,7 +221,11 @@ public final class HypixelChatTabsHelper {
             int barH = 12;
             int curX = 2;
 
-            // Passe 1 : tous les fonds & accents
+            // Passe 1 : tous les fonds mats & bordures hairline 1px style Opti Client
+            int baseBg = theme.hudBg;
+            int hoverBg = theme.cardBgHover;
+            int activeBg = theme.cardBgActive;
+            int borderCol = theme.hudBorder;
             for (int i = 0; i < CHANNEL_COUNT; i++) {
                 String label = formatTabLabel(i, current);
                 int textW = font.getStringWidth(label);
@@ -215,15 +239,20 @@ public final class HypixelChatTabsHelper {
                 TEXT_WS_SCRATCH[i] = textW;
                 HOVERED_SCRATCH[i] = hovered;
 
-                int bg = selected ? 0xE6141D2E : (hovered ? 0xCC182234 : 0xB00B0F17);
+                int bg = selected ? activeBg : (hovered ? hoverBg : baseBg);
                 Gui.drawRect(curX, barY, curX + tabW, barY + barH, bg);
+                // Bordure hairline 1px
+                Gui.drawRect(curX, barY, curX + tabW, barY + 1, borderCol);
+                Gui.drawRect(curX, barY, curX + 1, barY + barH, borderCol);
+                Gui.drawRect(curX + tabW - 1, barY, curX + tabW, barY + barH, borderCol);
 
                 int accent = CHANNEL_ACCENTS[i];
                 if (selected) {
                     Gui.drawRect(curX, barY + barH - 2, curX + tabW, barY + barH, accent);
-                    Gui.drawRect(curX, barY, curX + tabW, barY + 1, NanoUiRenderer.withAlpha(accent, 0x88));
                 } else if (hovered) {
-                    Gui.drawRect(curX, barY + barH - 1, curX + tabW, barY + barH, NanoUiRenderer.withAlpha(accent, 0x88));
+                    Gui.drawRect(curX, barY + barH - 1, curX + tabW, barY + barH, NanoUiRenderer.withAlpha(accent, 0x99));
+                } else {
+                    Gui.drawRect(curX, barY + barH - 1, curX + tabW, barY + barH, borderCol);
                 }
                 curX += tabW + 3;
             }
@@ -232,28 +261,46 @@ public final class HypixelChatTabsHelper {
             if (current == CHANNEL_PARTY) {
                 statusText = PureFPSConfig.isEnglish() ? "\u00a7dParty Chat (/pc)" : "\u00a7dCanal Groupe (/pc)";
             } else if (current == CHANNEL_TEAM) {
-                statusText = PureFPSConfig.isEnglish() ? "\u00a7aTeam Chat (/tc)" : "\u00a7aCanal Équipe (/tc)";
+                if (hypixel) {
+                    statusText = PureFPSConfig.isEnglish() ? "\u00a7aTeam Chat (/ac)" : "\u00a7aCanal Équipe (/ac)";
+                } else {
+                    statusText = PureFPSConfig.isEnglish() ? "\u00a7aTeam Chat" : "\u00a7aCanal Équipe";
+                }
+            } else if (hypixel && teamGameDetected) {
+                statusText = PureFPSConfig.isEnglish() ? "\u00a7bAll Chat (/shout)" : "\u00a7bCanal Global (/shout)";
+            } else if (hypixel) {
+                statusText = PureFPSConfig.isEnglish() ? "\u00a7bAll Chat (/ac)" : "\u00a7bCanal Global (/ac)";
             } else {
                 statusText = PureFPSConfig.isEnglish() ? "\u00a7bAll Chat" : "\u00a7bCanal Global";
             }
             int statusW = font.getStringWidth(statusText) + 8;
-            Gui.drawRect(curX + 2, barY, curX + 2 + statusW, barY + barH, 0x800B0F17);
+            Gui.drawRect(curX + 2, barY, curX + 2 + statusW, barY + barH, baseBg);
+            Gui.drawRect(curX + 2, barY, curX + 2 + statusW, barY + 1, borderCol);
+            Gui.drawRect(curX + 2, barY + barH - 1, curX + 2 + statusW, barY + barH, borderCol);
 
-            // Passe 2 : tout le texte en 1 seul draw call GPU
+            // Passe 2 : tout le texte en 1 seul draw call GPU avec état GL proprement rétabli après Gui.drawRect
+            GlStateManager.enableAlpha();
+            GlStateManager.enableBlend();
+            GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+            GlStateManager.enableTexture2D();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            boolean textShadow = !theme.light;
             dev.purefps.core.FastFontBatcher.beginOuterBatch();
             try {
                 for (int i = 0; i < CHANNEL_COUNT; i++) {
                     boolean selected = (current == i);
                     boolean hovered = HOVERED_SCRATCH[i];
-                    int textColor = selected ? 0xFFFFFFFF : (hovered ? 0xFFE2E8F0 : 0xFF94A3B8);
+                    int textColor = selected ? theme.hudText : (hovered ? theme.textPrimary : theme.hudSubtext);
                     int textX = TAB_XS_SCRATCH[i] + (TAB_WS_SCRATCH[i] - TEXT_WS_SCRATCH[i]) / 2;
-                    font.drawStringWithShadow(TAB_TEXT_SCRATCH[i], textX, barY + 2, textColor);
+                    font.drawString(TAB_TEXT_SCRATCH[i], (float) textX, (float) (barY + 2), textColor, textShadow);
                 }
-                font.drawStringWithShadow(statusText, curX + 6, barY + 2, 0xFFCBD5E1);
+                font.drawString(statusText, (float) (curX + 6), (float) (barY + 2), theme.hudText, textShadow);
             } finally {
                 dev.purefps.core.FastFontBatcher.endOuterBatch();
             }
         } finally {
+            GlStateManager.disableBlend();
+            GlStateManager.enableAlpha();
             GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
             GlStateManager.popMatrix();
         }
@@ -303,27 +350,22 @@ public final class HypixelChatTabsHelper {
         }
         Minecraft mc = safeGetMinecraft();
         syncSessionState(mc);
-        if (mc != null && mc.ingameGUI != null && mc.ingameGUI.getChatGUI() != null) {
-            mc.ingameGUI.getChatGUI().addToSentMessages(rawMessage);
-        }
-        if (mc == null || mc.thePlayer == null) {
-            return;
-        }
-        if (trimmedRaw.startsWith("/")) {
-            try {
-                if (net.minecraftforge.client.ClientCommandHandler.instance != null
-                        && net.minecraftforge.client.ClientCommandHandler.instance.executeCommand(mc.thePlayer, rawMessage) != 0) {
-                    return;
-                }
-            } catch (Exception | LinkageError ignored) {
-            }
-            mc.thePlayer.sendChatMessage(rawMessage);
+        if (trimmedRaw.startsWith("/") || !isModuleActive() || !MashFlags.hypChatTabsAutoPrefix) {
+            chatScreen.sendChatMessage(rawMessage, true);
             return;
         }
         String transformed = transformOutgoingChatMessage(rawMessage);
-        if (transformed != null && !transformed.trim().isEmpty()) {
-            mc.thePlayer.sendChatMessage(transformed);
+        if (transformed == null || transformed.trim().isEmpty()) {
+            return;
         }
+        if (transformed.equals(rawMessage)) {
+            chatScreen.sendChatMessage(rawMessage, true);
+            return;
+        }
+        if (mc != null && mc.ingameGUI != null && mc.ingameGUI.getChatGUI() != null) {
+            mc.ingameGUI.getChatGUI().addToSentMessages(rawMessage);
+        }
+        chatScreen.sendChatMessage(transformed, false);
     }
 
     public static String transformOutgoingChatMessage(String rawMessage) {
@@ -338,13 +380,34 @@ public final class HypixelChatTabsHelper {
         syncSessionState(mc);
         int current = sanitizeChannel(activeChannel);
         boolean singleplayer = mc != null && mc.isSingleplayer();
+        boolean hypixel = isOnHypixelServer(mc);
         if (current == CHANNEL_PARTY) {
             return singleplayer ? ("[Party] " + rawMessage) : ("/pc " + rawMessage);
         }
         if (current == CHANNEL_TEAM) {
-            return singleplayer ? ("[Team] " + rawMessage) : ("/tc " + rawMessage);
+            if (singleplayer) {
+                return "[Team] " + rawMessage;
+            }
+            // Sur Hypixel, /tc n'existe pas : le chat de partie/équipe utilise /ac (qui force le canal équipe en jeu d'équipe même après /chat p)
+            return hypixel ? ("/ac " + rawMessage) : rawMessage;
+        }
+        // Canal ALL : en jeu d'équipe Hypixel ([TEAM]/[SHOUT] détecté), parler à tous utilise /shout ; sinon /ac sur Hypixel
+        if (hypixel) {
+            return teamGameDetected ? ("/shout " + rawMessage) : ("/ac " + rawMessage);
         }
         return rawMessage;
+    }
+
+    private static boolean isOnHypixelServer(Minecraft mc) {
+        if (mc == null || mc.isSingleplayer()) {
+            return false;
+        }
+        try {
+            ServerData sd = mc.getCurrentServerData();
+            return sd != null && dev.purefps.client.ClientEventBridge.isHypixelServerAddress(sd.serverIP);
+        } catch (Exception | LinkageError ignored) {
+            return false;
+        }
     }
 
     public static boolean shouldDisplayChatLine(String unformattedText) {
@@ -364,12 +427,7 @@ public final class HypixelChatTabsHelper {
             return isPartyMessage(low);
         }
         if (current == CHANNEL_TEAM) {
-            return isExplicitTeamMessage(low)
-                    || (!low.startsWith("[shout]")
-                    && !low.startsWith("party >")
-                    && !low.startsWith("[party]")
-                    && !low.startsWith("guild >")
-                    && !low.startsWith("[guild]"));
+            return !isPartyMessage(low) && isExplicitTeamMessage(low);
         }
         return true;
     }
@@ -429,6 +487,7 @@ public final class HypixelChatTabsHelper {
             lastSessionKey = currentKey;
             activeChannel = CHANNEL_ALL;
             Arrays.fill(UNREAD_COUNTS, 0);
+            teamGameDetected = false;
         }
     }
 
@@ -532,9 +591,13 @@ public final class HypixelChatTabsHelper {
         return low.startsWith("party >")
                 || low.startsWith("[party]")
                 || low.startsWith("groupe >")
+                || low.startsWith("[groupe]")
                 || low.startsWith("p >")
                 || low.contains("party >")
                 || low.contains("[party]")
+                || low.contains("groupe >")
+                || low.contains("[groupe]")
+                || low.contains(" p > ")
                 || low.contains("joined the party")
                 || low.contains("left the party")
                 || low.contains("you are not in a party")

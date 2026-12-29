@@ -37,7 +37,12 @@ public final class OcclusionCuller {
         boolean isOpaqueFullCube(int bx, int by, int bz);
     }
 
-    private static final int MAX_DDA_STEPS = 128;
+    private static final int MAX_DDA_STEPS = 256;
+    private static final double START_BOUNDARY_EPSILON = 1.0E-4D;
+    private static final double MIN_OCCLUSION_DIST_SQ = 100.0D; // <= 10.0 blocs jamais occulté (couvre PvP + F5)
+    private static final double AABB_EXPAND_XZ = 0.12D;
+    private static final double AABB_EXPAND_TOP = 0.08D;
+    private static final double MAX_INTERP_SHIFT_SQ = 16.0D;
     private static final WorldVoxelScanner WORLD_SCANNER = new WorldVoxelScanner();
     private static ICamera activeCamera;
 
@@ -221,9 +226,13 @@ public final class OcclusionCuller {
 
     /**
      * Teste l'occlusion 3D exacte depuis la position caméra réelle (camX, camY, camZ) — 100 % exact en F5 / Freelook.
+     * Échantillonne le centre + les 8 coins (et 4 bords médians si grand) de l'enveloppe AABB élargie et interpolée
+     * pour éliminer tout clignotement au peek ou en mouvement entre ticks.
      */
     public static boolean isEntityOccluded(World world, double camX, double camY, double camZ, Entity target) {
-        if (world == null || target == null) {
+        if (world == null || target == null
+                || !Double.isFinite(camX) || !Double.isFinite(camY) || !Double.isFinite(camZ)
+                || !Double.isFinite(target.posX) || !Double.isFinite(target.posY) || !Double.isFinite(target.posZ)) {
             return false;
         }
 
@@ -231,31 +240,85 @@ public final class OcclusionCuller {
         double dyCenter = (target.posY + target.height * 0.5D) - camY;
         double dzCenter = target.posZ - camZ;
         if (!Double.isFinite(dxCenter) || !Double.isFinite(dyCenter) || !Double.isFinite(dzCenter)
-                || (dxCenter * dxCenter + dyCenter * dyCenter + dzCenter * dzCenter) < 36.0D) {
+                || (dxCenter * dxCenter + dyCenter * dyCenter + dzCenter * dzCenter) <= MIN_OCCLUSION_DIST_SQ) {
             return false;
         }
 
         AxisAlignedBB bb = target.getEntityBoundingBox();
-        if (bb == null) {
+        if (bb == null
+                || !Double.isFinite(bb.minX) || !Double.isFinite(bb.minY) || !Double.isFinite(bb.minZ)
+                || !Double.isFinite(bb.maxX) || !Double.isFinite(bb.maxY) || !Double.isFinite(bb.maxZ)) {
             return false;
         }
 
-        double midX = (bb.minX + bb.maxX) * 0.5D;
-        double midZ = (bb.minZ + bb.maxZ) * 0.5D;
-        double topY = bb.maxY - 0.1D;
-        double midY = (bb.minY + bb.maxY) * 0.5D;
-        double botY = bb.minY + 0.1D;
+        // Enveloppe union [pos, lastTickPos, prevPos] pour couvrir l'interpolation partialTicks sans clignotement
+        double shiftMinX = 0.0D, shiftMaxX = 0.0D;
+        double shiftMinY = 0.0D, shiftMaxY = 0.0D;
+        double shiftMinZ = 0.0D, shiftMaxZ = 0.0D;
+
+        double ldx = target.lastTickPosX - target.posX;
+        double ldy = target.lastTickPosY - target.posY;
+        double ldz = target.lastTickPosZ - target.posZ;
+        if (Double.isFinite(ldx) && Double.isFinite(ldy) && Double.isFinite(ldz)
+                && (ldx * ldx + ldy * ldy + ldz * ldz) <= MAX_INTERP_SHIFT_SQ) {
+            if (ldx < shiftMinX) shiftMinX = ldx;
+            if (ldx > shiftMaxX) shiftMaxX = ldx;
+            if (ldy < shiftMinY) shiftMinY = ldy;
+            if (ldy > shiftMaxY) shiftMaxY = ldy;
+            if (ldz < shiftMinZ) shiftMinZ = ldz;
+            if (ldz > shiftMaxZ) shiftMaxZ = ldz;
+        }
+
+        double pdx = target.prevPosX - target.posX;
+        double pdy = target.prevPosY - target.posY;
+        double pdz = target.prevPosZ - target.posZ;
+        if (Double.isFinite(pdx) && Double.isFinite(pdy) && Double.isFinite(pdz)
+                && (pdx * pdx + pdy * pdy + pdz * pdz) <= MAX_INTERP_SHIFT_SQ) {
+            if (pdx < shiftMinX) shiftMinX = pdx;
+            if (pdx > shiftMaxX) shiftMaxX = pdx;
+            if (pdy < shiftMinY) shiftMinY = pdy;
+            if (pdy > shiftMaxY) shiftMaxY = pdy;
+            if (pdz < shiftMinZ) shiftMinZ = pdz;
+            if (pdz > shiftMaxZ) shiftMaxZ = pdz;
+        }
+
+        double minX = bb.minX + shiftMinX - AABB_EXPAND_XZ;
+        double maxX = bb.maxX + shiftMaxX + AABB_EXPAND_XZ;
+        double minY = bb.minY + shiftMinY;
+        double maxY = bb.maxY + shiftMaxY + AABB_EXPAND_TOP;
+        double minZ = bb.minZ + shiftMinZ - AABB_EXPAND_XZ;
+        double maxZ = bb.maxZ + shiftMaxZ + AABB_EXPAND_XZ;
+
+        double midX = (minX + maxX) * 0.5D;
+        double midZ = (minZ + maxZ) * 0.5D;
+        double midY = (minY + maxY) * 0.5D;
+        double botY = Math.min(midY, minY + 0.05D);
+        double topY = Math.max(midY, maxY);
 
         WORLD_SCANNER.begin(world);
         try {
+            // Fast-path visible : centre tête / torse en premier
             if (!traceDda3D(camX, camY, camZ, midX, topY, midZ, WORLD_SCANNER)
-                    || !traceDda3D(camX, camY, camZ, midX, midY, midZ, WORLD_SCANNER)
-                    || !traceDda3D(camX, camY, camZ, midX, botY, midZ, WORLD_SCANNER)) {
+                    || !traceDda3D(camX, camY, camZ, midX, midY, midZ, WORLD_SCANNER)) {
                 return false;
             }
-            if (target.width > 0.9F || (bb.maxX - bb.minX) > 0.9D) {
-                if (!traceDda3D(camX, camY, camZ, bb.minX, midY, bb.minZ, WORLD_SCANNER)
-                        || !traceDda3D(camX, camY, camZ, bb.maxX, midY, bb.maxZ, WORLD_SCANNER)) {
+            // Les 8 coins de l'AABB élargie et interpolée (évite toute disparition au peek autour d'un pilier/muret)
+            if (!traceDda3D(camX, camY, camZ, minX, topY, minZ, WORLD_SCANNER)
+                    || !traceDda3D(camX, camY, camZ, maxX, topY, minZ, WORLD_SCANNER)
+                    || !traceDda3D(camX, camY, camZ, minX, topY, maxZ, WORLD_SCANNER)
+                    || !traceDda3D(camX, camY, camZ, maxX, topY, maxZ, WORLD_SCANNER)
+                    || !traceDda3D(camX, camY, camZ, minX, botY, minZ, WORLD_SCANNER)
+                    || !traceDda3D(camX, camY, camZ, maxX, botY, minZ, WORLD_SCANNER)
+                    || !traceDda3D(camX, camY, camZ, minX, botY, maxZ, WORLD_SCANNER)
+                    || !traceDda3D(camX, camY, camZ, maxX, botY, maxZ, WORLD_SCANNER)) {
+                return false;
+            }
+            // Pour les entités hautes (>= 1.5 bloc), vérifie aussi les 4 bords à mi-hauteur (meurtrière 1 bloc)
+            if ((topY - botY) >= 1.5D) {
+                if (!traceDda3D(camX, camY, camZ, minX, midY, minZ, WORLD_SCANNER)
+                        || !traceDda3D(camX, camY, camZ, maxX, midY, minZ, WORLD_SCANNER)
+                        || !traceDda3D(camX, camY, camZ, minX, midY, maxZ, WORLD_SCANNER)
+                        || !traceDda3D(camX, camY, camZ, maxX, midY, maxZ, WORLD_SCANNER)) {
                     return false;
                 }
             }
@@ -267,7 +330,8 @@ public final class OcclusionCuller {
 
     /**
      * DDA 3D entier pur (Amanatides-Woo) — 100 % testable hors Minecraft par JUnit :
-     * Traverse CHAQUE voxel traversé par le segment [start -> end] (ne saute jamais un mur d'1 bloc, même à 50+ m).
+     * Traverse CHAQUE voxel traversé par le segment [start -> end] (ne saute jamais un mur d'1 bloc, même à 50+ m),
+     * tout en empêchant l'auto-occlusion sur le voxel de départ ou une face à distance 0 (frontière entière).
      */
     public static boolean traceDda3D(
             double startX, double startY, double startZ,
@@ -285,10 +349,18 @@ public final class OcclusionCuller {
         if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
             return false;
         }
+        double distSq = dx * dx + dy * dy + dz * dz;
+        if (!Double.isFinite(distSq) || distSq <= 1.0E-8D) {
+            return false;
+        }
 
-        int bx = MathHelper.floor_double(startX);
-        int by = MathHelper.floor_double(startY);
-        int bz = MathHelper.floor_double(startZ);
+        final int startBX = MathHelper.floor_double(startX);
+        final int startBY = MathHelper.floor_double(startY);
+        final int startBZ = MathHelper.floor_double(startZ);
+
+        int bx = startBX;
+        int by = startBY;
+        int bz = startBZ;
 
         int endBX = MathHelper.floor_double(endX);
         int endBY = MathHelper.floor_double(endY);
@@ -342,6 +414,11 @@ public final class OcclusionCuller {
 
             if (tEntered >= 1.0D || (bx == endBX && by == endBY && bz == endBZ)) {
                 return false;
+            }
+            // Empêche l'auto-occlusion sur le voxel de départ ou sur une face à distance 0 (caméra sur frontière entière)
+            if (tEntered <= START_BOUNDARY_EPSILON
+                    || (bx == startBX && by == startBY && bz == startBZ)) {
+                continue;
             }
             if ((by & ~255) == 0 && predicate.isOpaqueFullCube(bx, by, bz)) {
                 return true;
