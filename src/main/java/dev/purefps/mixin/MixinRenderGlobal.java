@@ -4,6 +4,7 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.ChunkRegionManager;
 import dev.purefps.core.EntityShadowBatcher;
 import dev.purefps.core.FastFontBatcher;
+import dev.purefps.core.FrameCost;
 import dev.purefps.core.FastNametagRenderer;
 import dev.purefps.core.FastVisGraphBFS;
 import dev.purefps.core.LiveFrameProfiler;
@@ -826,6 +827,7 @@ public class MixinRenderGlobal {
             return 0;
         }
 
+        long purefps$costStart = FrameCost.start();
         long purefps$profStart = LiveFrameProfiler.ENABLED ? System.nanoTime() : 0L;
         try {
         List<?> infos = this.renderInfos;
@@ -973,6 +975,7 @@ public class MixinRenderGlobal {
         }
         return visibleCount;
         } finally {
+            FrameCost.end(blockLayerIn == EnumWorldBlockLayer.TRANSLUCENT ? FrameCost.GLASS : FrameCost.TERRAIN, purefps$costStart);
             if (LiveFrameProfiler.ENABLED) {
                 long elapsed = System.nanoTime() - purefps$profStart;
                 if (blockLayerIn == EnumWorldBlockLayer.SOLID) {
@@ -1089,6 +1092,7 @@ public class MixinRenderGlobal {
             int frameCount,
             boolean playerSpectator
     ) {
+        long purefps$costStart = FrameCost.start();
         long purefps$profStart = LiveFrameProfiler.ENABLED ? System.nanoTime() : 0L;
         try {
         OcclusionCuller.setActiveCamera(camera);
@@ -1561,6 +1565,7 @@ public class MixinRenderGlobal {
         }
         this.mc.mcProfiler.endSection();
         } finally {
+            FrameCost.end(FrameCost.VISIBILITY, purefps$costStart);
             if (LiveFrameProfiler.ENABLED) {
                 LiveFrameProfiler.addSetupTerrainNs(System.nanoTime() - purefps$profStart);
                 LiveFrameProfiler.setChunksRendered(this.renderInfos != null ? this.renderInfos.size() : 0);
@@ -1594,6 +1599,7 @@ public class MixinRenderGlobal {
             return;
         }
 
+        long purefps$costStart = FrameCost.start();
         OcclusionCuller.setActiveCamera(camera);
         if (PureFPSConfig.enabled && (PureFPSConfig.fastNametags || PureFPSConfig.transparentNametags)) {
             FastNametagRenderer.beginBatch();
@@ -1961,6 +1967,7 @@ public class MixinRenderGlobal {
                 TntTimerRenderer.clearBatch();
             }
             FastFontBatcher.endOuterBatch();
+            FrameCost.end(FrameCost.ENTITIES, purefps$costStart);
         }
     }
 

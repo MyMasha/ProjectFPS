@@ -23,13 +23,14 @@ public final class TerrainShaderProgram {
     private static final String VS_SRC =
             "#version 120\n"
             + "uniform vec3 uRegionOrigin;\n"
+            + "attribute vec3 aSectionOffset;\n"
             + "uniform int uUseRadialFog;\n"
             + "varying vec2 vTexCoord;\n"
             + "varying vec2 vLightCoord;\n"
             + "varying vec4 vColor;\n"
             + "varying float vFogDist;\n"
             + "void main() {\n"
-            + "    vec4 eyePos = gl_ModelViewMatrix * vec4(gl_Vertex.xyz + uRegionOrigin, 1.0);\n"
+            + "    vec4 eyePos = gl_ModelViewMatrix * vec4(gl_Vertex.xyz + aSectionOffset + uRegionOrigin, 1.0);\n"
             + "    gl_Position = gl_ProjectionMatrix * eyePos;\n"
             + "    vTexCoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;\n"
             + "    vLightCoord = (gl_TextureMatrix[1] * gl_MultiTexCoord1).xy;\n"
@@ -194,7 +195,8 @@ public final class TerrainShaderProgram {
                 shaderState = -1;
                 return false;
             }
-            prog = GlStateCache.linkProgram(VS_SRC, FS_SRC, "TerrainShader");
+            prog = GlStateCache.linkProgram(VS_SRC, FS_SRC, "TerrainShader",
+                    TranslucentBatch.OFFSET_ATTRIB, "aSectionOffset");
             if (prog <= 0) {
                 shaderState = -1;
                 return false;

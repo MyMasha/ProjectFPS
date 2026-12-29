@@ -8,7 +8,7 @@ Point de départ pour tout agent qui reprend MashClient (PureFPS). À lire dans 
 
 | Ordre | Tâche | État |
 |---|---|---|
-| 1 | [Atteindre 1600 FPS en OpenGL](taches/01-atteindre-1600-fps.md) | en cours, attend une mesure sur le PC de référence |
+| 1 | [Atteindre 1600 FPS en OpenGL](taches/01-atteindre-1600-fps.md) | 1570 FPS mesurés en 1.0.14 ; reste le rendu du monde |
 | 2 | [Réduire l'écart du mode Vulkan](taches/02-vulkan.md) | à faire après la 1 |
 | 3 | [Bug du plein écran](taches/03-plein-ecran.md) | symptôme exact inconnu |
 | 4 | [Banc de mesure dans le dépôt](taches/04-banc-de-mesure.md) | à faire |

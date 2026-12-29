@@ -485,7 +485,9 @@ public class MixinEntityRenderer {
     )
     private void purefps$profRenderSky(RenderGlobal renderGlobal, float partialTicks, int pass) {
         if (!LiveFrameProfiler.ENABLED) {
+            long costStart = FrameCost.start();
             renderGlobal.renderSky(partialTicks, pass);
+            FrameCost.end(FrameCost.SKY, costStart);
             return;
         }
         long t0 = System.nanoTime();
