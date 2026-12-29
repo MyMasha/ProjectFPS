@@ -6,12 +6,12 @@
 La carte graphique n'est pas limitée par le nombre de pixels (voir [`etat.md`](../etat.md)). Le frein est le processeur, le pilote ou l'affichage Windows.
 
 ## Fait
-Cache du HUD : l'interface est dessinée 125 fois par seconde dans une texture au lieu d'à chaque image. Mesuré ici sur processeur seul (rien n'est dessiné) : 2300 → 3650 FPS sans F3, 1200 → 2900 avec F3. Gain réel à confirmer sur le PC de référence.
+Cache du HUD : l'interface est dessinée 125 fois par seconde dans une texture au lieu d'à chaque image. Mesuré ici sur processeur seul (rien n'est dessiné) : 2300 → 3650 FPS sans F3, 1200 → 2900 avec F3. Confirmé sur le PC de référence en 1.0.14 : 1570 FPS sans F3.
 
 Pièges connus : Forge change la transparence par `OpenGlHelper.glBlendFunc` sans passer par `GlStateManager` ; un texte dessiné sans mélange avec une couleur presque transparente (tableau des scores) doit recevoir une opacité pleine pendant la capture.
 
 ## Étape suivante
-Faire mesurer le cache du HUD par le propriétaire, puis traiter `world` (0,76 ms), le plus gros poste restant.
+Traiter `world` (0,40 ms sur 0,65), le plus gros poste restant. Il manque environ 2 % pour 1600 FPS.
 
 | Valeur la plus haute | Piste |
 |---|---|

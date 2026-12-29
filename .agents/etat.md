@@ -44,6 +44,11 @@ Ce sont des relevés uniques : un lobby varie d'un moment à l'autre.
 
 Le processeur est donc le frein, pas la carte graphique. La demi-seconde mesurée était plus lente (1,54 ms) que la moyenne affichée. Le propriétaire a aussi vu un pic à 1700 FPS.
 
+### Après le cache du HUD (1.0.14, mêmes réglages, même endroit)
+`0.65 ms | GPU 0.37 ms | world 0.40 + HUD 0.04 + tick 0.02 + display 0.13 + other 0.06`
+
+1340 FPS affichés avec F3, **1570 FPS sans F3**. Le HUD passe de 0,48 à 0,04 ms. Les autres postes ont aussi baissé alors que le code n'a pas changé : la demi-seconde mesurée en 1.0.13 était plus lente que la moyenne, les deux lignes ne se comparent donc pas poste par poste.
+
 ### Mesures à ne pas utiliser
 - Avec le menu pause ou un menu ouvert : le client ralentit exprès le rendu du monde.
 - Avec le jeu en arrière-plan : le client se limite exprès à 60 FPS.
