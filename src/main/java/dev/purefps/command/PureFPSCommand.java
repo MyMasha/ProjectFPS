@@ -178,6 +178,35 @@ public class PureFPSCommand extends CommandBase {
         registerSubcommand(new Subcommand() {
             @Override
             public String getName() {
+                return "hudcache";
+            }
+
+            @Override
+            public String getUsage() {
+                return "/mashclient hudcache";
+            }
+
+            @Override
+            public String getDescription() {
+                return PureFPSConfig.isEnglish()
+                        ? "Turn the HUD cache on or off (more FPS)"
+                        : "Active ou coupe le cache du HUD (plus de FPS)";
+            }
+
+            @Override
+            public void execute(ICommandSender sender, String[] args) {
+                PureFPSConfig.hudCache = !PureFPSConfig.hudCache;
+                PureFPSConfig.save();
+                boolean on = PureFPSConfig.hudCache;
+                send(sender, PureFPSConfig.isEnglish()
+                        ? "\u00a7fHUD cache: " + (on ? "\u00a7aon" : "\u00a7coff")
+                        : "\u00a7fCache du HUD : " + (on ? "\u00a7aactivé" : "\u00a7ccoupé"));
+            }
+        });
+
+        registerSubcommand(new Subcommand() {
+            @Override
+            public String getName() {
                 return "profile";
             }
 

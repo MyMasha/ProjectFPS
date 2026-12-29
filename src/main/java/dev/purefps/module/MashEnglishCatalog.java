@@ -169,7 +169,7 @@ public final class MashEnglishCatalog {
         put("hyp_gg_filter", "Compact Chat", "stack gg anti spam flood", "Stacks duplicate GG messages at the end of a round");
 
         // =====================================================================
-        // 5. 14 WORLD, WINDOW & AUDIO MODULES
+        // 5. 16 WORLD, WINDOW & AUDIO MODULES
         // =====================================================================
         put("wld_borderless", "Borderless Fullscreen", "windowed fullscreen instant f11 alt tab", "Instant F11 toggle and Alt-Tab without black screen flashes");
         put("wld_mute_unfocused", "Mute Unfocused", "mute on alt tab background audio", "Mutes game audio when the window loses focus");
@@ -179,7 +179,9 @@ public final class MashEnglishCatalog {
         put("wld_portal_sound_mute", "Quiet Portals", "mute nether portal noise", "Lowers ambient Nether portal noise");
         put("wld_wither_dragon_mute", "Boss Sound Limiter", "quiet dragon wither roar", "Reduces Wither and Ender Dragon roar volume");
         put("wld_f3_enhancer", "Enhanced F3", "gpu telemetry debug screen", "Adds GPU MultiDraw batch and culling counters to the F3 screen");
+        put("wld_waypoints_local", "Death Coordinates", "death coords last death location", "Shows the XYZ position of your death in chat");
         put("wld_chunk_borders", "Chunk Borders", "chunk grid 16x16 lines", "Displays 16x16 chunk boundary lines around the player");
+        put("wld_disconnect_confirm", "Disconnect Confirm", "prevent accidental quit", "Prevents accidentally disconnecting from a server via Escape");
         put("wld_server_reconnect", "Auto Reconnect", "fast rejoin server", "Adds a Reconnect button to rejoin the last server");
         put("wld_memory_cleaner", "Memory Cleaner", "world switch cache purge", "Frees stale buffers when switching worlds without GC freezes");
         put("wld_custom_main_menu", "MashClient Main Menu", "black hole title screen custom menu", "3D Black Hole main menu and gravitational ambient sound");

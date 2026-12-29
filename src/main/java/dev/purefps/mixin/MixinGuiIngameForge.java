@@ -1,12 +1,12 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.HudCache;
 import dev.purefps.module.MashFlags;
 import net.minecraft.block.material.Material;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiIngame;
-import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.WorldRenderer;
@@ -14,7 +14,6 @@ import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.SharedMonsterAttributes;
 import net.minecraft.entity.ai.attributes.IAttributeInstance;
-import net.minecraft.entity.boss.BossStatus;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.potion.Potion;
 import net.minecraft.util.FoodStats;
@@ -34,17 +33,15 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * Fusionne les draw calls unitaires de GuiIngameForge (coeurs, nourriture, armure, air)
  * en 1 seul lot Tessellator GL_QUADS par barre (zéro méthode static sur la classe @Mixin),
- * et câble les modules vis_bossbar et vis_titles_scale sur Forge 1.8.9.
+ * expose le viseur au {@link HudCache} et câble le module {@code vis_titles_scale} sur Forge 1.8.9
+ * ({@code vis_bossbar} est géré par {@code ComfortModules} pour éviter tout double redimensionnement).
  */
-@Mixin(GuiIngameForge.class)
-public abstract class MixinGuiIngameForge extends GuiIngame {
+@Mixin(value = GuiIngameForge.class, remap = false)
+public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.CrosshairAccess {
 
     public MixinGuiIngameForge(Minecraft mcIn) {
         super(mcIn);
     }
-
-    @Shadow(remap = false)
-    private ScaledResolution res;
 
     @Shadow(remap = false)
     private boolean pre(RenderGameOverlayEvent.ElementType type) {
@@ -61,51 +58,28 @@ public abstract class MixinGuiIngameForge extends GuiIngame {
         throw new AbstractMethodError("Shadow");
     }
 
-    @Unique
-    private boolean purefps$bossbarScaled = false;
+    @Shadow(remap = false)
+    protected abstract void renderCrosshairs(int width, int height);
+
+    @Shadow(remap = false)
+    public static boolean renderCrosshairs;
+
+    @Override
+    public void purefps$drawCrosshair(int width, int height) {
+        if (renderCrosshairs) {
+            this.renderCrosshairs(width, height);
+        }
+    }
+
+    @Inject(method = "renderCrosshairs(II)V", at = @At("HEAD"), cancellable = true, remap = false)
+    private void purefps$keepCrosshairOutOfHudCache(int width, int height, CallbackInfo ci) {
+        if (HudCache.capturing) {
+            ci.cancel();
+        }
+    }
 
     @Unique
     private boolean purefps$titleScaled = false;
-
-    @Inject(method = "renderBossHealth", at = @At("HEAD"), cancellable = true)
-    private void purefps$beginBossbarControl(CallbackInfo ci) {
-        this.purefps$bossbarScaled = false;
-        if (!PureFPSConfig.enabled) {
-            return;
-        }
-        if (!MashFlags.bossbarEnabled) {
-            if (BossStatus.statusBarTime > 0) {
-                BossStatus.statusBarTime--;
-            }
-            ci.cancel();
-            return;
-        }
-        if (BossStatus.bossName == null || BossStatus.statusBarTime <= 0) {
-            return;
-        }
-        float scale = MashFlags.bossbarScale;
-        if (Float.isFinite(scale) && scale > 0.05F && Math.abs(scale - 1.0F) > 0.005F) {
-            int sw = this.res != null
-                    ? this.res.getScaledWidth()
-                    : (this.mc != null ? new ScaledResolution(this.mc).getScaledWidth() : 0);
-            if (sw > 0) {
-                float cx = sw * 0.5F;
-                GlStateManager.pushMatrix();
-                GlStateManager.translate(cx, 0.0F, 0.0F);
-                GlStateManager.scale(scale, scale, 1.0F);
-                GlStateManager.translate(-cx, 0.0F, 0.0F);
-                this.purefps$bossbarScaled = true;
-            }
-        }
-    }
-
-    @Inject(method = "renderBossHealth", at = @At("RETURN"))
-    private void purefps$endBossbarControl(CallbackInfo ci) {
-        if (this.purefps$bossbarScaled) {
-            this.purefps$bossbarScaled = false;
-            GlStateManager.popMatrix();
-        }
-    }
 
     @Inject(method = "renderTitle(IIF)V", at = @At("HEAD"), remap = false)
     private void purefps$beginTitleScale(int width, int height, float partialTicks, CallbackInfo ci) {

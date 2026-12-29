@@ -14,9 +14,9 @@ Ce document liste les chantiers prioritaires recommandés pour les prochaines it
   3. Ajouter des tests unitaires Java + Rust vérifiant le roundtrip 720p / 1080p / 1440p / `GuiScale` 1–4.
 
 ### 2. Génération Automatique du Catalogue `MASH_CATALOG` (Single Source of Truth)
-- **Problème actuel** : les 165 modules (IDs, catégories, réglages, bornes, défauts, libellés FR/EN et mappings `PureFPSConfig`) sont maintenus manuellement dans 4 endroits (`MashModules.java`, `MashEnglishCatalog.java`, `launcher/src/config.rs`, `launcher/src/ui.html` dont une ligne inline de ~78 Ko).
+- **Problème actuel** : les 167 modules (IDs, catégories, réglages, bornes, défauts, libellés FR/EN et mappings `PureFPSConfig`) sont maintenus manuellement dans 4 endroits (`MashModules.java`, `MashEnglishCatalog.java`, `launcher/src/config.rs`, `launcher/src/ui.html` dont une ligne inline de ~78 Ko).
 - **Plan recommandé** :
-  1. Définir une source canonique déclarative (`shared/modules_catalog.json` ou export généré par une tâche Gradle) décrivant les 165 modules, leurs réglages, traductions FR/EN et liaisons `purefps.properties`.
+  1. Définir une source canonique déclarative (`shared/modules_catalog.json` ou export généré par une tâche Gradle) décrivant les 167 modules, leurs réglages, traductions FR/EN et liaisons `purefps.properties`.
   2. Générer ou valider automatiquement en CI (`gradlew test` + `cargo test`) la parité stricte :
      - 100 % des IDs identiques entre Java, Rust et `ui.html` ;
      - 100 % des clés `setting.id`, types, min/max/défauts alignés ;
@@ -30,11 +30,11 @@ Ce document liste les chantiers prioritaires recommandés pour les prochaines it
 - **Objectif** : compléter la suite benchmark verrouillée (`qa_benchmarks_locked/`, intouchable) par une suite QA visuelle optionnelle dédiée aux régressions graphiques et UI :
   - Captures automatiques des **6 thèmes** (`carbon`, `obsidian_gold`, `nord_slate`, `crimson_noir`, `emerald_matte`, `arctic_light`) sur `GuiPureMainMenu`, `GuiMashClientMenu` (grille 4 colonnes + tiroir Inspecteur) et `MashHudRenderer` (vérification contraste mode clair `arctic_light`).
   - Scénarios de non-régression visuelle automatisés : saut devant un sous-chunk dense `minY = 64` (`FACE_UP` visible), entités derrière muret/pilier/frontière `Y = 16*k`, nametags multi-lignes + TNT timers, Freelook 360° à l'arrêt.
-  - Tests headless WebView2 / Playwright sur `launcher/src/ui.html` (mock `window.ipc`) couvrant les 5 vues, les 7 modales, les 6 thèmes, la recherche des 165 modules et la capture des keybinds souris (`e.button === 1 → -98`).
+  - Tests headless WebView2 / Playwright sur `launcher/src/ui.html` (mock `window.ipc`) couvrant les 5 vues, les 7 modales, les 6 thèmes, la recherche des 167 modules et la capture des keybinds souris (`e.button === 1 → -98`).
 
-### 4. Localisation Complète EN/FR du Backend Rust (`main.rs` & `platform/ui.rs`)
-- **Problème actuel** : la langue par défaut est `en`, mais certaines chaînes du System Tray Win32 (`platform/ui.rs`), des dialogues fichiers (`comdlg32`) et de messages d'erreur/toast (`main.rs`) restent en français codé en dur.
-- **Plan recommandé** : router 100 % des textes utilisateur Rust via `ctrl.tr(fr, en)` et rafraîchir le menu System Tray lors d'un changement de langue.
+### 4. Finition Localisation EN/FR du Backend Rust (`platform/ui.rs` & `i18n.rs`)
+- **État actuel** : `launcher/src/i18n.rs` traduit déjà automatiquement vers l'anglais les messages/états JSON envoyés à WebView2 (`to_english` / `translate_json`), mais certaines chaînes natives Win32 du System Tray (`platform/ui.rs`) et des dialogues fichiers (`comdlg32`) restent en français codé en dur.
+- **Plan recommandé** : router 100 % des libellés natifs `platform/ui.rs` via `i18n::to_english` selon la langue active et rafraîchir le menu System Tray lors d'un changement de langue.
 
 ### 5. Nettoyage Dette Résiduelle & Polish Fonctionnel
 - **Hot-reload `eng_chunk_threads`** : permettre d'ajuster dynamiquement le nombre de workers sans redémarrer (ou afficher explicitement un badge « Restart required » dans l'Inspecteur et le Launcher).
@@ -46,12 +46,10 @@ Ce document liste les chantiers prioritaires recommandés pour les prochaines it
 ## P2 — Modules Avancés & Optimisations Moteur / Packaging
 
 ### 6. Modules Candidats à une Future Ré-Implémentation Propre
-Les 40 ex-modules placebo ont été retirés pour garantir 0 interrupteur mort. Si certains reviennent sur la roadmap, ils devront suivre strictement la **checklist 6 étapes** ([MODULES_CATALOG.md](MODULES_CATALOG.md#3-checklist-obligatoire-en-6-%C3%A9tapes-ajouter-ou-modifier-un-module)) avec Mixin réel + tests :
+Les 38 ex-modules placebo ont été retirés pour garantir 0 interrupteur mort (`wld_waypoints_local` et `wld_disconnect_confirm` ayant été câblés dans `client/ComfortModules.java`). Si certains reviennent sur la roadmap, ils devront suivre strictement la **checklist 6 étapes** ([MODULES_CATALOG.md](MODULES_CATALOG.md#3-checklist-obligatoire-en-6-%C3%A9tapes-ajouter-ou-modifier-un-module)) avec Mixin réel + tests :
 - **Haute valeur joueur PvP/UX** :
   - `vis_scrollable_tooltips` (scroll souris sur tooltips longs dans `GuiScreen.drawHoveringText`),
   - `vis_menu_blur` / `vis_motion_blur` (vrai post-process FBO GLSL 1.20 respectant `GlStateCache.unbindVertexArray()`),
-  - `wld_waypoints_local` (persistance par serveur/dimension + rendu 3D batché),
-  - `wld_disconnect_confirm` (double-clic ou confirmation sur `GuiIngameMenu`),
   - `hyp_chat_copy` (clic droit / Ctrl+clic sur ligne de chat vers presse-papiers),
   - `hyp_kill_counter` / `hyp_winstreak_tracker` / `hyp_bed_destroy_alert` (parseur chat Hypixel robuste + reset fin de partie).
 

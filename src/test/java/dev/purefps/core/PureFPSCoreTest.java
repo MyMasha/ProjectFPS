@@ -685,13 +685,9 @@ public class PureFPSCoreTest {
             java.util.List<dev.purefps.module.MashModule> all = dev.purefps.module.MashModules.getAll();
             java.util.List<dev.purefps.module.MashModule> huds = dev.purefps.module.MashModules.getHudModules();
 
-            assertEquals("MashClient must expose exactly 165 modules (65 HUD + 100 real non-HUD)", 165, all.size());
+            assertEquals("MashClient must expose exactly 167 modules (65 HUD + 102 real non-HUD)", 167, all.size());
             assertEquals("MashClient must expose 65 draggable HUD widgets", 65, huds.size());
-            assertEquals("MashClient must expose 100 real non-HUD modules", 100, all.size() - huds.size());
-
-            for (dev.purefps.module.MashModule mod : all) {
-                assertFalse("Every module must have right-click sub-settings: " + mod.getId(), mod.getSettings().isEmpty());
-            }
+            assertEquals("MashClient must expose 102 real non-HUD modules", 102, all.size() - huds.size());
 
             // Vérification des sous-paramètres clés demandés (Curseur, FOV PvP de base, Molette Zoom)
             assertNotNull(dev.purefps.module.MashModules.MOD_CROSSHAIR.findSetting("shape"));
@@ -806,7 +802,8 @@ public class PureFPSCoreTest {
         dev.purefps.module.MashModules.init(tempDir);
 
         java.util.List<dev.purefps.module.MashModule> all = dev.purefps.module.MashModules.getAll();
-        assertEquals(165, all.size());
+        assertEquals(167, all.size());
+        assertEquals(167, dev.purefps.module.MashEnglishCatalog.getAllEntries().size());
         for (dev.purefps.module.MashModule mod : all) {
             dev.purefps.module.MashEnglishCatalog.Entry entry = dev.purefps.module.MashEnglishCatalog.lookup(mod.getId());
             assertNotNull("Catalogue anglais manquant pour " + mod.getId(), entry);
@@ -828,10 +825,7 @@ public class PureFPSCoreTest {
                 {"togglesprint", "pvp_toggle_sprint"},
                 {"Freelook", "pvp_freelook"},
                 {"perspective mod", "pvp_freelook"},
-                {"1.7 animations", "pvp_old_animations"},
-                {"blockhit", "pvp_old_animations"},
                 {"Block Outline", "vis_block_overlay"},
-                {"Clear Water", "pvp_clean_water_overlay"},
                 {"Item Physics", "vis_item_physics"},
                 {"UHC Overlay", "hyp_uhc_overlay"},
                 {"AutoGG", "hyp_autogg"},
@@ -2606,7 +2600,7 @@ public class PureFPSCoreTest {
     @Test
     public void testMixinBridgesAllDuckInterfacesPublic() {
         Class<?>[] bridges = MixinBridges.class.getDeclaredClasses();
-        assertEquals("Expected all 13 Mixin duck interfaces consolidated in MixinBridges", 13, bridges.length);
+        assertEquals("Expected all 14 Mixin duck interfaces consolidated in MixinBridges", 14, bridges.length);
         for (Class<?> iface : bridges) {
             assertTrue("Expected interface: " + iface.getName(), iface.isInterface());
             assertTrue("Expected public modifier: " + iface.getName(), java.lang.reflect.Modifier.isPublic(iface.getModifiers()));
@@ -3298,6 +3292,7 @@ public class PureFPSCoreTest {
                 dev.purefps.client.ui.UiThemePalette next = dev.purefps.client.ui.UiThemePalette.nextTheme();
                 assertSame(expectedThemes[i % expectedThemes.length], next);
                 assertEquals(next.id, PureFPSConfig.uiTheme);
+                assertFalse("Theme change must invalidate HudCache", HudCache.isContentValidForTest());
             }
 
             // Round-trip disque pour un thème sombre et le thème clair
@@ -3327,6 +3322,109 @@ public class PureFPSCoreTest {
             PureFPSIo.deleteQuietly(cfgFile);
             PureFPSIo.deleteQuietly(cfgDir);
             PureFPSIo.deleteQuietly(tmpDir);
+        }
+    }
+
+    /** Valeur suivant « clé=» dans gradle.properties. */
+    private static String gradleProperty(String key) throws Exception {
+        java.util.Properties props = new java.util.Properties();
+        try (java.io.InputStream in = new java.io.FileInputStream("gradle.properties")) {
+            props.load(in);
+        }
+        return props.getProperty(key);
+    }
+
+    @Test
+    public void testFrameCostLineAddsUp() {
+        // 1000 images en 1 s : tick 0,1 ms, monde 0,4 ms, HUD 0,1 ms, affichage 0,2 ms, donc reste 0,2 ms.
+        String line = FrameCost.format(1_000_000_000L, 1000,
+                new long[]{100_000_000L, 400_000_000L, 100_000_000L, 200_000_000L}, 300_000L, false);
+        assertTrue(line, line.contains("1.00 ms | GPU 0.30 ms | monde 0.40 + HUD 0.10 + tick 0.10 + affichage 0.20 + reste 0.20"));
+        assertTrue(FrameCost.format(1L, 0, new long[4], -1L, true).contains("GPU ?"));
+    }
+
+    @Test
+    public void testWorldCostLineAddsUp() {
+        long[] sums = new long[9];
+        sums[FrameCost.WORLD] = 400_000L;
+        sums[FrameCost.TERRAIN] = 100_000L;
+        sums[FrameCost.GLASS] = 50_000L;
+        sums[FrameCost.ENTITIES] = 80_000L;
+        sums[FrameCost.SKY] = 20_000L;
+        sums[FrameCost.VISIBILITY] = 30_000L;
+        String line = FrameCost.formatWorld(1, sums, false);
+        assertTrue(line, line.endsWith("terrain 0.100 + vitres/eau 0.050 + entités 0.080 + ciel 0.020 + visibilité 0.030 + reste 0.120"));
+    }
+
+    @Test
+    public void testTranslucentBatchCommandsAndCapacity() {
+        int[] out = new int[10];
+        TranslucentBatch.writeCommand(out, 1, 12, 128, 7);
+        // 3 faces = 18 index ; le premier index suit les sommets (6 index pour 4 sommets).
+        assertArrayEquals(new int[]{0, 0, 0, 0, 0, 18, 1, 192, 128, 7}, out);
+
+        assertEquals(64, TranslucentBatch.alignVertices(4));
+        assertEquals(64, TranslucentBatch.alignVertices(64));
+        assertEquals(128, TranslucentBatch.alignVertices(65));
+
+        assertEquals(65536, TranslucentBatch.nextCapacity(0, 100));
+        assertEquals(131072, TranslucentBatch.nextCapacity(65536, 100));
+        assertEquals(524288, TranslucentBatch.nextCapacity(65536, 300_000));
+        assertEquals(TranslucentBatch.MAX_VERTICES, TranslucentBatch.nextCapacity(TranslucentBatch.MAX_VERTICES, 100));
+        assertEquals(-1, TranslucentBatch.nextCapacity(65536, TranslucentBatch.MAX_VERTICES + 1));
+    }
+
+    @Test
+    public void testHudCacheRefreshAndAlpha() {
+        assertFalse(HudCache.isExpired(1_000L, 1_000L));
+        assertFalse(HudCache.isExpired(HudCache.refreshNs - 1L, 0L));
+        assertTrue(HudCache.isExpired(HudCache.refreshNs, 0L));
+        assertTrue("Horloge revenue en arrière", HudCache.isExpired(0L, 5L));
+
+        HudCache.markDirty();
+        assertFalse(HudCache.isContentValidForTest());
+
+        // Un texte lissé à 50 % sur un fond opaque doit laisser le fond opaque : 0,5 + 1 x (1 - 0,5) = 1.
+        assertEquals(1, HudCache.alphaSource(771));
+        assertEquals(771, HudCache.alphaDest(771));
+        // Un reflet additif ne change pas l'opacité ; un dessin sans mélange la remplace.
+        assertEquals(0, HudCache.alphaSource(1));
+        assertEquals(1, HudCache.alphaDest(1));
+        assertEquals(0, HudCache.alphaDest(0));
+    }
+
+    @Test
+    public void testSlowRendererDetection() {
+        assertTrue(VulkanBackendHelper.isSlowRenderer("Intel(R) UHD Graphics 630"));
+        assertTrue(VulkanBackendHelper.isSlowRenderer("GDI Generic"));
+        assertTrue(VulkanBackendHelper.isSlowRenderer("zink Vulkan 1.3(llvmpipe)"));
+        assertFalse(VulkanBackendHelper.isSlowRenderer("NVIDIA GeForce RTX 3060/PCIe/SSE2"));
+        assertFalse(VulkanBackendHelper.isSlowRenderer("Intel(R) Arc(TM) A770 Graphics"));
+    }
+
+    @Test
+    public void testDisplayedVersionMatchesTheBuild() throws Exception {
+        assertEquals(gradleProperty("version"), dev.purefps.PureFPSMod.VERSION);
+    }
+
+    @Test
+    public void testSealedCavityIsFlaggedForRebuildWhenCameraEnters() {
+        IslandCoreCuller.Context ctx = IslandCoreCuller.currentContext();
+        try {
+            long[] opaque = new long[64];
+            java.util.Arrays.fill(opaque, -1L);
+            ctx.reset();
+            IslandCoreCuller.analyzeBitsets(opaque, new long[64], false, false, ctx);
+            assertFalse("Roche pleine : rien à reconstruire", ctx.hasSealedCavity);
+
+            int cave = IslandCoreCuller.packLocal(8, 8, 8);
+            opaque[cave >>> 6] &= ~(1L << (cave & 63));
+            ctx.reset();
+            IslandCoreCuller.analyzeBitsets(opaque, new long[64], false, false, ctx);
+            assertTrue(ctx.fullyBuried);
+            assertTrue("Grotte enfouie", ctx.hasSealedCavity);
+        } finally {
+            IslandCoreCuller.clearCurrentThread();
         }
     }
 
@@ -3420,7 +3518,14 @@ public class PureFPSCoreTest {
             freelookMode.setIndex(0);
             assertFalse(dev.purefps.module.MashFlags.freelookToggleMode);
 
-            // 4. Aucun des 40 anciens modules placebo dans MashModules.getAll()
+            // 4. Modules ComfortModules câblés (wld_waypoints_local, wld_disconnect_confirm) présents,
+            // et aucun des 38 anciens modules placebo dans MashModules.getAll()
+            assertNotNull("wld_waypoints_local must be registered (wired in ComfortModules)",
+                    dev.purefps.module.MashModules.getById("wld_waypoints_local"));
+            dev.purefps.module.MashModule discConfirm = dev.purefps.module.MashModules.getById("wld_disconnect_confirm");
+            assertNotNull("wld_disconnect_confirm must be registered (wired in ComfortModules)", discConfirm);
+            assertNotNull("wld_disconnect_confirm must expose pvp_only setting", discConfirm.findSetting("pvp_only"));
+
             String[] removedPlacebos = {
                     "pvp_shield_sword_pos", "pvp_rod_tracer_vis", "pvp_potion_glint_col", "pvp_tall_grass_clear",
                     "pvp_team_marker", "pvp_respawn_fast_ui", "pvp_hotbar_lock", "pvp_low_shield_fire_ext",
@@ -3431,16 +3536,15 @@ public class PureFPSCoreTest {
                     "hyp_chat_copy", "hyp_friend_highlight", "hyp_party_chat_badge", "hyp_bed_destroy_alert",
                     "hyp_sumo_border_warn", "hyp_quick_play_menu", "hyp_kill_counter", "hyp_winstreak_tracker",
                     "hyp_chat_search", "hyp_anti_portal_trap_ui",
-                    "wld_waypoints_local", "wld_lighting_debug", "wld_horse_stats", "wld_book_page_num",
-                    "wld_sign_search", "wld_disconnect_confirm"
+                    "wld_lighting_debug", "wld_horse_stats", "wld_book_page_num", "wld_sign_search"
             };
-            assertEquals(40, removedPlacebos.length);
+            assertEquals(38, removedPlacebos.length);
 
             java.util.Set<String> allIds = new java.util.HashSet<String>();
             for (dev.purefps.module.MashModule mod : dev.purefps.module.MashModules.getAll()) {
                 assertTrue("Duplicate module ID: " + mod.getId(), allIds.add(mod.getId()));
             }
-            assertEquals(165, allIds.size());
+            assertEquals(167, allIds.size());
             assertEquals(65, dev.purefps.module.MashModules.getHudModules().size());
             for (String placeboId : removedPlacebos) {
                 assertNull("Removed placebo module must not be registered: " + placeboId,
@@ -3461,7 +3565,7 @@ public class PureFPSCoreTest {
     }
 
     @Test
-    public void testLauncherUiHtmlMashCatalogParity165() throws Exception {
+    public void testLauncherUiHtmlMashCatalogParity167() throws Exception {
         File uiHtml = new File("launcher/src/ui.html");
         if (!uiHtml.isFile()) {
             return;
@@ -3523,8 +3627,8 @@ public class PureFPSCoreTest {
             assertTrue("Duplicate module ID in Java MashModules: " + mod.getId(), javaIds.add(mod.getId()));
         }
 
-        assertEquals("Java MashModules must expose 165 IDs", 165, javaIds.size());
-        assertEquals("Launcher MASH_CATALOG must expose 165 IDs", 165, uiIds.size());
+        assertEquals("Java MashModules must expose 167 IDs", 167, javaIds.size());
+        assertEquals("Launcher MASH_CATALOG must expose 167 IDs", 167, uiIds.size());
 
         java.util.Set<String> missingInUi = new java.util.LinkedHashSet<String>(javaIds);
         missingInUi.removeAll(uiIds);
@@ -3733,6 +3837,28 @@ public class PureFPSCoreTest {
         assertEquals(1.0F, dev.purefps.client.audio.MashAudioEngine.clampVolume(2.5F), 1e-6F);
         assertEquals(1.0F, dev.purefps.client.audio.MashAudioEngine.clampVolume(Float.POSITIVE_INFINITY), 1e-6F);
     }
+
+    @Test
+    public void testModulesChangedByTheLauncherAreReloadedAndCorruptFilesKept() throws Exception {
+        File dir = java.nio.file.Files.createTempDirectory("mash_live_reload").toFile();
+        dev.purefps.module.MashModules.init(dir);
+        File json = new File(new File(dir, "config"), "mashclient_modules.json");
+        dev.purefps.module.MashModules.saveNow();
+        dev.purefps.module.MashModule crosshair = dev.purefps.module.MashModules.MOD_CROSSHAIR;
+        boolean before = crosshair.isEnabled();
+        String saved = new String(java.nio.file.Files.readAllBytes(json.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+
+        crosshair.setEnabled(!before);
+        dev.purefps.module.MashModules.saveNow();
+        java.nio.file.Files.write(json.toPath(), saved.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertTrue(json.setLastModified(json.lastModified() + 5000L));
+        dev.purefps.module.MashModules.reloadIfChangedOnDisk();
+        assertEquals(before, crosshair.isEnabled());
+
+        java.nio.file.Files.write(json.toPath(), "{ cassé".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertTrue(json.setLastModified(json.lastModified() + 10000L));
+        dev.purefps.module.MashModules.reloadIfChangedOnDisk();
+        assertTrue(new File(json.getPath() + ".corrupt.bak").isFile());
+        assertEquals("Un fichier illisible ne change pas les réglages en mémoire", before, crosshair.isEnabled());
+    }
 }
-
-

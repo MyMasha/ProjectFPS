@@ -1,11 +1,13 @@
 package dev.purefps.gui;
 
+import dev.purefps.client.ClientEventBridge;
 import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.client.ui.SmoothFontRenderer;
 import dev.purefps.client.ui.UiThemePalette;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.config.PureFPSProfile;
+import dev.purefps.core.HudCache;
 import dev.purefps.module.HudSnapEngine;
 import dev.purefps.module.MashCategory;
 import dev.purefps.module.MashFlags;
@@ -17,6 +19,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.renderer.GlStateManager;
+import net.minecraft.client.settings.GameSettings;
 import net.minecraft.util.ChatAllowedCharacters;
 import org.lwjgl.input.Keyboard;
 import org.lwjgl.input.Mouse;
@@ -910,12 +913,14 @@ public class GuiMashClientMenu extends GuiScreen {
         );
 
         // Keycaps de raccourcis à droite du pied de page (exact style Image 1)
+        int menuKeyCode = ClientEventBridge.MENU_KEY.getKeyCode();
+        String menuKeyLabel = (menuKeyCode == Keyboard.KEY_RSHIFT) ? "RShift" : GameSettings.getKeyDisplayString(menuKeyCode);
         String toggleLbl = en ? "toggle" : "menu";
         String searchLbl = en ? "search" : "recherche";
         float searchLblW = smallF.getStringWidth(searchLbl);
         float slashKeyW = 18.0F;
         float toggleLblW = smallF.getStringWidth(toggleLbl);
-        float rshiftKeyW = 42.0F;
+        float rshiftKeyW = Math.max(42.0F, smallF.getStringWidth(menuKeyLabel) + 12.0F);
         float rightEdge = px + pw - 16.0F;
         float searchLblX = rightEdge - searchLblW;
         float slashKeyX = searchLblX - slashKeyW - 5.0F;
@@ -1040,7 +1045,7 @@ public class GuiMashClientMenu extends GuiScreen {
 
         // Labels keycaps droite
         float kcTxtY = keycapY + (18.0F - smallF.getHeight()) * 0.5F + 0.5F;
-        smallF.drawCentered("RShift", rshiftKeyX + rshiftKeyW * 0.5F, kcTxtY, NanoUiRenderer.mulAlpha(theme.textSecondary, alpha), false);
+        smallF.drawCentered(menuKeyLabel, rshiftKeyX + rshiftKeyW * 0.5F, kcTxtY, NanoUiRenderer.mulAlpha(theme.textSecondary, alpha), false);
         smallF.drawString(toggleLbl, toggleLblX, footTxtY, NanoUiRenderer.mulAlpha(theme.textMuted, alpha));
         smallF.drawCentered("/", slashKeyX + slashKeyW * 0.5F, kcTxtY, NanoUiRenderer.mulAlpha(theme.textSecondary, alpha), false);
         smallF.drawString(searchLbl, searchLblX, footTxtY, NanoUiRenderer.mulAlpha(theme.textMuted, alpha));
@@ -1658,6 +1663,7 @@ public class GuiMashClientMenu extends GuiScreen {
                         float ry = popY + POPOVER_PAD + i * POPOVER_ROW_H;
                         if (NanoUiRenderer.inside(dmx, dmy, popX + POPOVER_PAD, ry, POPOVER_W - POPOVER_PAD * 2.0F, POPOVER_ROW_H)) {
                             PureFPSConfig.uiTheme = all[i].id;
+                            HudCache.markDirty();
                             PureFPSConfig.markDirty();
                             PureFPSConfig.saveNowIfDirty();
                             this.themePopoverOpen = false;
@@ -1698,6 +1704,7 @@ public class GuiMashClientMenu extends GuiScreen {
             this.searchFocused = false;
             if (mouseButton == 1) {
                 UiThemePalette.nextTheme();
+                HudCache.markDirty();
                 PureFPSConfig.save();
                 MashAudioEngine.playToggle(true);
             } else if (mouseButton == 0) {
@@ -1781,6 +1788,7 @@ public class GuiMashClientMenu extends GuiScreen {
         if (mouseButton == 0 && NanoUiRenderer.inside(dmx, dmy, this.ftLangX, footBtnY, this.ftLangW, footBtnH)) {
             PureFPSConfig.language = PureFPSConfig.isEnglish() ? "fr" : "en";
             MashModules.syncRuntimeFlags();
+            HudCache.markDirty();
             PureFPSConfig.markDirty();
             PureFPSConfig.saveNowIfDirty();
             MashAudioEngine.playToggle(PureFPSConfig.isEnglish());
@@ -2075,8 +2083,7 @@ public class GuiMashClientMenu extends GuiScreen {
             closeMenu();
             return;
         }
-
-        if (keyCode == Keyboard.KEY_RSHIFT) {
+        if (keyCode == ClientEventBridge.MENU_KEY.getKeyCode() && keyCode != 0) {
             if (!Keyboard.isRepeatEvent()) {
                 closeMenu();
             }

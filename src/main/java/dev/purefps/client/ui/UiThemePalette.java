@@ -1,6 +1,7 @@
 package dev.purefps.client.ui;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.HudCache;
 
 /**
  * Palettes de thèmes unifiées style Opti Client pour MashClient (menu principal,
@@ -399,6 +400,7 @@ public final class UiThemePalette {
         }
         UiThemePalette next = ALL[(idx + 1) % ALL.length];
         PureFPSConfig.uiTheme = next.id;
+        HudCache.markDirty();
         PureFPSConfig.markDirty();
         PureFPSConfig.saveIfDirty();
         return next;

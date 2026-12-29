@@ -1,5 +1,6 @@
 package dev.purefps.mixin;
 
+import dev.purefps.core.FrameCost;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.BlackHoleEmergenceRenderer;
 import dev.purefps.core.BorderlessWindowHelper;
@@ -85,6 +86,9 @@ public abstract class MixinMinecraft {
 
     @Unique
     private boolean purefps$gpuPacerWasActive = false;
+
+    @Unique
+    private long purefps$tickCostStart = 0L;
 
     /**
      * Élimine le point de synchronisation bloquant glGetError() appelé 2 fois par frame ("Pre render" / "Post render")
@@ -244,8 +248,9 @@ public abstract class MixinMinecraft {
         }
         PureFPSConfig.syncStartupGameSettingsIfNeeded();
         if (Display.isCreated()) {
-            Display.setTitle(dev.purefps.core.VulkanBackendHelper.getWindowTitle("1.0.0"));
+            Display.setTitle(dev.purefps.core.VulkanBackendHelper.getWindowTitle(dev.purefps.PureFPSMod.VERSION));
         }
+        dev.purefps.core.VulkanBackendHelper.logGraphicsSetup();
         BorderlessWindowHelper.ensureMenuCursorVisible();
         dev.purefps.core.ClientHangWatchdog.markStartupComplete();
     }
@@ -261,7 +266,11 @@ public abstract class MixinMinecraft {
     )
     private void purefps$profSwapBuffers() {
         if (!LiveFrameProfiler.ENABLED) {
+            FrameCost.beforeSwap();
+            long costStart = FrameCost.start();
             Display.update();
+            FrameCost.end(FrameCost.SWAP, costStart);
+            FrameCost.afterSwap((Minecraft) (Object) this);
             return;
         }
         long t0 = System.nanoTime();
@@ -274,6 +283,7 @@ public abstract class MixinMinecraft {
 
     @Inject(method = "runTick", at = @At("HEAD"))
     private void purefps$profRunTickHead(CallbackInfo ci) {
+        this.purefps$tickCostStart = FrameCost.start();
         if (LiveFrameProfiler.ENABLED) {
             this.purefps$profTickStart = System.nanoTime();
         }
@@ -281,6 +291,7 @@ public abstract class MixinMinecraft {
 
     @Inject(method = "runTick", at = @At("RETURN"))
     private void purefps$profRunTickReturn(CallbackInfo ci) {
+        FrameCost.end(FrameCost.TICK, this.purefps$tickCostStart);
         if (LiveFrameProfiler.ENABLED) {
             long start = this.purefps$profTickStart;
             if (start != 0L) {

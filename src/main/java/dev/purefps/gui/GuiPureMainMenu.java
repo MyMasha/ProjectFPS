@@ -1,5 +1,7 @@
 package dev.purefps.gui;
 
+import net.minecraft.client.settings.GameSettings;
+import dev.purefps.client.ClientEventBridge;
 import dev.purefps.PureFPSMod;
 import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.client.ui.NanoUiRenderer;
@@ -7,6 +9,7 @@ import dev.purefps.client.ui.SmoothFontRenderer;
 import dev.purefps.client.ui.UiThemePalette;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.BlackHoleEmergenceRenderer;
+import dev.purefps.core.HudCache;
 import dev.purefps.core.QuickServerLaunchBridge;
 import dev.purefps.core.VulkanBackendHelper;
 import dev.purefps.module.HudSnapEngine;
@@ -469,6 +472,8 @@ public class GuiPureMainMenu extends GuiScreen {
         );
         bodyF.endBatch();
 
+        int menuKeyCode = ClientEventBridge.MENU_KEY.getKeyCode();
+        String menuKeyLabel = (menuKeyCode == Keyboard.KEY_RSHIFT) ? "RShift" : GameSettings.getKeyDisplayString(menuKeyCode);
         smallF.beginBatch();
         smallF.drawString(
                 en ? "Minimal competitive client" : "Client compétitif minimaliste",
@@ -491,7 +496,7 @@ public class GuiPureMainMenu extends GuiScreen {
                 NanoUiRenderer.mulAlpha(theme.textPrimary, uiAlpha)
         );
         smallF.drawCentered(
-                "RShift",
+                smallF.trimToWidth(menuKeyLabel, keycapW - 4.0F),
                 STACK_X + STACK_W - keycapW * 0.5F - 8.0F,
                 modY + 7.0F + (18.0F - smallF.getHeight()) * 0.5F + 0.5F,
                 NanoUiRenderer.mulAlpha(theme.textMuted, uiAlpha),
@@ -776,7 +781,7 @@ public class GuiPureMainMenu extends GuiScreen {
             return;
         }
 
-        if (keyCode == Keyboard.KEY_RSHIFT) {
+        if (keyCode == ClientEventBridge.MENU_KEY.getKeyCode() && keyCode != 0) {
             triggerAction(ACT_MODULES);
             return;
         }
@@ -817,6 +822,7 @@ public class GuiPureMainMenu extends GuiScreen {
                         float ry = popY + POPOVER_PAD + i * POPOVER_ROW_H;
                         if (NanoUiRenderer.inside(mx, my, popX + POPOVER_PAD, ry, POPOVER_W - POPOVER_PAD * 2.0F, POPOVER_ROW_H)) {
                             PureFPSConfig.uiTheme = all[i].id;
+                            HudCache.markDirty();
                             PureFPSConfig.markDirty();
                             PureFPSConfig.saveNowIfDirty();
                             this.themePopoverOpen = false;
@@ -835,6 +841,7 @@ public class GuiPureMainMenu extends GuiScreen {
         // Clic droit sur le bouton de thème : cycle rapide
         if (mouseButton == 1 && NanoUiRenderer.inside(mx, my, this.topThemeX, TOP_Y, this.topThemeW, TOP_BTN_SZ)) {
             UiThemePalette.nextTheme();
+            HudCache.markDirty();
             PureFPSConfig.save();
             MashAudioEngine.playToggle(true);
             return;

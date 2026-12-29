@@ -4,6 +4,7 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.FastCameraMatrices;
 import dev.purefps.core.GlStateCache;
+import dev.purefps.core.HudCache;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import org.lwjgl.opengl.GL11;
@@ -258,5 +259,13 @@ public class MixinGlStateManager {
     private static void purefps$invalidateOnPopAttrib(CallbackInfo ci) {
         GlStateCache.invalidateViewportAndMatrixMode();
         GlStateCache.onPopAttrib();
+    }
+
+    @Inject(method = "blendFunc", at = @At("HEAD"), cancellable = true)
+    private static void purefps$blendForHudCache(int src, int dst, CallbackInfo ci) {
+        if (HudCache.capturing) {
+            GlStateManager.tryBlendFuncSeparate(src, dst, HudCache.alphaSource(dst), HudCache.alphaDest(dst));
+            ci.cancel();
+        }
     }
 }

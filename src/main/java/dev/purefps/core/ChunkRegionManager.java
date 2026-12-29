@@ -291,6 +291,9 @@ public final class ChunkRegionManager {
         int vaoVboId = -1;
         int vaoEboId = -1;
         boolean vaoFailed = false;
+        int vertexVersion = 0;
+        int indexVersion = 0;
+        final TranslucentBatch.Slot slot = new TranslucentBatch.Slot();
 
         TranslucentState(CompiledChunk cc) {
             this.compiledChunk = new WeakReference<CompiledChunk>(cc);
@@ -2117,6 +2120,10 @@ public final class ChunkRegionManager {
             }
             state.vboId = curVbo;
             state.eboId = eboId;
+            state.indexVersion++;
+            if (!vboMatches) {
+                state.vertexVersion++;
+            }
 
             if (hasGL30Vao && PureFPSConfig.hardwareRegionVao && !state.vaoFailed
                     && (state.vaoId <= 0 || state.vaoVboId != curVbo || state.vaoEboId != eboId)) {
@@ -2246,7 +2253,140 @@ public final class ChunkRegionManager {
         fvb.purefps$setFaceRanges(faceStarts, faceCounts);
     }
 
-    private static long uploadIndirectCommandsToRing(ByteBuffer cmdBytes, int cmdCount) {
+    /** Vrai si des commandes envoyées avec ce jeton sont toujours en place dans l'anneau. */
+    static boolean isIndirectOffsetValid(int[] token) {
+        int region = INDIRECT_RING.getRegionIndex();
+        return INDIRECT_RING.isPersistent()
+                && token[0] > 0
+                && token[0] == INDIRECT_RING.getBufferId()
+                && token[1] == INDIRECT_RING.getGeneration()
+                && token[2] == region
+                && token[3] == INDIRECT_RING.getRegionEpoch(region);
+    }
+
+    static void captureIndirectToken(int[] token) {
+        int region = INDIRECT_RING.getRegionIndex();
+        token[0] = INDIRECT_RING.getBufferId();
+        token[1] = INDIRECT_RING.getGeneration();
+        token[2] = region;
+        token[3] = INDIRECT_RING.getRegionEpoch(region);
+    }
+
+    /**
+     * Dessine toute la couche transparente en un seul appel, dans l'ordre de la liste.
+     *
+     * @return nombre de sections dessinées, ou -1 si l'une d'elles ne s'y prête pas : rien n'est alors dessiné
+     */
+    private static int renderTranslucentBatched(
+            List<RenderChunk> renderChunks,
+            int count,
+            boolean trackAnims,
+            double viewX,
+            double viewY,
+            double viewZ
+    ) {
+        if (indirectRingFailed || !TranslucentBatch.isSupported()) {
+            return -1;
+        }
+        int layerOrd = EnumWorldBlockLayer.TRANSLUCENT.ordinal();
+        TranslucentBatch.updateAnchor(viewX, viewZ);
+        int sharedEbo = -1;
+        int visible = 0;
+        int visibleVertices = 0;
+        int missing = 0;
+        int missingVertices = 0;
+        for (int i = 0; i < count; i++) {
+            RenderChunk rc = renderChunks.get(i);
+            VertexBuffer vb = rc == null ? null : rc.getVertexBufferByLayer(layerOrd);
+            if (vb == null) {
+                continue;
+            }
+            MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
+            int vCount = fvb.purefps$getVertexCount();
+            int glBuf = fvb.purefps$getGlBufferId();
+            if (vCount <= 0 || glBuf <= 0) {
+                continue;
+            }
+            TranslucentState ts = getTranslucentState(vb);
+            if (ts == null || ts.vboId != glBuf || ts.eboId <= 0 || rc.getPosition() == null
+                    || (vCount & 3) != 0 || fvb.purefps$isTriangleBuffer()) {
+                return -1;
+            }
+            int customEbo = fvb.purefps$getCustomIndexBufferId();
+            if (customEbo > 0) {
+                if (customEbo != ts.eboId) {
+                    return -1;
+                }
+            } else {
+                // Un seul quad : l'index partagé peut avoir été recréé, on relit son numéro.
+                if (vCount != 4) {
+                    return -1;
+                }
+                if (sharedEbo <= 0) {
+                    unbindVaoIfSupported();
+                    sharedEbo = QuadIndexBuffer.ensureIndexBufferReady(QuadIndexBuffer.MAX_USHORT_VERTICES);
+                    if (sharedEbo <= 0) {
+                        return -1;
+                    }
+                }
+                ts.eboId = sharedEbo;
+            }
+            int aligned = TranslucentBatch.alignVertices(vCount);
+            visible++;
+            visibleVertices += aligned;
+            if (!TranslucentBatch.isPlaced(ts.slot, vCount)) {
+                missing++;
+                missingVertices += aligned;
+            }
+        }
+        if (visible == 0) {
+            return 0;
+        }
+        if (!TranslucentBatch.reserve(missingVertices, missing, visibleVertices, visible)) {
+            return -1;
+        }
+        int n = 0;
+        for (int i = 0; i < count; i++) {
+            RenderChunk rc = renderChunks.get(i);
+            VertexBuffer vb = rc == null ? null : rc.getVertexBufferByLayer(layerOrd);
+            if (vb == null) {
+                continue;
+            }
+            MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
+            int vCount = fvb.purefps$getVertexCount();
+            if (vCount <= 0 || fvb.purefps$getGlBufferId() <= 0) {
+                continue;
+            }
+            TranslucentState ts = getTranslucentState(vb);
+            BlockPos pos = rc.getPosition();
+            TranslucentBatch.place(ts.slot, ts.vboId, ts.eboId, vCount, ts.vertexVersion, ts.indexVersion,
+                    pos.getX(), pos.getY(), pos.getZ());
+            TranslucentBatch.setCommand(n++, ts.slot, vCount);
+        }
+        if (!TerrainShaderProgram.beginLayer(true)) {
+            return -1;
+        }
+        try {
+            TerrainShaderProgram.setRegionOrigin(
+                    TranslucentBatch.originX(viewX), (float) -viewY, TranslucentBatch.originZ(viewZ));
+            if (!TranslucentBatch.draw(n)) {
+                return -1;
+            }
+        } finally {
+            TerrainShaderProgram.endLayer();
+        }
+        if (trackAnims) {
+            for (int i = 0; i < count; i++) {
+                RenderChunk rc = renderChunks.get(i);
+                if (rc != null) {
+                    SmartAnimations.markCompiledChunkVisible(rc.getCompiledChunk());
+                }
+            }
+        }
+        return n;
+    }
+
+    static long uploadIndirectCommandsToRing(ByteBuffer cmdBytes, int cmdCount) {
         if (cmdBytes == null || cmdCount <= 0) {
             return -1L;
         }
@@ -2608,6 +2748,21 @@ public final class ChunkRegionManager {
                 && PureFPSConfig.regionMultiDraw
                 && hasGL30Vao
                 && PureFPSConfig.hardwareRegionVao;
+        if (allowChunkVao) {
+            int batched = -1;
+            try {
+                batched = renderTranslucentBatched(renderChunks, count, trackAnims, viewX, viewY, viewZ);
+            } catch (RuntimeException | LinkageError e) {
+                TranslucentBatch.markFailed(e);
+            }
+            if (batched >= 0) {
+                if (batched > 0) {
+                    PureFPSConfig.frameChunksBatchedAccumulator += batched;
+                    PureFPSConfig.frameMultiDrawsAccumulator++;
+                }
+                return;
+            }
+        }
         int boundChunkVaoId = -1;
         int boundFallbackVboId = -1;
         boolean indexSupported = false;
@@ -2971,6 +3126,7 @@ public final class ChunkRegionManager {
             multiFirstBuf.clear();
             multiCountBuf.clear();
         }
+        TranslucentBatch.destroy();
         STAGING_RING.destroy();
         stagingRingFailed = false;
         INDIRECT_RING.destroy();

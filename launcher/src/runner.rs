@@ -11,7 +11,9 @@ use crate::config::{
     split_server_host_port, write_or_clear_quick_server_file, InstanceFlavor, LauncherPrefs,
     PureClientSettings,
 };
-pub use crate::diagnostics::{CrashReportInfo, DiagnosticItem, DiagnosticTimeline, LaunchProgressInfo};
+pub use crate::diagnostics::{
+    CrashReportInfo, DiagnosticItem, DiagnosticTimeline, LaunchProgressInfo, LAUNCH_CANCELLED,
+};
 use crate::fs_utils::{
     copy_file_atomic, ends_with_ci, extract_zip_entry_bounded, hex_encode_lower, is_hex_of_len,
     is_regular_file, is_zip_symlink, read_regular_file_head_lossy, read_regular_file_tail_lossy,
@@ -37,7 +39,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use tao::event_loop::EventLoopProxy;
 
-const FALLBACK_PURECLIENT_JAR_NAME: &str = "purefps-1.0.12.jar";
+const FALLBACK_PURECLIENT_JAR_NAME: &str = concat!("purefps-", env!("CARGO_PKG_VERSION"), ".jar");
 const MAX_LIBRARY_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_NATIVE_DLL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_NATIVE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
@@ -688,6 +690,7 @@ pub fn ensure_standalone_189_files(
         .chain(NATIVE_JARS_64.iter())
         .enumerate()
     {
+        timeline.check_cancelled()?;
         let rel_os = rel.replace('\\', std::path::MAIN_SEPARATOR_STR);
         let dst = lib_root.join(&rel_os);
         let file_label = Path::new(&rel_os)
@@ -981,7 +984,7 @@ pub fn ensure_standalone_189_files(
                             let Ok(worker_agent) = build_download_agent() else {
                                 return;
                             };
-                            loop {
+                            while !tl_worker.is_cancelled() {
                                 let next_hash = {
                                     let Ok(mut guard) = q.lock() else { break };
                                     guard.pop_front()
@@ -1017,10 +1020,17 @@ pub fn ensure_standalone_189_files(
                     for h in handles {
                         let _ = h.join();
                     }
+                    timeline.check_cancelled()?;
                     let total_done = done_count.load(Ordering::Relaxed);
                     let total_failed = failed_count.load(Ordering::Relaxed)
                         + total_missing.saturating_sub(total_done);
                     if total_failed > 0 {
+                        let _ = proxy.send_event(AppEvent::Toast {
+                            message: format!(
+                                "{total_failed} sons ou langues n'ont pas pu être téléchargés : ils seront repris au prochain lancement."
+                            ),
+                            is_error: true,
+                        });
                         timeline.record(
                             "warn",
                             "ASSETS",
@@ -1324,6 +1334,7 @@ fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) -> JoinHandle<()> {
         let mut reported_for_current_stall = false;
         let mut warned_slow_startup = false;
         let mut cached_hwnd: Option<usize> = None;
+        let mut last_reported_dump: Option<SystemTime> = None;
         let hang_dump_path = ctx.game_dir.join("config").join(".purefps_hang_dump.txt");
         let emit_hang = |reason: &str, secs: u64| {
             let report = ctx
@@ -1390,9 +1401,13 @@ fn spawn_game_hang_watchdog(ctx: HangWatchdogContext) -> JoinHandle<()> {
             // 3. Surveillance du dump produit en temps réel par ClientHangWatchdog.java dans la JVM
             if !reported_for_current_stall {
                 if let Ok(meta) = std::fs::symlink_metadata(&hang_dump_path) {
+                    let modified = meta.modified().ok();
+                    // Un même fichier n'est signalé qu'une fois, même si la fenêtre s'est débloquée depuis.
                     let is_fresh = meta.file_type().is_file()
-                        && meta.modified().is_ok_and(|m| m >= ctx.launch_time);
+                        && modified.is_some_and(|m| m >= ctx.launch_time)
+                        && modified != last_reported_dump;
                     if is_fresh && meta.len() > 32 {
+                        last_reported_dump = modified;
                         reported_for_current_stall = true;
                         emit_hang(
                             "Thread principal Minecraft (Client thread) figé — pile JVM capturée",
@@ -2654,6 +2669,7 @@ fn run_live_prof_launch_inner(args: LiveProfLaunchArgs) -> Result<i32, String> {
         session_token_file: Some(session_token_file.as_path()),
         server_override,
         enable_jvm_perf_data: true,
+        initial_heap_mb: 4096,
     });
 
     if let Some(ref log_path) = args.log_file {
@@ -2727,10 +2743,28 @@ struct MinecraftCommandConfig<'a> {
     session_token_file: Option<&'a Path>,
     server_override: Option<(&'a str, u16)>,
     pub enable_jvm_perf_data: bool,
+    initial_heap_mb: u32,
+}
+
+/// Calcule `(Xms, Xmx)` en Mo selon la mémoire réelle du PC : une JVM qui réserve plus que la RAM libre
+/// force Windows à paginer, ce qui coûte bien plus de FPS que quelques agrandissements du tas.
+/// Des valeurs système à 0 signifient « inconnu ».
+fn plan_heap_mb(requested_mb: u32, total_mb: u64, avail_mb: u64) -> (u32, u32) {
+    let mut max_mb = requested_mb.clamp(1024, 65536);
+    if total_mb > 0 {
+        let ceiling = total_mb.saturating_sub(2048).max(1024);
+        max_mb = max_mb.min(u32::try_from(ceiling).unwrap_or(u32::MAX));
+    }
+    let mut initial_mb = max_mb.min(4096);
+    if avail_mb > 0 {
+        let half_free = u32::try_from(avail_mb / 2).unwrap_or(u32::MAX);
+        initial_mb = initial_mb.min(half_free.max(1024));
+    }
+    (initial_mb, max_mb)
 }
 
 fn build_minecraft_command(cfg: &MinecraftCommandConfig<'_>) -> Command {
-    let min_mem_mb = cfg.ram_mb.min(6144);
+    let min_mem_mb = cfg.initial_heap_mb.min(cfg.ram_mb);
     let cpu_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -3148,6 +3182,7 @@ pub fn run_qa_headless_launch(opts: QaLaunchOptions) -> Result<i32, String> {
         session_token_file: None,
         server_override: None,
         enable_jvm_perf_data: false,
+        initial_heap_mb: 4096,
     });
 
     let mut log_header_handle: Option<File> = None;
@@ -3211,6 +3246,7 @@ pub fn run_direct_jvm_blocking(
     proxy: EventLoopProxy<AppEvent>,
     active_game_pid: Arc<AtomicU32>,
     manual_diag_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let is_vulkan = prefs.instance_flavor == InstanceFlavor::VulkanBeta;
     let initial_dir = crate::runtimes::resolve_active_game_dir(&prefs);
@@ -3219,7 +3255,8 @@ pub fn run_direct_jvm_blocking(
         PathBuf::from(&prefs.java_path),
         prefs.ram_mb,
         is_vulkan,
-    ));
+    )
+    .with_cancel(cancel_flag));
 
     let res = run_direct_jvm_inner(
         &mut prefs,
@@ -3239,6 +3276,9 @@ pub fn run_direct_jvm_blocking(
     let _ = proxy.send_event(AppEvent::LaunchProgress(LaunchProgressInfo::inactive()));
 
     if let Err(err_msg) = res {
+        if err_msg == LAUNCH_CANCELLED {
+            return Err(err_msg);
+        }
         let is_fr = prefs.language == "fr";
         let base_report = CrashReportInfo {
             title: if is_fr {
@@ -3343,6 +3383,7 @@ fn run_direct_jvm_inner(
         timeline.record("ok", "JAVA", format!("Runtime Java 8 prêt : {}", cur_probe.label));
     }
 
+    timeline.check_cancelled()?;
     let is_vulkan = prefs.instance_flavor == InstanceFlavor::VulkanBeta;
     let active_game_dir = if is_vulkan {
         ensure_vulkan_instance_initialized(prefs)?
@@ -3366,6 +3407,12 @@ fn run_direct_jvm_inner(
         PathBuf::from(&prefs.java_path)
     };
 
+    // OpenGL comme Vulkan : sur un PC à deux cartes graphiques, Windows choisit souvent la puce intégrée pour Java.
+    if crate::platform::prefer_high_performance_gpu(&effective_java) {
+        timeline.record("ok", "GPU", "Carte graphique haute performance demandée à Windows pour le jeu");
+    }
+    timeline.check_cancelled()?;
+
     auto_fetch_mod_jar_if_needed(prefs, &active_game_dir, proxy);
 
     let jar_msg = sync_pureclient_jar(&active_game_dir)?;
@@ -3373,6 +3420,11 @@ fn run_direct_jvm_inner(
     let _ = proxy.send_event(AppEvent::LogLine(format!("[MashClient] {jar_msg}")));
 
     prepare_seamless_launch_files(&active_game_dir);
+    crate::config::prepare_options_txt_once(&active_game_dir);
+    for note in crate::config::heavy_options_report(&active_game_dir, prefs.language == "fr") {
+        timeline.record("warn", "FPS", note.clone());
+        let _ = proxy.send_event(AppEvent::LogLine(format!("[FPS] {note}")));
+    }
 
     // Nettoie un éventuel ancien dump watchdog avant le démarrage
     let stale_hang_dump = Path::new(&active_game_dir)
@@ -3391,6 +3443,7 @@ fn run_direct_jvm_inner(
     }
 
     ensure_standalone_189_files(&prefs.libraries_dir, &prefs.assets_dir, proxy, timeline)?;
+    timeline.check_cancelled()?;
 
     timeline.emit_progress(
         proxy,
@@ -3471,7 +3524,15 @@ fn run_direct_jvm_inner(
         compute_launch_window_dimensions(game_dir_path, screen_w, screen_h)
     };
     let flavor_tag = if is_vulkan { "Vulkan Beta" } else { "OpenGL" };
-    let ram_mb = prefs.ram_mb.clamp(1024, 65536);
+    let hw = timeline.hardware();
+    let (initial_heap_mb, ram_mb) = plan_heap_mb(prefs.ram_mb, hw.total_ram_mb, hw.avail_ram_mb);
+    if ram_mb < prefs.ram_mb {
+        timeline.record(
+            "warn",
+            "JVM",
+            format!("Mémoire ramenée de {} à {ram_mb} Mo : le PC a {} Mo au total", prefs.ram_mb, hw.total_ram_mb),
+        );
+    }
     timeline.record(
         "info",
         "JVM",
@@ -3543,6 +3604,7 @@ fn run_direct_jvm_inner(
         session_token_file: session_token_file.as_deref(),
         server_override: server_override.as_ref().map(|(h, p)| (h.as_str(), *p)),
         enable_jvm_perf_data: false,
+        initial_heap_mb,
     });
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -3590,6 +3652,7 @@ fn run_direct_jvm_inner(
         }
     }
 
+    timeline.check_cancelled()?;
     let launch_time = SystemTime::now();
     let spawned_child = cmd
         .spawn()
@@ -3770,6 +3833,15 @@ mod tests {
         let uuid = offline_uuid_hex("PurePlayer");
         assert_eq!(uuid.len(), 32);
         assert_eq!(&uuid[12..13], "3");
+    }
+
+    #[test]
+    fn test_plan_heap_follows_real_memory() {
+        assert_eq!(plan_heap_mb(4096, 0, 0), (4096, 4096));
+        assert_eq!(plan_heap_mb(8192, 32_768, 20_000), (4096, 8192));
+        assert_eq!(plan_heap_mb(6144, 8192, 3000), (1500, 6144));
+        assert_eq!(plan_heap_mb(65_536, 16_384, 10_000), (4096, 14_336));
+        assert_eq!(plan_heap_mb(4096, 2048, 500), (1024, 1024));
     }
 
     #[test]
@@ -4211,6 +4283,7 @@ mod tests {
             session_token_file: None,
             server_override: None,
             enable_jvm_perf_data: false,
+            initial_heap_mb: 4096,
         });
         let vk_args: Vec<String> = vk_cmd
             .get_args()
@@ -4310,6 +4383,7 @@ mod tests {
             session_token_file: None,
             server_override: Some(("mc.hypixel.net", 25565)),
             enable_jvm_perf_data: false,
+            initial_heap_mb: 4096,
         });
         let gl_args: Vec<String> = gl_cmd
             .get_args()
@@ -4350,6 +4424,7 @@ mod tests {
             session_token_file: None,
             server_override: None,
             enable_jvm_perf_data: false,
+            initial_heap_mb: 4096,
         });
         let vk_normal_args: Vec<String> = vk_normal_cmd
             .get_args()
@@ -4393,6 +4468,7 @@ mod tests {
             session_token_file: None,
             server_override: None,
             enable_jvm_perf_data: false,
+            initial_heap_mb: 4096,
         });
         let fs_args: Vec<String> = fs_cmd
             .get_args()
@@ -4426,6 +4502,7 @@ mod tests {
             session_token_file: None,
             server_override: None,
             enable_jvm_perf_data: true,
+            initial_heap_mb: 4096,
         });
         let perf_args: Vec<String> = perf_cmd
             .get_args()

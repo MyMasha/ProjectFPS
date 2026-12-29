@@ -21,10 +21,6 @@ import net.minecraft.client.gui.GuiMainMenu;
 import net.minecraft.client.gui.GuiMultiplayer;
 import net.minecraft.client.multiplayer.GuiConnecting;
 import net.minecraft.client.multiplayer.ServerData;
-import net.minecraft.client.renderer.GlStateManager;
-import net.minecraft.client.renderer.Tessellator;
-import net.minecraft.client.renderer.WorldRenderer;
-import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.settings.GameSettings;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.enchantment.EnchantmentHelper;
@@ -34,6 +30,7 @@ import net.minecraft.entity.item.EntityArmorStand;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.potion.Potion;
 import net.minecraft.potion.PotionEffect;
+import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.EnumParticleTypes;
 import net.minecraft.util.MathHelper;
 import net.minecraft.util.MovingObjectPosition;
@@ -41,7 +38,6 @@ import net.minecraftforge.client.event.GuiOpenEvent;
 import net.minecraftforge.client.event.GuiScreenEvent;
 import net.minecraftforge.client.event.MouseEvent;
 import net.minecraftforge.client.event.RenderGameOverlayEvent;
-import net.minecraftforge.client.event.RenderWorldLastEvent;
 import net.minecraftforge.event.entity.player.AttackEntityEvent;
 import net.minecraftforge.event.world.WorldEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
@@ -51,7 +47,6 @@ import net.minecraftforge.fml.common.network.FMLNetworkEvent;
 import org.lwjgl.input.Keyboard;
 import org.lwjgl.input.Mouse;
 import org.lwjgl.opengl.Display;
-import org.lwjgl.opengl.GL11;
 
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -63,14 +58,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   et interroge Freelook (Hold/Toggle + AltGr AZERTY + tolérance focus Win32) / Snaplook à chaque frame (240+ Hz)
  * - Molette Zoom : capture uniquement la molette si l'option "Zoomer avec la molette" est activée
  * - ToggleSprint (respecte fly_keep) & ToggleSneak sécurisés (désactive le sneak dès qu'un inventaire s'ouvre)
- * - Freelook 360° & Snaplook purement locaux (caméra uniquement, 0 paquet serveur altéré)
- * - Particules de coup multipliées (pvp_particles_mult), bordures de chunks F3+G (wld_chunk_borders),
- *   trim mémoire prudent (wld_memory_cleaner, cooldown >= 30s) et mesure réelle de cadence client (TPS)
+ * - Freelook 360° & Snaplook purement locaux (caméra uniquement, 0 paquet serveur altéré ; Freelook est
+ *   bloqué sur Hypixel dont le règlement l'interdit)
+ * - Particules de coup multipliées (pvp_particles_mult), trim mémoire prudent (wld_memory_cleaner, cooldown >= 30s)
+ *   et mesure réelle de cadence client (TPS) ; les bordures de chunks (wld_chunk_borders) sont rendues par ComfortModules
  * - File d'attente différée AutoGG (respecte le délai configuré et se limite aux serveurs *.hypixel.net)
  * - Reconnexion rapide en 1 clic sur l'écran GuiDisconnected + mémorisation du dernier serveur
  * - Réinitialisation complète des états transitoires à la déconnexion / changement de monde
  */
 public final class ClientEventBridge {
+
+    /** Touche d'ouverture du menu, modifiable dans Options > Contrôles (Maj droite par défaut). */
+    public static final KeyBinding MENU_KEY = new KeyBinding("Menu MashClient", Keyboard.KEY_RSHIFT, "MashClient");
 
     private static final int RECONNECT_BTN_ID = 9450;
 
@@ -112,6 +111,7 @@ public final class ClientEventBridge {
     private int saveDebounceTicks = 0;
     private int memoryCheckTicks = 0;
     private long lastMemoryCleanNs = 0L;
+    private boolean freelookBlockNoticeShown = false;
 
     private static final class ToggleHold {
         private boolean heldByToggle = false;
@@ -445,6 +445,7 @@ public final class ClientEventBridge {
         saveDebounceTicks = 0;
 
         if (isDisconnect) {
+            freelookBlockNoticeShown = false;
             MashModules.saveAsyncIfDirty();
         }
     }
@@ -580,123 +581,6 @@ public final class ClientEventBridge {
     }
 
     @SubscribeEvent
-    public void onRenderWorldLast(RenderWorldLastEvent event) {
-        if (!PureFPSConfig.enabled || !MashFlags.chunkBordersEnabled || event == null) {
-            return;
-        }
-        Minecraft mc = Minecraft.getMinecraft();
-        if (mc == null || mc.thePlayer == null || mc.theWorld == null) {
-            return;
-        }
-        Entity view = mc.getRenderViewEntity();
-        if (view == null) {
-            view = mc.thePlayer;
-        }
-        renderChunkBorders(mc.thePlayer, view, event.partialTicks);
-    }
-
-    private static void renderChunkBorders(EntityPlayerSP player, Entity view, float partialTicks) {
-        double camX = view.lastTickPosX + (view.posX - view.lastTickPosX) * (double) partialTicks;
-        double camY = view.lastTickPosY + (view.posY - view.lastTickPosY) * (double) partialTicks;
-        double camZ = view.lastTickPosZ + (view.posZ - view.lastTickPosZ) * (double) partialTicks;
-
-        int chunkBaseX = (MathHelper.floor_double(player.posX) >> 4) << 4;
-        int chunkBaseZ = (MathHelper.floor_double(player.posZ) >> 4) << 4;
-        int playerSecY = Math.max(0, Math.min(240, (MathHelper.floor_double(player.posY) >> 4) << 4));
-
-        int argb = MashModules.col("wld_chunk_borders", "grid_col", System.currentTimeMillis(), 0xAA38BDF8);
-        int ga = (argb >>> 24) & 0xFF;
-        if (ga < 48) {
-            ga = 170;
-        }
-        int gr = (argb >>> 16) & 0xFF;
-        int gg = (argb >>> 8) & 0xFF;
-        int gb = argb & 0xFF;
-
-        GlStateManager.pushMatrix();
-        GlStateManager.disableTexture2D();
-        GlStateManager.disableLighting();
-        GlStateManager.enableBlend();
-        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
-        GlStateManager.depthMask(false);
-        try {
-            Tessellator tess = Tessellator.getInstance();
-            WorldRenderer wr = tess.getWorldRenderer();
-
-            // 1. Piliers verticaux des 4 coins du chunk courant (accentués) + coins voisins 3x3
-            GL11.glLineWidth(2.0F);
-            wr.begin(GL11.GL_LINES, DefaultVertexFormats.POSITION_COLOR);
-            for (int dx = -16; dx <= 32; dx += 16) {
-                for (int dz = -16; dz <= 32; dz += 16) {
-                    boolean isCurrentCorner = (dx == 0 || dx == 16) && (dz == 0 || dz == 16);
-                    int r = isCurrentCorner ? 255 : 220;
-                    int g = isCurrentCorner ? 84 : 72;
-                    int b = isCurrentCorner ? 84 : 72;
-                    int a = isCurrentCorner ? 215 : 110;
-                    double wx = (double) (chunkBaseX + dx) - camX;
-                    double wz = (double) (chunkBaseZ + dz) - camZ;
-                    wr.pos(wx, 0.0D - camY, wz).color(r, g, b, a).endVertex();
-                    wr.pos(wx, 256.0D - camY, wz).color(r, g, b, a).endVertex();
-                }
-            }
-            tess.draw();
-
-            // 2. Grille fine du périmètre du chunk courant (pas de 2 blocs vertical + tranches Y=16 et locales)
-            GL11.glLineWidth(1.0F);
-            wr.begin(GL11.GL_LINES, DefaultVertexFormats.POSITION_COLOR);
-            double x0 = (double) chunkBaseX - camX;
-            double x1 = (double) (chunkBaseX + 16) - camX;
-            double z0 = (double) chunkBaseZ - camZ;
-            double z1 = (double) (chunkBaseZ + 16) - camZ;
-
-            for (int i = 2; i < 16; i += 2) {
-                double vx = (double) (chunkBaseX + i) - camX;
-                double vz = (double) (chunkBaseZ + i) - camZ;
-                wr.pos(vx, 0.0D - camY, z0).color(gr, gg, gb, ga).endVertex();
-                wr.pos(vx, 256.0D - camY, z0).color(gr, gg, gb, ga).endVertex();
-                wr.pos(vx, 0.0D - camY, z1).color(gr, gg, gb, ga).endVertex();
-                wr.pos(vx, 256.0D - camY, z1).color(gr, gg, gb, ga).endVertex();
-
-                wr.pos(x0, 0.0D - camY, vz).color(gr, gg, gb, ga).endVertex();
-                wr.pos(x0, 256.0D - camY, vz).color(gr, gg, gb, ga).endVertex();
-                wr.pos(x1, 0.0D - camY, vz).color(gr, gg, gb, ga).endVertex();
-                wr.pos(x1, 256.0D - camY, vz).color(gr, gg, gb, ga).endVertex();
-            }
-
-            // Anneaux horizontaux tous les 16 blocs (jaune) + anneaux fins tous les 2 blocs dans la section du joueur
-            for (int y = 0; y <= 256; y += 2) {
-                boolean isSectionBoundary = (y & 15) == 0;
-                boolean inPlayerSection = (y >= playerSecY && y <= playerSecY + 16);
-                if (!isSectionBoundary && !inPlayerSection) {
-                    continue;
-                }
-                int r = isSectionBoundary ? 250 : gr;
-                int g = isSectionBoundary ? 215 : gg;
-                int b = isSectionBoundary ? 85 : gb;
-                int a = isSectionBoundary ? 195 : ga;
-                double wy = (double) y - camY;
-                wr.pos(x0, wy, z0).color(r, g, b, a).endVertex();
-                wr.pos(x1, wy, z0).color(r, g, b, a).endVertex();
-                wr.pos(x1, wy, z0).color(r, g, b, a).endVertex();
-                wr.pos(x1, wy, z1).color(r, g, b, a).endVertex();
-                wr.pos(x1, wy, z1).color(r, g, b, a).endVertex();
-                wr.pos(x0, wy, z1).color(r, g, b, a).endVertex();
-                wr.pos(x0, wy, z1).color(r, g, b, a).endVertex();
-                wr.pos(x0, wy, z0).color(r, g, b, a).endVertex();
-            }
-            tess.draw();
-        } finally {
-            GL11.glLineWidth(1.0F);
-            GlStateManager.depthMask(true);
-            GlStateManager.disableBlend();
-            GlStateManager.enableLighting();
-            GlStateManager.enableTexture2D();
-            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-            GlStateManager.popMatrix();
-        }
-    }
-
-    @SubscribeEvent
     public void onAttackEntity(AttackEntityEvent event) {
         if (event == null || event.entityPlayer == null || event.target == null) {
             return;
@@ -792,7 +676,7 @@ public final class ClientEventBridge {
         if (mc == null) {
             return;
         }
-        if (key == Keyboard.KEY_RSHIFT && mc.currentScreen == null) {
+        if (key == MENU_KEY.getKeyCode() && mc.currentScreen == null) {
             MashAudioEngine.playMenuOpen();
             mc.displayGuiScreen(new GuiMashClientMenu(null));
             return;
@@ -923,6 +807,11 @@ public final class ClientEventBridge {
         }
     }
 
+    private static boolean isOnHypixel(Minecraft mc) {
+        ServerData server = mc.getCurrentServerData();
+        return server != null && isHypixelServerAddress(server.serverIP);
+    }
+
     private void updateCameraPerspectiveKeys(Minecraft mc) {
         boolean windowFocused = BorderlessWindowHelper.isCachedDisplayCreated()
                 && (BorderlessWindowHelper.isCachedDisplayActive()
@@ -943,6 +832,17 @@ public final class ClientEventBridge {
                 && (MashFlags.freelookToggleMode
                         ? freelookToggledOn
                         : isFreelookKeyPhysicallyDown(MashFlags.freelookKeyCode));
+        if (wantFreelook && !MashFlags.freelookActive && isOnHypixel(mc)) {
+            wantFreelook = false;
+            freelookToggledOn = false;
+            if (!freelookBlockNoticeShown) {
+                freelookBlockNoticeShown = true;
+                mc.thePlayer.addChatMessage(new ChatComponentText("\u00a7b[MashClient]\u00a7r "
+                        + (PureFPSConfig.isEnglish()
+                        ? "Freelook is disabled on Hypixel: the server bans for it."
+                        : "Freelook est désactivé sur Hypixel : le serveur le sanctionne.")));
+            }
+        }
 
         if (wantFreelook && !MashFlags.freelookActive) {
             if (MashFlags.snaplookActive) {
@@ -1087,6 +987,8 @@ public final class ClientEventBridge {
         if (++saveDebounceTicks >= 100) {
             saveDebounceTicks = 0;
             MashModules.saveAsyncIfDirty();
+            PureFPSConfig.saveIfDirty();
+            MashModules.reloadIfChangedOnDisk();
         }
 
         if (++memoryCheckTicks >= 20) {

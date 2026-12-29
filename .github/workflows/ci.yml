@@ -58,6 +58,12 @@ jobs:
         working-directory: launcher
         run: cargo test -- --skip test_live_microsoft_device_code_endpoint
 
+      - name: Lint Launcher (Clippy)
+        working-directory: launcher
+        run: |
+          rustup component add clippy
+          cargo clippy --all-targets -- -D warnings
+
       - name: Build Launcher (release without secrets)
         working-directory: launcher
         run: cargo build --release

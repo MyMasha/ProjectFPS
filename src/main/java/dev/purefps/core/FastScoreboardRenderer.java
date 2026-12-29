@@ -78,6 +78,7 @@ public final class FastScoreboardRenderer {
 
     public static void notifyScoreboardMutated() {
         SCOREBOARD_REVISION.incrementAndGet();
+        HudCache.markDirty();
     }
 
     public static int getRevisionForTest() {
@@ -106,6 +107,7 @@ public final class FastScoreboardRenderer {
         cachedPackSig = 0;
         Arrays.fill(FILTERED_BUFFER, null);
         resetLineCache();
+        HudCache.markDirty();
     }
 
     static boolean hasCachedReferencesForTest() {
@@ -201,25 +203,27 @@ public final class FastScoreboardRenderer {
         int titleX = leftX + maxWidth / 2 - cachedTitleWidth / 2;
         GlStateManager.enableAlpha();
         GlStateManager.enableBlend();
-        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 771);
         GlStateManager.enableTexture2D();
         GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        // Couleur opaque blanche : fonctionne à l'identique en rendu direct (blend actif) et dans HudCache.
+        int textColor = 0xFFFFFFFF;
         FastFontBatcher.beginOuterBatch();
         try {
             if (cachedTitle != null) {
-                font.drawString(cachedTitle, titleX, topRowY - fontHeight, 553648127);
+                font.drawString(cachedTitle, titleX, topRowY - fontHeight, textColor);
             }
 
             for (int i = 0; i < count; i++) {
                 int rowY = bottomY - (i + 1) * fontHeight;
                 String name = CACHED_NAMES[i];
                 if (name != null) {
-                    font.drawString(name, leftX, rowY, 553648127);
+                    font.drawString(name, leftX, rowY, textColor);
                 }
                 if (!hideNumbers) {
                     String pts = CACHED_POINTS[i];
                     if (pts != null && !pts.isEmpty()) {
-                        font.drawString(pts, rightX - CACHED_POINTS_WIDTH[i], rowY, 553648127);
+                        font.drawString(pts, rightX - CACHED_POINTS_WIDTH[i], rowY, textColor);
                     }
                 }
             }

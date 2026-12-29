@@ -6,6 +6,7 @@ import dev.purefps.core.ChunkRegionManager;
 import dev.purefps.core.EntityShadowBatcher;
 import dev.purefps.core.FastNametagRenderer;
 import dev.purefps.core.FastVisGraphBFS;
+import dev.purefps.core.FrameCost;
 import dev.purefps.core.LiveFrameProfiler;
 import dev.purefps.core.MenuUnloadManager;
 import dev.purefps.core.MixinBridges;
@@ -16,9 +17,6 @@ import dev.purefps.core.SmartChunkUpdateScheduler;
 import dev.purefps.core.TntTimerRenderer;
 import dev.purefps.core.WorldLookupCaches;
 import dev.purefps.module.MashFlags;
-import net.minecraft.block.Block;
-import net.minecraft.block.material.Material;
-import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.renderer.ActiveRenderInfo;
@@ -28,9 +26,7 @@ import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.RenderGlobal;
 import net.minecraft.client.renderer.RenderHelper;
-import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.ViewFrustum;
-import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.chunk.ChunkRenderDispatcher;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
 import net.minecraft.client.renderer.chunk.RenderChunk;
@@ -39,7 +35,6 @@ import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher;
-import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.renderer.vertex.VertexBuffer;
 import net.minecraft.client.shader.Framebuffer;
 import net.minecraft.client.shader.ShaderGroup;
@@ -54,13 +49,11 @@ import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.EnumWorldBlockLayer;
 import net.minecraft.util.MathHelper;
-import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.util.Vec3;
 import net.minecraft.util.Vector3d;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 import net.minecraftforge.client.MinecraftForgeClient;
-import org.lwjgl.opengl.GL11;
 import org.lwjgl.util.vector.Vector3f;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -887,6 +880,7 @@ public class MixinRenderGlobal {
             return 0;
         }
 
+        long purefps$costStart = FrameCost.start();
         long purefps$profStart = LiveFrameProfiler.ENABLED ? System.nanoTime() : 0L;
         try {
         List<?> infos = this.renderInfos;
@@ -1047,6 +1041,7 @@ public class MixinRenderGlobal {
         }
         return visibleCount;
         } finally {
+            FrameCost.end(blockLayerIn == EnumWorldBlockLayer.TRANSLUCENT ? FrameCost.GLASS : FrameCost.TERRAIN, purefps$costStart);
             if (LiveFrameProfiler.ENABLED) {
                 long elapsed = System.nanoTime() - purefps$profStart;
                 if (blockLayerIn == EnumWorldBlockLayer.SOLID) {
@@ -1163,6 +1158,7 @@ public class MixinRenderGlobal {
             int frameCount,
             boolean playerSpectator
     ) {
+        long purefps$costStart = FrameCost.start();
         long purefps$profStart = LiveFrameProfiler.ENABLED ? System.nanoTime() : 0L;
         try {
         OcclusionCuller.setActiveCamera(camera);
@@ -1275,6 +1271,11 @@ public class MixinRenderGlobal {
 
         MixinBridges.FastViewFrustumAccess fastFrustum = (MixinBridges.FastViewFrustumAccess) this.viewFrustum;
         RenderChunk startChunk = fastFrustum.purefps$getRenderChunk(eyeX, eyeY, eyeZ);
+        if (startChunk != null && ((MixinBridges.SealedCavityAccess) startChunk).purefps$takeSealedCavity()) {
+            // La caméra vient d'entrer dans une cavité qui n'avait pas été dessinée.
+            startChunk.setNeedsUpdate(true);
+            this.displayListEntitiesDirty = true;
+        }
 
         int camChunkX = MathHelper.floor_double(interpX / 16.0D) << 4;
         int camChunkY = MathHelper.floor_double(interpY / 16.0D) << 4;
@@ -1675,6 +1676,7 @@ public class MixinRenderGlobal {
         }
         this.mc.mcProfiler.endSection();
         } finally {
+            FrameCost.end(FrameCost.VISIBILITY, purefps$costStart);
             if (LiveFrameProfiler.ENABLED) {
                 LiveFrameProfiler.addSetupTerrainNs(System.nanoTime() - purefps$profStart);
                 LiveFrameProfiler.setChunksRendered(this.renderInfos != null ? this.renderInfos.size() : 0);
@@ -1708,6 +1710,7 @@ public class MixinRenderGlobal {
             return;
         }
 
+        long purefps$costStart = FrameCost.start();
         OcclusionCuller.setActiveCamera(camera);
         if (PureFPSConfig.enabled && (PureFPSConfig.fastNametags || PureFPSConfig.transparentNametags)) {
             FastNametagRenderer.beginBatch();
@@ -2134,127 +2137,8 @@ public class MixinRenderGlobal {
             if (TntTimerRenderer.isBatchActive()) {
                 TntTimerRenderer.clearBatch();
             }
+            FrameCost.end(FrameCost.ENTITIES, purefps$costStart);
         }
-    }
-
-    /**
-     * Câble vis_block_overlay : contour de bloc personnalisé (couleur ARGB, épaisseur, remplissage translucide).
-     */
-    @Inject(method = "drawSelectionBox", at = @At("HEAD"), cancellable = true)
-    private void purefps$drawCustomBlockOverlay(
-            EntityPlayer player,
-            MovingObjectPosition movingObjectPositionIn,
-            int execute,
-            float partialTicks,
-            CallbackInfo ci
-    ) {
-        if (!PureFPSConfig.enabled || !MashFlags.blockOverlayEnabled) {
-            return;
-        }
-        if (execute != 0
-                || movingObjectPositionIn == null
-                || movingObjectPositionIn.typeOfHit != MovingObjectPosition.MovingObjectType.BLOCK
-                || player == null
-                || this.theWorld == null) {
-            return;
-        }
-        BlockPos blockpos = movingObjectPositionIn.getBlockPos();
-        if (blockpos == null) {
-            return;
-        }
-        IBlockState state = this.theWorld.getBlockState(blockpos);
-        Block block = state != null ? state.getBlock() : null;
-        if (block == null
-                || block.getMaterial() == Material.air
-                || !this.theWorld.getWorldBorder().contains(blockpos)) {
-            ci.cancel();
-            return;
-        }
-
-        block.setBlockBoundsBasedOnState(this.theWorld, blockpos);
-        AxisAlignedBB selected = block.getSelectedBoundingBox(this.theWorld, blockpos);
-        if (selected == null) {
-            ci.cancel();
-            return;
-        }
-        double d0 = player.lastTickPosX + (player.posX - player.lastTickPosX) * (double) partialTicks;
-        double d1 = player.lastTickPosY + (player.posY - player.lastTickPosY) * (double) partialTicks;
-        double d2 = player.lastTickPosZ + (player.posZ - player.lastTickPosZ) * (double) partialTicks;
-        AxisAlignedBB box = selected
-                .expand(0.0020000000949949026D, 0.0020000000949949026D, 0.0020000000949949026D)
-                .offset(-d0, -d1, -d2);
-
-        int argb = MashFlags.blockOverlayColorArgb;
-        float a = ((argb >>> 24) & 0xFF) / 255.0F;
-        float r = ((argb >>> 16) & 0xFF) / 255.0F;
-        float g = ((argb >>> 8) & 0xFF) / 255.0F;
-        float b = (argb & 0xFF) / 255.0F;
-        float lineWidth = MashFlags.blockOverlayLineWidth;
-        if (!Float.isFinite(lineWidth) || lineWidth < 0.5F) {
-            lineWidth = 2.0F;
-        } else if (lineWidth > 10.0F) {
-            lineWidth = 10.0F;
-        }
-
-        GlStateManager.enableBlend();
-        GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
-        GlStateManager.disableTexture2D();
-        GlStateManager.depthMask(false);
-        try {
-            if (MashFlags.blockOverlayFill) {
-                float fillAlpha = Math.min(0.45F, Math.max(0.12F, a * 0.30F));
-                GlStateManager.color(r, g, b, fillAlpha);
-                purefps$drawFilledBoundingBox(box);
-            }
-            GL11.glLineWidth(lineWidth);
-            GlStateManager.color(r, g, b, a > 0.0F ? a : 0.8F);
-            RenderGlobal.drawSelectionBoundingBox(box);
-        } finally {
-            GL11.glLineWidth(2.0F);
-            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-            GlStateManager.depthMask(true);
-            GlStateManager.enableTexture2D();
-            GlStateManager.disableBlend();
-        }
-        ci.cancel();
-    }
-
-    @Unique
-    private static void purefps$drawFilledBoundingBox(AxisAlignedBB bb) {
-        Tessellator tessellator = Tessellator.getInstance();
-        WorldRenderer wr = tessellator.getWorldRenderer();
-        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION);
-        // Down (-Y)
-        wr.pos(bb.minX, bb.minY, bb.minZ).endVertex();
-        wr.pos(bb.maxX, bb.minY, bb.minZ).endVertex();
-        wr.pos(bb.maxX, bb.minY, bb.maxZ).endVertex();
-        wr.pos(bb.minX, bb.minY, bb.maxZ).endVertex();
-        // Up (+Y)
-        wr.pos(bb.minX, bb.maxY, bb.minZ).endVertex();
-        wr.pos(bb.minX, bb.maxY, bb.maxZ).endVertex();
-        wr.pos(bb.maxX, bb.maxY, bb.maxZ).endVertex();
-        wr.pos(bb.maxX, bb.maxY, bb.minZ).endVertex();
-        // North (-Z)
-        wr.pos(bb.minX, bb.minY, bb.minZ).endVertex();
-        wr.pos(bb.minX, bb.maxY, bb.minZ).endVertex();
-        wr.pos(bb.maxX, bb.maxY, bb.minZ).endVertex();
-        wr.pos(bb.maxX, bb.minY, bb.minZ).endVertex();
-        // South (+Z)
-        wr.pos(bb.minX, bb.minY, bb.maxZ).endVertex();
-        wr.pos(bb.maxX, bb.minY, bb.maxZ).endVertex();
-        wr.pos(bb.maxX, bb.maxY, bb.maxZ).endVertex();
-        wr.pos(bb.minX, bb.maxY, bb.maxZ).endVertex();
-        // West (-X)
-        wr.pos(bb.minX, bb.minY, bb.minZ).endVertex();
-        wr.pos(bb.minX, bb.minY, bb.maxZ).endVertex();
-        wr.pos(bb.minX, bb.maxY, bb.maxZ).endVertex();
-        wr.pos(bb.minX, bb.maxY, bb.minZ).endVertex();
-        // East (+X)
-        wr.pos(bb.maxX, bb.minY, bb.minZ).endVertex();
-        wr.pos(bb.maxX, bb.maxY, bb.minZ).endVertex();
-        wr.pos(bb.maxX, bb.maxY, bb.maxZ).endVertex();
-        wr.pos(bb.maxX, bb.minY, bb.maxZ).endVertex();
-        tessellator.draw();
     }
 
     @Unique

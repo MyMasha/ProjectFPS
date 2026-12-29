@@ -1,23 +1,18 @@
 package dev.purefps.mixin;
 
+import dev.purefps.client.ComfortModules;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.GpuUploadBudget;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.OcclusionCuller;
 import dev.purefps.module.MashFlags;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
-import net.minecraft.client.renderer.RenderGlobal;
-import net.minecraft.client.renderer.Tessellator;
-import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.client.renderer.entity.Render;
 import net.minecraft.client.renderer.entity.RenderManager;
-import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.settings.GameSettings;
 import net.minecraft.entity.Entity;
-import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.item.EntityArmorStand;
 import net.minecraft.entity.item.EntityItemFrame;
 import net.minecraft.entity.item.EntityXPOrb;
@@ -25,11 +20,8 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.init.Items;
 import net.minecraft.item.ItemMap;
 import net.minecraft.item.ItemStack;
-import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.MathHelper;
-import net.minecraft.util.Vec3;
 import net.minecraft.world.World;
-import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
@@ -195,91 +187,6 @@ public abstract class MixinRenderManager {
     }
 
     /**
-     * Rend la hitbox personnalisée (pvp_hitbox : couleur ARGB custom + ligne rouge des yeux optionnelle).
-     */
-    @Inject(method = "renderDebugBoundingBox", at = @At("HEAD"), cancellable = true)
-    private void purefps$renderCustomHitbox(
-            Entity entityIn,
-            double x,
-            double y,
-            double z,
-            float entityYaw,
-            float partialTicks,
-            CallbackInfo ci
-    ) {
-        if (!PureFPSConfig.enabled || !MashFlags.hitboxEnabled || entityIn == null) {
-            return;
-        }
-        AxisAlignedBB bb = entityIn.getEntityBoundingBox();
-        if (bb == null) {
-            ci.cancel();
-            return;
-        }
-
-        int argb = MashFlags.hitboxColorArgb;
-        int a = (argb >>> 24) & 0xFF;
-        int r = (argb >>> 16) & 0xFF;
-        int g = (argb >>> 8) & 0xFF;
-        int b = argb & 0xFF;
-        if (a == 0) {
-            a = 255;
-        }
-
-        GlStateManager.depthMask(false);
-        GlStateManager.disableTexture2D();
-        GlStateManager.disableLighting();
-        GlStateManager.disableCull();
-        if (a < 255) {
-            GlStateManager.enableBlend();
-            GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
-        } else {
-            GlStateManager.disableBlend();
-        }
-        GL11.glLineWidth(1.0F);
-        try {
-            AxisAlignedBB rel = new AxisAlignedBB(
-                    bb.minX - entityIn.posX + x,
-                    bb.minY - entityIn.posY + y,
-                    bb.minZ - entityIn.posZ + z,
-                    bb.maxX - entityIn.posX + x,
-                    bb.maxY - entityIn.posY + y,
-                    bb.maxZ - entityIn.posZ + z
-            );
-            RenderGlobal.drawOutlinedBoundingBox(rel, r, g, b, a);
-
-            if (MashFlags.hitboxEyeLine && entityIn instanceof EntityLivingBase) {
-                float halfW = entityIn.width * 0.5F;
-                double eyeY = y + (double) entityIn.getEyeHeight();
-                AxisAlignedBB eyeBox = new AxisAlignedBB(
-                        x - (double) halfW, eyeY - 0.009999999776482582D, z - (double) halfW,
-                        x + (double) halfW, eyeY + 0.009999999776482582D, z + (double) halfW
-                );
-                RenderGlobal.drawOutlinedBoundingBox(eyeBox, 255, 0, 0, a);
-            }
-
-            if (this.debugBoundingBox) {
-                Vec3 look = entityIn.getLook(partialTicks);
-                if (look != null) {
-                    Tessellator tessellator = Tessellator.getInstance();
-                    WorldRenderer wr = tessellator.getWorldRenderer();
-                    double eyeY = y + (double) entityIn.getEyeHeight();
-                    wr.begin(GL11.GL_LINE_STRIP, DefaultVertexFormats.POSITION_COLOR);
-                    wr.pos(x, eyeY, z).color(0, 0, 255, 255).endVertex();
-                    wr.pos(x + look.xCoord * 2.0D, eyeY + look.yCoord * 2.0D, z + look.zCoord * 2.0D).color(0, 0, 255, 255).endVertex();
-                    tessellator.draw();
-                }
-            }
-        } finally {
-            GlStateManager.enableTexture2D();
-            GlStateManager.enableLighting();
-            GlStateManager.enableCull();
-            GlStateManager.disableBlend();
-            GlStateManager.depthMask(true);
-        }
-        ci.cancel();
-    }
-
-    /**
      * @author PureFPS
      * @reason Culling précoce avec hystérésis LOD + DDA 3D fail-open quantifié 0.25 bloc (bypass F5/Freelook)
      */
@@ -378,5 +285,14 @@ public abstract class MixinRenderManager {
         }
 
         return true;
+    }
+
+    @Inject(method = "renderDebugBoundingBox", at = @At("HEAD"), cancellable = true)
+    private void purefps$customHitbox(
+            Entity entity, double x, double y, double z, float yaw, float partialTicks, CallbackInfo ci
+    ) {
+        if (ComfortModules.renderHitbox(entity, x, y, z, partialTicks)) {
+            ci.cancel();
+        }
     }
 }

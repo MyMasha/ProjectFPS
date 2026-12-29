@@ -1,5 +1,8 @@
 package dev.purefps.module;
 
+import dev.purefps.core.MashLog;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
@@ -8,6 +11,7 @@ import com.google.gson.JsonParser;
 import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.BorderlessWindowHelper;
+import dev.purefps.core.HudCache;
 import dev.purefps.core.PureFPSIo;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.input.Keyboard;
@@ -25,7 +29,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Registre central des 165 modules MashClient (65 HUD + 22 PvP + 24 Visuel + 12 Hypixel + 14 Monde + 28 Performance).
+ * Registre central des 167 modules MashClient (65 HUD + 22 PvP + 24 Visuel + 12 Hypixel + 16 Monde + 28 Performance).
  * Synchronisation directe O(1) avec PureFPSConfig et MashFlags.
  */
 public final class MashModules {
@@ -51,6 +55,7 @@ public final class MashModules {
     private static boolean loadingConfig = false;
     private static volatile boolean dirty = false;
     private static volatile File modulesFile = null;
+    private static volatile long knownFileMtime = 0L;
 
     // Références rapides aux modules principaux
     public static MashModule MOD_CROSSHAIR;
@@ -95,12 +100,12 @@ public final class MashModules {
             HUD_MODULES.clear();
             BY_ID.clear();
 
-            registerAll65HudModules();
-            registerAll30PvpModules();
-            registerAll35VisualModules();
-            registerAll25HypixelModules();
-            registerAll20WorldModules();
-            registerAll25EngineModules();
+            registerHudModules();
+            registerPvpModules();
+            registerVisualModules();
+            registerHypixelModules();
+            registerWorldModules();
+            registerEngineModules();
 
             registered = true;
         } finally {
@@ -275,6 +280,7 @@ public final class MashModules {
         }
         pushModuleToPureConfig(module);
         syncRuntimeFlags();
+        HudCache.markDirty();
         dirty = true;
     }
 
@@ -284,6 +290,7 @@ public final class MashModules {
         }
         pushEngineSettingsToPureConfig();
         syncRuntimeFlags();
+        HudCache.markDirty();
         dirty = true;
     }
 
@@ -294,6 +301,7 @@ public final class MashModules {
         pushModuleToPureConfig(module);
         pushEngineSettingsToPureConfig();
         syncRuntimeFlags();
+        HudCache.markDirty();
         dirty = true;
     }
 
@@ -334,14 +342,16 @@ public final class MashModules {
                         PureFPSConfig.save();
                     }
                     writeStringToFile(target, jsonSnapshot);
-                } catch (Exception | LinkageError ignored) {
+                } catch (Exception | LinkageError e) {
+                    MashLog.warnOnce("Enregistrement des modules", e);
                 }
             });
         } else if (configDirty) {
             IO_EXECUTOR.execute(() -> {
                 try {
                     PureFPSConfig.save();
-                } catch (Exception | LinkageError ignored) {
+                } catch (Exception | LinkageError e) {
+                    MashLog.warnOnce("Enregistrement de purefps.properties", e);
                 }
             });
         }
@@ -378,6 +388,34 @@ public final class MashModules {
         }
     }
 
+    /**
+     * Applique en jeu les réglages changés depuis le launcher. Une modification faite en jeu et pas
+     * encore enregistrée reste prioritaire.
+     */
+    public static void reloadIfChangedOnDisk() {
+        File file = modulesFile;
+        if (file == null || dirty) {
+            return;
+        }
+        boolean modulesChanged = differsFromKnown(file);
+        if (modulesChanged) {
+            synchronized (FILE_IO_LOCK) {
+                modulesChanged = differsFromKnown(file);
+            }
+        }
+        boolean configChanged = PureFPSConfig.reloadIfChangedOnDisk();
+        if (modulesChanged || configChanged) {
+            loadNow();
+            HudCache.markDirty();
+            reloadRenderersIfInWorld();
+        }
+    }
+
+    private static boolean differsFromKnown(File file) {
+        long mtime = file.lastModified();
+        return mtime != 0L && mtime != knownFileMtime;
+    }
+
     public static void loadNow() {
         ensureRegistered();
         if (modulesFile == null || !modulesFile.isFile()) {
@@ -390,6 +428,7 @@ public final class MashModules {
         try {
             byte[] rawBytes;
             synchronized (FILE_IO_LOCK) {
+                knownFileMtime = modulesFile.lastModified();
                 try (FileInputStream fis = new FileInputStream(modulesFile)) {
                     rawBytes = PureFPSIo.readAllBytesBounded(fis, MAX_MODULES_JSON_BYTES);
                 }
@@ -406,7 +445,14 @@ public final class MashModules {
                     applyModulesFromRoot(root);
                 }
             }
-        } catch (Exception | LinkageError ignored) {
+        } catch (Exception | LinkageError e) {
+            MashLog.warnOnce("Lecture de mashclient_modules.json (copie gardée en .corrupt.bak)", e);
+            try {
+                Files.copy(modulesFile.toPath(), new File(modulesFile.getPath() + ".corrupt.bak").toPath(),
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (Exception | LinkageError copyError) {
+                MashLog.warnOnce("Copie de secours de mashclient_modules.json", copyError);
+            }
         } finally {
             suppressCallbacks = false;
         }
@@ -484,7 +530,10 @@ public final class MashModules {
             return;
         }
         synchronized (FILE_IO_LOCK) {
-            PureFPSIo.writeAtomicUtf8(file, content);
+            if (!PureFPSIo.writeAtomicUtf8(file, content)) {
+                MashLog.warnOnce("Enregistrement de " + file.getName(), null);
+            }
+            knownFileMtime = file.lastModified();
         }
     }
 
@@ -972,7 +1021,7 @@ public final class MashModules {
 
         boolean bossbarOn = isOn("vis_bossbar");
         int bossbarMode = modeIdx("vis_bossbar", "mode", 0);
-        MashFlags.bossbarEnabled = bossbarOn && bossbarMode != 2;
+        MashFlags.bossbarEnabled = !bossbarOn || bossbarMode != 2;
         MashFlags.bossbarScale = bossbarOn ? num("vis_bossbar", "scale", 1.0F) : 1.0F;
 
         boolean fogOn = isOn("vis_fog_customizer");
@@ -1105,6 +1154,7 @@ public final class MashModules {
         MashFlags.hudMouseStrokerEnabled = isOn("hud_mouse_stroker");
 
         rebuildEnabledHudModules();
+        HudCache.markDirty();
     }
 
     private static final long[] TIME_PRESET_TICKS = {6000L, 13000L, 18000L, 23250L};
@@ -1199,7 +1249,7 @@ public final class MashModules {
     // =========================================================================
     // 1. 65 MODULES HUD
     // =========================================================================
-    private static void registerAll65HudModules() {
+    private static void registerHudModules() {
         MashModule m;
 
         // 1..10
@@ -1360,7 +1410,7 @@ public final class MashModules {
     // =========================================================================
     // 2. 30 MODULES PVP & CAMÉRA
     // =========================================================================
-    private static void registerAll30PvpModules() {
+    private static void registerPvpModules() {
         MashModule m;
 
         MOD_CROSSHAIR = regMod("pvp_crosshair", "Réticule", "Viseur personnalisé : forme, taille, écart, contour et couleur sur cible", "crosshair curseur viseur point croix", MashCategory.PVP, false);
@@ -1430,7 +1480,7 @@ public final class MashModules {
         m.addSetting(new MashSetting.BooleanSetting("eye_line", "Hauteur des yeux", "Affiche la ligne rouge des yeux", true));
         m.addSetting(new MashSetting.BooleanSetting("look_vec", "Direction du regard", "Affiche le vecteur de visée", false));
 
-        // 11..30 PvP
+        // 11..22 PvP
         m = regMod("pvp_particles_mult", "Particules de coup", "Augmente le nombre de particules Crit et Sharpness", "particles multiplier crit sharpness", MashCategory.PVP, false);
         m.addSetting(new MashSetting.NumberSetting("mult", "Multiplicateur", "Facteur de particules par coup", 2.0F, 1.0F, 4.0F, 1.0F, "x"));
         m.addSetting(new MashSetting.BooleanSetting("always_sharp", "Sharpness constant", "Affiche les particules bleues sur chaque coup", false));
@@ -1472,9 +1522,9 @@ public final class MashModules {
     }
 
     // =========================================================================
-    // 3. 35 MODULES VISUEL & INTERFACE
+    // 3. 24 MODULES VISUEL & INTERFACE
     // =========================================================================
-    private static void registerAll35VisualModules() {
+    private static void registerVisualModules() {
         MashModule m;
 
         MOD_FULLBRIGHT = regMod("vis_fullbright", "Fullbright", "Luminosité maximale dans les zones sombres", "fullbright gamma lumiere grottes", MashCategory.VISUAL, true);
@@ -1570,7 +1620,7 @@ public final class MashModules {
     // =========================================================================
     // 4. 12 MODULES HYPIXEL & CHAT
     // =========================================================================
-    private static void registerAll25HypixelModules() {
+    private static void registerHypixelModules() {
         MashModule m;
 
         MOD_CHAT_PRO = regMod("hyp_chat_pro", "Chat", "Fond transparent, horodatage et ombre du texte", "chat transparent timestamps horodatage", MashCategory.HYPIXEL, true);
@@ -1615,9 +1665,9 @@ public final class MashModules {
     }
 
     // =========================================================================
-    // 5. 14 MODULES MONDE, FENÊTRE & AUDIO
+    // 5. 16 MODULES MONDE, FENÊTRE & AUDIO
     // =========================================================================
-    private static void registerAll20WorldModules() {
+    private static void registerWorldModules() {
         MashModule m;
 
         MOD_BORDERLESS = regMod("wld_borderless", "Plein écran sans bordure", "Bascule instantanément avec F11 et Alt-Tab sans écran noir", "borderless fullscreen plein ecran sans bordure f11", MashCategory.WORLD, true);
@@ -1645,8 +1695,13 @@ public final class MashModules {
         m = regMod("wld_f3_enhancer", "Infos GPU dans F3", "Ajoute les compteurs de lots et de culling à l'écran F3", "f3 debug stats mash", MashCategory.WORLD, true);
         m.addSetting(new MashSetting.BooleanSetting("colored", "Couleurs", "Colore les valeurs clés", true));
 
+        m = regMod("wld_waypoints_local", "Coordonnées de mort", "Affiche dans le chat la position XYZ de votre mort", "death coords waypoint mort", MashCategory.WORLD, true);
+
         m = regMod("wld_chunk_borders", "Bordures de chunks", "Affiche les limites 16x16 autour du joueur", "chunk borders grille 16x16", MashCategory.WORLD, false);
         m.addSetting(new MashSetting.ColorSetting("grid_col", "Couleur", "Couleur des lignes", 0xAA38BDF8, false));
+
+        m = regMod("wld_disconnect_confirm", "Confirmation déconnexion", "Évite de quitter un serveur par erreur depuis Échap", "disconnect confirm securite", MashCategory.WORLD, false);
+        m.addSetting(new MashSetting.BooleanSetting("pvp_only", "Multijoueur seul", "Désactivé en Solo", true));
 
         m = regMod("wld_server_reconnect", "Bouton Reconnecter", "Permet de rejoindre à nouveau le dernier serveur", "reconnect serveur deconnecte", MashCategory.WORLD, true);
         m.addSetting(new MashSetting.NumberSetting("cooldown_s", "Délai", "Attente minimale avant reconnexion", 2.0F, 1.0F, 10.0F, 1.0F, "s"));
@@ -1668,7 +1723,7 @@ public final class MashModules {
     // =========================================================================
     // 6. 28 MODULES PERFORMANCE (CONNECTÉS À PureFPSConfig)
     // =========================================================================
-    private static void registerAll25EngineModules() {
+    private static void registerEngineModules() {
         MashModule m;
 
         m = regMod("eng_region_multidraw", "Régions GPU (EBO)", "Regroupe le rendu des chunks en triangles indexés sur le GPU", "region multidraw vbo ebo triangles gpu fps", MashCategory.ENGINE, true);

@@ -21,7 +21,7 @@ Ce document fournit les commandes exactes **Windows PowerShell 5.1** pour compil
 
 ### 2.1 Commandes courantes
 ```powershell
-# Exécuter toute la suite JUnit 4 (inclut la vérification bytecode ASM des 90 Mixins)
+# Exécuter toute la suite JUnit 4 (inclut la vérification bytecode ASM des 91 Mixins)
 .\gradlew.bat test
 
 # Compiler, tester, shadowJar + remapJar -> build\libs\purefps-<version>.jar
@@ -101,7 +101,7 @@ Produit `build\installer-ci\MashClient-Windows-Setup.exe`.
 ### 4.3 Workflows CI & Publication
 - **CI** (`.github/workflows/ci.yml`) : exécute `mod-189` (Ubuntu, Zulu JDK 8 + 17, `./gradlew test remapJar`) et `launcher-windows` (Windows, `cargo test`, `cargo build --release`, validation Inno Setup 6).
 - **Release officielle** (`.github/workflows/release.yml`) : déclenchée sur tag `vX.Y.Z` (avec secret GitHub `MASHCLIENT_MS_CLIENT_ID`), publie atomiquement Setup + Portable + JAR + Zink + Licences + `SHA256SUMS.txt`.
-- **Release locale** : `.\scripts\release-local.ps1 -Version "v1.0.12"` (nécessite `MASHCLIENT_MS_CLIENT_ID` ou `launcher\.ms_client_id`, `ISCC.exe` et `gh` CLI).
+- **Release locale** : `.\scripts\release-local.ps1 -Version "v1.0.16"` (nécessite `MASHCLIENT_MS_CLIENT_ID` ou `launcher\.ms_client_id`, `ISCC.exe` et `gh` CLI).
 
 ---
 
@@ -118,7 +118,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\qa_benchmarks_locked\verif
 powershell -NoProfile -ExecutionPolicy Bypass -File .\qa_benchmarks_locked\run_qa_suite.ps1 -Label "Wave4_Check"
 ```
 
-> **Note pratique** : `run_qa_suite.ps1` (verrouillé par SHA-256) cherche historiquement `build\libs\purefps-1.0.4.jar` et `launcher\target\release\MashClient.exe`. Si la version courante de `gradle.properties` est supérieure (ex. `1.0.11`), copier temporairement `build\libs\purefps-<ver>.jar` vers `build\libs\purefps-1.0.4.jar` avant de lancer le script (sans modifier `run_qa_suite.ps1`).
+> **Note pratique** : `run_qa_suite.ps1` (verrouillé par SHA-256) cherche historiquement `build\libs\purefps-1.0.4.jar` et `launcher\target\release\MashClient.exe`. Si la version courante de `gradle.properties` est supérieure (ex. `1.0.16`), copier temporairement `build\libs\purefps-<ver>.jar` vers `build\libs\purefps-1.0.4.jar` avant de lancer le script (sans modifier `run_qa_suite.ps1`).
 
 ### 5.2 Seuils de validation (`qa_criteria.json`)
 - **Exigences globales** : `renderer = "vulkan"`, `requireZink = true`, `requireVisualOk = true`, `minWindow1sFps >= 200.0`, `onePercentLow >= 120.0`.

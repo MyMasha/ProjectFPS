@@ -1,26 +1,26 @@
-# Catalogue des Modules — 165 Modules Réels (Zéro Placebo)
+# Catalogue des Modules — 167 Modules Réels (Zéro Placebo)
 
-MashClient embarque exactement **165 modules 100 % câblés et fonctionnels** : **65 modules HUD** + **100 modules non-HUD** (`22 PvP`, `24 Visual`, `12 Hypixel`, `14 World`, `28 Engine`).
+MashClient embarque exactement **167 modules 100 % câblés et fonctionnels** : **65 modules HUD** + **102 modules non-HUD** (`22 PvP`, `24 Visual`, `12 Hypixel`, `16 World`, `28 Engine`).
 
-> **Politique Zéro Placebo** : les 40 anciens modules non implémentés ont été supprimés de `MashModules.java`, `MashEnglishCatalog.java` et `launcher/src/ui.html`. **Il est strictement interdit d'ajouter un module déclaratif sans consommateur runtime réel.**
+> **Politique Zéro Placebo** : les **38 anciens modules non implémentés** ont été supprimés de `MashModules.java`, `MashEnglishCatalog.java` et `launcher/src/ui.html`. Les 2 modules `wld_waypoints_local` (coordonnées de mort) et `wld_disconnect_confirm` (confirmation de déconnexion) sont bel et bien implémentés et câblés via `dev.purefps.client.ComfortModules`. **Il est strictement interdit d'ajouter un module déclaratif sans consommateur runtime réel.**
 
 ---
 
-## 1. Répartition Officielle des 165 Modules
+## 1. Répartition Officielle des 167 Modules
 
 | Catégorie (`MashCategory`) | Préfixe | Nombre | Consommateur principal |
 | :--- | :--- | :---: | :--- |
 | **HUD** | `hud_` | **65** | `MashHudRenderer.emitHudWidget(...)` |
-| **PvP** | `pvp_` | **22** | `ClientEventBridge`, `ZoomController`, `MashHudRenderer`, Mixins (`EntityRenderer`, `ItemRenderer`, `RenderManager`, `RendererLivingEntity`, `GuiIngame`, `EffectRenderer`, `Entity`, `Minecraft`, `SoundManager`) |
-| **Visual** | `vis_` | **24** | `FastNametagRenderer`, `TntTimerRenderer`, `FastScoreboardRenderer`, `MenuCursorRenderer`, Mixins (`RenderGlobal`, `EntityRenderer`, `World`, `GuiIngame`, `GuiPlayerTabOverlay`, `LayerCape`, `LayerArmorBase`, `TileEntitySignRenderer`, `RenderEntityItem`, `GuiContainer`, `EffectRenderer`) |
+| **PvP** | `pvp_` | **22** | `ClientEventBridge`, `ComfortModules` (`pvp_hitbox`), `ZoomController`, `MashHudRenderer`, Mixins (`EntityRenderer`, `ItemRenderer`, `RenderManager`, `RendererLivingEntity`, `GuiIngame`, `EffectRenderer`, `Entity`, `Minecraft`, `SoundManager`) |
+| **Visual** | `vis_` | **24** | `ComfortModules` (`vis_block_overlay`, `vis_bossbar`), `FastNametagRenderer`, `TntTimerRenderer`, `FastScoreboardRenderer`, `MenuCursorRenderer`, Mixins (`RenderGlobal`, `EntityRenderer`, `World`, `GuiIngame`, `GuiPlayerTabOverlay`, `LayerCape`, `LayerArmorBase`, `TileEntitySignRenderer`, `RenderEntityItem`, `GuiContainer`, `EffectRenderer`) |
 | **Hypixel** | `hyp_` | **12** | `HypixelChatTabsHelper`, `FastFontCaches`, `FastNametagRenderer`, `LowLatencyAudioConfigurator`, Mixins (`GuiNewChat`, `GuiChat`, `GuiPlayerTabOverlay`, `RenderEntityItem`) |
-| **World** | `wld_` | **14** | `BorderlessWindowHelper`, `AsyncScreenshotManager`, `LowLatencyAudioConfigurator`, `ClientEventBridge`, `MashHudRenderer`, Mixins (`Minecraft`, `ScreenShotHelper`, `SoundManager`, `GuiOverlayDebug`, `RenderGlobal`) |
+| **World** | `wld_` | **16** | `ComfortModules` (`wld_waypoints_local`, `wld_disconnect_confirm`, `wld_chunk_borders`), `BorderlessWindowHelper`, `AsyncScreenshotManager`, `LowLatencyAudioConfigurator`, `ClientEventBridge`, `MashHudRenderer`, Mixins (`Minecraft`, `ScreenShotHelper`, `SoundManager`, `GuiOverlayDebug`, `RenderGlobal`) |
 | **Engine** | `eng_` | **28** | `PureFPSConfig` → moteurs `dev.purefps.core.*` & Mixins de performance |
-| **TOTAL** | — | **165** | **100 % câblés & paritaires Java / Rust / HTML** |
+| **TOTAL** | — | **167** | **100 % câblés & paritaires Java / Rust / HTML** |
 
 ---
 
-## 2. Liste Canonique des 165 IDs de Modules
+## 2. Liste Canonique des 167 IDs de Modules
 
 ### 2.1 HUD (65)
 `hud_watermark`, `hud_fps`, `hud_cps`, `hud_ping`, `hud_sprint`, `hud_keystrokes`, `hud_armor`, `hud_potions`, `hud_coords`, `hud_direction`, `hud_reach`, `hud_combo`, `hud_speed`, `hud_clock`, `hud_game_time`, `hud_memory`, `hud_frametime`, `hud_fps_graph`, `hud_cps_graph`, `hud_server_ip`, `hud_tps`, `hud_pack_display`, `hud_biome`, `hud_held_item`, `hud_arrow_count`, `hud_pot_count`, `hud_gapple_count`, `hud_pearl_count`, `hud_soup_count`, `hud_totem_block`, `hud_fireball_count`, `hud_bw_resources`, `hud_session_timer`, `hud_stopwatch`, `hud_pitch_yaw`, `hud_light_level`, `hud_saturation`, `hud_absorption`, `hud_xp_info`, `hud_day_counter`, `hud_chunk_coords`, `hud_entity_count`, `hud_vbo_stats`, `hud_cps_ratio`, `hud_hit_counter`, `hud_damage_taken`, `hud_target_hud`, `hud_mouse_stroker`, `hud_wasd_mini`, `hud_sneak_badge`, `hud_fly_speed`, `hud_ping_graph`, `hud_packet_rate`, `hud_weather_badge`, `hud_moon_phase`, `hud_durability_helmet`, `hud_durability_chest`, `hud_durability_legs`, `hud_durability_boots`, `hud_weapon_dura`, `hud_hotbar_mirror`, `hud_inventory_grid`, `hud_pearl_cooldown`, `hud_gapple_cooldown`, `hud_custom_label`
@@ -34,17 +34,20 @@ MashClient embarque exactement **165 modules 100 % câblés et fonctionnels** : 
 ### 2.4 Hypixel (12)
 `hyp_chat_pro`, `hyp_chat_tabs`, `hyp_autogg`, `hyp_nick_hider`, `hyp_levelhead_tab`, `hyp_uhc_overlay`, `hyp_compact_join_leave`, `hyp_mystery_dust_mute`, `hyp_hide_lobby_npcs_tags`, `hyp_tablist_ping_sort_col`, `hyp_guild_motd_clean`, `hyp_gg_filter`
 
-### 2.5 World (14)
-`wld_borderless`, `wld_mute_unfocused`, `wld_async_screenshots`, `wld_sound_limiter`, `wld_footstep_vol`, `wld_portal_sound_mute`, `wld_wither_dragon_mute`, `wld_f3_enhancer`, `wld_chunk_borders`, `wld_server_reconnect`, `wld_memory_cleaner`, `wld_custom_main_menu`, `wld_discord_status_fmt`, `wld_auto_sprint_resume`
+### 2.5 World (16)
+`wld_borderless`, `wld_mute_unfocused`, `wld_async_screenshots`, `wld_sound_limiter`, `wld_footstep_vol`, `wld_portal_sound_mute`, `wld_wither_dragon_mute`, `wld_f3_enhancer`, `wld_waypoints_local`, `wld_chunk_borders`, `wld_disconnect_confirm`, `wld_server_reconnect`, `wld_memory_cleaner`, `wld_custom_main_menu`, `wld_discord_status_fmt`, `wld_auto_sprint_resume`
+
+- `wld_waypoints_local` (*Coordonnées de mort*) : câblé via `ComfortModules.onDeathScreen` (`GuiOpenEvent` sur `GuiGameOver`, affiche la position `X / Y / Z` de mort dans le chat).
+- `wld_disconnect_confirm` (*Confirmation déconnexion*) : câblé via `ComfortModules.onPauseMenuButton` (`GuiScreenEvent.ActionPerformedEvent.Pre` sur `GuiIngameMenu`, fenêtre de double-clic 4 s + option `pvp_only`).
 
 ### 2.6 Engine (28)
 `eng_region_multidraw`, `eng_island_core_cull`, `eng_smart_chunk_updates`, `eng_menu_world_unload`, `eng_lazy_terrain_bfs`, `eng_frustum_pvertex`, `eng_fbo_blit_gl30`, `eng_no_gl_error`, `eng_smart_animations`, `eng_entity_culling`, `eng_item_frame_opt`, `eng_player_opt`, `eng_baked_items`, `eng_tile_culling`, `eng_skull_cache`, `eng_fast_font`, `eng_fast_scoreboard_gpu`, `eng_particle_engine`, `eng_armor_stand_opt`, `eng_biome_cache`, `eng_smooth_lighting_zero`, `eng_quad_radix_sort`, `eng_chunk_threads`, `eng_skin_pacing`, `eng_distant_glint`, `eng_void_fog_skip`, `eng_world_gc_guard`, `eng_unfocused_saver`
 
-### 2.7 Modules Retirés Définitivement (40 ex-placebos — ne pas réintroduire sans implémentation complète)
+### 2.7 Modules Retirés Définitivement (38 ex-placebos — ne pas réintroduire sans implémentation complète)
 - **PvP (8)** : `pvp_shield_sword_pos`, `pvp_rod_tracer_vis`, `pvp_potion_glint_col`, `pvp_tall_grass_clear`, `pvp_team_marker`, `pvp_respawn_fast_ui`, `pvp_hotbar_lock`, `pvp_low_shield_fire_ext`
 - **Visual (12)** : `vis_motion_blur`, `vis_menu_blur`, `vis_scrollable_tooltips`, `vis_clear_glass`, `vis_hurt_flash_sky`, `vis_void_tint`, `vis_glint_particles`, `vis_saturation_color`, `vis_hotbar_style`, `vis_xp_bar_clean`, `vis_beacon_beam`, `vis_falling_blocks`
 - **Hypixel (14)** : `hyp_autotip_reminder`, `hyp_bedwars_team_color`, `hyp_skywars_perk_timer`, `hyp_bridge_goal_alert`, `hyp_chat_copy`, `hyp_friend_highlight`, `hyp_party_chat_badge`, `hyp_bed_destroy_alert`, `hyp_sumo_border_warn`, `hyp_quick_play_menu`, `hyp_kill_counter`, `hyp_winstreak_tracker`, `hyp_chat_search`, `hyp_anti_portal_trap_ui`
-- **World (6)** : `wld_waypoints_local`, `wld_lighting_debug`, `wld_horse_stats`, `wld_book_page_num`, `wld_sign_search`, `wld_disconnect_confirm`
+- **World (4)** : `wld_lighting_debug`, `wld_horse_stats`, `wld_book_page_num`, `wld_sign_search`
 
 ---
 

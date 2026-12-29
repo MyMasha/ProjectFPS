@@ -59,7 +59,19 @@ import java.util.concurrent.locks.ReentrantLock;
  * 5. Hissement de WorldRenderer[4] et de lastForgeLayer hors de la boucle 3D.
  */
 @Mixin(RenderChunk.class)
-public abstract class MixinRenderChunk {
+public abstract class MixinRenderChunk implements MixinBridges.SealedCavityAccess {
+
+    @Unique
+    private volatile boolean purefps$sealedCavity;
+
+    @Override
+    public boolean purefps$takeSealedCavity() {
+        boolean sealed = this.purefps$sealedCavity;
+        if (sealed) {
+            this.purefps$sealedCavity = false;
+        }
+        return sealed;
+    }
 
     @Shadow
     private World world;
@@ -258,6 +270,7 @@ public abstract class MixinRenderChunk {
                 IslandCoreCuller.Context coreCtx = (PureFPSConfig.enabled && PureFPSConfig.islandCoreCulling)
                         ? IslandCoreCuller.analyzeWorldSubchunk(regionCache, bx0, by0, bz0, x, y, z)
                         : null;
+                this.purefps$sealedCavity = coreCtx != null && coreCtx.hasSealedCavity;
 
                 if (coreCtx != null && coreCtx.emptySubchunk) {
                     compiledchunk.setVisibility(IslandCoreCuller.allOpenVisibility());

@@ -132,7 +132,11 @@ pub struct DiagnosticTimeline {
     is_vulkan: bool,
     hw: SystemHardwareInfo,
     inner: Mutex<TimelineInner>,
+    cancel: Arc<AtomicBool>,
 }
+
+/// Message interne renvoyé quand le joueur annule le lancement : ce n'est pas une erreur à afficher.
+pub const LAUNCH_CANCELLED: &str = "__launch_cancelled__";
 
 fn push_bounded<T>(buf: &mut VecDeque<T>, max_len: usize, item: T) {
     if buf.len() >= max_len {
@@ -186,6 +190,7 @@ impl DiagnosticTimeline {
                 recent_steps: VecDeque::with_capacity(MAX_RECENT_STEPS),
                 console_ring: VecDeque::with_capacity(MAX_CONSOLE_RING),
             }),
+            cancel: Arc::new(AtomicBool::new(false)),
         };
         tl.record(
             "info",
@@ -239,6 +244,26 @@ impl DiagnosticTimeline {
                 },
             );
         }
+    }
+
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn check_cancelled(&self) -> Result<(), String> {
+        if self.is_cancelled() {
+            return Err(LAUNCH_CANCELLED.to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn hardware(&self) -> &SystemHardwareInfo {
+        &self.hw
     }
 
     pub fn emit_progress(

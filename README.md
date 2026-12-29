@@ -42,7 +42,7 @@ Les binaires précompilés sont publiés dans les [**GitHub Releases**](https://
 - **Reconnexion rapide** (*Dernier serveur* et bouton *Reconnecter* sur l'écran de déconnexion) et limiteur FPS automatique hors focus.
 
 ### Modules et configuration (`RSHIFT` & Launcher)
-- **200+ modules** répartis en 6 catégories : *HUD*, *PvP*, *Visuel*, *Hypixel*, *Monde* et *FPS* (`TNT Timer`, `Armor Status`, `Toggle Sprint`, `Custom Crosshair`, `Time Changer`, `Zoom`, `AutoGG` restreint à `*.hypixel.net` avec délai configurable, etc.).
+- **149 modules** répartis en 6 catégories : *HUD*, *PvP*, *Visuel*, *Hypixel*, *Monde* et *FPS* (`TNT Timer`, `Armor Status`, `Toggle Sprint`, `Custom Crosshair`, `Time Changer`, `Zoom`, `AutoGG` restreint à `*.hypixel.net` avec délai configurable, etc.).
 - **Recherche bilingue FR / EN** dans le menu `RSHIFT` et dans le launcher.
 - **Studio HUD visuel 16:9** dans le launcher et en jeu, avec profils nommés et **Import / Export `.json`**.
 

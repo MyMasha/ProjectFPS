@@ -1,5 +1,7 @@
 package dev.purefps.mixin;
 
+import dev.purefps.core.FrameCost;
+import dev.purefps.PureFPSMod;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastFontBatcher;
 import dev.purefps.core.VulkanBackendHelper;
@@ -106,8 +108,8 @@ public class MixinGuiOverlayDebug {
         boolean colored = MashModules.bool("wld_f3_enhancer", "colored", true);
         if (!PureFPSConfig.enabled) {
             String disabled = PureFPSConfig.isEnglish()
-                    ? "\u00a7b[MashClient 1.0.0]\u00a7r Disabled (/mashclient)"
-                    : "\u00a7b[MashClient 1.0.0]\u00a7r Désactivé (/mashclient)";
+                    ? "\u00a7b[MashClient " + PureFPSMod.VERSION + "]\u00a7r Disabled (/mashclient)"
+                    : "\u00a7b[MashClient " + PureFPSMod.VERSION + "]\u00a7r Désactivé (/mashclient)";
             lines.add(colored ? disabled : purefps$stripColorCodes(disabled));
         } else {
             long now = System.currentTimeMillis();
@@ -124,13 +126,17 @@ public class MixinGuiOverlayDebug {
                         : "\u00a7fCUSTOM";
                 String backendBadge = VulkanBackendHelper.getF3BackendBadge();
                 if (colored) {
-                    sb.append("\u00a7b[MashClient 1.0.0 | ")
+                    sb.append("\u00a7b[MashClient ")
+                            .append(PureFPSMod.VERSION)
+                            .append(" | ")
                             .append(profileName)
                             .append("\u00a7b | ")
                             .append(backendBadge)
                             .append("\u00a7b]\u00a7r ");
                 } else {
-                    sb.append("[MashClient 1.0.0 | ")
+                    sb.append("[MashClient ")
+                            .append(PureFPSMod.VERSION)
+                            .append(" | ")
                             .append(purefps$stripColorCodes(profileName))
                             .append(" | ")
                             .append(purefps$stripColorCodes(backendBadge))
@@ -153,6 +159,12 @@ public class MixinGuiOverlayDebug {
                 this.purefps$cachedF3Line = sb.toString();
             }
             lines.add(this.purefps$cachedF3Line);
+            String costLine = FrameCost.getLine();
+            if (!costLine.isEmpty()) {
+                lines.add(colored ? costLine : purefps$stripColorCodes(costLine));
+                String worldLine = FrameCost.getWorldLine();
+                lines.add(colored ? worldLine : purefps$stripColorCodes(worldLine));
+            }
         }
     }
 

@@ -12,6 +12,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod events;
 pub mod fs_utils;
+pub mod i18n;
 pub mod mods_manager;
 pub mod net;
 pub mod platform;
