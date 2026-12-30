@@ -1,17 +1,17 @@
 # Compatibilité Hypixel & Inventaire Exhaustif des 167 Modules MashClient
 
-**Version auditée :** MashClient `v1.0.17` (Minecraft Forge `1.8.9`)  
+**Version auditée :** MashClient `v1.0.18` (Minecraft Forge `1.8.9`)  
 **Serveurs couverts par les règles Hypixel :** `hypixel.net` et `*.hypixel.net` (dont `mc.hypixel.net`)  
 **Sources de vérité :** `MashModules.java`, `MashEnglishCatalog.java`, `ClientEventBridge.java`, `MixinGuiNewChat.java`, `HypixelChatTabsHelper.java`, `TntTimerRenderer.java`
 
 ---
 
-## 1. Politique MashClient — 100 % des 167 Modules Conservés
+## 1. Politique MashClient — 100 % des 167 Modules Actifs & Non Bloqués
 
-MashClient applique deux principes stricts et complémentaires :
+MashClient applique trois principes stricts et transparents :
 
-1. **Zéro suppression, zéro masquage permanent :** **100 % des 167 modules** restent présents, visibles et configurables dans le client (`RSHIFT`) et dans le launcher Windows (`MashClient.exe`). Aucun module n'est supprimé du client ni caché de façon permanente pour cause de règle serveur.
-2. **Protection automatique du compte sur Hypixel :** tout module interdit par le règlement Hypixel / Watchdog reste utilisable sur les autres serveurs, mais est **automatiquement bloqué à l'exécution dès que le joueur est connecté à `hypixel.net` ou `*.hypixel.net`**, avec un message explicite dans le chat.
+1. **Zéro suppression, zéro blocage client :** **100 % des 167 modules (dont `pvp_freelook`) sont actifs, visibles, configurables et non bloqués par le client, y compris sur Hypixel** (`RSHIFT` et launcher Windows `MashClient.exe`). Aucun module n'est supprimé, masqué ni bloqué automatiquement selon l'adresse du serveur.
+2. **Avertissement transparent sur le règlement Hypixel :** les règles d'Hypixel interdisent *Perspective Mod / Freelook* (`pvp_freelook`) depuis août 2021. Bien que MashClient laisse `pvp_freelook` **débloqué partout (y compris sur `hypixel.net` / `*.hypixel.net`)**, son utilisation sur Hypixel se fait **strictement à vos propres risques** (désactivez le module dans `RSHIFT` ou dans le launcher si vous souhaitez respecter strictement les règles d'Hypixel).
 3. **Zéro paquet de triche & zéro placebo :** aucun des 167 modules ne modifie les paquets de mouvement, de combat ou de portée envoyés au serveur ; tous les 167 modules disposent d'un consommateur runtime réel (parité 100 % entre `MashModules.java`, `MashEnglishCatalog.java` et `launcher/src/ui.html`).
 
 ### Synthèse des 167 modules par catégorie
@@ -19,48 +19,47 @@ MashClient applique deux principes stricts et complémentaires :
 | Catégorie | Préfixe | Total | Défaut ON | Défaut OFF | Comportement sur `mc.hypixel.net` |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **HUD** | `hud_` | **65** | 6 | 59 | 65/65 **Autorisé** (widgets d'affichage passifs 100 % locaux) |
-| **PVP** | `pvp_` | **22** | 11 | 11 | 21 **Autorisé**, 1 **Bloqué auto sur Hypixel** (`pvp_freelook`, conservé pour les autres serveurs) |
+| **PVP** | `pvp_` | **22** | 11 | 11 | 21 **Autorisé**, 1 **Débloqué — À vos risques sur Hypixel** (`pvp_freelook`, actif sans blocage client) |
 | **VISUAL** | `vis_` | **24** | 18 | 6 | 23 **Autorisé**, 1 **Adapté Hypixel** (`vis_tnt_timer` : détection auto BedWars `2.60 s`) |
 | **HYPIXEL** | `hyp_` | **12** | 6 | 6 | 1 **Spécifique Hypixel** (`hyp_autogg`), 1 **Adapté Hypixel** (`hyp_chat_tabs`), 10 **Dédié Hypixel (Autorisé)** |
 | **WORLD** | `wld_` | **16** | 11 | 5 | 16/16 **Autorisé** (fenêtre, audio, confort client, zéro altération gameplay) |
 | **ENGINE** | `eng_` | **28** | 28 | 0 | 28/28 **Autorisé** (optimisations OpenGL/Vulkan/CPU purement locales) |
-| **TOTAL** | — | **167** | **80** | **87** | **167/167 conservés** — **0 supprimé** — **1 bloqué auto sur Hypixel** |
+| **TOTAL** | — | **167** | **80** | **87** | **167/167 actifs et non bloqués** — **0 supprimé** — **1 à vos risques sur Hypixel (`pvp_freelook`)** |
 
 ### Légende des statuts Hypixel
 
 - **Autorisé** : module 100 % client-side (HUD, rendu, audio ou confort), sans aucune modification de paquets serveur ni restriction sur Hypixel.
-- **Bloqué auto sur Hypixel** : module conservé et pleinement actif hors Hypixel, mais automatiquement empêché de s'activer sur `hypixel.net` / `*.hypixel.net` pour protéger le compte contre Watchdog / modération.
+- **Débloqué — À vos risques sur Hypixel** : module pleinement actif et non bloqué par le client (y compris sur `hypixel.net` / `*.hypixel.net`), mais interdit par le règlement Hypixel — à utiliser sous votre propre responsabilité ou à désactiver avant de rejoindre Hypixel.
 - **Spécifique Hypixel** : module qui ne s'exécute que lorsque le client est connecté à `hypixel.net` / `*.hypixel.net`.
 - **Adapté Hypixel** : module actif partout avec détection et adaptation automatique dédiée à Hypixel (routage chat ou durée de mèche TNT BedWars).
 - **Dédié Hypixel (Autorisé)** : module conçu pour les lobbys, le chat ou la Tablist Hypixel (100 % local, également utilisable sur tout autre serveur).
 
 ---
 
-## 2. Restrictions & Comportements Spécifiques sur Hypixel (`hypixel.net` / `*.hypixel.net`)
+## 2. Adaptations & Comportements Spécifiques sur Hypixel (`hypixel.net` / `*.hypixel.net`)
 
 ### 2.1 Détection stricte du domaine Hypixel
 
-La détection du serveur repose exclusivement sur `ClientEventBridge.isHypixelServerAddress(rawServerIp)` (`src/main/java/dev/purefps/client/ClientEventBridge.java:258-352`) et son helper `isOnHypixel(mc)` (`ClientEventBridge.java:810-812`) :
+La détection du serveur repose exclusivement sur `ClientEventBridge.isHypixelServerAddress(rawServerIp)` (`src/main/java/dev/purefps/client/ClientEventBridge.java:258-352`), utilisée uniquement par `hyp_autogg` et `hyp_chat_tabs` :
 
 - Valide strictement `hypixel.net` ou `<label>(.<label>)*.hypixel.net` selon RFC 1123 (insensible à la casse, port optionnel `:1..65535`, point final DNS FQDN optionnel ex. `MC.HYPIXEL.NET.`).
-- Rejette systématiquement les domaines trompeurs ou malformés (`evilhypixel.net`, `hypixel.net.evil.com`, caractères de contrôle, `@`, `/`, `..`), vérifié par les tests unitaires (`PureFPSCoreTest.java:2432-2440`).
+- Rejette systématiquement les domaines trompeurs ou malformés (`evilhypixel.net`, `hypixel.net.evil.com`, caractères de contrôle, `@`, `/`, `..`), vérifié par les tests unitaires (`PureFPSCoreTest.java:2481-2491`).
 
 ### 2.2 `pvp_freelook` (Freelook / Caméra libre 360°)
 
-- **Statut :** **Conservé dans le client — Bloqué automatiquement sur Hypixel** (`ClientEventBridge.java:835-845`).
-- **Raison :** Hypixel interdit explicitement *Perspective Mod / Freelook* depuis août 2021 (avantage de vision périphérique 360° découplée de la direction de course — sanctionnable par Watchdog / modération).
-- **Impact exact :**
-  - Le module reste **100 % présent, visible et configurable** dans le menu `RSHIFT` et dans le launcher (`ON` par défaut, touche `LALT` / support `AltGr` AZERTY, mode *Maintenir* ou *Basculer*).
-  - Il fonctionne normalement sur **tous les serveurs autres qu'Hypixel** ainsi qu'en Solo.
-  - Sur `hypixel.net` / `*.hypixel.net`, toute tentative d'activation (`wantFreelook && !MashFlags.freelookActive && isOnHypixel(mc)`) est refusée, `freelookToggledOn` est immédiatement remis à `false`, la vue n'est pas basculée et un message d'information est affiché **une fois par session** dans le chat local :
-    - EN : `[MashClient] Freelook is disabled on Hypixel: the server bans for it.`
-    - FR : `[MashClient] Freelook est désactivé sur Hypixel : le serveur le sanctionne.`
-  - À la déconnexion (`resetTransientSessionState`), le drapeau `freelookBlockNoticeShown` est réinitialisé.
-- **Note documentaire :** `README.md` est aligné sur les 167 modules et le **blocage automatique actif sur Hypixel** effectif en code `v1.0.17`.
+- **Statut :** **Débloqué — À vos risques sur Hypixel** (`ClientEventBridge.java:814-863`).
+- **Comportement client :**
+  - Le module est **100 % actif et non bloqué par le client sur tous les serveurs, y compris `hypixel.net` et `*.hypixel.net`** (ainsi qu'en Solo), en mode *Maintenir* (`Hold`) comme en mode *Basculer* (`Toggle`), avec touche `LALT` et support `AltGr` AZERTY.
+  - Aucun blocage automatique, aucun reset forcé et aucun refus d'activation n'est appliqué côté client.
+  - Effet 100 % caméra locale : aucun paquet serveur de mouvement ou d'orientation n'est altéré.
+- **Avertissement règlement Hypixel :**
+  - Hypixel interdit explicitement *Perspective Mod / Freelook* depuis août 2021 (vision périphérique 360° découplée de la direction de course — susceptible d'entraîner une sanction Watchdog ou modération).
+  - **À utiliser à vos propres risques sur Hypixel.** Si vous souhaitez rester strictement conforme au règlement Hypixel, désactivez `pvp_freelook` dans le menu `RSHIFT` ou dans le launcher avant de jouer sur Hypixel.
+- **Note documentaire :** `README.md` et `docs/hypixel-modules-compatibility.md` sont alignés sur la version `v1.0.18` (167/167 modules actifs sans blocage client, avertissement explicite « À vos risques sur Hypixel » pour `pvp_freelook`).
 
 ### 2.3 `pvp_snaplook` (Snaplook / Vue arrière)
 
-- **Statut :** **Autorisé / Sans blocage** (`ClientEventBridge.java:862-875`, `OFF` par défaut, touche `V`).
+- **Statut :** **Autorisé / Sans blocage** (`ClientEventBridge.java:866-878`, `OFF` par défaut, touche `V`).
 - **Raison :** simple raccourci de maintien qui bascule temporairement `mc.gameSettings.thirdPersonView = 2` tant que la touche est pressée, puis restaure immédiatement la vue précédente au relâchement (`restoreSnaplookState`).
 - **Impact exact :** strict équivalent de la touche `F5` vanilla de Minecraft (aucune caméra libre découplée de l'orientation du joueur, aucun paquet altéré).
 
@@ -217,8 +216,8 @@ Tous les 65 widgets HUD sont rendus localement via `MashHudRenderer.java` (mises
 | 9 | `pvp_old_animations` | 1.7 Visuals / Animations 1.7 | **ON** | Autorisé | Animations visuelles 1.7 (block-hit, arc, nourriture) 100 % locales, zéro paquet `C0APacketAnimation` supplémentaire. |
 | 10 | `pvp_hitbox` | Hitboxes / Hitboxes | OFF | Autorisé | Personnalise l'apparence des boîtes `F3+B` déjà natives dans Minecraft (`ComfortModules.renderHitbox`), sans jamais agrandir les collisions. |
 | 11 | `pvp_particles_mult` | Particle Multiplier / Particules de coup | OFF | Autorisé | Multiplie localement les particules Crit/Sharpness à l'impact (`ClientEventBridge.spawnExtraHitParticles`). |
-| 12 | `pvp_freelook` | Freelook / Freelook | **ON** | **Bloqué auto sur Hypixel** | **Conservé dans le client** (touche `LALT` / `AltGr`, actif hors Hypixel). Bloqué automatiquement sur `hypixel.net` / `*.hypixel.net` (`ClientEventBridge.java:835-845`) car interdit par Hypixel/Watchdog ; affiche l'avis en chat 1×/session. |
-| 13 | `pvp_snaplook` | Snaplook / Vue arrière | OFF | Autorisé | Maintien de `thirdPersonView = 2` (touche `V`, `ClientEventBridge.java:862-875`), strict équivalent F5 vanilla, aucune caméra découplée. |
+| 12 | `pvp_freelook` | Freelook / Freelook | **ON** | **Débloqué — À vos risques sur Hypixel** | **Actif et non bloqué par le client sur tous les serveurs, y compris Hypixel** (touche `LALT` / `AltGr`, modes Hold & Toggle, `ClientEventBridge.java:814-863`). **Attention :** interdit par le règlement Hypixel depuis août 2021 — à utiliser à vos propres risques sur `hypixel.net` / `*.hypixel.net` (désactivable dans `RSHIFT` / launcher). |
+| 13 | `pvp_snaplook` | Snaplook / Vue arrière | OFF | Autorisé | Maintien de `thirdPersonView = 2` (touche `V`, `ClientEventBridge.java:866-878`), strict équivalent F5 vanilla, aucune caméra découplée. |
 | 14 | `pvp_bow_charge_tint` | Bow Charge / Jauge d'arc | **ON** | Autorisé | Jauge visuelle locale de tension d'arc sous le viseur. |
 | 15 | `pvp_damage_tint` | Damage Tint / Alerte PV bas | OFF | Autorisé | Vignette rouge locale lorsque votre vie passe sous le seuil configuré. |
 | 16 | `pvp_minimal_bobbing` | Minimal View Bobbing / Mouvement de marche réduit | **ON** | Autorisé | Stabilise le tremblement caméra en marche tout en gardant le balancement du bras. |
@@ -335,5 +334,5 @@ Tous les 28 modules moteur sont activés par défaut (`ON`), strictement dédié
 
 ## 4. Vérification de Parité
 
-- **Parité source Java (`MashModules.java` & `MashEnglishCatalog.java`) ↔ Documentation (`docs/hypixel-modules-compatibility.md`) :** **167/167 IDs exacts** (`65 HUD + 22 PVP + 24 VISUAL + 12 HYPIXEL + 16 WORLD + 28 ENGINE`), zéro module manquant, zéro doublon, zéro module supprimé.
-- **Suivi Phase 1 (`README.md`) :** mettre à jour `README.md:45` (`149` → `167 modules`) et `README.md:64` (`pvp_freelook` : refléter le blocage automatique actif sur Hypixel déjà implémenté dans `ClientEventBridge.java:835-845`).
+- **Parité source Java (`MashModules.java` & `MashEnglishCatalog.java`) ↔ Documentation (`docs/hypixel-modules-compatibility.md`) :** **167/167 IDs exacts** (`65 HUD + 22 PVP + 24 VISUAL + 12 HYPIXEL + 16 WORLD + 28 ENGINE`), zéro module manquant, zéro doublon, zéro module supprimé, zéro blocage client.
+- **Alignement `README.md` (`v1.0.18`) :** `README.md` et `docs/hypixel-modules-compatibility.md` documentent conjointement les **167 modules actifs et non bloqués** (dont `pvp_freelook` avec l'avertissement explicite **Débloqué — À vos risques sur Hypixel**).

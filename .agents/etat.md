@@ -1,8 +1,8 @@
 # État du projet (30 décembre 2026)
 
-Dernière version : **1.0.17**.
+Dernière version : **1.0.18**.
 
-## Historique récent (1.0.12 → 1.0.17)
+## Historique récent (1.0.12 → 1.0.18)
 
 - **1.0.12** : audit complet corrigé, réglages FPS au lancement (GPU dédié Windows, `options.txt` assaini, mémoire bornée), `client/ComfortModules.java`, `core/MashLog.java`, traduction anglaise launcher (`launcher/src/i18n.rs`).
 - **1.0.13** :
@@ -23,7 +23,8 @@ Dernière version : **1.0.17**.
   - **8 correctifs Audio OpenAL** : stabilisation WASAPI (`4 × 512`, stéréo `int16`, 48 kHz), suppression des coupures/underruns et des `IllegalStateException` OpenAL, rechargement Resource Packs sans perte audio (`LowLatencyAudioConfigurator.java`, `MashAudioEngine.java`, `MixinSoundManager.java`, `MixinSoundHandler.java`).
   - **HUD, ClickGUI & Resource Packs** : échelle globale du HUD (`50%–200%` + anti-chevauchement) et synchronisation du Style Visuel Global (jeu ↔ Studio HUD 16:9), ClickGUI `RSHIFT` compact, navigateur Custom Resource Packs avec recherche temps réel et sous-dossiers.
   - **Launcher & thèmes** : nouveau thème **Daylight**, vraie tête du skin joueur dans le launcher, module **Musique** intégré (Spotify / Apple Music + paroles synchronisées **LRCLIB** via `launcher/src/music.rs`).
-  - **Compatibilité Hypixel documentée** : inventaire exhaustif des 167 modules et protection automatique `pvp_freelook` sur `*.hypixel.net` dans `docs/hypixel-modules-compatibility.md`.
+  - **Compatibilité Hypixel documentée** : inventaire exhaustif des 167 modules dans `docs/hypixel-modules-compatibility.md`.
+- **1.0.18** : déblocage explicite de `pvp_freelook` sur tous les serveurs (y compris `hypixel.net` / `*.hypixel.net`, modes Hold & Toggle intacts sans aucun refus client) ; `isHypixelServerAddress` conservé pour `hyp_autogg` et `hyp_chat_tabs` ; documentation `README.md` et `docs/hypixel-modules-compatibility.md` mise à jour (`100 %` des 167 modules actifs, statut `Débloqué — À vos risques sur Hypixel` pour `pvp_freelook`).
 
 ## Où se trouve quoi
 | Sujet | Fichier (sous `src/main/java/dev/purefps/`) |

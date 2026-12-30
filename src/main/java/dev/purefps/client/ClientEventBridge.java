@@ -32,7 +32,6 @@ import net.minecraft.entity.item.EntityArmorStand;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.potion.Potion;
 import net.minecraft.potion.PotionEffect;
-import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.EnumParticleTypes;
 import net.minecraft.util.MathHelper;
 import net.minecraft.util.MovingObjectPosition;
@@ -60,8 +59,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   et interroge Freelook (Hold/Toggle + AltGr AZERTY + tolérance focus Win32) / Snaplook à chaque frame (240+ Hz)
  * - Molette Zoom : capture uniquement la molette si l'option "Zoomer avec la molette" est activée
  * - ToggleSprint (respecte fly_keep) & ToggleSneak sécurisés (désactive le sneak dès qu'un inventaire s'ouvre)
- * - Freelook 360° & Snaplook purement locaux (caméra uniquement, 0 paquet serveur altéré ; Freelook est
- *   bloqué sur Hypixel dont le règlement l'interdit)
+ * - Freelook 360° & Snaplook purement locaux (caméra uniquement, 0 paquet serveur altéré ; actifs sur
+ *   tous les serveurs, y compris Hypixel, sous la responsabilité de l'utilisateur)
  * - Particules de coup multipliées (pvp_particles_mult), trim mémoire prudent (wld_memory_cleaner, cooldown >= 30s)
  *   et mesure réelle de cadence client (TPS) ; les bordures de chunks (wld_chunk_borders) sont rendues par ComfortModules
  * - File d'attente différée AutoGG (respecte le délai configuré et se limite aux serveurs *.hypixel.net)
@@ -113,7 +112,6 @@ public final class ClientEventBridge {
     private int saveDebounceTicks = 0;
     private int memoryCheckTicks = 0;
     private long lastMemoryCleanNs = 0L;
-    private boolean freelookBlockNoticeShown = false;
 
     private static final class ToggleHold {
         private boolean heldByToggle = false;
@@ -447,7 +445,6 @@ public final class ClientEventBridge {
         saveDebounceTicks = 0;
 
         if (isDisconnect) {
-            freelookBlockNoticeShown = false;
             MashModules.saveAsyncIfDirty();
         }
     }
@@ -809,9 +806,19 @@ public final class ClientEventBridge {
         }
     }
 
-    private static boolean isOnHypixel(Minecraft mc) {
-        ServerData server = mc.getCurrentServerData();
-        return server != null && isHypixelServerAddress(server.serverIP);
+    /**
+     * Détermine si la caméra Freelook 360° doit être active pour la frame courante.
+     * Aucun blocage par adresse serveur n'est appliqué côté client (actif sur tous les serveurs,
+     * y compris Hypixel, sous la responsabilité de l'utilisateur).
+     */
+    public static boolean shouldActivateFreelook(
+            boolean inGame,
+            boolean freelookEnabled,
+            boolean toggleMode,
+            boolean toggledOn,
+            boolean keyPhysicallyDown
+    ) {
+        return inGame && freelookEnabled && (toggleMode ? toggledOn : keyPhysicallyDown);
     }
 
     private void updateCameraPerspectiveKeys(Minecraft mc) {
@@ -829,22 +836,16 @@ public final class ClientEventBridge {
         }
 
         // 1. Freelook 360° (Hold ou Toggle, support AltGr AZERTY, réactivité 0 ms sur la frame de rendu)
-        boolean wantFreelook = inGame
+        boolean freelookKeyDown = inGame
                 && MashFlags.freelookEnabled
-                && (MashFlags.freelookToggleMode
-                        ? freelookToggledOn
-                        : isFreelookKeyPhysicallyDown(MashFlags.freelookKeyCode));
-        if (wantFreelook && !MashFlags.freelookActive && isOnHypixel(mc)) {
-            wantFreelook = false;
-            freelookToggledOn = false;
-            if (!freelookBlockNoticeShown) {
-                freelookBlockNoticeShown = true;
-                mc.thePlayer.addChatMessage(new ChatComponentText("\u00a7b[MashClient]\u00a7r "
-                        + (PureFPSConfig.isEnglish()
-                        ? "Freelook is disabled on Hypixel: the server bans for it."
-                        : "Freelook est désactivé sur Hypixel : le serveur le sanctionne.")));
-            }
-        }
+                && !MashFlags.freelookToggleMode
+                && isFreelookKeyPhysicallyDown(MashFlags.freelookKeyCode);
+        boolean wantFreelook = shouldActivateFreelook(
+                inGame,
+                MashFlags.freelookEnabled,
+                MashFlags.freelookToggleMode,
+                freelookToggledOn,
+                freelookKeyDown);
 
         if (wantFreelook && !MashFlags.freelookActive) {
             if (MashFlags.snaplookActive) {

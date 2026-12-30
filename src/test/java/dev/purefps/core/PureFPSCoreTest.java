@@ -4447,4 +4447,28 @@ public class PureFPSCoreTest {
             AdaptivePerformanceTuner.setModeOverride(PureFPSConfig.adaptivePerformanceTier);
         }
     }
+
+    @Test
+    public void testFreelookAllowedOnAllServersIncludingHypixel() {
+        // La détection Hypixel reste intacte pour AutoGG et les onglets Chat Hypixel
+        assertTrue(dev.purefps.client.ClientEventBridge.isHypixelServerAddress("mc.hypixel.net"));
+        assertTrue(dev.purefps.client.ClientEventBridge.isHypixelServerAddress("hypixel.net"));
+
+        // pvp_freelook reste présent, actif côté client et sans blocage par serveur (Hold et Toggle)
+        dev.purefps.module.MashModules.ensureRegistered();
+        assertNotNull(dev.purefps.module.MashModules.MOD_FREELOOK);
+        assertEquals("pvp_freelook", dev.purefps.module.MashModules.MOD_FREELOOK.getId());
+
+        // Mode Hold (toggleMode = false)
+        assertTrue(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(true, true, false, false, true));
+        assertFalse(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(true, true, false, true, false));
+        assertFalse(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(false, true, false, false, true));
+        assertFalse(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(true, false, false, false, true));
+
+        // Mode Toggle (toggleMode = true)
+        assertTrue(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(true, true, true, true, false));
+        assertFalse(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(true, true, true, false, true));
+        assertFalse(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(false, true, true, true, false));
+        assertFalse(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(true, false, true, true, false));
+    }
 }

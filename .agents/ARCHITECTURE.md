@@ -21,7 +21,7 @@ ProjectFPS/
 └── .github/workflows/             # ci.yml (mod + launcher + Inno Setup) et release.yml
 ```
 
-> **Alignement de version** : la version courante (`1.0.17`) doit rester cohérente entre `gradle.properties` (`version=`), `PureFPSMod.VERSION`, `launcher/Cargo.toml` (`version = "..."`), et l'affichage Launcher (`ui.html`).
+> **Alignement de version** : la version courante (`1.0.18`) doit rester cohérente entre `gradle.properties` (`version=`), `PureFPSMod.VERSION`, `launcher/Cargo.toml` (`version = "..."`), et l'affichage Launcher (`ui.html`).
 
 ---
 
