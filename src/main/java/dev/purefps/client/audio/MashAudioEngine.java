@@ -80,6 +80,9 @@ public final class MashAudioEngine {
     private static int alAmbientSource = 0;
 
     private static volatile float masterVolume = 1.0F;
+    private static volatile boolean unfocusedMuted = false;
+    private static volatile boolean soundSystemLoaded = false;
+    private static volatile boolean openAlReloading = false;
     private static volatile boolean menuAmbientDesired = false;
     private static volatile boolean menuAmbientLastDispatched = false;
     private static volatile boolean alAmbientPlaying = false;
@@ -158,35 +161,132 @@ public final class MashAudioEngine {
         return clampVolume(masterVolume);
     }
 
+    public static boolean isSoundSystemLoaded() {
+        return soundSystemLoaded;
+    }
+
+    public static void setSoundSystemLoaded(boolean loaded) {
+        soundSystemLoaded = loaded;
+        if (loaded) {
+            openAlReloading = false;
+        }
+    }
+
+    public static void setOpenALReloading(boolean reloading) {
+        openAlReloading = reloading;
+        if (reloading) {
+            soundSystemLoaded = false;
+        }
+    }
+
+    public static boolean isUnfocusedMuted() {
+        return unfocusedMuted;
+    }
+
+    private static boolean isEffectivelyMuted() {
+        return unfocusedMuted || getMasterVolume() <= 0.0F;
+    }
+
+    private static float getEffectiveFallbackVolume() {
+        return unfocusedMuted ? 0.0F : getMasterVolume();
+    }
+
+    private static Object resolveOpenAlSyncLock() {
+        try {
+            Object lock = paulscode.sound.SoundSystemConfig.THREAD_SYNC;
+            if (lock != null) {
+                return lock;
+            }
+        } catch (Exception | LinkageError ignored) {
+        }
+        return OPENAL_LOCK;
+    }
+
+    private static void drainAlErrorsQuietly() {
+        try {
+            for (int i = 0; i < 8; i++) {
+                if (AL10.alGetError() == AL10.AL_NO_ERROR) {
+                    break;
+                }
+            }
+        } catch (Exception | LinkageError ignored) {
+        }
+    }
+
+    /**
+     * Coupe ou rétablit proprement MashAudioEngine lors de la perte/reprise de focus fenêtre,
+     * sans altérer le masterVolume stocké ni les paramètres Minecraft.
+     */
+    public static void setUnfocusedMuted(boolean muted) {
+        boolean prev = unfocusedMuted;
+        unfocusedMuted = muted;
+        if (prev == muted) {
+            return;
+        }
+        syncActiveSourceGains();
+    }
+
     public static void setMasterVolume(float volume) {
+        float prev = masterVolume;
         float clamped = clampVolume(volume);
         masterVolume = clamped;
-        synchronized (OPENAL_LOCK) {
-            if (isOpenALReady()) {
-                if (alAmbientSource != 0) {
-                    try {
-                        if (AL10.alIsSource(alAmbientSource)) {
-                            AL10.alSourcef(alAmbientSource, AL10.AL_GAIN, clamped);
-                        }
-                    } catch (Exception | LinkageError ignored) {
-                    }
+        boolean muteEdge = (prev <= 0.0F) != (clamped <= 0.0F);
+        if (muteEdge) {
+            syncActiveSourceGains();
+        } else {
+            // Sur OpenAL, AL_LISTENER.AL_GAIN applique déjà masterVolume linéairement (pas de double masterVolume²).
+            // Seul le repli JavaSound a besoin d'une mise à jour continue du gain linéaire.
+            float fallbackVol = getEffectiveFallbackVolume();
+            synchronized (FALLBACK_CLIP_LOCK) {
+                applyClipGainQuietly(activeAmbientClip, fallbackVol);
+                for (Clip c : ACTIVE_FALLBACK_ONESHOTS) {
+                    applyClipGainQuietly(c, fallbackVol);
                 }
-                for (int i = 0; i < UI_SOURCE_POOL_SIZE; i++) {
-                    int src = alUiSources[i];
-                    if (src != 0) {
+            }
+        }
+    }
+
+    private static void syncActiveSourceGains() {
+        float openAlSourceGain = isEffectivelyMuted() ? 0.0F : 1.0F;
+        if (isOpenALReady()) {
+            synchronized (resolveOpenAlSyncLock()) {
+                synchronized (OPENAL_LOCK) {
+                    if (isOpenALReady()) {
+                        drainAlErrorsQuietly();
                         try {
-                            if (AL10.alIsSource(src)
-                                    && AL10.alGetSourcei(src, AL10.AL_SOURCE_STATE) == AL10.AL_PLAYING) {
-                                AL10.alSourcef(src, AL10.AL_GAIN, clamped);
+                            if (alAmbientSource != 0) {
+                                try {
+                                    if (AL10.alIsSource(alAmbientSource)) {
+                                        AL10.alSourcef(alAmbientSource, AL10.AL_GAIN, openAlSourceGain);
+                                    }
+                                } catch (Exception | LinkageError ignored) {
+                                }
                             }
-                        } catch (Exception | LinkageError ignored) {
+                            for (int i = 0; i < UI_SOURCE_POOL_SIZE; i++) {
+                                int src = alUiSources[i];
+                                if (src != 0) {
+                                    try {
+                                        if (AL10.alIsSource(src)
+                                                && AL10.alGetSourcei(src, AL10.AL_SOURCE_STATE) == AL10.AL_PLAYING) {
+                                            AL10.alSourcef(src, AL10.AL_GAIN, openAlSourceGain);
+                                        }
+                                    } catch (Exception | LinkageError ignored) {
+                                    }
+                                }
+                            }
+                        } finally {
+                            drainAlErrorsQuietly();
                         }
                     }
                 }
             }
         }
+        float fallbackVol = getEffectiveFallbackVolume();
         synchronized (FALLBACK_CLIP_LOCK) {
-            applyClipGainQuietly(activeAmbientClip, clamped);
+            applyClipGainQuietly(activeAmbientClip, fallbackVol);
+            for (Clip c : ACTIVE_FALLBACK_ONESHOTS) {
+                applyClipGainQuietly(c, fallbackVol);
+            }
         }
     }
 
@@ -224,8 +324,8 @@ public final class MashAudioEngine {
     }
 
     /**
-     * Arrêt propre complet du moteur audio (fermeture du client) : libère OpenAL, toutes les
-     * lignes JavaSound actives et interrompt le thread worker.
+     * Arrêt propre complet du moteur audio (fermeture du client) : idempotent, libère OpenAL,
+     * toutes les lignes JavaSound actives et interrompt les executors audio.
      */
     public static void shutdown() {
         if (!SHUTTING_DOWN.compareAndSet(false, true)) {
@@ -233,12 +333,15 @@ public final class MashAudioEngine {
         }
         menuAmbientDesired = false;
         menuAmbientLastDispatched = false;
+        unfocusedMuted = false;
+        openAlReloading = true;
         onOpenALUnloading();
         closeAllFallbackClips();
         AUDIO_EXEC.shutdownNow();
+        LowLatencyAudioConfigurator.shutdown();
     }
 
-    private static boolean isOpenALReady() {
+    private static boolean isOpenALContextAlive() {
         try {
             return AL.isCreated() && AL.getContext() != null;
         } catch (Exception | LinkageError ignored) {
@@ -246,8 +349,18 @@ public final class MashAudioEngine {
         }
     }
 
+    private static boolean isOpenALReady() {
+        if (SHUTTING_DOWN.get() || !soundSystemLoaded || openAlReloading) {
+            return false;
+        }
+        return isOpenALContextAlive();
+    }
+
     private static boolean isAmbientAudioAllowed() {
-        return PureFPSConfig.enabled && PureFPSConfig.sfxEnabled && PureFPSConfig.blackHoleMenuSound && getMasterVolume() > 0.0F;
+        return PureFPSConfig.enabled
+                && PureFPSConfig.sfxEnabled
+                && PureFPSConfig.blackHoleMenuSound
+                && !isEffectivelyMuted();
     }
 
     private static void deleteSourceQuietly(int src) {
@@ -269,30 +382,39 @@ public final class MashAudioEngine {
      * afin de purger proprement les identifiants de tampons et sources OpenAL avant AL.destroy().
      */
     public static void onOpenALUnloading() {
-        synchronized (OPENAL_LOCK) {
-            if (isOpenALReady()) {
-                for (int i = 0; i < UI_SOURCE_POOL_SIZE; i++) {
-                    deleteSourceQuietly(alUiSources[i]);
-                }
-                deleteSourceQuietly(alAmbientSource);
-                for (int i = 0; i < CLIP_COUNT; i++) {
-                    int buf = alBuffers[i];
-                    if (buf != 0) {
-                        try {
-                            if (AL10.alIsBuffer(buf)) {
-                                AL10.alDeleteBuffers(buf);
-                            }
-                        } catch (Exception | LinkageError ignored) {
+        soundSystemLoaded = false;
+        synchronized (resolveOpenAlSyncLock()) {
+            synchronized (OPENAL_LOCK) {
+                soundSystemLoaded = false;
+                if (isOpenALContextAlive()) {
+                    drainAlErrorsQuietly();
+                    try {
+                        for (int i = 0; i < UI_SOURCE_POOL_SIZE; i++) {
+                            deleteSourceQuietly(alUiSources[i]);
                         }
+                        deleteSourceQuietly(alAmbientSource);
+                        for (int i = 0; i < CLIP_COUNT; i++) {
+                            int buf = alBuffers[i];
+                            if (buf != 0) {
+                                try {
+                                    if (AL10.alIsBuffer(buf)) {
+                                        AL10.alDeleteBuffers(buf);
+                                    }
+                                } catch (Exception | LinkageError ignored) {
+                                }
+                            }
+                        }
+                    } finally {
+                        drainAlErrorsQuietly();
                     }
                 }
+                Arrays.fill(alUiSources, 0);
+                Arrays.fill(alBuffers, 0);
+                alAmbientSource = 0;
+                alUiRoundRobin = 0;
+                alAmbientPlaying = false;
+                menuAmbientLastDispatched = false;
             }
-            Arrays.fill(alUiSources, 0);
-            Arrays.fill(alBuffers, 0);
-            alAmbientSource = 0;
-            alUiRoundRobin = 0;
-            alAmbientPlaying = false;
-            menuAmbientLastDispatched = false;
         }
         closeAllFallbackClips();
     }
@@ -370,14 +492,22 @@ public final class MashAudioEngine {
     }
 
     private static void stopOpenALAmbientImmediate() {
-        synchronized (OPENAL_LOCK) {
-            alAmbientPlaying = false;
-            if (alAmbientSource != 0 && isOpenALReady()) {
-                try {
-                    if (AL10.alIsSource(alAmbientSource)) {
-                        AL10.alSourceStop(alAmbientSource);
+        if (!alAmbientPlaying && alAmbientSource == 0) {
+            return;
+        }
+        synchronized (resolveOpenAlSyncLock()) {
+            synchronized (OPENAL_LOCK) {
+                alAmbientPlaying = false;
+                if (alAmbientSource != 0 && isOpenALReady()) {
+                    drainAlErrorsQuietly();
+                    try {
+                        if (AL10.alIsSource(alAmbientSource)) {
+                            AL10.alSourceStop(alAmbientSource);
+                        }
+                    } catch (Exception | LinkageError ignored) {
+                    } finally {
+                        drainAlErrorsQuietly();
                     }
-                } catch (Exception | LinkageError ignored) {
                 }
             }
         }
@@ -466,7 +596,7 @@ public final class MashAudioEngine {
         }
         synchronized (FALLBACK_CLIP_LOCK) {
             if (activeAmbientClip != null && activeAmbientClip.isOpen() && activeAmbientClip.isRunning()) {
-                applyClipGainQuietly(activeAmbientClip, masterVolume);
+                applyClipGainQuietly(activeAmbientClip, getEffectiveFallbackVolume());
                 return;
             }
         }
@@ -475,7 +605,7 @@ public final class MashAudioEngine {
         try {
             clip = AudioSystem.getClip();
             clip.open(STEREO_16, data, 0, data.length);
-            applyClipGainQuietly(clip, masterVolume);
+            applyClipGainQuietly(clip, getEffectiveFallbackVolume());
             synchronized (FALLBACK_CLIP_LOCK) {
                 if (SHUTTING_DOWN.get() || !menuAmbientDesired || !isAmbientAudioAllowed() || isOpenALReady()) {
                     closeClipQuietly(clip);
@@ -492,52 +622,54 @@ public final class MashAudioEngine {
     }
 
     private static boolean startOpenALAmbientImmediate(byte[] pcm) {
-        if (pcm == null || pcm.length == 0 || SHUTTING_DOWN.get()) {
+        if (pcm == null || pcm.length == 0 || SHUTTING_DOWN.get() || isEffectivelyMuted()) {
             return false;
         }
-        float gain = getMasterVolume();
-        if (gain <= 0.0F) {
-            return false;
-        }
-        synchronized (OPENAL_LOCK) {
-            if (!isOpenALReady()) {
-                alAmbientPlaying = false;
-                return false;
-            }
-            try {
-                int buf = ensureOpenALBufferLocked(CLIP_AMBIENT_LOOP, pcm);
-                if (buf == 0) {
+        synchronized (resolveOpenAlSyncLock()) {
+            synchronized (OPENAL_LOCK) {
+                if (!isOpenALReady() || isEffectivelyMuted()) {
                     alAmbientPlaying = false;
                     return false;
                 }
-                if (alAmbientSource == 0 || !AL10.alIsSource(alAmbientSource)) {
-                    alAmbientSource = AL10.alGenSources();
-                    if (alAmbientSource == 0) {
+                drainAlErrorsQuietly();
+                try {
+                    int buf = ensureOpenALBufferLocked(CLIP_AMBIENT_LOOP, pcm);
+                    if (buf == 0) {
                         alAmbientPlaying = false;
                         return false;
                     }
-                    configure2DSourceLocked(alAmbientSource, true);
-                }
-                AL10.alSourcef(alAmbientSource, AL10.AL_GAIN, gain);
-                if (AL10.alGetSourcei(alAmbientSource, AL10.AL_SOURCE_STATE) == AL10.AL_PLAYING) {
+                    if (alAmbientSource == 0 || !AL10.alIsSource(alAmbientSource)) {
+                        alAmbientSource = AL10.alGenSources();
+                        if (alAmbientSource == 0) {
+                            alAmbientPlaying = false;
+                            return false;
+                        }
+                        configure2DSourceLocked(alAmbientSource, true);
+                    }
+                    // AL_LISTENER.AL_GAIN applique déjà masterVolume linéairement : source à 1.0F (pas de masterVolume²)
+                    AL10.alSourcef(alAmbientSource, AL10.AL_GAIN, 1.0F);
+                    if (AL10.alGetSourcei(alAmbientSource, AL10.AL_SOURCE_STATE) == AL10.AL_PLAYING) {
+                        alAmbientPlaying = true;
+                        return true;
+                    }
+                    AL10.alSourceStop(alAmbientSource);
+                    AL10.alSourcei(alAmbientSource, AL10.AL_BUFFER, buf);
+                    AL10.alSourcei(alAmbientSource, AL10.AL_LOOPING, AL10.AL_TRUE);
+                    AL10.alSourcePlay(alAmbientSource);
                     alAmbientPlaying = true;
                     return true;
+                } catch (Exception | LinkageError ignored) {
+                    alAmbientPlaying = false;
+                    return false;
+                } finally {
+                    drainAlErrorsQuietly();
                 }
-                AL10.alSourceStop(alAmbientSource);
-                AL10.alSourcei(alAmbientSource, AL10.AL_BUFFER, buf);
-                AL10.alSourcei(alAmbientSource, AL10.AL_LOOPING, AL10.AL_TRUE);
-                AL10.alSourcePlay(alAmbientSource);
-                alAmbientPlaying = true;
-                return true;
-            } catch (Exception | LinkageError ignored) {
-                alAmbientPlaying = false;
-                return false;
             }
         }
     }
 
     private static void playOneShot(final int clipIdx) {
-        if (SHUTTING_DOWN.get() || !PureFPSConfig.sfxEnabled || getMasterVolume() <= 0.0F) {
+        if (SHUTTING_DOWN.get() || !PureFPSConfig.sfxEnabled || isEffectivelyMuted()) {
             return;
         }
         if (clipIdx < 0 || clipIdx >= CLIP_COUNT) {
@@ -567,7 +699,7 @@ public final class MashAudioEngine {
                 || !PureFPSConfig.enabled
                 || !PureFPSConfig.sfxEnabled
                 || !PureFPSConfig.blackHoleMenuSound
-                || getMasterVolume() <= 0.0F) {
+                || isEffectivelyMuted()) {
             return;
         }
         if (!EMERGENCE_PLAYED.compareAndSet(false, true)) {
@@ -577,7 +709,7 @@ public final class MashAudioEngine {
     }
 
     public static void playHover() {
-        if (SHUTTING_DOWN.get() || !PureFPSConfig.sfxEnabled || getMasterVolume() <= 0.0F) {
+        if (SHUTTING_DOWN.get() || !PureFPSConfig.sfxEnabled || isEffectivelyMuted()) {
             return;
         }
         long now = System.nanoTime();
@@ -654,7 +786,7 @@ public final class MashAudioEngine {
     }
 
     private static void dispatchOneShotAfterBake(int clipIdx, byte[] pcm) {
-        if (SHUTTING_DOWN.get() || pcm == null || pcm.length == 0 || !PureFPSConfig.sfxEnabled || getMasterVolume() <= 0.0F) {
+        if (SHUTTING_DOWN.get() || pcm == null || pcm.length == 0 || !PureFPSConfig.sfxEnabled || isEffectivelyMuted()) {
             return;
         }
         if (clipIdx == CLIP_EMERGENCE && (!PureFPSConfig.enabled || !PureFPSConfig.blackHoleMenuSound)) {
@@ -662,6 +794,10 @@ public final class MashAudioEngine {
         }
         if (isOpenALReady()) {
             playOpenALOneShotImmediate(clipIdx, pcm);
+            return;
+        }
+        // Ne pas ouvrir de ligne JavaSound parasite pendant un rechargement OpenAL en cours
+        if (openAlReloading) {
             return;
         }
         playFallbackJavaSoundNow(pcm);
@@ -677,39 +813,47 @@ public final class MashAudioEngine {
         if (clipIdx == CLIP_EMERGENCE && (!PureFPSConfig.enabled || !PureFPSConfig.blackHoleMenuSound)) {
             return true;
         }
-        float gain = getMasterVolume();
-        if (gain <= 0.0F) {
+        if (isEffectivelyMuted()) {
             return true;
         }
-        synchronized (OPENAL_LOCK) {
-            if (!isOpenALReady()) {
-                return false;
-            }
-            try {
-                int buf = ensureOpenALBufferLocked(clipIdx, pcm);
-                if (buf == 0) {
+        synchronized (resolveOpenAlSyncLock()) {
+            synchronized (OPENAL_LOCK) {
+                if (!isOpenALReady()) {
                     return false;
                 }
-                int src = acquireUiSourceLocked();
-                if (src == 0) {
+                if (isEffectivelyMuted()) {
+                    return true;
+                }
+                drainAlErrorsQuietly();
+                try {
+                    int buf = ensureOpenALBufferLocked(clipIdx, pcm);
+                    if (buf == 0) {
+                        return false;
+                    }
+                    int src = acquireUiSourceLocked();
+                    if (src == 0) {
+                        return false;
+                    }
+                    float pitch = 1.0F;
+                    // AL_LISTENER.AL_GAIN applique déjà masterVolume linéairement : ne pas remultiplier (zéro masterVolume²)
+                    float effectiveGain = 1.0F;
+                    if (clipIdx != CLIP_EMERGENCE && clipIdx != CLIP_AMBIENT_LOOP) {
+                        ThreadLocalRandom tlr = ThreadLocalRandom.current();
+                        pitch = 0.975F + tlr.nextFloat() * 0.050F; // Humanisation organique ±2.5 %
+                        effectiveGain = 0.95F + tlr.nextFloat() * 0.05F;
+                    }
+                    AL10.alSourceStop(src);
+                    AL10.alSourcei(src, AL10.AL_BUFFER, buf);
+                    AL10.alSourcei(src, AL10.AL_LOOPING, AL10.AL_FALSE);
+                    AL10.alSourcef(src, AL10.AL_PITCH, pitch);
+                    AL10.alSourcef(src, AL10.AL_GAIN, effectiveGain);
+                    AL10.alSourcePlay(src);
+                    return true;
+                } catch (Exception | LinkageError ignored) {
                     return false;
+                } finally {
+                    drainAlErrorsQuietly();
                 }
-                float pitch = 1.0F;
-                float effectiveGain = gain;
-                if (clipIdx != CLIP_EMERGENCE && clipIdx != CLIP_AMBIENT_LOOP) {
-                    ThreadLocalRandom tlr = ThreadLocalRandom.current();
-                    pitch = 0.975F + tlr.nextFloat() * 0.050F; // Humanisation organique ±2.5 %
-                    effectiveGain = gain * (0.95F + tlr.nextFloat() * 0.05F);
-                }
-                AL10.alSourceStop(src);
-                AL10.alSourcei(src, AL10.AL_BUFFER, buf);
-                AL10.alSourcei(src, AL10.AL_LOOPING, AL10.AL_FALSE);
-                AL10.alSourcef(src, AL10.AL_PITCH, pitch);
-                AL10.alSourcef(src, AL10.AL_GAIN, effectiveGain);
-                AL10.alSourcePlay(src);
-                return true;
-            } catch (Exception | LinkageError ignored) {
-                return false;
             }
         }
     }
@@ -772,14 +916,14 @@ public final class MashAudioEngine {
         AL10.alSource3f(src, AL10.AL_POSITION, 0.0F, 0.0F, 0.0F);
         AL10.alSource3f(src, AL10.AL_VELOCITY, 0.0F, 0.0F, 0.0F);
         AL10.alSourcef(src, AL10.AL_ROLLOFF_FACTOR, 0.0F);
-        AL10.alSourcef(src, AL10.AL_GAIN, getMasterVolume());
+        AL10.alSourcef(src, AL10.AL_GAIN, isEffectivelyMuted() ? 0.0F : 1.0F);
         AL10.alSourcef(src, AL10.AL_PITCH, 1.0F);
         AL10.alSourcei(src, AL10.AL_LOOPING, loop ? AL10.AL_TRUE : AL10.AL_FALSE);
     }
 
     private static void playFallbackJavaSoundNow(byte[] pcm) {
         if (SHUTTING_DOWN.get() || pcm == null || pcm.length == 0 || !PureFPSConfig.sfxEnabled
-                || getMasterVolume() <= 0.0F || !isFallbackAudioAvailable()) {
+                || isEffectivelyMuted() || !isFallbackAudioAvailable()) {
             return;
         }
         Clip evicted = null;
@@ -810,7 +954,7 @@ public final class MashAudioEngine {
                 }
             });
             c.open(STEREO_16, pcm, 0, pcm.length);
-            applyClipGainQuietly(c, masterVolume);
+            applyClipGainQuietly(c, getEffectiveFallbackVolume());
             synchronized (FALLBACK_CLIP_LOCK) {
                 if (SHUTTING_DOWN.get()) {
                     closeClipQuietly(c);

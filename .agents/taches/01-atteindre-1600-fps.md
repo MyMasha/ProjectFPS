@@ -14,6 +14,8 @@ Vitres, glace et eau groupées (`core/TranslucentBatch.java`, 1.0.15) : toute la
 
 F3 affiche une deuxième ligne, `[Monde]`, qui détaille terrain, vitres/eau, entités, ciel et visibilité.
 
+Optimisations RD=16 360° & mouvement (1.0.17) : correctifs mouvement F1/F2/F3, `AdaptivePerformanceTuner`, `NametagBillboardEngine`, `ParticleBatcher` et optimisations terrain/entités/tuiles. Mesuré sur le PC de référence (lobby BedWars Hypixel, OpenGL sans bordure) : **1784.86 FPS** à RD=8 et **1773.60 FPS** à RD=16 (rotation 360° tout visible) — objectif des 1600 FPS dépassé.
+
 ## Étape suivante
 Relever la ligne `[Monde]` dans le lobby de référence, puis traiter le poste le plus haut. Pistes repérées : `glUseProgram` est rappelé entre les couches opaques du terrain ; `enableStandardItemLighting` renvoie la position des lampes plusieurs fois par image.
 

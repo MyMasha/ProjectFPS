@@ -34,21 +34,22 @@ Les binaires précompilés sont publiés dans les [**GitHub Releases**](https://
 
 ### Moteur et performances (`1.8.9`)
 - **Pipeline OpenGL haute fréquence** : arènes régionales GPU indexées (`RegionLayerArena` + `GL14.glMultiDrawArrays` / EBO partagé `GL_TRIANGLES`), *NVIDIA Threaded Optimization* sans `SharedDrawable`, copie FBO opaque matérielle `GL30.glBlitFramebuffer`, batching de police Ring VBO + VAO (`FastFontBatcher`), ordonnanceur de chunks différé sans verrou (`SmartChunkUpdateScheduler`) et pools zéro-allocation.
+- **Profil Matériel Adaptatif Multi-PC (`Auto / Low / Mid / High`)** : adapte automatiquement les threads de chunks, le budget GPU et le culling au matériel détecté (ou au palier choisi dans le launcher et en jeu, synchronisé via `adaptivePerformanceTier`).
 - **Mode `1.8.9 PureFPS Vulkan (BÊTA)`** : traduction OpenGL -> Vulkan via **Mesa3D 26.3.0 Zink** (`dist/mashclient-vulkan-zink-win64.zip`, `opengl32.dll`, SHA-256 vérifié en mode *fail-closed*) avec isolation JRE Windows DotLocal (`javaw.exe.local`) et swapchain opaque (`Alpha = 1.0`).
 - **Plein écran sans bordure exact (`F11`)** : résolution native exacte du moniteur pour bénéficier des performances plein écran tout en gardant un `Alt+Tab` instantané sans écran noir.
+- **Audio OpenAL Soft WASAPI stabilisé (`4 × 512`, stéréo `int16`, 48 kHz)** : élimine les micro-coupures (*underruns*) et grésillements tout en préservant le rechargement rapide des Resource Packs sans coupure audio, avec recherche temps réel et navigation dans les sous-dossiers.
 - Déchargement intérieur des îles (*Island Core Culling*), culling frustum P-vertex sur les chunks, entités, coffres, panneaux et *Item Frames* compilés en VBO.
-- **Rechargement rapide des Resource Packs** sans coupure audio OpenAL, avec recherche temps réel et navigation dans les sous-dossiers.
 - **Captures d'écran `F2` asynchrones** hors thread de rendu avec actions `[Ouvrir]` / `[Copier]` dans le chat.
 - **Reconnexion rapide** (*Dernier serveur* et bouton *Reconnecter* sur l'écran de déconnexion) et limiteur FPS automatique hors focus.
 
 ### Modules et configuration (`RSHIFT` & Launcher)
-- **149 modules** répartis en 6 catégories : *HUD*, *PvP*, *Visuel*, *Hypixel*, *Monde* et *FPS* (`TNT Timer`, `Armor Status`, `Toggle Sprint`, `Custom Crosshair`, `Time Changer`, `Zoom`, `AutoGG` restreint à `*.hypixel.net` avec délai configurable, etc.).
-- **Recherche bilingue FR / EN** dans le menu `RSHIFT` et dans le launcher.
-- **Studio HUD visuel 16:9** dans le launcher et en jeu, avec profils nommés et **Import / Export `.json`**.
+- **167 modules réels (100 % conservés, zéro placebo)** répartis en 6 catégories : *HUD* (65), *PvP* (22), *Visuel* (24), *Hypixel* (12), *Monde* (16) et *FPS/Engine* (28) (`TNT Timer` auto BedWars `2.60 s` / Vanilla `4.0 s`, `Armor Status`, `Toggle Sprint`, `Custom Crosshair`, `Time Changer`, `Zoom`, `AutoGG` restreint à `*.hypixel.net` avec délai configurable, etc.). Voir l'inventaire complet et la compatibilité serveur dans [`docs/hypixel-modules-compatibility.md`](docs/hypixel-modules-compatibility.md).
+- **Échelle globale du HUD (`50%–200%` + anti-chevauchement)** et **Style Visuel Global partagé** (fond, opacité, bordure, épaisseur, arrondi, ombre, couleurs liées au thème actif ou personnalisées, bouton 1-clic *Appliquer à tous les modules*) synchronisés entre le jeu et le **Studio HUD visuel 16:9** du launcher.
+- **Recherche bilingue FR / EN** dans le menu `RSHIFT` et dans le launcher, avec profils nommés et **Import / Export `.json`**.
 
 ### Launcher Windows (`MashClient.exe`)
 - **Sélecteur d'instance** dans le dock inférieur : bascule entre **`1.8.9 PureFPS`** (OpenGL) et **`1.8.9 PureFPS Vulkan (BÊTA)`**.
-- **Allocation mémoire Java jusqu'à `64 Go`** avec profil G1GC et compilateur JIT HotSpot C2.
+- **Allocation mémoire Java jusqu'à `64 Go`** avec profil G1GC, compilateur JIT HotSpot C2 et sélecteur de **Profil Matériel Adaptatif (`Auto / Low / Mid / High`)**.
 - **Serveurs rapides** : connexion directe au lancement vers *Hypixel*, *Minemen Club* ou vos propres serveurs favoris.
 - **Gestionnaire & Importation de Mods tiers (`.jar`)** avec activation/désactivation individuelle et détection de crash.
 - **Multi-comptes Microsoft OAuth2** (*Device Code Flow*, jetons chiffrés au repos par **Windows DPAPI**). Conformément à l'EULA Mojang, le **mode hors-ligne** est verrouillé par défaut et ne se débloque qu'après l'authentification d'au moins un compte Microsoft possédant une licence **Minecraft: Java Edition** valide.
@@ -61,7 +62,7 @@ Les binaires précompilés sont publiés dans les [**GitHub Releases**](https://
 
 - **Exécutable Windows non signé (SmartScreen)** : `MashClient.exe` n'est pas signé par un certificat commercial EV. Windows Defender SmartScreen peut afficher un avertissement au premier lancement. Vous pouvez vérifier l'empreinte `SHA256SUMS.txt` de chaque release ou compiler directement depuis les sources ci-dessous.
 - **Mode Vulkan Bêta (Mesa3D Zink) & Screenshare PvP** : le mode Vulkan Bêta utilise une redirection DLL locale Windows (`javaw.exe.local` + `opengl32.dll` Mesa3D 26.3.0 Zink, SHA-256 `d3f71e2ef11c032a6d7b507ee2f6bab6ca3fb20543944af70982fc24b92604cb`) et un patch en mémoire de la table d'imports PE64/IAT (`VulkanBackendHelper.java`) afin de diriger LWJGL 2 vers Zink. Ce mécanisme bas niveau peut déclencher des alertes sur des outils de *screenshare* PvP stricts ; utilisez le mode **OpenGL standard** (`1.8.9 PureFPS`) si vous participez à des ligues ou serveurs imposant un contrôle screenshare.
-- **Module Freelook 360° (`pvp_freelook`)** : **à utiliser à vos risques et périls** sur les serveurs qui restreignent la caméra libre 360° (comme Hypixel, qui a interdit Perspective Mod / Freelook en août 2021). Ce module est désactivable à tout moment depuis le menu `RSHIFT` ou le launcher.
+- **Compatibilité Hypixel & Module Freelook 360° (`pvp_freelook`)** : **100 % des 167 modules sont conservés** dans MashClient (aucun module supprimé ni masqué). Afin de protéger automatiquement votre compte vis-à-vis du règlement Hypixel / Watchdog (qui interdit *Perspective Mod / Freelook* depuis août 2021), **`Freelook` (`pvp_freelook`) reste pleinement utilisable sur les autres serveurs mais est bloqué automatiquement dès que vous rejoignez `hypixel.net` ou `*.hypixel.net`** (avec avertissement explicite dans le chat). Consultez le détail complet module par module dans [`docs/hypixel-modules-compatibility.md`](docs/hypixel-modules-compatibility.md).
 - **Licences tierces** : voir [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) pour les notices complètes (Mesa3D MIT, Berkeley SoftFloat BSD-3-Clause, SpongeMixin MIT, WebView2 SDK, crates Rust et extraits GLSL).
 
 ---

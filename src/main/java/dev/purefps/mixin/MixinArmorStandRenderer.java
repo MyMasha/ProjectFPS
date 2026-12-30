@@ -2,10 +2,14 @@ package dev.purefps.mixin;
 
 import com.mojang.authlib.GameProfile;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.FastFontCaches;
 import dev.purefps.core.FastNametagRenderer;
 import dev.purefps.core.FastSkullCache;
+import dev.purefps.core.GlStateCache;
+import dev.purefps.core.StaticSkullVbo;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.model.ModelArmorStand;
 import net.minecraft.client.model.ModelBase;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
@@ -24,114 +28,58 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTUtil;
 import net.minecraft.tileentity.TileEntitySkull;
 import net.minecraft.util.EnumFacing;
+import net.minecraft.util.ResourceLocation;
 import net.minecraft.util.Rotations;
 import net.minecraft.util.StringUtils;
-import net.minecraftforge.client.event.RenderLivingEvent;
-import net.minecraftforge.common.MinecraftForge;
-import net.minecraftforge.fml.common.eventhandler.EventBus;
-import net.minecraftforge.fml.common.eventhandler.ListenerList;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 
-import java.lang.reflect.Field;
-
 /**
  * Court-circuite 100 % des ArmorStands marqueurs vides (sans nom ni équipement),
- * 95 % du pipeline Modèle/Layers pour les hologrammes de texte Hypixel, et
- * court-circuite ModelArmorStand/setDoRenderBrightness/LayerBipedArmor/LayerHeldItem/LayerArrow
- * pour les ArmorStands invisibles portant uniquement un objet en tête (inv[0..3] == null && inv[4] != null),
- * tout en vérifiant zéro-allocation qu'aucun listener Forge RenderLivingEvent/Specials n'est enregistré.
+ * 95 % du pipeline Modèle/Layers pour les hologrammes de texte Hypixel,
+ * regroupe les crânes sur ArmorStands invisibles ET les ArmorStands visibles nus (avec cache de pose statique)
+ * dans la passe multi-entités {@link EntityModelBatcher} (0 VAO bind/flush par ArmorStand),
+ * en exploitant {@link EntityModelBatcher.ArmorStandStateCache} O(1) et le cache 1x/frame des listeners Forge.
  */
 @Mixin(ArmorStandRenderer.class)
 @SuppressWarnings({"rawtypes", "unchecked"})
 public abstract class MixinArmorStandRenderer extends RendererLivingEntity {
-
-    @Unique
-    private static int purefps$eventBusId = -2;
-
-    @Unique
-    private static ListenerList purefps$specialsPreList = null;
-
-    @Unique
-    private static ListenerList purefps$specialsPostList = null;
-
-    @Unique
-    private static ListenerList purefps$livingPreList = null;
-
-    @Unique
-    private static ListenerList purefps$livingPostList = null;
 
     protected MixinArmorStandRenderer(RenderManager renderManagerIn, ModelBase modelBaseIn, float shadowSizeIn) {
         super(renderManagerIn, modelBaseIn, shadowSizeIn);
     }
 
     @Unique
-    private static int purefps$resolveEventBusId() {
-        int id = purefps$eventBusId;
-        if (id != -2) {
-            return id;
-        }
-        try {
-            Field f = EventBus.class.getDeclaredField("busID");
-            f.setAccessible(true);
-            id = f.getInt(MinecraftForge.EVENT_BUS);
-        } catch (Throwable ignored) {
-            id = -1;
-        }
-        purefps$eventBusId = id;
-        return id;
-    }
-
-    @Unique
     private static boolean purefps$hasSpecialsListeners() {
-        int busId = purefps$resolveEventBusId();
-        if (busId < 0) {
-            return true;
-        }
-        try {
-            ListenerList pre = purefps$specialsPreList;
-            if (pre == null) {
-                pre = new RenderLivingEvent.Specials.Pre<EntityLivingBase>(null, null, 0.0D, 0.0D, 0.0D).getListenerList();
-                purefps$specialsPreList = pre;
-            }
-            if (pre.getListeners(busId).length > 0) {
-                return true;
-            }
-            ListenerList post = purefps$specialsPostList;
-            if (post == null) {
-                post = new RenderLivingEvent.Specials.Post<EntityLivingBase>(null, null, 0.0D, 0.0D, 0.0D).getListenerList();
-                purefps$specialsPostList = post;
-            }
-            return post.getListeners(busId).length > 0;
-        } catch (Throwable ignored) {
-            return true;
-        }
+        return FastNametagRenderer.hasCachedForgeSpecialsListeners();
     }
 
     @Unique
     private static boolean purefps$hasLivingListeners() {
-        int busId = purefps$resolveEventBusId();
-        if (busId < 0) {
-            return true;
+        return FastNametagRenderer.hasCachedForgeLivingListeners();
+    }
+
+    @Unique
+    private static GameProfile purefps$resolveHeadSkullProfile(ItemStack headStack) {
+        if (headStack == null || !headStack.hasTagCompound()) {
+            return null;
         }
-        try {
-            ListenerList pre = purefps$livingPreList;
-            if (pre == null) {
-                pre = new RenderLivingEvent.Pre<EntityLivingBase>(null, null, 0.0D, 0.0D, 0.0D).getListenerList();
-                purefps$livingPreList = pre;
-            }
-            if (pre.getListeners(busId).length > 0) {
-                return true;
-            }
-            ListenerList post = purefps$livingPostList;
-            if (post == null) {
-                post = new RenderLivingEvent.Post<EntityLivingBase>(null, null, 0.0D, 0.0D, 0.0D).getListenerList();
-                purefps$livingPostList = post;
-            }
-            return post.getListeners(busId).length > 0;
-        } catch (Throwable ignored) {
-            return true;
+        NBTTagCompound tag = headStack.getTagCompound();
+        if (tag.hasKey("SkullOwner", 10)) {
+            NBTTagCompound ownerTag = tag.getCompoundTag("SkullOwner");
+            return PureFPSConfig.fastSkullRendering
+                    ? FastSkullCache.readCachedProfile(ownerTag)
+                    : NBTUtil.readGameProfileFromNBT(ownerTag);
         }
+        if (tag.hasKey("SkullOwner", 8)) {
+            String ownerName = tag.getString("SkullOwner");
+            if (!StringUtils.isNullOrEmpty(ownerName)) {
+                GameProfile gp = TileEntitySkull.updateGameprofile(new GameProfile(null, ownerName));
+                tag.setTag("SkullOwner", NBTUtil.writeGameProfile(new NBTTagCompound(), gp));
+                return gp;
+            }
+        }
+        return null;
     }
 
     @Unique
@@ -246,22 +194,7 @@ public abstract class MixinArmorStandRenderer extends RendererLivingEntity {
                 TileEntitySkullRenderer skullRenderer = TileEntitySkullRenderer.instance;
                 if (skullRenderer != null) {
                     GlStateManager.scale(1.1875F, -1.1875F, -1.1875F);
-                    GameProfile gameProfile = null;
-                    if (headStack.hasTagCompound()) {
-                        NBTTagCompound tag = headStack.getTagCompound();
-                        if (tag.hasKey("SkullOwner", 10)) {
-                            NBTTagCompound ownerTag = tag.getCompoundTag("SkullOwner");
-                            gameProfile = PureFPSConfig.fastSkullRendering
-                                    ? FastSkullCache.readCachedProfile(ownerTag)
-                                    : NBTUtil.readGameProfileFromNBT(ownerTag);
-                        } else if (tag.hasKey("SkullOwner", 8)) {
-                            String ownerName = tag.getString("SkullOwner");
-                            if (!StringUtils.isNullOrEmpty(ownerName)) {
-                                gameProfile = TileEntitySkull.updateGameprofile(new GameProfile(null, ownerName));
-                                tag.setTag("SkullOwner", NBTUtil.writeGameProfile(new NBTTagCompound(), gameProfile));
-                            }
-                        }
-                    }
+                    GameProfile gameProfile = purefps$resolveHeadSkullProfile(headStack);
                     skullRenderer.renderSkull(-0.5F, 0.0F, -0.5F, EnumFacing.UP, 180.0F, headStack.getMetadata(), gameProfile, -1);
                 }
             }
@@ -275,35 +208,170 @@ public abstract class MixinArmorStandRenderer extends RendererLivingEntity {
         }
     }
 
+    @Unique
+    private boolean purefps$tryDeferHeadSkullArmorStand(
+            EntityArmorStand stand, ItemStack headStack,
+            double x, double y, double z, float partialTicks
+    ) {
+        if (!PureFPSConfig.fastSkullRendering || !EntityModelBatcher.isEntityPassActive()
+                || !GlStateCache.isLightmapEnabled()) {
+            return false;
+        }
+        int skullMeta = headStack.getMetadata();
+        boolean humanoid = (skullMeta == 2 || skullMeta == 3);
+        GameProfile profile = (skullMeta == 3) ? purefps$resolveHeadSkullProfile(headStack) : null;
+        ResourceLocation texLoc = StaticSkullVbo.resolveVanillaSkullTexture(skullMeta, profile);
+        if (texLoc == null) {
+            return false;
+        }
+        float yaw = this.interpolateRotation(stand.prevRenderYawOffset, stand.renderYawOffset, partialTicks);
+        Rotations headRot = stand.getHeadRotation();
+        float rotX = headRot != null ? headRot.getX() : 0.0F;
+        float rotY = headRot != null ? headRot.getY() : 0.0F;
+        float rotZ = headRot != null ? headRot.getZ() : 0.0F;
+        return EntityModelBatcher.submitDeferredArmorStandSkull(
+                (float) x, (float) y, (float) z,
+                yaw, stand.isSneaking(), stand.isSmall(),
+                rotX, rotY, rotZ,
+                humanoid, texLoc, EntityModelBatcher.packCurrentLightmap()
+        );
+    }
+
+    @Unique
+    private boolean purefps$tryDeferVisibleBareArmorStand(
+            EntityArmorStand stand, double x, double y, double z, float partialTicks
+    ) {
+        if (!EntityModelBatcher.isEntityPassActive()
+                || EntityModelBatcher.isBatching()
+                || !GlStateCache.isLightmapEnabled()
+                || stand.hurtTime > 0
+                || stand.deathTime > 0
+                || stand.isRiding()
+                || stand.isBurning()
+                || purefps$hasLivingListeners()) {
+            return false;
+        }
+        if (stand.getEquipmentInSlot(0) != null
+                || stand.getEquipmentInSlot(1) != null
+                || stand.getEquipmentInSlot(2) != null
+                || stand.getEquipmentInSlot(3) != null
+                || stand.getEquipmentInSlot(4) != null) {
+            return false;
+        }
+        ModelBase model = this.mainModel;
+        if (!(model instanceof ModelArmorStand) || !EntityModelBatcher.isBatchableLivingModel(model)) {
+            return false;
+        }
+        int entityId = stand.getEntityId();
+        float yaw = this.interpolateRotation(stand.prevRenderYawOffset, stand.renderYawOffset, partialTicks);
+        int stateFlags = (stand.isSneaking() ? 1 : 0)
+                | (stand.isSmall() ? 4 : 0)
+                | (stand.getShowArms() ? 256 : 0)
+                | (stand.hasNoBasePlate() ? 512 : 0);
+        float[] localVerts = EntityModelBatcher.lookupLivingPoseCache(
+                entityId, 0, model, 0,
+                0.0F, 0.0F, stand.rotationYaw, 0.0F,
+                0.0F, 0.0625F, 0, stateFlags, stand);
+        int vertCount;
+        if (localVerts != null) {
+            vertCount = EntityModelBatcher.getLastPoseCacheVertCount();
+        } else {
+            if (!EntityModelBatcher.beginPoseCapture()) {
+                return false;
+            }
+            try {
+                model.swingProgress = 0.0F;
+                model.isRiding = false;
+                model.isChild = stand.isChild();
+                model.setLivingAnimations(stand, 0.0F, 0.0F, partialTicks);
+                model.setRotationAngles(0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0625F, stand);
+                model.render(stand, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0625F);
+                localVerts = EntityModelBatcher.finishPoseCaptureAndStore(
+                        entityId, 0, model, 0,
+                        0.0F, 0.0F, stand.rotationYaw, 0.0F,
+                        0.0F, 0.0625F, 0, stateFlags, stand);
+                vertCount = EntityModelBatcher.getLastPoseCacheVertCount();
+            } catch (RuntimeException | Error t) {
+                EntityModelBatcher.abortPoseCapture();
+                throw t;
+            } finally {
+                EntityModelBatcher.abortPoseCapture();
+            }
+        }
+        if (localVerts == null || vertCount <= 0) {
+            return false;
+        }
+        return EntityModelBatcher.submitDeferredLocalVerts(
+                localVerts, vertCount,
+                ArmorStandRenderer.TEXTURE_ARMOR_STAND,
+                (float) x, (float) y, (float) z,
+                yaw, 1.0F, EntityModelBatcher.packCurrentLightmap()
+        );
+    }
+
     @Override
     public void doRender(EntityLivingBase entity, double x, double y, double z, float entityYaw, float partialTicks) {
         if (entity == null) {
             return;
         }
         if (PureFPSConfig.enabled && PureFPSConfig.fastArmorStands
-                && entity.isInvisible() && !this.renderOutlines
+                && !this.renderOutlines
                 && entity instanceof EntityArmorStand) {
             EntityArmorStand stand = (EntityArmorStand) entity;
-            ItemStack[] inv = stand.getInventory();
-            ItemStack headStack = null;
-            boolean otherSlotsEmpty = true;
-            if (inv != null) {
-                int bodyLimit = Math.min(4, inv.length);
-                for (int i = 0; i < bodyLimit; i++) {
-                    if (inv[i] != null) {
-                        otherSlotsEmpty = false;
-                        break;
+            int kind;
+            if (stand instanceof EntityModelBatcher.ArmorStandStateCache) {
+                kind = ((EntityModelBatcher.ArmorStandStateCache) stand).purefps$getArmorStandKind();
+            } else if (!stand.isInvisible()) {
+                kind = EntityModelBatcher.ArmorStandStateCache.KIND_FULL;
+            } else {
+                ItemStack[] inv = stand.getInventory();
+                boolean bodyEmpty = true;
+                ItemStack head = null;
+                if (inv != null) {
+                    int bodyLimit = Math.min(4, inv.length);
+                    for (int i = 0; i < bodyLimit; i++) {
+                        if (inv[i] != null) {
+                            bodyEmpty = false;
+                            break;
+                        }
+                    }
+                    if (bodyEmpty && inv.length > 4) {
+                        head = inv[4];
                     }
                 }
-                if (otherSlotsEmpty && inv.length > 4) {
-                    headStack = inv[4];
+                if (!bodyEmpty) {
+                    kind = EntityModelBatcher.ArmorStandStateCache.KIND_FULL;
+                } else if (head != null) {
+                    kind = EntityModelBatcher.ArmorStandStateCache.KIND_HEAD_ONLY;
+                } else {
+                    kind = stand.getAlwaysRenderNameTag()
+                            ? EntityModelBatcher.ArmorStandStateCache.KIND_TEXT_HOLOGRAM
+                            : EntityModelBatcher.ArmorStandStateCache.KIND_EMPTY_MARKER;
                 }
             }
-            if (otherSlotsEmpty) {
+
+            if (kind == EntityModelBatcher.ArmorStandStateCache.KIND_EMPTY_MARKER) {
                 Minecraft mc = Minecraft.getMinecraft();
-                if (mc == null || mc.thePlayer == null || stand.isInvisibleToPlayer(mc.thePlayer)) {
+                if (mc == null || mc.thePlayer == null
+                        || (!mc.thePlayer.isSpectator()
+                        && (stand.getClass() == EntityArmorStand.class || stand.isInvisibleToPlayer(mc.thePlayer)))) {
+                    return;
+                }
+            } else if (kind == EntityModelBatcher.ArmorStandStateCache.KIND_TEXT_HOLOGRAM) {
+                Minecraft mc = Minecraft.getMinecraft();
+                if (mc == null || mc.thePlayer == null
+                        || (!mc.thePlayer.isSpectator()
+                        && (stand.getClass() == EntityArmorStand.class || stand.isInvisibleToPlayer(mc.thePlayer)))) {
+                    this.purefps$renderArmorStandNametag(stand, x, y, z, partialTicks);
+                    return;
+                }
+            } else if (kind == EntityModelBatcher.ArmorStandStateCache.KIND_HEAD_ONLY) {
+                Minecraft mc = Minecraft.getMinecraft();
+                if (mc == null || mc.thePlayer == null
+                        || (!mc.thePlayer.isSpectator()
+                        && (stand.getClass() == EntityArmorStand.class || stand.isInvisibleToPlayer(mc.thePlayer)))) {
+                    ItemStack headStack = stand.getEquipmentInSlot(4);
                     if (headStack == null) {
-                        // Marqueur invisible vide : 0 pixel à dessiner hors hologramme texte éventuel
                         this.purefps$renderArmorStandNametag(stand, x, y, z, partialTicks);
                         return;
                     }
@@ -320,12 +388,21 @@ public abstract class MixinArmorStandRenderer extends RendererLivingEntity {
                                 ? FastFontCaches.resolveDinnerboneToken(stand.getCustomNameTag())
                                 : null;
                         if (!"Dinnerbone".equals(dinnerboneCheck) && !"Grumm".equals(dinnerboneCheck)) {
+                            if (headItem == Items.skull
+                                    && this.purefps$tryDeferHeadSkullArmorStand(stand, headStack, x, y, z, partialTicks)) {
+                                this.purefps$renderArmorStandNametag(stand, x, y, z, partialTicks);
+                                return;
+                            }
                             this.purefps$renderHeadOnlyArmorStand(stand, headStack, mc, x, y, z, partialTicks);
                             this.purefps$renderArmorStandNametag(stand, x, y, z, partialTicks);
                             return;
                         }
                     }
                 }
+            } else if (!stand.isInvisible()
+                    && this.purefps$tryDeferVisibleBareArmorStand(stand, x, y, z, partialTicks)) {
+                this.purefps$renderArmorStandNametag(stand, x, y, z, partialTicks);
+                return;
             }
         }
         super.doRender(entity, x, y, z, entityYaw, partialTicks);

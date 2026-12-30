@@ -15,10 +15,12 @@ import java.nio.FloatBuffer;
 
 /**
  * Présentation matérielle haute-fréquence de framebufferMc vers le Backbuffer 0 :
- * - Sur OpenGL natif : utilise GL30.glBlitFramebuffer (copie ROP/DMA matérielle directe 1:1 en GL_NEAREST,
- *   zéro shader, zéro sampler, zéro transition GL_ARRAY_BUFFER).
- * - Sur Vulkan (Mesa3D Zink / Kopper Win32 WSI) : utilise un triangle plein écran via VAO GL30 pré-compilé
- *   forçant Alpha = 1.0 afin que DirectComposition/Kopper (VK_FORMAT_B8G8R8A8_UNORM) reste 100 % opaque.
+ * - Sur OpenGL natif (non-Vulkan/Zink) : utilise directement le transfert DMA matériel GL30.glBlitFramebuffer
+ *   en 1 passe (zéro shader fragment, zéro sampler, zéro transition VAO/VBO, zéro 2e passe RMW alpha ;
+ *   sous Win32 natif sans WS_EX_LAYERED ni DWM blur, DWM ignore l'alpha du Backbuffer 0 même si GL_ALPHA_BITS == 8).
+ * - Sur Vulkan (Mesa3D Zink / Kopper Win32 WSI) ou si GL30.glBlitFramebuffer est indisponible / échoue :
+ *   utilise un triangle plein écran 1-passe via VAO GL30 pré-compilé forçant Alpha = 1.0 afin que
+ *   DirectComposition/Kopper (VK_FORMAT_B8G8R8A8_UNORM) reste 100 % opaque.
  */
 public final class FboBlitHelper {
 
@@ -39,8 +41,13 @@ public final class FboBlitHelper {
             + "    gl_FragColor = vec4(texture2D(uTex, vUv).rgb, 1.0);\n"
             + "}\n";
 
-    private static int gl30State = 0;         // 0 = inconnu, 1 = supporté, -1 = non supporté
-    private static int opaqueShaderState = 0; // 0 = inconnu, 1 = prêt, -1 = indisponible
+    private static final int MAX_BLIT_PROBES = 4;
+
+    private static int gl30State = 0;            // 0 = inconnu, 1 = supporté, -1 = non supporté
+    private static int blitProbeState = 0;       // 0 = non vérifié, 1 = vérifié OK, -1 = échec -> fallback shader
+    private static int blitProbeAttempts = 0;
+    private static int backbufferAlphaState = 0; // 0 = inconnu, 1 = 0 bit alpha, 2 = canal alpha présent
+    private static int opaqueShaderState = 0;    // 0 = inconnu, 1 = prêt, -1 = indisponible
     private static int opaqueProgram = 0;
     private static int uUvScaleLoc = -1;
     private static int fullscreenTriVbo = -1;
@@ -60,7 +67,39 @@ public final class FboBlitHelper {
                 gl30State = -1;
             }
         }
-        return gl30State == 1;
+        return gl30State == 1 && blitProbeState != -1;
+    }
+
+    /**
+     * Retourne true lorsque la présentation doit privilégier le transfert DMA {@code GL30.glBlitFramebuffer} :
+     * toujours sur OpenGL natif si GL 3.0 est disponible ; jamais sur Vulkan (Mesa3D Zink) où DirectComposition
+     * requiert la passe shader forçant {@code Alpha = 1.0}.
+     */
+    public static boolean shouldPreferHardwareBlit(boolean vulkanActive) {
+        return shouldPreferHardwareBlit(vulkanActive, canHardwareBlit());
+    }
+
+    static boolean shouldPreferHardwareBlit(boolean vulkanActive, boolean hardwareBlitSupported) {
+        return !vulkanActive && hardwareBlitSupported;
+    }
+
+    /**
+     * Conservé pour compatibilité API : indique si le Backbuffer 0 rapporte {@code GL_ALPHA_BITS == 0}.
+     * Note : sous OpenGL natif Win32 (sans WS_EX_LAYERED / DWM blur), DWM ignore l'alpha du Backbuffer 0
+     * même lorsque {@code GL_ALPHA_BITS == 8}, donc {@link #shouldPreferHardwareBlit(boolean)} ne bloque plus
+     * le blit DMA matériel sur ce critère.
+     */
+    public static boolean isBackbufferOpaqueWithoutAlphaClear() {
+        if (backbufferAlphaState == 0) {
+            try {
+                OpenGlHelper.glBindFramebuffer(OpenGlHelper.GL_FRAMEBUFFER, 0);
+                int alphaBits = GL11.glGetInteger(GL11.GL_ALPHA_BITS);
+                backbufferAlphaState = (alphaBits <= 0) ? 1 : 2;
+            } catch (Exception | LinkageError t) {
+                backbufferAlphaState = 2;
+            }
+        }
+        return backbufferAlphaState == 1;
     }
 
     private static boolean ensureOpaqueShaderReady() {
@@ -180,11 +219,13 @@ public final class FboBlitHelper {
             return false;
         }
         if (!ensureOpaqueShaderReady() || opaqueProgram <= 0 || (fullscreenTriVao <= 0 && fullscreenTriVbo <= 0)) {
-            OpenGlHelper.glBindFramebuffer(OpenGlHelper.GL_FRAMEBUFFER, 0);
-            GlStateManager.colorMask(false, false, false, true);
-            GlStateManager.clearColor(0.0F, 0.0F, 0.0F, 1.0F);
-            GlStateManager.clear(GL11.GL_COLOR_BUFFER_BIT);
-            GlStateManager.colorMask(true, true, true, true);
+            if (VulkanBackendHelper.isVulkanActive()) {
+                OpenGlHelper.glBindFramebuffer(OpenGlHelper.GL_FRAMEBUFFER, 0);
+                GlStateManager.colorMask(false, false, false, true);
+                GlStateManager.clearColor(0.0F, 0.0F, 0.0F, 1.0F);
+                GlStateManager.clear(GL11.GL_COLOR_BUFFER_BIT);
+                GlStateManager.colorMask(true, true, true, true);
+            }
             return false;
         }
 
@@ -257,8 +298,10 @@ public final class FboBlitHelper {
     }
 
     /**
-     * Copie matérielle directe GL30.glBlitFramebuffer vers Backbuffer 0 (chemin ultra-rapide OpenGL natif)
-     * avec préservation Alpha = 1.0 sur le Backbuffer 0 et respect de {@link MashFlags#fboLinearScale}.
+     * Copie matérielle directe DMA {@code GL30.glBlitFramebuffer} vers le Backbuffer 0 en 1 seule passe
+     * (zéro shader fragment, zéro 2e passe RMW alpha) avec respect de {@link MashFlags#fboLinearScale}.
+     * Sonde l'erreur GL une seule fois au démarrage (0 {@code glGetError} en régime établi) et bascule
+     * automatiquement sur {@link #blitOpaqueFullscreen} si le pilote rejette le blit.
      */
     public static boolean blitToBackbuffer(int fboId, int srcW, int srcH, int dstW, int dstH) {
         if (fboId <= 0 || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 || !canHardwareBlit()) {
@@ -266,7 +309,9 @@ public final class FboBlitHelper {
         }
         GL11.glDisable(GL11.GL_SCISSOR_TEST);
         GlStateManager.colorMask(true, true, true, true);
-        GlStateManager.viewport(0, 0, dstW, dstH);
+        boolean probe = (blitProbeState == 0);
+        int preErr = probe ? GL11.glGetError() : GL11.GL_NO_ERROR;
+        boolean success = false;
         try {
             GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, fboId);
             GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, 0);
@@ -276,17 +321,32 @@ public final class FboBlitHelper {
                     ? GL11.GL_NEAREST
                     : (MashFlags.fboLinearScale ? GL11.GL_NEAREST : GL11.GL_LINEAR);
             GL30.glBlitFramebuffer(0, 0, srcW, srcH, 0, 0, dstW, dstH, GL11.GL_COLOR_BUFFER_BIT, filter);
+            if (probe) {
+                if (preErr == GL11.GL_NO_ERROR) {
+                    int postErr = GL11.glGetError();
+                    if (postErr != GL11.GL_NO_ERROR) {
+                        blitProbeState = -1;
+                        gl30State = -1;
+                        return false;
+                    }
+                    blitProbeState = 1;
+                } else if (++blitProbeAttempts >= MAX_BLIT_PROBES) {
+                    blitProbeState = 1;
+                }
+            }
+            success = true;
+            return true;
+        } catch (Exception | LinkageError ignored) {
+            blitProbeState = -1;
+            gl30State = -1;
+            return false;
         } finally {
             GlStateCache.invalidateFramebuffer();
             OpenGlHelper.glBindFramebuffer(OpenGlHelper.GL_FRAMEBUFFER, 0);
-            // glBlitFramebuffer ignore glColorMask selon la spec OpenGL et copie les alphas < 1.0 du HUD/Scoreboard :
-            // force uniquement le canal Alpha du Backbuffer 0 à 1.0 sans toucher au RGB.
-            GlStateManager.colorMask(false, false, false, true);
-            GlStateManager.clearColor(0.0F, 0.0F, 0.0F, 1.0F);
-            GlStateManager.clear(GL11.GL_COLOR_BUFFER_BIT);
-            applyVanillaPostRenderState(dstW, dstH);
+            if (success) {
+                applyVanillaPostRenderState(dstW, dstH);
+            }
         }
-        return true;
     }
 
     /**
@@ -320,6 +380,9 @@ public final class FboBlitHelper {
         cachedVScale = -1.0F;
         opaqueShaderState = 0;
         gl30State = 0;
+        blitProbeState = 0;
+        blitProbeAttempts = 0;
+        backbufferAlphaState = 0;
     }
 
     public static void cleanup() {

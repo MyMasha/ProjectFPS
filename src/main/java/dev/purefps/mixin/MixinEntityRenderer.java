@@ -6,6 +6,7 @@ import dev.purefps.client.ZoomController;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.GlStateCache;
 import dev.purefps.core.LiveFrameProfiler;
+import dev.purefps.core.TerrainShaderProgram;
 import dev.purefps.module.MashFlags;
 import dev.purefps.module.MashModules;
 import net.minecraft.block.Block;
@@ -20,6 +21,7 @@ import net.minecraft.client.renderer.EntityRenderer;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.RenderGlobal;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.client.resources.IResourceManager;
 import net.minecraft.client.settings.GameSettings;
@@ -134,6 +136,39 @@ public class MixinEntityRenderer {
     private boolean purefps$inCameraSetup = false;
     @Unique
     private float purefps$rainSplashAccumulator = 0.0F;
+
+    // Frustum réutilisable dans renderWorldPass (élimine new Frustum() + double ClippingHelperImpl.init() par frame)
+    @Unique
+    private Frustum purefps$reusableFrustum = null;
+
+    // Cache local 20 Hz des paramètres numériques MashModules lus dans EntityRenderer (zéro HashMap lookup par frame)
+    @Unique
+    private long purefps$lastModCacheNs = 0L;
+    @Unique
+    private float purefps$cachedBowDamp = 85.0F;
+    @Unique
+    private float purefps$cachedRainDensity = 35.0F;
+    @Unique
+    private float purefps$cachedWaterClarity = 70.0F;
+
+    @Unique
+    private void purefps$refreshModuleCacheIfNeeded() {
+        long now = System.nanoTime();
+        long prev = this.purefps$lastModCacheNs;
+        if (prev != 0L && (now - prev) < 50_000_000L && now >= prev) {
+            return;
+        }
+        this.purefps$lastModCacheNs = now;
+        if (MashFlags.bowFovEnabled) {
+            this.purefps$cachedBowDamp = MashModules.num("pvp_bow_trajectory_fov", "damp", 85.0F);
+        }
+        if (MashFlags.rainSplashDisabled) {
+            this.purefps$cachedRainDensity = MashModules.num("vis_rain_splash", "density", 35.0F);
+        }
+        if (MashFlags.cleanWaterOverlayEnabled) {
+            this.purefps$cachedWaterClarity = MashModules.num("pvp_clean_water_overlay", "clarity", 70.0F);
+        }
+    }
 
     @Unique
     private boolean purefps$beginFreelookAngleSwap() {
@@ -289,7 +324,8 @@ public class MixinEntityRenderer {
                 && this.mc.thePlayer.getItemInUse() != null
                 && this.mc.thePlayer.getItemInUse().getItem() instanceof ItemBow) {
             float pull = MathHelper.clamp_float((float) this.mc.thePlayer.getItemInUseDuration() / 20.0F, 0.0F, 1.0F);
-            float dampPct = MashModules.num("pvp_bow_trajectory_fov", "damp", 85.0F);
+            this.purefps$refreshModuleCacheIfNeeded();
+            float dampPct = this.purefps$cachedBowDamp;
             if (Float.isFinite(dampPct)) {
                 float dampFactor = MathHelper.clamp_float(dampPct * 0.01F, 0.5F, 1.0F);
                 float effective = 1.0F - pull * (1.0F - dampFactor);
@@ -365,7 +401,8 @@ public class MixinEntityRenderer {
             return;
         }
         if (PureFPSConfig.enabled && MashFlags.rainSplashDisabled) {
-            float density = MashModules.num("vis_rain_splash", "density", 35.0F);
+            this.purefps$refreshModuleCacheIfNeeded();
+            float density = this.purefps$cachedRainDensity;
             if (!Float.isFinite(density) || density <= 0.5F) {
                 ci.cancel();
                 return;
@@ -622,7 +659,8 @@ public class MixinEntityRenderer {
         }
         if (mat == Material.water) {
             if (MashFlags.cleanWaterOverlayEnabled) {
-                float clarity = MashModules.num("pvp_clean_water_overlay", "clarity", 70.0F);
+                this.purefps$refreshModuleCacheIfNeeded();
+                float clarity = this.purefps$cachedWaterClarity;
                 if (Float.isFinite(clarity)) {
                     float keep = 1.0F - MathHelper.clamp_float(clarity, 0.0F, 100.0F) * 0.0085F;
                     GlStateManager.setFogDensity(0.1F * Math.max(0.08F, keep));
@@ -758,9 +796,28 @@ public class MixinEntityRenderer {
         }
     }
 
+    @Redirect(
+            method = "renderWorldPass",
+            at = @At(value = "NEW", target = "()Lnet/minecraft/client/renderer/culling/Frustum;")
+    )
+    private Frustum purefps$reuseWorldPassFrustum() {
+        if (!PureFPSConfig.enabled) {
+            return new Frustum();
+        }
+        Frustum f = this.purefps$reusableFrustum;
+        if (f == null) {
+            // ClippingHelperImpl.getInstance() a déjà mis à jour le singleton 3 instructions plus haut ;
+            // le Frustum réutilisé pointe sur ce même singleton et setPosition() rafraîchit ses 6 plans.
+            f = new Frustum();
+            this.purefps$reusableFrustum = f;
+        }
+        return f;
+    }
+
     @Inject(method = "renderWorldPass", at = @At("RETURN"))
     private void purefps$unbindVaoAfterWorldPass(int pass, float partialTicks, long finishTimeNano, CallbackInfo ci) {
         this.purefps$endFreelookAngleSwap();
+        TerrainShaderProgram.endOpaqueTerrainPass();
         GlStateCache.unbindVertexArray();
     }
 

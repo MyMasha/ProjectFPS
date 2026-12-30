@@ -52,18 +52,23 @@ public abstract class MixinRender<T extends Entity> {
     protected abstract void renderName(T entity, double x, double y, double z);
 
     @Shadow
+    protected abstract void renderLivingLabel(T entityIn, String str, double x, double y, double z, int maxDistance);
+
+    @Shadow
     public abstract FontRenderer getFontRendererFromRenderManager();
 
     /**
      * @author PureClient
      * @reason Test Frustum direct sans allouer new AxisAlignedBB sur les entités de taille 0
+     *         et lève la limite Vanilla 64 blocs pour les nametags quand !nametagDistanceCulling.
      */
     @Overwrite
     public boolean shouldRender(T livingEntity, ICamera camera, double camX, double camY, double camZ) {
         if (livingEntity == null || camera == null) {
             return false;
         }
-        if (!livingEntity.isInRangeToRender3d(camX, camY, camZ)) {
+        if (!livingEntity.isInRangeToRender3d(camX, camY, camZ)
+                && !FastNametagRenderer.isWithinExtendedNametagRange(livingEntity, camX, camY, camZ)) {
             return false;
         }
         if (livingEntity.ignoreFrustumCheck) {
@@ -107,6 +112,17 @@ public abstract class MixinRender<T extends Entity> {
             }
         }
         this.renderName(entity, x, y, z);
+    }
+
+    /**
+     * @author PureFPS
+     * @reason Lève la limite Vanilla 64 blocs quand nametagDistanceCulling est désactivé (100 % visibles en RD=16)
+     */
+    @Overwrite
+    protected void renderOffsetLivingLabel(
+            T entityIn, double x, double y, double z, String str, float p_177069_9_, double p_177069_10_
+    ) {
+        this.renderLivingLabel(entityIn, str, x, y, z, FastNametagRenderer.resolveEffectiveNametagRange(64, false));
     }
 
     @Inject(method = "renderShadow", at = @At("HEAD"), cancellable = true)

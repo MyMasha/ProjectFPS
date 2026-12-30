@@ -2,6 +2,7 @@ package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.FastScoreboardRenderer;
+import dev.purefps.core.HudCache;
 import dev.purefps.module.MashFlags;
 import dev.purefps.module.MashModules;
 import net.minecraft.client.Minecraft;
@@ -19,6 +20,7 @@ import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -45,6 +47,32 @@ public abstract class MixinGuiIngame {
     @Shadow
     public abstract FontRenderer getFontRenderer();
 
+    // Cache local 20 Hz des réglages MashModules lus sur les passes HUD (zéro HashMap lookup par frame)
+    @Unique
+    private long purefps$lastModCacheNs = 0L;
+    @Unique
+    private boolean purefps$cachedKeepBorderWarn = true;
+    @Unique
+    private boolean purefps$cachedCleanPumpkinOn = false;
+    @Unique
+    private float purefps$cachedCleanPumpkinOpacity = 0.0F;
+
+    @Unique
+    private void purefps$refreshModuleCacheIfNeeded() {
+        long now = System.nanoTime();
+        long prev = this.purefps$lastModCacheNs;
+        if (prev != 0L && (now - prev) < 50_000_000L && now >= prev) {
+            return;
+        }
+        this.purefps$lastModCacheNs = now;
+        this.purefps$cachedKeepBorderWarn = MashModules.bool("vis_vignette_ctrl", "keep_border_warn", true);
+        boolean pumpkinOn = MashModules.isOn("pvp_clean_pumpkin");
+        this.purefps$cachedCleanPumpkinOn = pumpkinOn;
+        if (pumpkinOn) {
+            this.purefps$cachedCleanPumpkinOpacity = MashModules.num("pvp_clean_pumpkin", "opacity", 0.0F);
+        }
+    }
+
     @Inject(method = "showCrosshair", at = @At("HEAD"), cancellable = true)
     private void purefps$hideVanillaCrosshairWhenCustomActive(CallbackInfoReturnable<Boolean> cir) {
         if (!PureFPSConfig.enabled || !MashFlags.customCrosshair) {
@@ -61,10 +89,20 @@ public abstract class MixinGuiIngame {
 
     @Inject(method = "renderVignette", at = @At("HEAD"), cancellable = true)
     private void purefps$skipVignettePass(float lightLevel, ScaledResolution scaledRes, CallbackInfo ci) {
+        if (HudCache.capturing) {
+            // La vignette multiplicative s'applique sur le monde dans HudCache.present(), jamais dans le FBO HUD.
+            GlStateManager.depthMask(true);
+            GlStateManager.enableDepth();
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
+            ci.cancel();
+            return;
+        }
         if (!PureFPSConfig.enabled || !PureFPSConfig.disableVignette) {
             return;
         }
-        if (MashModules.bool("vis_vignette_ctrl", "keep_border_warn", true)
+        this.purefps$refreshModuleCacheIfNeeded();
+        if (this.purefps$cachedKeepBorderWarn
                 && this.mc != null && this.mc.theWorld != null && this.mc.thePlayer != null) {
             WorldBorder border = this.mc.theWorld.getWorldBorder();
             if (border != null) {
@@ -121,10 +159,14 @@ public abstract class MixinGuiIngame {
 
     @Inject(method = "renderPumpkinOverlay", at = @At("HEAD"), cancellable = true)
     private void purefps$cleanPumpkinOverlay(ScaledResolution scaledRes, CallbackInfo ci) {
-        if (!PureFPSConfig.enabled || !MashModules.isOn("pvp_clean_pumpkin")) {
+        if (!PureFPSConfig.enabled) {
             return;
         }
-        float opacityPct = MashModules.num("pvp_clean_pumpkin", "opacity", 0.0F);
+        this.purefps$refreshModuleCacheIfNeeded();
+        if (!this.purefps$cachedCleanPumpkinOn) {
+            return;
+        }
+        float opacityPct = this.purefps$cachedCleanPumpkinOpacity;
         if (opacityPct <= 1.0F) {
             ci.cancel();
             return;

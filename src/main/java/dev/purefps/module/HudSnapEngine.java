@@ -293,4 +293,297 @@ public final class HudSnapEngine {
 
         return res;
     }
+
+    // =========================================================================
+    // Évitement déterministe des chevauchements entre widgets HUD
+    // =========================================================================
+    public static final float OVERLAP_EPSILON = 0.25F;
+    public static final float DEFAULT_OVERLAP_GAP = 2.0F;
+    private static final int MAX_STATIC_LAYOUT_WIDGETS = 72;
+    private static final int[] ORDER_SCRATCH = new int[MAX_STATIC_LAYOUT_WIDGETS];
+    private static final boolean[] PLACED_SCRATCH = new boolean[MAX_STATIC_LAYOUT_WIDGETS];
+    private static final float[] CAND_X_SCRATCH = new float[8];
+    private static final float[] CAND_Y_SCRATCH = new float[8];
+
+    /**
+     * Retourne une liste de boîtes HUD sans chevauchement (déterministe, bornée dans l'écran).
+     */
+    public static List<Box> resolveHudOverlaps(List<Box> boxes, float screenW, float screenH) {
+        return resolveHudOverlaps(boxes, screenW, screenH, null);
+    }
+
+    /**
+     * Résout de manière déterministe tout chevauchement entre widgets HUD actifs.
+     * Le widget désigné par {@code pinnedId} (ex. en cours de glisser-déposer) conserve sa priorité de placement.
+     */
+    public static List<Box> resolveHudOverlaps(List<Box> boxes, float screenW, float screenH, String pinnedId) {
+        if (boxes == null || boxes.isEmpty()) {
+            return java.util.Collections.emptyList();
+        }
+        int n = boxes.size();
+        float[] xs = new float[n];
+        float[] ys = new float[n];
+        float[] ws = new float[n];
+        float[] hs = new float[n];
+        int pinnedIdx = -1;
+        for (int i = 0; i < n; i++) {
+            Box b = boxes.get(i);
+            if (b == null) {
+                continue;
+            }
+            xs[i] = b.x;
+            ys[i] = b.y;
+            ws[i] = (Float.isFinite(b.w) && b.w > 0.0F) ? b.w : 0.0F;
+            hs[i] = (Float.isFinite(b.h) && b.h > 0.0F) ? b.h : 0.0F;
+            if (pinnedIdx < 0 && pinnedId != null && pinnedId.equals(b.id)) {
+                pinnedIdx = i;
+            }
+        }
+        resolveHudOverlapsInPlace(xs, ys, ws, hs, n, screenW, screenH, pinnedIdx, DEFAULT_OVERLAP_GAP);
+        java.util.ArrayList<Box> out = new java.util.ArrayList<Box>(n);
+        for (int i = 0; i < n; i++) {
+            Box orig = boxes.get(i);
+            out.add(orig == null ? null : new Box(orig.id, xs[i], ys[i], ws[i], hs[i]));
+        }
+        return out;
+    }
+
+    /**
+     * Version zéro-allocation sur tableaux primitifs appelée sur le hot-path de rendu HUD.
+     * Préserve intégralement les widgets déjà sans chevauchement (y compris collés bord-à-bord 0px),
+     * et déplace de manière déterministe au plus proche tout widget qui chevauche un widget déjà posé.
+     */
+    public static void resolveHudOverlapsInPlace(
+            float[] xs,
+            float[] ys,
+            float[] ws,
+            float[] hs,
+            int count,
+            float screenW,
+            float screenH,
+            int pinnedIndex,
+            float preferredGap
+    ) {
+        if (xs == null || ys == null || ws == null || hs == null || count <= 0) {
+            return;
+        }
+        int n = Math.min(count, Math.min(Math.min(xs.length, ys.length), Math.min(ws.length, hs.length)));
+        if (!Float.isFinite(screenW) || screenW <= 0.0F || !Float.isFinite(screenH) || screenH <= 0.0F) {
+            return;
+        }
+        float gap = (Float.isFinite(preferredGap) && preferredGap >= 0.0F) ? preferredGap : DEFAULT_OVERLAP_GAP;
+
+        // 1. Clamping initial strict dans l'écran
+        for (int i = 0; i < n; i++) {
+            float w = (Float.isFinite(ws[i]) && ws[i] > 0.0F) ? ws[i] : 0.0F;
+            float h = (Float.isFinite(hs[i]) && hs[i] > 0.0F) ? hs[i] : 0.0F;
+            ws[i] = w;
+            hs[i] = h;
+            xs[i] = clampCoordinate(xs[i], w, screenW, MIN_CLAMP_MARGIN);
+            ys[i] = clampCoordinate(ys[i], h, screenH, MIN_CLAMP_MARGIN);
+        }
+        if (n <= 1) {
+            return;
+        }
+
+        // Fast-path O(N^2) pur : si aucune paire ne se chevauche, 0 tri et 0 modification
+        if (!hasAnyOverlap(xs, ys, ws, hs, n)) {
+            return;
+        }
+
+        int[] order = (n <= MAX_STATIC_LAYOUT_WIDGETS) ? ORDER_SCRATCH : new int[n];
+        boolean[] placed = (n <= MAX_STATIC_LAYOUT_WIDGETS) ? PLACED_SCRATCH : new boolean[n];
+        for (int i = 0; i < n; i++) {
+            order[i] = i;
+            placed[i] = false;
+        }
+
+        // Tri par insertion stable et déterministe : pinned d'abord, puis haut->bas, gauche->droite, index
+        for (int i = 1; i < n; i++) {
+            int key = order[i];
+            int j = i - 1;
+            while (j >= 0 && compareLayoutPriority(order[j], key, xs, ys, pinnedIndex) > 0) {
+                order[j + 1] = order[j];
+                j--;
+            }
+            order[j + 1] = key;
+        }
+
+        for (int step = 0; step < n; step++) {
+            int cur = order[step];
+            float origX = xs[cur];
+            float origY = ys[cur];
+            float curW = ws[cur];
+            float curH = hs[cur];
+
+            if (!overlapsAnyPlaced(origX, origY, curW, curH, xs, ys, ws, hs, order, step)) {
+                placed[cur] = true;
+                continue;
+            }
+
+            float bestX = origX;
+            float bestY = origY;
+            float bestDistSq = Float.POSITIVE_INFINITY;
+            boolean foundFree = false;
+
+            // Passe A : candidats adjacents aux boîtes déjà placées (avec gap préféré puis gap 0)
+            for (int gapPass = 0; gapPass < 2 && !foundFree; gapPass++) {
+                float g = (gapPass == 0) ? gap : 0.0F;
+                for (int p = 0; p < step; p++) {
+                    int obs = order[p];
+                    float ox = xs[obs];
+                    float oy = ys[obs];
+                    float ow = ws[obs];
+                    float oh = hs[obs];
+
+                    // 4 directions directes + 4 décalages d'alignement colonne/ligne (zéro allocation)
+                    CAND_X_SCRATCH[0] = origX;
+                    CAND_Y_SCRATCH[0] = oy + oh + g;
+                    CAND_X_SCRATCH[1] = origX;
+                    CAND_Y_SCRATCH[1] = oy - curH - g;
+                    CAND_X_SCRATCH[2] = ox + ow + g;
+                    CAND_Y_SCRATCH[2] = origY;
+                    CAND_X_SCRATCH[3] = ox - curW - g;
+                    CAND_Y_SCRATCH[3] = origY;
+                    CAND_X_SCRATCH[4] = ox + ow + g;
+                    CAND_Y_SCRATCH[4] = oy;
+                    CAND_X_SCRATCH[5] = ox + ow + g;
+                    CAND_Y_SCRATCH[5] = MIN_CLAMP_MARGIN;
+                    CAND_X_SCRATCH[6] = ox - curW - g;
+                    CAND_Y_SCRATCH[6] = oy;
+                    CAND_X_SCRATCH[7] = ox - curW - g;
+                    CAND_Y_SCRATCH[7] = MIN_CLAMP_MARGIN;
+                    for (int c = 0; c < 8; c++) {
+                        float cx = clampCoordinate(CAND_X_SCRATCH[c], curW, screenW, MIN_CLAMP_MARGIN);
+                        float cy = clampCoordinate(CAND_Y_SCRATCH[c], curH, screenH, MIN_CLAMP_MARGIN);
+                        if (!overlapsAnyPlaced(cx, cy, curW, curH, xs, ys, ws, hs, order, step)) {
+                            float dx = cx - origX;
+                            float dy = cy - origY;
+                            float d2 = dx * dx + dy * dy;
+                            if (!foundFree || d2 < bestDistSq - 0.01F) {
+                                foundFree = true;
+                                bestDistSq = d2;
+                                bestX = cx;
+                                bestY = cy;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Passe B : recherche sur grille déterministe si tous les emplacements voisins directs sont occupés
+            if (!foundFree) {
+                float minX = computeAxisMin(curW, screenW, MIN_CLAMP_MARGIN);
+                float maxX = computeAxisMax(curW, screenW, MIN_CLAMP_MARGIN);
+                float minY = computeAxisMin(curH, screenH, MIN_CLAMP_MARGIN);
+                float maxY = computeAxisMax(curH, screenH, MIN_CLAMP_MARGIN);
+                float stepX = Math.max(8.0F, Math.min(24.0F, curW * 0.5F));
+                float stepY = Math.max(6.0F, Math.min(18.0F, curH * 0.5F));
+
+                float minOverlapArea = computeTotalOverlapArea(origX, origY, curW, curH, xs, ys, ws, hs, order, step);
+                for (float gy = minY; gy <= maxY + 0.01F; gy += stepY) {
+                    float cy = Math.min(gy, maxY);
+                    for (float gx = minX; gx <= maxX + 0.01F; gx += stepX) {
+                        float cx = Math.min(gx, maxX);
+                        if (!overlapsAnyPlaced(cx, cy, curW, curH, xs, ys, ws, hs, order, step)) {
+                            float dx = cx - origX;
+                            float dy = cy - origY;
+                            float d2 = dx * dx + dy * dy;
+                            if (!foundFree || d2 < bestDistSq - 0.01F) {
+                                foundFree = true;
+                                bestDistSq = d2;
+                                bestX = cx;
+                                bestY = cy;
+                            }
+                        } else if (!foundFree) {
+                            float area = computeTotalOverlapArea(cx, cy, curW, curH, xs, ys, ws, hs, order, step);
+                            if (area < minOverlapArea - 0.1F) {
+                                minOverlapArea = area;
+                                bestX = cx;
+                                bestY = cy;
+                            }
+                        }
+                    }
+                }
+            }
+
+            xs[cur] = bestX;
+            ys[cur] = bestY;
+            placed[cur] = true;
+        }
+    }
+
+    private static int compareLayoutPriority(int a, int b, float[] xs, float[] ys, int pinnedIndex) {
+        if (a == pinnedIndex && b != pinnedIndex) {
+            return -1;
+        }
+        if (b == pinnedIndex && a != pinnedIndex) {
+            return 1;
+        }
+        float dy = ys[a] - ys[b];
+        if (Math.abs(dy) > 1.0F) {
+            return dy < 0.0F ? -1 : 1;
+        }
+        float dx = xs[a] - xs[b];
+        if (Math.abs(dx) > 1.0F) {
+            return dx < 0.0F ? -1 : 1;
+        }
+        return Integer.compare(a, b);
+    }
+
+    public static boolean boxesOverlap(
+            float ax, float ay, float aw, float ah,
+            float bx, float by, float bw, float bh
+    ) {
+        float ox = Math.min(ax + aw, bx + bw) - Math.max(ax, bx);
+        if (ox <= OVERLAP_EPSILON) {
+            return false;
+        }
+        float oy = Math.min(ay + ah, by + bh) - Math.max(ay, by);
+        return oy > OVERLAP_EPSILON;
+    }
+
+    private static boolean hasAnyOverlap(float[] xs, float[] ys, float[] ws, float[] hs, int n) {
+        for (int i = 0; i < n; i++) {
+            for (int j = i + 1; j < n; j++) {
+                if (boxesOverlap(xs[i], ys[i], ws[i], hs[i], xs[j], ys[j], ws[j], hs[j])) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean overlapsAnyPlaced(
+            float x, float y, float w, float h,
+            float[] xs, float[] ys, float[] ws, float[] hs,
+            int[] order, int placedCount
+    ) {
+        for (int i = 0; i < placedCount; i++) {
+            int o = order[i];
+            if (boxesOverlap(x, y, w, h, xs[o], ys[o], ws[o], hs[o])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static float computeTotalOverlapArea(
+            float x, float y, float w, float h,
+            float[] xs, float[] ys, float[] ws, float[] hs,
+            int[] order, int placedCount
+    ) {
+        float area = 0.0F;
+        for (int i = 0; i < placedCount; i++) {
+            int o = order[i];
+            float ox = Math.min(x + w, xs[o] + ws[o]) - Math.max(x, xs[o]);
+            if (ox > 0.0F) {
+                float oy = Math.min(y + h, ys[o] + hs[o]) - Math.max(y, ys[o]);
+                if (oy > 0.0F) {
+                    area += ox * oy;
+                }
+            }
+        }
+        return area;
+    }
 }

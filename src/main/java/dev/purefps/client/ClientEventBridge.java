@@ -5,7 +5,9 @@ import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.BorderlessWindowHelper;
 import dev.purefps.core.FastItemFrameRenderer;
+import dev.purefps.core.FastScoreboardRenderer;
 import dev.purefps.core.FastSkullCache;
+import dev.purefps.core.MenuUnloadManager;
 import dev.purefps.core.SeamlessLaunchTransition;
 import dev.purefps.core.SkyColorCache;
 import dev.purefps.gui.GuiMashClientMenu;
@@ -925,13 +927,18 @@ public final class ClientEventBridge {
             return;
         }
         this.lastMemoryCleanNs = nowNs;
+        // Purge douce et 100 % non-bloquante des caches internes — JAMAIS System.gc() en jeu
+        // (un Full GC Stop-The-World fige le client de 200 à 1 500 ms sur PC 2–4 Go).
         if (MashModules.bool("wld_memory_cleaner", "clear_skulls", true)) {
             FastSkullCache.clear();
         }
         FastItemFrameRenderer.clearMapCache();
         SkyColorCache.invalidate();
-        if (usedPct >= Math.min(95, threshold + 4) || mc.currentScreen != null) {
-            System.gc();
+        if (usedPct >= Math.max(85, threshold)) {
+            FastScoreboardRenderer.clearCache();
+            if (mc != null && mc.ingameGUI != null && mc.ingameGUI.getTabList() instanceof MenuUnloadManager.TablistCacheTarget) {
+                ((MenuUnloadManager.TablistCacheTarget) mc.ingameGUI.getTabList()).purefps$invalidateTabCache();
+            }
         }
     }
 

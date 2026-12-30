@@ -107,22 +107,24 @@ public abstract class MixinRenderItemFrame extends Render<EntityItemFrame> {
         boolean isFilledMap = displayed != null && displayed.getItem() == Items.filled_map;
         boolean isAnyMap = isFilledMap || (displayed != null && displayed.getItem() instanceof ItemMap);
 
-        int maxDist = Math.max(0, PureFPSConfig.maxItemFrameDistance);
-        double maxDistSq;
-        if (displayed == null) {
-            double emptyCap = (double) Math.min(maxDist, 28);
-            maxDistSq = emptyCap * emptyCap;
-        } else if (isAnyMap) {
-            double mapCap = (double) Math.max(maxDist, 64);
-            maxDistSq = mapCap * mapCap;
-        } else {
-            double cap = (double) maxDist;
-            maxDistSq = cap * cap;
-        }
+        if (PureFPSConfig.entityDistanceCulling && PureFPSConfig.maxItemFrameDistance > 0) {
+            int maxDist = PureFPSConfig.maxItemFrameDistance;
+            double maxDistSq;
+            if (displayed == null) {
+                double emptyCap = (double) Math.min(maxDist, 28);
+                maxDistSq = emptyCap * emptyCap;
+            } else if (isAnyMap) {
+                double mapCap = (double) Math.max(maxDist, 64);
+                maxDistSq = mapCap * mapCap;
+            } else {
+                double cap = (double) maxDist;
+                maxDistSq = cap * cap;
+            }
 
-        if (distSq > maxDistSq) {
-            PureFPSConfig.frameEntitiesAccumulator++;
-            return;
+            if (distSq > maxDistSq) {
+                PureFPSConfig.frameEntitiesAccumulator++;
+                return;
+            }
         }
 
         BlockPos blockpos = entity.getHangingPosition();
@@ -220,7 +222,7 @@ public abstract class MixinRenderItemFrame extends Render<EntityItemFrame> {
                             && this.mc.entityRenderer.getMapItemRenderer() != null) {
                         this.mc.entityRenderer.getMapItemRenderer().renderMap(mapdata, true);
                     }
-                } else if (distSq <= 1296.0D && this.itemRenderer != null) {
+                } else if ((!PureFPSConfig.entityDistanceCulling || distSq <= 1296.0D) && this.itemRenderer != null) {
                     GlStateManager.scale(0.5F, 0.5F, 0.5F);
                     if (!this.itemRenderer.shouldRenderItemIn3D(stack) || item instanceof ItemSkull) {
                         GlStateManager.rotate(180.0F, 0.0F, 1.0F, 0.0F);

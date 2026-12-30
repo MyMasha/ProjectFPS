@@ -34,10 +34,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class FastScoreboardRenderer {
 
     private static final int MAX_LINES = 15;
+    private static final long HUD_DIRTY_DEBOUNCE_NS = 50_000_000L;
+    private static final long SIGNATURE_CHECK_INTERVAL_NS = 250_000_000L;
     private static final String RED_PREFIX = EnumChatFormatting.RED.toString();
     private static final String[] RED_POINTS_LUT = buildRedPointsLut();
     private static final Score[] FILTERED_BUFFER = new Score[MAX_LINES];
     private static final AtomicInteger SCOREBOARD_REVISION = new AtomicInteger(1);
+
+    private static volatile long lastHudDirtyNs = 0L;
+    private static long lastSignatureCheckNs = 0L;
 
     // Cache des lignes pré-calculées (valide tant que le scoreboard, le pack et la police ne changent pas)
     private static int cachedRevision = -1;
@@ -78,11 +83,42 @@ public final class FastScoreboardRenderer {
 
     public static void notifyScoreboardMutated() {
         SCOREBOARD_REVISION.incrementAndGet();
-        HudCache.markDirty();
+        // Debounce léger (50 ms) sur l'invalidation HudCache pour amortir les rafales Hypixel 20 Hz :
+        // le rafraîchissement périodique de HudCache garantit de toute façon la mise à jour sous <= 33 ms.
+        long now = System.nanoTime();
+        long prev = lastHudDirtyNs;
+        if (prev == 0L || (now - prev) >= HUD_DIRTY_DEBOUNCE_NS || now < prev) {
+            lastHudDirtyNs = now;
+            HudCache.markDirty();
+        }
+    }
+
+    public static int getRevision() {
+        return SCOREBOARD_REVISION.get();
     }
 
     public static int getRevisionForTest() {
         return SCOREBOARD_REVISION.get();
+    }
+
+    /**
+     * Retourne en O(1) (0 allocation) le nombre de lignes visibles et la largeur maximale déjà mis en cache
+     * pour {@code objective} dans {@code outCountAndMaxWidth[0..1]}. Ne re-trie/reconstruit le cache
+     * que sur mutation réelle du scoreboard ou changement d'objectif / dimension / police / pack.
+     */
+    public static boolean getCachedBounds(ScoreObjective objective, FontRenderer font, int[] outCountAndMaxWidth) {
+        if (MashFlags.scoreboardHidden || objective == null || font == null
+                || outCountAndMaxWidth == null || outCountAndMaxWidth.length < 2) {
+            return false;
+        }
+        ensureCacheUpToDate(objective, font);
+        int count = cachedCount;
+        if (count <= 0) {
+            return false;
+        }
+        outCountAndMaxWidth[0] = count;
+        outCountAndMaxWidth[1] = cachedMaxWidth;
+        return true;
     }
 
     private static void resetLineCache() {
@@ -105,6 +141,8 @@ public final class FastScoreboardRenderer {
         cachedUnicodeFlag = false;
         cachedFontMetricSig = 0;
         cachedPackSig = 0;
+        lastSignatureCheckNs = 0L;
+        lastHudDirtyNs = 0L;
         Arrays.fill(FILTERED_BUFFER, null);
         resetLineCache();
         HudCache.markDirty();
@@ -151,37 +189,57 @@ public final class FastScoreboardRenderer {
         }
     }
 
-    public static void render(ScoreObjective objective, ScaledResolution scaledRes, FontRenderer font) {
-        if (MashFlags.scoreboardHidden || objective == null || scaledRes == null || font == null) {
-            return;
-        }
-
+    private static void ensureCacheUpToDate(ScoreObjective objective, FontRenderer font) {
         boolean hideNumbers = MashFlags.scoreboardHideNumbers;
         boolean nickOn = MashFlags.nickHiderEnabled;
         String nickName = nickOn ? MashFlags.nickReplacement : null;
         int rev = SCOREBOARD_REVISION.get();
         boolean unicodeFlag = font.getUnicodeFlag();
-        int fontMetricSig = computeFontMetricSignature(font);
-        int packSig = computeActiveResourcePackSignature();
 
-        boolean cacheHit = (rev == cachedRevision)
+        boolean baseMatch = (rev == cachedRevision)
                 && (objective == cachedObjective)
                 && (font == cachedFont)
                 && (hideNumbers == cachedHideNumbers)
                 && (nickOn == cachedNickHider)
                 && (unicodeFlag == cachedUnicodeFlag)
-                && (fontMetricSig == cachedFontMetricSig)
-                && (packSig == cachedPackSig)
                 && Objects.equals(nickName, cachedNickReplacement);
+
+        long nowNs = System.nanoTime();
+        boolean needSigCheck = !baseMatch
+                || lastSignatureCheckNs == 0L
+                || (nowNs - lastSignatureCheckNs) >= SIGNATURE_CHECK_INTERVAL_NS
+                || nowNs < lastSignatureCheckNs;
+
+        int fontMetricSig = cachedFontMetricSig;
+        int packSig = cachedPackSig;
+        if (needSigCheck) {
+            fontMetricSig = computeFontMetricSignature(font);
+            packSig = computeActiveResourcePackSignature();
+            lastSignatureCheckNs = nowNs;
+        }
+
+        boolean cacheHit = baseMatch
+                && (fontMetricSig == cachedFontMetricSig)
+                && (packSig == cachedPackSig);
 
         if (!cacheHit) {
             rebuildCache(objective, font, hideNumbers, nickOn, nickName, rev, unicodeFlag, fontMetricSig, packSig);
         }
+    }
+
+    public static void render(ScoreObjective objective, ScaledResolution scaledRes, FontRenderer font) {
+        if (MashFlags.scoreboardHidden || objective == null || scaledRes == null || font == null) {
+            return;
+        }
+
+        ensureCacheUpToDate(objective, font);
 
         int count = cachedCount;
         if (count == 0) {
             return;
         }
+
+        boolean hideNumbers = cachedHideNumbers;
 
         int maxWidth = cachedMaxWidth;
         int fontHeight = Math.max(1, font.FONT_HEIGHT);

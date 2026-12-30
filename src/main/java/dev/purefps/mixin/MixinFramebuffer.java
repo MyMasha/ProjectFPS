@@ -13,10 +13,13 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Présentation FBO Opaque Haute-Fréquence (MashClient 4.5.1) :
+ * Présentation FBO Haute-Fréquence (OpenGL DMA & Vulkan Zink Opaque) :
  * - Force framebufferColor[3] = 1.0F sur le Framebuffer principal (Minecraft.startGame l'initialisait à 0.0F !).
- * - Présente framebufferTexture vers le Backbuffer 0 via un unique triangle plein écran GLSL forçant Alpha = 1.0,
- *   éliminant 100 % de la transparence DWM / DirectComposition sous Vulkan (Mesa3D Zink) et OpenGL.
+ * - Sur OpenGL natif (non-Vulkan/Zink) : transfert matériel DMA direct GL30.glBlitFramebuffer en 1 passe
+ *   (zéro shader fragment, zéro 2e passe RMW alpha — sous Win32 natif sans WS_EX_LAYERED / DWM blur,
+ *   DWM traite toujours la fenêtre comme 100 % opaque même avec GL_ALPHA_BITS == 8).
+ * - Sur Vulkan (Mesa3D Zink / Kopper DirectComposition) ou si GL30.glBlitFramebuffer est indisponible / échoue :
+ *   triangle plein écran 1-passe GLSL forçant Alpha = 1.0 (opacité parfaite sous Zink/Mesa).
  */
 @Mixin(Framebuffer.class)
 public class MixinFramebuffer {
@@ -57,11 +60,11 @@ public class MixinFramebuffer {
     @Inject(method = "framebufferRenderExt", at = @At("HEAD"), cancellable = true)
     private void purefps$hardwareBlitFramebuffer(int width, int height, boolean disableBlend, CallbackInfo ci) {
         Minecraft mc = Minecraft.getMinecraft();
+        boolean vulkan = VulkanBackendHelper.isVulkanActive();
         if (!disableBlend
                 || mc == null
                 || (Object) this != mc.getFramebuffer()
-                || !PureFPSConfig.enabled
-                || !PureFPSConfig.fastFboBlit
+                || (!(PureFPSConfig.enabled && PureFPSConfig.fastFboBlit) && !vulkan)
                 || this.framebufferObject < 0
                 || this.framebufferTexture <= 0
                 || width <= 0
@@ -73,8 +76,8 @@ public class MixinFramebuffer {
                 || !OpenGlHelper.isFramebufferEnabled()) {
             return;
         }
-        if (!VulkanBackendHelper.isVulkanActive()
-                && FboBlitHelper.canHardwareBlit()
+        // 1. OpenGL natif (non-Vulkan/Zink) : DMA matériel direct GL30.glBlitFramebuffer (0 shader, 0 RMW).
+        if (FboBlitHelper.shouldPreferHardwareBlit(vulkan)
                 && FboBlitHelper.blitToBackbuffer(
                         this.framebufferObject,
                         this.framebufferWidth,
@@ -85,6 +88,7 @@ public class MixinFramebuffer {
             ci.cancel();
             return;
         }
+        // 2. Vulkan (Zink) ou repli si GL30.glBlitFramebuffer indisponible / rejeté : triangle plein écran Alpha = 1.0.
         if (FboBlitHelper.blitOpaqueFullscreen(
                 this.framebufferTexture,
                 this.framebufferWidth,

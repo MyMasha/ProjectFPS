@@ -7,6 +7,7 @@ import net.minecraft.block.material.Material;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiIngame;
+import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.WorldRenderer;
@@ -71,11 +72,77 @@ public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.
         }
     }
 
+    @Override
+    public void purefps$drawVignette(float lightLevel, ScaledResolution res) {
+        this.renderVignette(lightLevel, res);
+    }
+
+    @Unique
+    private int[] purefps$statusQuads = new int[512];
+
+    @Unique
+    private int purefps$statusQuadCount = 0;
+
+    @Unique
+    private double purefps$statusQuadZ = -90.0D;
+
+    @Unique
+    private void purefps$queueIconQuad(int x, int y, int u, int v) {
+        int needed = (this.purefps$statusQuadCount + 1) << 2;
+        if (needed > this.purefps$statusQuads.length) {
+            this.purefps$statusQuads = java.util.Arrays.copyOf(this.purefps$statusQuads, Math.max(needed, this.purefps$statusQuads.length << 1));
+        }
+        int base = this.purefps$statusQuadCount << 2;
+        int[] buf = this.purefps$statusQuads;
+        buf[base] = x;
+        buf[base + 1] = y;
+        buf[base + 2] = u;
+        buf[base + 3] = v;
+        this.purefps$statusQuadCount++;
+    }
+
+    @Unique
+    private void purefps$flushStatusQuads() {
+        int count = this.purefps$statusQuadCount;
+        if (count <= 0) {
+            return;
+        }
+        this.purefps$statusQuadCount = 0;
+        this.bind(Gui.icons);
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        GlStateManager.enableBlend();
+        try {
+            Tessellator tessellator = Tessellator.getInstance();
+            WorldRenderer wr = tessellator.getWorldRenderer();
+            double z = this.purefps$statusQuadZ;
+            int[] buf = this.purefps$statusQuads;
+            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX);
+            for (int i = 0; i < count; i++) {
+                int base = i << 2;
+                this.purefps$emitIconQuad(wr, buf[base], buf[base + 1], buf[base + 2], buf[base + 3], z);
+            }
+            tessellator.draw();
+        } finally {
+            GlStateManager.disableBlend();
+        }
+    }
+
     @Inject(method = "renderCrosshairs(II)V", at = @At("HEAD"), cancellable = true, remap = false)
     private void purefps$keepCrosshairOutOfHudCache(int width, int height, CallbackInfo ci) {
+        this.purefps$statusQuadCount = 0;
         if (HudCache.capturing) {
             ci.cancel();
         }
+    }
+
+    @Inject(method = "renderHealthMount(II)V", at = @At("HEAD"), remap = false)
+    private void purefps$flushStatusBarsBeforeMountHealth(int width, int height, CallbackInfo ci) {
+        this.purefps$flushStatusQuads();
+    }
+
+    @Inject(method = "renderSleepFade(II)V", at = @At("HEAD"), remap = false)
+    private void purefps$flushStatusBarsAfterAir(int width, int height, CallbackInfo ci) {
+        this.purefps$flushStatusQuads();
     }
 
     @Unique
@@ -134,11 +201,8 @@ public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.
             ci.cancel();
             return;
         }
-        this.bind(Gui.icons);
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
 
         this.mc.mcProfiler.startSection("health");
-        GlStateManager.enableBlend();
 
         EntityPlayer player = (EntityPlayer) viewEntity;
         int health = MathHelper.ceiling_float_int(player.getHealth());
@@ -195,10 +259,7 @@ public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.
         float absorbRemaining = absorb;
         int heartCount = MathHelper.ceiling_float_int((healthMax + absorb) / 2.0F);
         if (heartCount > 0) {
-            Tessellator tessellator = Tessellator.getInstance();
-            WorldRenderer wr = tessellator.getWorldRenderer();
-            double z = (double) this.zLevel;
-            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX);
+            this.purefps$statusQuadZ = (double) this.zLevel;
 
             for (int i = heartCount - 1; i >= 0; --i) {
                 int row = MathHelper.ceiling_float_int((float) (i + 1) / 10.0F) - 1;
@@ -212,36 +273,33 @@ public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.
                     y -= 2;
                 }
 
-                this.purefps$emitIconQuad(wr, x, y, backgroundU, topV, z);
+                this.purefps$queueIconQuad(x, y, backgroundU, topV);
 
                 if (highlight) {
                     if (i * 2 + 1 < healthLast) {
-                        this.purefps$emitIconQuad(wr, x, y, margin + 54, topV, z);
+                        this.purefps$queueIconQuad(x, y, margin + 54, topV);
                     } else if (i * 2 + 1 == healthLast) {
-                        this.purefps$emitIconQuad(wr, x, y, margin + 63, topV, z);
+                        this.purefps$queueIconQuad(x, y, margin + 63, topV);
                     }
                 }
 
                 if (absorbRemaining > 0.0F) {
                     if (absorbRemaining == absorb && absorb % 2.0F == 1.0F) {
-                        this.purefps$emitIconQuad(wr, x, y, margin + 153, topV, z);
+                        this.purefps$queueIconQuad(x, y, margin + 153, topV);
                     } else {
-                        this.purefps$emitIconQuad(wr, x, y, margin + 144, topV, z);
+                        this.purefps$queueIconQuad(x, y, margin + 144, topV);
                     }
                     absorbRemaining -= 2.0F;
                 } else {
                     if (i * 2 + 1 < health) {
-                        this.purefps$emitIconQuad(wr, x, y, margin + 36, topV, z);
+                        this.purefps$queueIconQuad(x, y, margin + 36, topV);
                     } else if (i * 2 + 1 == health) {
-                        this.purefps$emitIconQuad(wr, x, y, margin + 45, topV, z);
+                        this.purefps$queueIconQuad(x, y, margin + 45, topV);
                     }
                 }
             }
-
-            tessellator.draw();
         }
 
-        GlStateManager.disableBlend();
         this.mc.mcProfiler.endSection();
         this.post(RenderGameOverlayEvent.ElementType.HEALTH);
         ci.cancel();
@@ -261,12 +319,9 @@ public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.
             ci.cancel();
             return;
         }
-        this.bind(Gui.icons);
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
 
         this.mc.mcProfiler.startSection("food");
         EntityPlayer player = (EntityPlayer) viewEntity;
-        GlStateManager.enableBlend();
 
         int left = width / 2 + 91;
         int top = height - GuiIngameForge.right_height;
@@ -280,10 +335,7 @@ public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.
         boolean bounceAllowed = player.getFoodStats().getSaturationLevel() <= 0.0F
                 && this.updateCounter % (level * 3 + 1) == 0;
 
-        Tessellator tessellator = Tessellator.getInstance();
-        WorldRenderer wr = tessellator.getWorldRenderer();
-        double z = (double) this.zLevel;
-        wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX);
+        this.purefps$statusQuadZ = (double) this.zLevel;
 
         for (int i = 0; i < 10; ++i) {
             int idx = i * 2 + 1;
@@ -293,18 +345,15 @@ public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.
                 y = top + (this.rand.nextInt(3) - 1);
             }
 
-            this.purefps$emitIconQuad(wr, x, y, bgU, 27, z);
+            this.purefps$queueIconQuad(x, y, bgU, 27);
 
             if (idx < level) {
-                this.purefps$emitIconQuad(wr, x, y, iconU + 36, 27, z);
+                this.purefps$queueIconQuad(x, y, iconU + 36, 27);
             } else if (idx == level) {
-                this.purefps$emitIconQuad(wr, x, y, iconU + 45, 27, z);
+                this.purefps$queueIconQuad(x, y, iconU + 45, 27);
             }
         }
 
-        tessellator.draw();
-
-        GlStateManager.disableBlend();
         this.mc.mcProfiler.endSection();
         this.post(RenderGameOverlayEvent.ElementType.FOOD);
         ci.cancel();
@@ -320,38 +369,29 @@ public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.
             ci.cancel();
             return;
         }
-        this.bind(Gui.icons);
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
 
         this.mc.mcProfiler.startSection("armor");
-        GlStateManager.enableBlend();
 
         int left = width / 2 - 91;
         int top = height - GuiIngameForge.left_height;
         int level = ForgeHooks.getTotalArmorValue(this.mc.thePlayer);
 
         if (level > 0) {
-            Tessellator tessellator = Tessellator.getInstance();
-            WorldRenderer wr = tessellator.getWorldRenderer();
-            double z = (double) this.zLevel;
-            wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX);
+            this.purefps$statusQuadZ = (double) this.zLevel;
 
             for (int i = 1; i < 20; i += 2) {
                 if (i < level) {
-                    this.purefps$emitIconQuad(wr, left, top, 34, 9, z);
+                    this.purefps$queueIconQuad(left, top, 34, 9);
                 } else if (i == level) {
-                    this.purefps$emitIconQuad(wr, left, top, 25, 9, z);
+                    this.purefps$queueIconQuad(left, top, 25, 9);
                 } else {
-                    this.purefps$emitIconQuad(wr, left, top, 16, 9, z);
+                    this.purefps$queueIconQuad(left, top, 16, 9);
                 }
                 left += 8;
             }
-
-            tessellator.draw();
         }
 
         GuiIngameForge.left_height += 10;
-        GlStateManager.disableBlend();
         this.mc.mcProfiler.endSection();
         this.post(RenderGameOverlayEvent.ElementType.ARMOR);
         ci.cancel();
@@ -371,12 +411,9 @@ public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.
             ci.cancel();
             return;
         }
-        this.bind(Gui.icons);
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
 
         this.mc.mcProfiler.startSection("air");
         EntityPlayer player = (EntityPlayer) viewEntity;
-        GlStateManager.enableBlend();
 
         int left = width / 2 + 91;
         int top = height - GuiIngameForge.right_height;
@@ -388,23 +425,17 @@ public abstract class MixinGuiIngameForge extends GuiIngame implements HudCache.
             int total = full + partial;
 
             if (total > 0) {
-                Tessellator tessellator = Tessellator.getInstance();
-                WorldRenderer wr = tessellator.getWorldRenderer();
-                double z = (double) this.zLevel;
-                wr.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX);
+                this.purefps$statusQuadZ = (double) this.zLevel;
 
                 for (int i = 0; i < total; ++i) {
                     int u = i < full ? 16 : 25;
-                    this.purefps$emitIconQuad(wr, left - i * 8 - 9, top, u, 18, z);
+                    this.purefps$queueIconQuad(left - i * 8 - 9, top, u, 18);
                 }
-
-                tessellator.draw();
             }
 
             GuiIngameForge.right_height += 10;
         }
 
-        GlStateManager.disableBlend();
         this.mc.mcProfiler.endSection();
         this.post(RenderGameOverlayEvent.ElementType.AIR);
         ci.cancel();

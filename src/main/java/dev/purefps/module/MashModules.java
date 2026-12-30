@@ -347,13 +347,15 @@ public final class MashModules {
                 }
             });
         } else if (configDirty) {
-            IO_EXECUTOR.execute(() -> {
-                try {
-                    PureFPSConfig.save();
-                } catch (Exception | LinkageError e) {
-                    MashLog.warnOnce("Enregistrement de purefps.properties", e);
-                }
-            });
+            if (PureFPSConfig.hasConfigFile() || isMinecraftRunning()) {
+                IO_EXECUTOR.execute(() -> {
+                    try {
+                        PureFPSConfig.save();
+                    } catch (Exception | LinkageError e) {
+                        MashLog.warnOnce("Enregistrement de purefps.properties", e);
+                    }
+                });
+            }
         }
     }
 
@@ -366,6 +368,118 @@ public final class MashModules {
         if (modulesFile != null) {
             writeStringToFile(modulesFile, serializeToJsonString());
         }
+    }
+
+    /**
+     * Sauvegarde synchrone garantissant l'ordre strict {@code purefps.properties} PUIS {@code mashclient_modules.json}
+     * afin que {@code launcherSyncedNewer} ne se déclenche jamais à tort après une modification en jeu.
+     */
+    public static void saveConfigAndModulesNow() {
+        PureFPSConfig.consumeDirty();
+        if (PureFPSConfig.hasConfigFile() || isMinecraftRunning()) {
+            PureFPSConfig.save();
+        }
+        dirty = false;
+        if (modulesFile != null) {
+            writeStringToFile(modulesFile, serializeToJsonString());
+        }
+    }
+
+    private static boolean isMinecraftRunning() {
+        try {
+            return Minecraft.getMinecraft() != null;
+        } catch (Exception | LinkageError ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Active le style HUD global, bascule les 65 widgets HUD sur {@code hud_use_global = true},
+     * synchronise leurs réglages communs, invalide {@link HudCache} et persiste dans le bon ordre.
+     */
+    public static void applyGlobalHudStyleToAll() {
+        applyGlobalHudStyleToAll(true);
+    }
+
+    public static void applyGlobalHudStyleToAll(boolean copyIntoLocalSettings) {
+        ensureRegistered();
+        PureFPSConfig.globalHudStyleEnabled = true;
+        PureFPSConfig.sanitizeAll();
+        suppressCallbacks = true;
+        try {
+            for (int i = 0; i < HUD_MODULES.size(); i++) {
+                MashModule m = HUD_MODULES.get(i);
+                if (m.hudUseGlobal != null) {
+                    m.hudUseGlobal.setSilent(true);
+                }
+                if (copyIntoLocalSettings) {
+                    if (m.hudShowBg != null) {
+                        m.hudShowBg.setSilent(PureFPSConfig.globalHudBg);
+                    }
+                    if (m.hudBgOpacity != null) {
+                        m.hudBgOpacity.setSilent((float) PureFPSConfig.globalHudBgAlpha);
+                    }
+                    if (m.hudShowBorder != null) {
+                        m.hudShowBorder.setSilent(PureFPSConfig.globalHudBorder);
+                    }
+                    if (m.hudBorderWidth != null) {
+                        m.hudBorderWidth.setSilent(PureFPSConfig.globalHudBorderWidth);
+                    }
+                    if (m.hudCornerRadius != null) {
+                        m.hudCornerRadius.setSilent(PureFPSConfig.globalHudRadius);
+                    }
+                    if (m.hudTextShadow != null) {
+                        m.hudTextShadow.setSilent(PureFPSConfig.globalHudShadow);
+                    }
+                    if (m.hudTextColor != null) {
+                        if (PureFPSConfig.globalHudTextColor != 0) {
+                            m.hudTextColor.setArgbSilent(PureFPSConfig.globalHudTextColor);
+                        } else {
+                            m.hudTextColor.resetToDefaultSilent();
+                        }
+                    }
+                    if (m.hudAccentColor != null) {
+                        if (PureFPSConfig.globalHudAccentColor != 0) {
+                            m.hudAccentColor.setArgbSilent(PureFPSConfig.globalHudAccentColor);
+                        } else {
+                            m.hudAccentColor.resetToDefaultSilent();
+                        }
+                    }
+                }
+            }
+        } finally {
+            suppressCallbacks = false;
+        }
+        HudCache.markDirty();
+        PureFPSConfig.markDirty();
+        dirty = true;
+        saveConfigAndModulesNow();
+    }
+
+    /**
+     * Réinitialise l'échelle globale HUD à 1.0x (100 %), invalide {@link HudCache} et persiste dans le bon ordre.
+     */
+    public static void resetGlobalHudScale() {
+        ensureRegistered();
+        PureFPSConfig.setGlobalHudScale(1.0F);
+        for (int i = 0; i < HUD_MODULES.size(); i++) {
+            HUD_MODULES.get(i).invalidateRenderedHudPos();
+        }
+        HudCache.markDirty();
+        saveConfigAndModulesNow();
+    }
+
+    /**
+     * Réinitialise les paramètres visuels globaux du HUD à leurs valeurs propres par défaut.
+     */
+    public static void resetGlobalHudStyle() {
+        ensureRegistered();
+        PureFPSConfig.resetGlobalHudStyleDefaults();
+        for (int i = 0; i < HUD_MODULES.size(); i++) {
+            HUD_MODULES.get(i).invalidateRenderedHudPos();
+        }
+        HudCache.markDirty();
+        saveConfigAndModulesNow();
     }
 
     private static void applyModulesFromRoot(JsonObject root) {

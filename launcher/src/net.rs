@@ -186,6 +186,83 @@ pub fn is_trusted_ms_verification_uri(url: &str) -> bool {
         .is_some_and(|host| host_matches_any(&host, ALLOWED_MS_VERIFICATION_DOMAINS))
 }
 
+/// Allowlist stricte pour l'endpoint officiel Mojang Session Server
+/// (`https://sessionserver.mojang.com/session/minecraft/profile/<uuid32hex>`).
+pub fn is_trusted_mojang_session_profile_url(url: &str) -> bool {
+    if extract_valid_https_host(url).as_deref() != Some("sessionserver.mojang.com") {
+        return false;
+    }
+    let Some(uuid_part) = url.strip_prefix("https://sessionserver.mojang.com/session/minecraft/profile/") else {
+        return false;
+    };
+    crate::fs_utils::is_hex_of_len(uuid_part, 32)
+}
+
+/// Valide strictement une URL de texture de skin Mojang (`textures.minecraft.net/texture/<id>`)
+/// et met à niveau `http://` (format historique du payload Mojang) vers `https://`.
+pub fn normalize_trusted_mojang_texture_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
+        return None;
+    }
+    let rest = crate::fs_utils::strip_prefix_ci(trimmed, "https://")
+        .or_else(|| crate::fs_utils::strip_prefix_ci(trimmed, "http://"))?;
+    let https_candidate = format!("https://{rest}");
+    if extract_valid_https_host(&https_candidate).as_deref() != Some("textures.minecraft.net") {
+        return None;
+    }
+    let slash_idx = rest.find('/')?;
+    let path = &rest[slash_idx..];
+    let tex_id = path.strip_prefix("/texture/")?;
+    if tex_id.is_empty()
+        || tex_id.len() > 128
+        || !tex_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(format!("https://textures.minecraft.net/texture/{tex_id}"))
+}
+
+/// Allowlist stricte HTTPS pour les textures officielles Mojang (`https://textures.minecraft.net/texture/<id>`).
+pub fn is_trusted_mojang_texture_url(url: &str) -> bool {
+    url.starts_with("https://") && normalize_trusted_mojang_texture_url(url).as_deref() == Some(url)
+}
+
+/// Allowlist stricte HTTPS pour l'API publique LRCLIB (`https://lrclib.net/api/...`),
+/// bloquant HTTP en clair, sous-domaines arbitraires, ports non standard et traversées de chemin.
+pub fn is_allowed_lyrics_url(url: &str) -> bool {
+    if extract_valid_https_host(url).as_deref() != Some("lrclib.net") {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some(slash_idx) = rest.find('/') else {
+        return false;
+    };
+    let path_and_query = &rest[slash_idx..];
+    let path = path_and_query.split(['?', '#']).next().unwrap_or("");
+    if !path.starts_with("/api/") {
+        return false;
+    }
+    !path.split('/').any(|seg| {
+        seg == "."
+            || seg == ".."
+            || seg.eq_ignore_ascii_case("%2e")
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+            || crate::fs_utils::find_ascii_ignore_case(seg, "%2f").is_some()
+    })
+}
+
+pub enum LyricsHttpError {
+    NotFound,
+    Other(String),
+}
+
 pub enum GhApiError {
     Status(u16),
     Other(String),
@@ -411,6 +488,70 @@ pub fn open_trusted_mc_download(
     })
 }
 
+/// Télécharge des octets depuis un endpoint Mojang officiel (`sessionserver.mojang.com` / `textures.minecraft.net`)
+/// avec validation fail-closed avant chaque redirection et plafond strict de taille.
+pub fn fetch_trusted_mojang_bytes(
+    no_redirect_agent: &ureq::Agent,
+    url: &str,
+    is_allowed: impl Fn(&str) -> bool,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    const UA: &str = concat!("MashClient/", env!("CARGO_PKG_VERSION"));
+    let resp = fetch_trusted_get(no_redirect_agent, url, is_allowed, |req| {
+        req.set("User-Agent", UA)
+    })
+    .map_err(|err| match err {
+        TrustedHttpError::UntrustedUrl(bad) => {
+            format!("URL Mojang refusée ({label}) : {bad}")
+        }
+        TrustedHttpError::MissingLocation(_) => {
+            format!("Redirection Mojang sans en-tête Location valide ({label}).")
+        }
+        TrustedHttpError::TooManyRedirects => {
+            format!("Trop de redirections HTTPS Mojang ({label}).")
+        }
+        TrustedHttpError::Status(code, _) => {
+            format!("Statut HTTP {code} inattendu lors de la lecture {label}.")
+        }
+        TrustedHttpError::Transport(_, e) => format!("Erreur réseau Mojang ({label}): {e}"),
+    })?;
+    read_response_bytes_bounded(resp, max_bytes, label)
+}
+
+/// Exécute une requête GET HTTPS fail-closed vers `https://lrclib.net/api/...` avec validation
+/// stricte de l'allowlist à chaque saut de redirection et borne stricte sur la taille de réponse.
+pub fn fetch_trusted_lyrics_json(
+    no_redirect_agent: &ureq::Agent,
+    url: &str,
+    user_agent: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, LyricsHttpError> {
+    let resp = fetch_trusted_get(no_redirect_agent, url, is_allowed_lyrics_url, |req| {
+        req.set("User-Agent", user_agent)
+            .set("Accept", "application/json")
+    })
+    .map_err(|err| match err {
+        TrustedHttpError::UntrustedUrl(bad) => {
+            LyricsHttpError::Other(format!("URL paroles LRCLIB refusée : {bad}"))
+        }
+        TrustedHttpError::MissingLocation(_) => {
+            LyricsHttpError::Other("Redirection LRCLIB sans en-tête Location valide.".to_owned())
+        }
+        TrustedHttpError::TooManyRedirects => {
+            LyricsHttpError::Other("Trop de redirections HTTPS vers LRCLIB.".to_owned())
+        }
+        TrustedHttpError::Status(404, _) => LyricsHttpError::NotFound,
+        TrustedHttpError::Status(code, _) => {
+            LyricsHttpError::Other(format!("Statut HTTP {code} inattendu depuis LRCLIB."))
+        }
+        TrustedHttpError::Transport(_, e) => {
+            LyricsHttpError::Other(format!("Erreur réseau LRCLIB: {e}"))
+        }
+    })?;
+    read_response_bytes_bounded(resp, max_bytes, "lyrics JSON").map_err(LyricsHttpError::Other)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +664,113 @@ mod tests {
         assert!(is_trusted_ms_verification_uri("https://login.live.com/oauth20_remoteconnect.srf"));
         assert!(!is_trusted_ms_verification_uri("https://microsoft.com.evil.example/link"));
         assert!(!is_trusted_ms_verification_uri("http://www.microsoft.com/link"));
+
+        // Mojang sessionserver & textures.minecraft.net strict allowlists
+        assert!(is_trusted_mojang_session_profile_url(
+            "https://sessionserver.mojang.com/session/minecraft/profile/069a79f444e94726a5befca90e38aaf5"
+        ));
+        assert!(!is_trusted_mojang_session_profile_url(
+            "http://sessionserver.mojang.com/session/minecraft/profile/069a79f444e94726a5befca90e38aaf5"
+        ));
+        assert!(!is_trusted_mojang_session_profile_url(
+            "https://sessionserver.mojang.com/session/minecraft/profile/069a79f4-44e9-4726-a5be-fca90e38aaf5"
+        ));
+        assert!(!is_trusted_mojang_session_profile_url(
+            "https://sessionserver.mojang.com/session/minecraft/profile/069a79f444e94726a5befca90e38aaf5?unsigned=false"
+        ));
+        assert!(!is_trusted_mojang_session_profile_url(
+            "https://evil.sessionserver.mojang.com/session/minecraft/profile/069a79f444e94726a5befca90e38aaf5"
+        ));
+
+        assert_eq!(
+            normalize_trusted_mojang_texture_url(
+                "http://textures.minecraft.net/texture/1a4af718455d4aab528e7a61f86fa25e6a369d1768dcb13f7df319a713eb810b"
+            )
+            .as_deref(),
+            Some("https://textures.minecraft.net/texture/1a4af718455d4aab528e7a61f86fa25e6a369d1768dcb13f7df319a713eb810b")
+        );
+        assert_eq!(
+            normalize_trusted_mojang_texture_url(
+                "HTTPS://Textures.Minecraft.NET/texture/abcDEF012345"
+            )
+            .as_deref(),
+            Some("https://textures.minecraft.net/texture/abcDEF012345")
+        );
+        assert!(is_trusted_mojang_texture_url(
+            "https://textures.minecraft.net/texture/abc123"
+        ));
+        assert!(!is_trusted_mojang_texture_url(
+            "http://textures.minecraft.net/texture/abc123"
+        ));
+        assert!(normalize_trusted_mojang_texture_url(
+            "https://textures.minecraft.net.evil.example/texture/abc123"
+        )
+        .is_none());
+        assert!(normalize_trusted_mojang_texture_url(
+            "https://sub.textures.minecraft.net/texture/abc123"
+        )
+        .is_none());
+        assert!(normalize_trusted_mojang_texture_url(
+            "https://textures.minecraft.net:8443/texture/abc123"
+        )
+        .is_none());
+        assert!(normalize_trusted_mojang_texture_url(
+            "https://user@textures.minecraft.net/texture/abc123"
+        )
+        .is_none());
+        assert!(normalize_trusted_mojang_texture_url(
+            "https://textures.minecraft.net/texture/../secret"
+        )
+        .is_none());
+        assert!(normalize_trusted_mojang_texture_url(
+            "https://textures.minecraft.net/texture/abc123?foo=bar"
+        )
+        .is_none());
+        assert!(normalize_trusted_mojang_texture_url(
+            "https://textures.minecraft.net/other/abc123"
+        )
+        .is_none());
+        assert!(normalize_trusted_mojang_texture_url(
+            "https://crafatar.com/avatars/069a79f444e94726a5befca90e38aaf5"
+        )
+        .is_none());
+
+        // Strict LRCLIB HTTPS allowlist (`https://lrclib.net/api/...`)
+        assert!(is_allowed_lyrics_url(
+            "https://lrclib.net/api/get?artist_name=Daft%20Punk&track_name=One%20More%20Time&duration=320"
+        ));
+        assert!(is_allowed_lyrics_url(
+            "https://lrclib.net/api/search?track_name=Starboy&artist_name=The%20Weeknd"
+        ));
+        assert!(is_allowed_lyrics_url(
+            "https://lrclib.net:443/api/get?track_name=Test"
+        ));
+        assert!(!is_allowed_lyrics_url(
+            "http://lrclib.net/api/get?track_name=Test"
+        ));
+        assert!(!is_allowed_lyrics_url(
+            "https://sub.lrclib.net/api/get?track_name=Test"
+        ));
+        assert!(!is_allowed_lyrics_url(
+            "https://lrclib.net.evil.example/api/get?track_name=Test"
+        ));
+        assert!(!is_allowed_lyrics_url(
+            "https://lrclib.net:8443/api/get?track_name=Test"
+        ));
+        assert!(!is_allowed_lyrics_url(
+            "https://user@lrclib.net/api/get?track_name=Test"
+        ));
+        assert!(!is_allowed_lyrics_url(
+            "https://lrclib.net/api/../secret"
+        ));
+        assert!(!is_allowed_lyrics_url(
+            "https://lrclib.net/api/%2e%2e/secret"
+        ));
+        assert!(!is_allowed_lyrics_url(
+            "https://lrclib.net/other/path"
+        ));
+        assert!(!is_allowed_lyrics_url(
+            r"https://lrclib.net\evil.example/api/get"
+        ));
     }
 }

@@ -26,6 +26,7 @@ const PHRASES: &[(&str, &str)] = &[
     ("Veuillez saisir un nom de profil.", "Please enter a profile name."),
     ("Réglages du module réinitialisés.", "Module settings reset."),
     ("Positions du HUD réinitialisées.", "HUD positions reset."),
+    ("Style visuel global appliqué à tous les modules HUD.", "Global visual style applied to all HUD modules."),
     ("Mod activé.", "Mod enabled."),
     ("Mod désactivé.", "Mod disabled."),
     ("Mod supprimé du dossier mods/.", "Mod removed from the mods/ folder."),

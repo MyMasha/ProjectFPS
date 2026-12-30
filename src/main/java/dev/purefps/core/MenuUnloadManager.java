@@ -51,6 +51,7 @@ public final class MenuUnloadManager {
         FastSkullCache.clear();
         FastItemFrameRenderer.clearMapCache();
         FastScoreboardRenderer.clearCache();
+        HudCache.cleanup();
         FastBiomeColors.onChunkRebuildStart();
         FastCameraMatrices.invalidate();
         EntityModelBatcher.abortBatch();

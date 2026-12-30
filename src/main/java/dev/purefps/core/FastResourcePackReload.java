@@ -1,16 +1,22 @@
 package dev.purefps.core;
 
+import dev.purefps.client.audio.LowLatencyAudioConfigurator;
+import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.client.ui.ResourcePackBrowserHelper;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.resources.AbstractResourcePack;
 import net.minecraft.client.resources.IResourcePack;
 import net.minecraft.client.resources.ResourcePackRepository;
 import net.minecraft.util.ResourceLocation;
 
 import java.io.File;
+import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -18,8 +24,9 @@ import java.util.zip.ZipFile;
  * Recharge ultra-rapide des Resource Packs sans coupure OpenAL :
  * En 1.8.9 vanilla, chaque changement de pack détruit et recrée tout le moteur SoundSystem Paulscode/OpenAL
  * (~2.5 à 4.5 secondes de freeze + coupure audio), même quand le pack ne modifie que des textures .png !
- * Ce module calcule une empreinte 64 bits des actifs audio (sounds.json et fichiers .ogg) des packs actifs :
- * si l'empreinte audio est identique, le rechargement OpenAL est intégralement court-circuité.
+ * Ce module calcule une empreinte 64 bits des actifs audio (sounds.json et fichiers .ogg) des packs actifs
+ * (y compris le pack serveur), tout en autorisant un vrai rechargement OpenAL sur F3+T / F3+S,
+ * demande explicite, ou si le contexte OpenAL n'est plus sain.
  */
 public final class FastResourcePackReload {
 
@@ -30,6 +37,10 @@ public final class FastResourcePackReload {
     private static boolean initialLoadCompleted = false;
     private static volatile boolean openAlLoaded = false;
     private static long lastAudioSignature = 0L;
+    private static final AtomicBoolean FORCE_NEXT_RELOAD = new AtomicBoolean(false);
+
+    private static volatile Field abstractPackFileField;
+    private static volatile boolean abstractPackFileFieldResolved = false;
 
     private FastResourcePackReload() {
     }
@@ -38,23 +49,66 @@ public final class FastResourcePackReload {
         openAlLoaded = loaded;
     }
 
+    /**
+     * Force le prochain rechargement de ressources à réinitialiser réellement OpenAL / SoundHandler.
+     */
+    public static void forceNextSoundReload() {
+        FORCE_NEXT_RELOAD.set(true);
+    }
+
     public static void resetState() {
         initialLoadCompleted = false;
         lastAudioSignature = 0L;
+        FORCE_NEXT_RELOAD.set(false);
     }
 
     public static boolean shouldSkipSoundReload(Minecraft mc) {
         long currentSig = computeActiveAudioSignature(mc);
-        if (!initialLoadCompleted || !openAlLoaded) {
+        boolean forced = FORCE_NEXT_RELOAD.getAndSet(false);
+        if (forced || !initialLoadCompleted || !openAlLoaded) {
             initialLoadCompleted = true;
             lastAudioSignature = currentSig;
             return false;
+        }
+        if (mc != null) {
+            // F3+T / F3+S : raccourcis joueurs pour réparer / recharger OpenAL après changement de casque
+            if (isManualAudioReloadShortcutActive()) {
+                lastAudioSignature = currentSig;
+                return false;
+            }
+            // Si OpenAL n'est pas créé / sain ou en erreur, ne jamais sauter le rechargement audio
+            if (!isOpenAlHealthyRuntime()) {
+                lastAudioSignature = currentSig;
+                return false;
+            }
         }
         if (currentSig == lastAudioSignature) {
             return true;
         }
         lastAudioSignature = currentSig;
         return false;
+    }
+
+    private static boolean isManualAudioReloadShortcutActive() {
+        try {
+            return org.lwjgl.input.Keyboard.isCreated()
+                    && org.lwjgl.input.Keyboard.isKeyDown(org.lwjgl.input.Keyboard.KEY_F3);
+        } catch (Exception | LinkageError ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isOpenAlHealthyRuntime() {
+        if (!MashAudioEngine.isSoundSystemLoaded() || LowLatencyAudioConfigurator.isAudioErrorDetected()) {
+            return false;
+        }
+        try {
+            return org.lwjgl.openal.AL.isCreated()
+                    && org.lwjgl.openal.AL.getContext() != null
+                    && org.lwjgl.openal.AL.getDevice() != null;
+        } catch (Exception | LinkageError ignored) {
+            return false;
+        }
     }
 
     public static long computeActiveAudioSignature(Minecraft mc) {
@@ -82,14 +136,58 @@ public final class FastResourcePackReload {
         IResourcePack serverPack = repo.getResourcePackInstance();
         if (serverPack != null) {
             hash = mixString(hash, "server:" + serverPack.getPackName());
-            try {
-                if (serverPack.resourceExists(MC_SOUNDS_JSON)) {
-                    hash = mixString(hash, "server:sounds.json");
+            File serverFile = extractAbstractPackFile(serverPack);
+            if (serverFile != null && serverFile.exists()) {
+                long serverAudioHash = computePackAudioHash(serverFile, serverPack);
+                hash = mixLong(hash, serverAudioHash);
+                hash = mixLong(hash, serverFile.lastModified());
+                hash = mixLong(hash, serverFile.length());
+            } else {
+                // Pack serveur non-fichier : inspecter tous les domaines (pas uniquement minecraft:sounds.json)
+                // et distinguer toute nouvelle instance de pack.
+                hash = mixLong(hash, System.identityHashCode(serverPack));
+                try {
+                    Set<String> domains = serverPack.getResourceDomains();
+                    if (domains != null) {
+                        for (String domain : domains) {
+                            if (domain == null || domain.isEmpty()) {
+                                continue;
+                            }
+                            hash = mixString(hash, "serverDomain:" + domain);
+                            if (serverPack.resourceExists(new ResourceLocation(domain, "sounds.json"))) {
+                                hash = mixString(hash, "serverSoundsJson:" + domain);
+                            }
+                        }
+                    }
+                } catch (Exception | LinkageError ignored) {
                 }
-            } catch (Exception | LinkageError ignored) {
             }
         }
         return hash;
+    }
+
+    private static File extractAbstractPackFile(IResourcePack pack) {
+        if (!(pack instanceof AbstractResourcePack)) {
+            return null;
+        }
+        if (!abstractPackFileFieldResolved) {
+            abstractPackFileFieldResolved = true;
+            for (Field f : AbstractResourcePack.class.getDeclaredFields()) {
+                if (File.class.isAssignableFrom(f.getType())) {
+                    f.setAccessible(true);
+                    abstractPackFileField = f;
+                    break;
+                }
+            }
+        }
+        if (abstractPackFileField == null) {
+            return null;
+        }
+        try {
+            return (File) abstractPackFileField.get(pack);
+        } catch (Exception | LinkageError ignored) {
+            return null;
+        }
     }
 
     public static long computePackAudioHash(File packFile, IResourcePack fallbackPack) {

@@ -1,11 +1,16 @@
 package dev.purefps.mixin;
 
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.SmartChunkUpdateScheduler;
 import dev.purefps.core.WorldLookupCaches;
+import dev.purefps.module.MashFlags;
 import net.minecraft.block.Block;
 import net.minecraft.block.state.IBlockState;
+import net.minecraft.client.particle.EntityFX;
+import net.minecraft.client.renderer.entity.Render;
+import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.item.EntityArmorStand;
@@ -22,13 +27,14 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
 /**
- * 1. Stocke le cache d'occlusion 3D clé par (position bloc caméra, position bloc entité, tick) avec
- *    TTL court si occulté et garde age < 0 (zéro pop-in en virage ou en bascule F5).
- * 2. ZÉRO hook sur Entity.moveEntity (100 % physique Vanilla pure pour EntityPlayerSP, zéro rollback anti-cheat).
- * 3. @Overwrite zéro-allocation avec lecture directe Chunk/ExtendedBlockStorage sur getBrightnessForRender / getBrightness.
+ * 1. Cache d'occlusion 3D clé par (caméra, entité, tick, terrainRev) + cache DisplayName.
+ * 2. Cache O(1) du {@link Render} associé à l'entité (élimine les HashMap.get(Class) dans RenderManager).
+ * 3. ZÉRO hook sur Entity.moveEntity (100 % physique Vanilla pure pour EntityPlayerSP, zéro rollback anti-cheat).
+ * 4. @Overwrite zéro-allocation sur getBrightnessForRender / getBrightness avec fast-path Fullbright
+ *    étendu à TOUTES les entités + cache courte durée (2-4 ticks même bloc / même terrainRev) quand Fullbright est OFF.
  */
 @Mixin(Entity.class)
-public abstract class MixinEntity implements MixinBridges.EntityCullCache, MixinBridges.DisplayNameCache {
+public abstract class MixinEntity implements MixinBridges.EntityCullCache, MixinBridges.DisplayNameCache, EntityModelBatcher.EntityRenderCache {
 
     @Shadow
     public World worldObj;
@@ -41,6 +47,24 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
 
     @Shadow
     public double posZ;
+
+    @Shadow
+    public double prevPosX;
+
+    @Shadow
+    public double prevPosY;
+
+    @Shadow
+    public double prevPosZ;
+
+    @Shadow
+    public double lastTickPosX;
+
+    @Shadow
+    public double lastTickPosY;
+
+    @Shadow
+    public double lastTickPosZ;
 
     @Shadow
     public int ticksExisted;
@@ -85,13 +109,22 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
     private boolean purefps$cachedOccluded = false;
 
     @Unique
+    private World purefps$combinedLightWorld = null;
+
+    @Unique
     private int purefps$combinedLightTick = -999;
 
     @Unique
     private long purefps$combinedLightPos = Long.MIN_VALUE;
 
     @Unique
+    private int purefps$combinedLightTerrainRev = Integer.MIN_VALUE;
+
+    @Unique
     private int purefps$cachedCombinedLight = 0;
+
+    @Unique
+    private World purefps$brightnessWorld = null;
 
     @Unique
     private int purefps$brightnessTick = -999;
@@ -100,7 +133,37 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
     private long purefps$brightnessPos = Long.MIN_VALUE;
 
     @Unique
+    private int purefps$brightnessTerrainRev = Integer.MIN_VALUE;
+
+    @Unique
+    private int purefps$brightnessSkySub = Integer.MIN_VALUE;
+
+    @Unique
     private float purefps$cachedBrightness = 0.0F;
+
+    @Unique
+    private RenderManager purefps$cachedRenderManager = null;
+
+    @Unique
+    private int purefps$cachedRenderMapGen = Integer.MIN_VALUE;
+
+    @Unique
+    private Render<?> purefps$cachedRenderer = null;
+
+    @Override
+    public Render<?> purefps$getCachedRenderer(RenderManager manager, int renderMapGen) {
+        if (this.purefps$cachedRenderManager == manager && this.purefps$cachedRenderMapGen == renderMapGen) {
+            return this.purefps$cachedRenderer;
+        }
+        return null;
+    }
+
+    @Override
+    public void purefps$setCachedRenderer(RenderManager manager, int renderMapGen, Render<?> renderer) {
+        this.purefps$cachedRenderManager = manager;
+        this.purefps$cachedRenderMapGen = renderMapGen;
+        this.purefps$cachedRenderer = renderer;
+    }
 
     @Override
     public int purefps$getCachedOcclusionState(int currentTick, long packedCamPos, long packedEntPos) {
@@ -117,11 +180,29 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
         if (packedCamPos != this.purefps$lastCullCamPos || packedEntPos != this.purefps$lastCullEntPos) {
             return -1;
         }
-        if (this.purefps$cachedOccluded) {
-            // TTL strict <= 1 tick (tick courant uniquement), sans stagger : 0 latence au contournement d'angle
-            return (age < 1) ? 1 : -1;
+        if (age == 0) {
+            return this.purefps$cachedOccluded ? 1 : 0;
         }
-        return (age < 2) ? 0 : -1;
+        // Entité en mouvement : TTL strict (0 latence au contournement d'angle)
+        boolean entityStationary = (this.posX == this.prevPosX
+                && this.posY == this.prevPosY
+                && this.posZ == this.prevPosZ
+                && this.posX == this.lastTickPosX
+                && this.posY == this.lastTickPosY
+                && this.posZ == this.lastTickPosZ);
+        if (!entityStationary) {
+            if (this.purefps$cachedOccluded) {
+                return -1;
+            }
+            return (age < 2) ? 0 : -1;
+        }
+        // Entité et caméra strictement stationnaires (cellule inchangée + terrainRev inchangé) :
+        // TTL étalé par (entityId & 15) sur 8-16 ticks -> au plus 1/16e revalidé par tick, zéro tempête DDA
+        int maxTtl = this.purefps$cachedOccluded ? 12 : 16;
+        if (age < maxTtl && (((currentTick + (this.getEntityId() & 15)) & 15) != 0)) {
+            return this.purefps$cachedOccluded ? 1 : 0;
+        }
+        return -1;
     }
 
     @Override
@@ -174,7 +255,8 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
 
     /**
      * @author PureFPS
-     * @reason Lecture directe Chunk/ExtendedBlockStorage (1 lookup chunk au lieu de 3) + cache intra-tick zéro-allocation
+     * @reason Fast-path Fullbright universel (toutes entités) + cache courte durée (2-4 ticks même bloc)
+     *         invalidé sur mutation terrain / éclair + lecture directe Chunk/ExtendedBlockStorage
      */
     @Overwrite
     public int getBrightnessForRender(float partialTicks) {
@@ -182,30 +264,64 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
         if (world == null) {
             return 0;
         }
-        int bx = MathHelper.floor_double(this.posX);
-        int by = MathHelper.floor_double(this.posY + (double) this.getEyeHeight());
-        int bz = MathHelper.floor_double(this.posZ);
-
         if (PureFPSConfig.enabled && world.isRemote) {
+            int lightning = world.getLastLightningBolt();
+            // Fast-path Fullbright universel : joueurs, ArmorStands, items, XP, mobs et particules
+            if ((MashFlags.fullbrightEnabled || PureFPSConfig.fullbright)
+                    && MashFlags.fullbrightStrength >= 99.0F
+                    && lightning == 0) {
+                return 0x00F000F0;
+            }
             int tick = this.ticksExisted;
+            int terrainRev = SmartChunkUpdateScheduler.getTerrainMutationRevision();
+            int bx = MathHelper.floor_double(this.posX);
+            int by = MathHelper.floor_double(this.posY + (double) this.getEyeHeight());
+            int bz = MathHelper.floor_double(this.posZ);
             long packed = ((long) (bx & 0x3FFFFFF) << 38) | ((long) (by & 0xFFF) << 26) | (long) (bz & 0x3FFFFFF);
-            if (tick == this.purefps$combinedLightTick && packed == this.purefps$combinedLightPos) {
-                return this.purefps$cachedCombinedLight;
+            if (lightning == 0
+                    && world == this.purefps$combinedLightWorld
+                    && this.purefps$combinedLightTick >= 0
+                    && terrainRev == this.purefps$combinedLightTerrainRev
+                    && packed == this.purefps$combinedLightPos) {
+                int age = tick - this.purefps$combinedLightTick;
+                if (age == 0) {
+                    return this.purefps$cachedCombinedLight;
+                }
+                if (age > 0) {
+                    if (age < 4 && ((Object) this instanceof EntityFX)) {
+                        return this.purefps$cachedCombinedLight;
+                    }
+                    if (age == 1) {
+                        return this.purefps$cachedCombinedLight;
+                    }
+                    if (age < 4
+                            && this.posX == this.prevPosX
+                            && this.posY == this.prevPosY
+                            && this.posZ == this.prevPosZ
+                            && (((tick + (this.getEntityId() & 3)) & 3) != 0)) {
+                        return this.purefps$cachedCombinedLight;
+                    }
+                }
             }
             int combined = purefps$readCombinedLightFast(world, bx, by, bz);
+            this.purefps$combinedLightWorld = world;
             this.purefps$combinedLightTick = tick;
             this.purefps$combinedLightPos = packed;
+            this.purefps$combinedLightTerrainRev = terrainRev;
             this.purefps$cachedCombinedLight = combined;
             return combined;
         }
 
+        int bx = MathHelper.floor_double(this.posX);
+        int by = MathHelper.floor_double(this.posY + (double) this.getEyeHeight());
+        int bz = MathHelper.floor_double(this.posZ);
         BlockPos pos = new BlockPos(bx, by, bz);
         return world.isBlockLoaded(pos) ? world.getCombinedLight(pos, 0) : 0;
     }
 
     /**
      * @author PureFPS
-     * @reason Lecture directe Chunk/ExtendedBlockStorage (1 lookup chunk au lieu de 3) + cache intra-tick zéro-allocation
+     * @reason Lecture directe Chunk/ExtendedBlockStorage (1 lookup chunk au lieu de 3) + cache courte durée zéro-alloc
      */
     @Overwrite
     public float getBrightness(float partialTicks) {
@@ -219,13 +335,25 @@ public abstract class MixinEntity implements MixinBridges.EntityCullCache, Mixin
 
         if (PureFPSConfig.enabled && world.isRemote) {
             int tick = this.ticksExisted;
+            int terrainRev = SmartChunkUpdateScheduler.getTerrainMutationRevision();
+            int skySub = world.getSkylightSubtracted();
             long packed = ((long) (bx & 0x3FFFFFF) << 38) | ((long) (by & 0xFFF) << 26) | (long) (bz & 0x3FFFFFF);
-            if (tick == this.purefps$brightnessTick && packed == this.purefps$brightnessPos) {
+            int age = tick - this.purefps$brightnessTick;
+            if (world.getLastLightningBolt() == 0
+                    && world == this.purefps$brightnessWorld
+                    && this.purefps$brightnessTick >= 0
+                    && age >= 0 && age < 2
+                    && packed == this.purefps$brightnessPos
+                    && terrainRev == this.purefps$brightnessTerrainRev
+                    && skySub == this.purefps$brightnessSkySub) {
                 return this.purefps$cachedBrightness;
             }
             float brightness = purefps$readBrightnessFast(world, bx, by, bz);
+            this.purefps$brightnessWorld = world;
             this.purefps$brightnessTick = tick;
             this.purefps$brightnessPos = packed;
+            this.purefps$brightnessTerrainRev = terrainRev;
+            this.purefps$brightnessSkySub = skySub;
             this.purefps$cachedBrightness = brightness;
             return brightness;
         }

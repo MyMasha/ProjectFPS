@@ -2,11 +2,13 @@ package dev.purefps.module;
 
 import dev.purefps.client.ClientEventBridge;
 import dev.purefps.client.CpsTracker;
+import dev.purefps.client.audio.LowLatencyAudioConfigurator;
 import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.client.ui.SmoothFontRenderer;
 import dev.purefps.client.ui.UiThemePalette;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.BorderlessWindowHelper;
 import dev.purefps.core.RealPingEstimator;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.audio.SoundCategory;
@@ -37,11 +39,11 @@ import net.minecraft.util.MathHelper;
 import net.minecraft.world.EnumSkyBlock;
 import net.minecraft.world.biome.BiomeGenBase;
 import org.lwjgl.input.Mouse;
-import org.lwjgl.opengl.Display;
 
 import java.awt.Color;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.List;
@@ -180,10 +182,17 @@ public final class MashHudRenderer {
     private static MashSetting.BooleanSetting cachedDiscordHideIp = null;
 
     // Caches zéro-allocation par widget dynamique
-    private static int cachedWmStyle = -1;
-    private static boolean cachedWmInline = false;
     private static int cachedWmFps = Integer.MIN_VALUE;
-    private static String cachedWmText = "MashClient";
+    private static String cachedWmFpsText = "0 FPS";
+
+    // Animations fluides zéro-allocation (Keystrokes + TargetHUD)
+    private static long lastOverlayAnimNano = 0L;
+    private static float activeAnimDt = 0.016F;
+    private static final float[] KEY_PRESS_ANIM = new float[7];
+    private static int lastTrackedTargetId = Integer.MIN_VALUE;
+    private static float smoothedTargetHpFrac = 1.0F;
+    private static float targetDamageTrailFrac = 1.0F;
+    private static long targetTrailHoldUntilMs = 0L;
 
     private static int cachedComboVal = Integer.MIN_VALUE;
     private static boolean cachedComboEn = false;
@@ -268,8 +277,9 @@ public final class MashHudRenderer {
     }
 
     private static int cachedPotionCount = -1;
-    private static boolean cachedPotionBlink = false;
     private static float cachedPotionMaxW = 92.0F;
+    private static final int[] POTION_COLORS = new int[16];
+    private static final boolean[] POTION_LOW = new boolean[16];
     private static final StringBuilder STRIP_SB = new StringBuilder(64);
 
     private static String cachedTargetNameRaw = null;
@@ -277,9 +287,11 @@ public final class MashHudRenderer {
     private static boolean cachedTargetNickOn = false;
     private static String cachedTargetNickRep = null;
     private static int cachedTargetHpTenths = Integer.MIN_VALUE;
+    private static int cachedTargetHpPct = Integer.MIN_VALUE;
     private static int cachedTargetDistTenths = Integer.MIN_VALUE;
     private static boolean cachedTargetShowDist = true;
     private static boolean cachedTargetEn = false;
+    private static String cachedTargetHpText = "";
     private static String cachedTargetSubText = "";
 
     private static int cachedPearlCdTenths = Integer.MIN_VALUE;
@@ -289,9 +301,7 @@ public final class MashHudRenderer {
     private static boolean cachedGappleCdEn = false;
     private static String cachedGappleCdText = "";
 
-    // Couleurs par défaut de MashModule (permet d'appliquer automatiquement le thème Opti Client actif tant que l'utilisateur n'a pas surchargé manuellement)
-    private static final int DEFAULT_HUD_TEXT_ARGB = 0xFFF2F4F8;
-    private static final int DEFAULT_HUD_ACCENT_ARGB = 0xFFF5B85C;
+    // Couleur par défaut de la touche pressée Keystrokes (suit le thème tant que non personnalisée)
     private static final int DEFAULT_KEYSTROKE_PRESSED_ARGB = 0xE6F5B85C;
 
     /**
@@ -521,10 +531,8 @@ public final class MashHudRenderer {
     private static int invDiamond = 0;
     private static int invEmerald = 0;
 
-    // Sourdine automatique hors focus (Minecraft MASTER + MashAudioEngine)
+    // Sourdine automatique hors focus (AL_LISTENER.AL_GAIN + MashAudioEngine, sans jamais toucher options.txt)
     private static boolean mutedByFocusLoss = false;
-    private static float savedMasterVolume = 1.0F;
-    private static float savedAudioEngineVolume = 1.0F;
 
     // File d'attente de texte différé pour le lot SmoothFontRenderer
     private static final class QueuedText {
@@ -560,9 +568,29 @@ public final class MashHudRenderer {
     private static ItemStack sampleSword;
     private static ItemStack[] sampleArmor;
 
-    // Bornes d'écran ScaledResolution actives pendant la passe renderOverlay
+    // Bornes d'écran ScaledResolution et tampons pré-alloués pour le layout anti-chevauchement (0 allocation/frame)
+    private static final int MAX_HUD_LAYOUT_COUNT = 72;
+    private static final float[] LAYOUT_X = new float[MAX_HUD_LAYOUT_COUNT];
+    private static final float[] LAYOUT_Y = new float[MAX_HUD_LAYOUT_COUNT];
+    private static final float[] LAYOUT_W = new float[MAX_HUD_LAYOUT_COUNT];
+    private static final float[] LAYOUT_H = new float[MAX_HUD_LAYOUT_COUNT];
+    private static final float[] LAYOUT_IN_X = new float[MAX_HUD_LAYOUT_COUNT];
+    private static final float[] LAYOUT_IN_Y = new float[MAX_HUD_LAYOUT_COUNT];
+    private static final float[] LAYOUT_IN_W = new float[MAX_HUD_LAYOUT_COUNT];
+    private static final float[] LAYOUT_IN_H = new float[MAX_HUD_LAYOUT_COUNT];
+    private static final float[] LAYOUT_OUT_X = new float[MAX_HUD_LAYOUT_COUNT];
+    private static final float[] LAYOUT_OUT_Y = new float[MAX_HUD_LAYOUT_COUNT];
+    private static boolean cachedLayoutValid = false;
+    private static MashModule[] cachedLayoutModsRef = null;
+    private static int cachedLayoutCount = -1;
+    private static float cachedLayoutScreenW = -1.0F;
+    private static float cachedLayoutScreenH = -1.0F;
+    private static boolean cachedLayoutAntiOverlap = false;
+    private static int cachedLayoutPinnedIdx = -2;
     private static float activeScreenW = 0.0F;
     private static float activeScreenH = 0.0F;
+    private static float activeGuiScaleFactor = 1.0F;
+    private static float activeWidgetScale = 1.0F;
     private static boolean activeEditorPreview = false;
 
     private MashHudRenderer() {
@@ -576,10 +604,13 @@ public final class MashHudRenderer {
         return HudSnapEngine.clampCoordinate(rawY, scaledH, activeScreenH, HudSnapEngine.MIN_CLAMP_MARGIN);
     }
 
+    /**
+     * Met à jour uniquement la position rendue transitoire du widget (clamped + anti-overlap),
+     * SANS JAMAIS écraser destructivement {@code mod.hudX} / {@code mod.hudY} / ancres stockées.
+     */
     private static void syncPreviewPosIfNeeded(MashModule mod, float clampedX, float clampedY) {
-        if (activeEditorPreview && mod != null
-                && (Math.abs(mod.getHudX() - clampedX) > 0.01F || Math.abs(mod.getHudY() - clampedY) > 0.01F)) {
-            mod.setHudPosSilent(clampedX, clampedY);
+        if (mod != null) {
+            mod.setRenderedHudPos(clampedX, clampedY);
         }
     }
 
@@ -608,15 +639,29 @@ public final class MashHudRenderer {
         cachedTargetNickOn = false;
         cachedTargetNickRep = null;
         cachedTargetHpTenths = Integer.MIN_VALUE;
+        cachedTargetHpPct = Integer.MIN_VALUE;
+        cachedTargetDistTenths = Integer.MIN_VALUE;
+        cachedTargetHpText = "";
+        cachedTargetSubText = "";
+        lastTrackedTargetId = Integer.MIN_VALUE;
+        smoothedTargetHpFrac = 1.0F;
+        targetDamageTrailFrac = 1.0F;
+        targetTrailHoldUntilMs = 0L;
+        lastOverlayAnimNano = 0L;
+        Arrays.fill(KEY_PRESS_ANIM, 0.0F);
         cachedHeldRawName = null;
         cachedHeldCleanName = "";
         cachedServerRawIp = null;
         cachedPotionCount = -1;
         for (int i = 0; i < POTION_LINES.length; i++) {
             POTION_LINES[i] = null;
+            POTION_COLORS[i] = 0;
+            POTION_LOW[i] = false;
         }
         clearQueuedTexts(TEXT_QUEUE.size());
         clearQueuedItems(ITEM_QUEUE.size());
+        cachedLayoutValid = false;
+        cachedLayoutModsRef = null;
     }
 
     private static void clearQueuedTexts(int count) {
@@ -734,26 +779,9 @@ public final class MashHudRenderer {
         }
         recordClientTickTimestamp(System.nanoTime());
 
-        // Sourdine automatique hors focus (wld_mute_unfocused) synchronisée Minecraft MASTER + MashAudioEngine
-        if (mc.gameSettings != null && Display.isCreated()) {
-            boolean active = Display.isActive();
-            if (PureFPSConfig.enabled && MashFlags.muteUnfocusedAudio && !active) {
-                MashAudioEngine.updateMenuAmbientLoop(false);
-                float targetBgVol = MashFlags.muteUnfocusedBgVol;
-                if (!mutedByFocusLoss) {
-                    savedMasterVolume = mc.gameSettings.getSoundLevel(SoundCategory.MASTER);
-                    savedAudioEngineVolume = MashAudioEngine.getMasterVolume();
-                    if (savedMasterVolume > targetBgVol + 0.001F) {
-                        mc.gameSettings.setSoundLevel(SoundCategory.MASTER, targetBgVol);
-                    }
-                    MashAudioEngine.setMasterVolume(Math.min(savedAudioEngineVolume, targetBgVol));
-                    mutedByFocusLoss = true;
-                }
-            } else if (mutedByFocusLoss) {
-                mc.gameSettings.setSoundLevel(SoundCategory.MASTER, savedMasterVolume);
-                MashAudioEngine.setMasterVolume(savedAudioEngineVolume);
-                mutedByFocusLoss = false;
-            }
+        // Sourdine automatique hors focus (wld_mute_unfocused) via AL_GAIN uniquement (ne touche jamais options.txt !)
+        if (mc.gameSettings != null && BorderlessWindowHelper.isCachedDisplayCreated()) {
+            updateUnfocusedMute(BorderlessWindowHelper.isCachedDisplayActive(), mc.gameSettings.getSoundLevel(SoundCategory.MASTER));
         }
         if (!(mc.currentScreen instanceof dev.purefps.gui.GuiPureMainMenu)) {
             MashAudioEngine.updateMenuAmbientLoop(false);
@@ -1026,7 +1054,7 @@ public final class MashHudRenderer {
 
     /** Appelé à chaque image, même quand le HUD vient du cache, pour que le temps par image reste exact. */
     public static void onFrame(long nowNano) {
-        if (!Display.isCreated() || Display.isActive()) {
+        if (!BorderlessWindowHelper.isCachedDisplayCreated() || BorderlessWindowHelper.isCachedDisplayActive()) {
             if (lastFrameNano != 0L) {
                 float dtMs = (nowNano - lastFrameNano) * 1.0e-6F;
                 if (dtMs > 0.05F && dtMs < 200.0F) {
@@ -1069,6 +1097,14 @@ public final class MashHudRenderer {
         NanoUiRenderer.setScaleFactor(scaleFactor > 0 ? scaleFactor : 1);
 
         long nowMs = System.currentTimeMillis();
+        long animNowNano = System.nanoTime();
+        if (lastOverlayAnimNano != 0L && animNowNano > lastOverlayAnimNano) {
+            activeAnimDt = NanoUiRenderer.clamp((animNowNano - lastOverlayAnimNano) * 1.0e-9F, 0.001F, 0.10F);
+        } else {
+            activeAnimDt = 0.016F;
+        }
+        lastOverlayAnimNano = animNowNano;
+
         activeFastFormatTick = (lastFastFormatMs == 0L || nowMs < lastFastFormatMs || nowMs - lastFastFormatMs >= FAST_FORMAT_INTERVAL_MS);
         if (activeFastFormatTick) {
             lastFastFormatMs = nowMs;
@@ -1099,11 +1135,77 @@ public final class MashHudRenderer {
         itemQueueUsed = 0;
 
         // =========================================================================
-        // PASSE 1 : TOUTES LES FORMES VECTORIELLES SDF EN UN SEUL APPEL GPU !
+        // PASSE 0 : PROJECTION PROPORTIONNELLE + ÉVITEMENT DES CHEVAUCHEMENTS (0 alloc)
         // =========================================================================
         activeScreenW = (float) screenWInt;
         activeScreenH = (float) screenHInt;
+        activeGuiScaleFactor = (float) (scaleFactor > 0 ? scaleFactor : 1);
         activeEditorPreview = editorPreview;
+
+        int hudCount = Math.min(activeHudMods.length, MAX_HUD_LAYOUT_COUNT);
+        int pinnedIdx = -1;
+        boolean layoutMatch = cachedLayoutValid
+                && activeHudMods == cachedLayoutModsRef
+                && hudCount == cachedLayoutCount
+                && activeScreenW == cachedLayoutScreenW
+                && activeScreenH == cachedLayoutScreenH
+                && PureFPSConfig.hudAntiOverlap == cachedLayoutAntiOverlap;
+        for (int i = 0; i < hudCount; i++) {
+            MashModule mod = activeHudMods[i];
+            float effScale = mod.getEffectiveHudScale();
+            float sw = mod.getBaseHudW() * effScale;
+            float sh = mod.getBaseHudH() * effScale;
+            float rx = mod.resolveScreenX(activeScreenW, sw);
+            float ry = mod.resolveScreenY(activeScreenH, sh);
+            LAYOUT_W[i] = sw;
+            LAYOUT_H[i] = sh;
+            LAYOUT_X[i] = rx;
+            LAYOUT_Y[i] = ry;
+            if (layoutMatch
+                    && (LAYOUT_IN_X[i] != rx || LAYOUT_IN_Y[i] != ry
+                    || LAYOUT_IN_W[i] != sw || LAYOUT_IN_H[i] != sh)) {
+                layoutMatch = false;
+            }
+            if (draggingSelected && selectedHudId != null && selectedHudId.equals(mod.getId())) {
+                pinnedIdx = i;
+            }
+        }
+        if (layoutMatch && pinnedIdx != cachedLayoutPinnedIdx) {
+            layoutMatch = false;
+        }
+        if (layoutMatch) {
+            for (int i = 0; i < hudCount; i++) {
+                activeHudMods[i].setRenderedHudPos(LAYOUT_OUT_X[i], LAYOUT_OUT_Y[i]);
+            }
+        } else {
+            System.arraycopy(LAYOUT_X, 0, LAYOUT_IN_X, 0, hudCount);
+            System.arraycopy(LAYOUT_Y, 0, LAYOUT_IN_Y, 0, hudCount);
+            System.arraycopy(LAYOUT_W, 0, LAYOUT_IN_W, 0, hudCount);
+            System.arraycopy(LAYOUT_H, 0, LAYOUT_IN_H, 0, hudCount);
+            if (PureFPSConfig.hudAntiOverlap && hudCount > 1) {
+                HudSnapEngine.resolveHudOverlapsInPlace(
+                        LAYOUT_X, LAYOUT_Y, LAYOUT_W, LAYOUT_H,
+                        hudCount, activeScreenW, activeScreenH,
+                        pinnedIdx, HudSnapEngine.DEFAULT_OVERLAP_GAP
+                );
+            }
+            System.arraycopy(LAYOUT_X, 0, LAYOUT_OUT_X, 0, hudCount);
+            System.arraycopy(LAYOUT_Y, 0, LAYOUT_OUT_Y, 0, hudCount);
+            cachedLayoutModsRef = activeHudMods;
+            cachedLayoutCount = hudCount;
+            cachedLayoutScreenW = activeScreenW;
+            cachedLayoutScreenH = activeScreenH;
+            cachedLayoutAntiOverlap = PureFPSConfig.hudAntiOverlap;
+            cachedLayoutPinnedIdx = pinnedIdx;
+            cachedLayoutValid = true;
+            for (int i = 0; i < hudCount; i++) {
+                activeHudMods[i].setRenderedHudPos(LAYOUT_X[i], LAYOUT_Y[i]);
+            }
+        }
+
+        // =========================================================================
+        // PASSE 1 : TOUTES LES FORMES VECTORIELLES SDF EN UN SEUL APPEL GPU !
+        // =========================================================================
         NanoUiRenderer.beginBatch();
         try {
             if (!editorPreview) {
@@ -1135,25 +1237,36 @@ public final class MashHudRenderer {
             NanoUiRenderer.endBatch();
             activeScreenW = 0.0F;
             activeScreenH = 0.0F;
+            activeWidgetScale = 1.0F;
             activeEditorPreview = false;
         }
 
         // =========================================================================
-        // PASSE 2 : TOUS LES TEXTES (TOUTES ÉCHELLES) REGROUPÉS EN 1 SEUL DRAW CALL
+        // PASSE 2 : TOUS LES TEXTES (ATLAS ADAPTATIF NET À TOUTE ÉCHELLE)
         // =========================================================================
         if (textQueueUsed > 0) {
             try {
                 if (useHudSmoothFont()) {
-                    SmoothFontRenderer smallF = SmoothFontRenderer.small();
-                    smallF.beginBatch();
+                    SmoothFontRenderer activeFont = null;
                     try {
                         for (int i = 0; i < textQueueUsed; i++) {
                             QueuedText qt = TEXT_QUEUE.get(i);
-                            smallF.drawBatchedScaled(qt.text, qt.x, qt.y, qt.scale, qt.argb, qt.shadow, qt.centered);
+                            SmoothFontRenderer targetFont = SmoothFontRenderer.selectHudAtlas(qt.scale, activeGuiScaleFactor);
+                            if (targetFont != activeFont) {
+                                if (activeFont != null) {
+                                    activeFont.endBatch();
+                                }
+                                activeFont = targetFont;
+                                activeFont.beginBatch();
+                            }
+                            float drawScale = qt.scale * activeFont.getHudMetricScaleRelativeToSmall();
+                            activeFont.drawBatchedScaled(qt.text, qt.x, qt.y, drawScale, qt.argb, qt.shadow, qt.centered);
                             qt.text = null;
                         }
                     } finally {
-                        smallF.endBatch();
+                        if (activeFont != null) {
+                            activeFont.endBatch();
+                        }
                     }
                 } else {
                     FontRenderer fr = mc.fontRendererObj;
@@ -1222,13 +1335,92 @@ public final class MashHudRenderer {
         GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
     }
 
+    /**
+     * Applique la sourdine hors focus (wld_mute_unfocused) uniquement au niveau du listener OpenAL
+     * et de {@link MashAudioEngine}, sans jamais modifier {@code GameSettings} ni {@code options.txt}.
+     */
+    public static void updateUnfocusedMute(boolean windowActive, float currentMasterGain) {
+        LowLatencyAudioConfigurator.updateTargetMasterGain(currentMasterGain);
+        if (PureFPSConfig.enabled && MashFlags.muteUnfocusedAudio && !windowActive) {
+            MashAudioEngine.updateMenuAmbientLoop(false);
+            if (!mutedByFocusLoss || !LowLatencyAudioConfigurator.isUnfocusedMuted()) {
+                LowLatencyAudioConfigurator.setUnfocusedMuted(true);
+                mutedByFocusLoss = true;
+            }
+        } else if (mutedByFocusLoss || LowLatencyAudioConfigurator.isUnfocusedMuted()) {
+            LowLatencyAudioConfigurator.setUnfocusedMuted(false);
+            mutedByFocusLoss = false;
+        }
+    }
+
     private static boolean useHudSmoothFont() {
         return PureFPSConfig.smoothClientFont && MashFlags.hudSmoothFont;
     }
 
-    private static int resolveHudTextColor(MashModule mod, UiThemePalette theme, long nowMs, int phaseOffset, float alphaMul) {
+    public static boolean isUsingGlobalStyle(MashModule mod) {
+        return PureFPSConfig.globalHudStyleEnabled && mod != null && mod.usesGlobalHudStyle();
+    }
+
+    public static boolean resolveHudShowBg(MashModule mod) {
+        if (isUsingGlobalStyle(mod)) {
+            return PureFPSConfig.globalHudBg;
+        }
+        return mod != null && mod.hudShowBg != null && mod.hudShowBg.get();
+    }
+
+    public static float resolveHudBgOpacity(MashModule mod) {
+        if (isUsingGlobalStyle(mod)) {
+            return (float) PureFPSConfig.clampInt(PureFPSConfig.globalHudBgAlpha, 0, 100);
+        }
+        return (mod != null && mod.hudBgOpacity != null) ? mod.hudBgOpacity.get() : 80.0F;
+    }
+
+    public static int resolveHudBgBaseColor(MashModule mod, UiThemePalette theme) {
+        if (isUsingGlobalStyle(mod) && PureFPSConfig.globalHudBgColor != 0) {
+            return PureFPSConfig.globalHudBgColor;
+        }
+        return theme.hudBg;
+    }
+
+    public static boolean resolveHudShowBorder(MashModule mod) {
+        if (isUsingGlobalStyle(mod)) {
+            return PureFPSConfig.globalHudBorder;
+        }
+        return mod != null && mod.hudShowBorder != null && mod.hudShowBorder.get();
+    }
+
+    public static int resolveHudBorderColor(MashModule mod, UiThemePalette theme, float alphaMul) {
+        int raw = (isUsingGlobalStyle(mod) && PureFPSConfig.globalHudBorderColor != 0)
+                ? PureFPSConfig.globalHudBorderColor
+                : theme.hudBorder;
+        return NanoUiRenderer.mulAlpha(raw, alphaMul);
+    }
+
+    public static float resolveHudBorderWidth(MashModule mod) {
+        if (isUsingGlobalStyle(mod)) {
+            return PureFPSConfig.sanitizeFloat(PureFPSConfig.globalHudBorderWidth, 0.5F, 3.0F, 1.0F);
+        }
+        if (mod != null && mod.hudBorderWidth != null && Float.isFinite(mod.hudBorderWidth.get())) {
+            return PureFPSConfig.sanitizeFloat(mod.hudBorderWidth.get(), 0.5F, 3.0F, 1.0F);
+        }
+        return 1.0F;
+    }
+
+    public static float resolveHudBorderPhysPx(MashModule mod, float effectiveScale) {
+        if (!resolveHudShowBorder(mod)) {
+            return 0.0F;
+        }
+        float bw = resolveHudBorderWidth(mod);
+        float s = HudSnapEngine.sanitizeScale(effectiveScale);
+        float dpiScale = Math.max(1.0F, NanoUiRenderer.getScaleFactor() * 0.5F);
+        return NanoUiRenderer.clamp(bw * s * dpiScale, 0.75F, 12.0F);
+    }
+
+    public static int resolveHudTextColor(MashModule mod, UiThemePalette theme, long nowMs, int phaseOffset, float alphaMul) {
         int raw;
-        if (!mod.hudTextColor.isChroma() && mod.hudTextColor.getRawArgb() == DEFAULT_HUD_TEXT_ARGB) {
+        if (isUsingGlobalStyle(mod)) {
+            raw = PureFPSConfig.globalHudTextColor != 0 ? PureFPSConfig.globalHudTextColor : theme.hudText;
+        } else if (mod == null || mod.hudTextColor == null || mod.hudTextColor.isDefault()) {
             raw = theme.hudText;
         } else {
             raw = mod.hudTextColor.resolveArgb(nowMs, phaseOffset);
@@ -1236,9 +1428,11 @@ public final class MashHudRenderer {
         return NanoUiRenderer.mulAlpha(raw, alphaMul);
     }
 
-    private static int resolveHudAccentColor(MashModule mod, UiThemePalette theme, long nowMs, float alphaMul) {
+    public static int resolveHudAccentColor(MashModule mod, UiThemePalette theme, long nowMs, float alphaMul) {
         int raw;
-        if (!mod.hudAccentColor.isChroma() && mod.hudAccentColor.getRawArgb() == DEFAULT_HUD_ACCENT_ARGB) {
+        if (isUsingGlobalStyle(mod)) {
+            raw = PureFPSConfig.globalHudAccentColor != 0 ? PureFPSConfig.globalHudAccentColor : theme.accent;
+        } else if (mod == null || mod.hudAccentColor == null || mod.hudAccentColor.isDefault()) {
             raw = theme.accent;
         } else {
             raw = mod.hudAccentColor.resolveArgb(nowMs, 180);
@@ -1246,13 +1440,35 @@ public final class MashHudRenderer {
         return NanoUiRenderer.mulAlpha(raw, alphaMul);
     }
 
-    private static float resolveHudCornerRadius(MashModule mod) {
+    private static int resolveHudAccentTextColor(MashModule mod, UiThemePalette theme, long nowMs, float alphaMul) {
+        int raw;
+        if (isUsingGlobalStyle(mod)) {
+            raw = PureFPSConfig.globalHudAccentColor != 0 ? PureFPSConfig.globalHudAccentColor : theme.accentFg;
+        } else if (mod == null || mod.hudAccentColor == null || mod.hudAccentColor.isDefault()) {
+            raw = theme.accentFg;
+        } else {
+            raw = mod.hudAccentColor.resolveArgb(nowMs, 180);
+        }
+        return NanoUiRenderer.mulAlpha(raw, alphaMul);
+    }
+
+    public static boolean resolveHudTextShadow(MashModule mod, UiThemePalette theme) {
+        if (isUsingGlobalStyle(mod)) {
+            boolean usingDefaultLightText = theme.light && PureFPSConfig.globalHudTextColor == 0;
+            return PureFPSConfig.globalHudShadow && !usingDefaultLightText;
+        }
+        boolean usingDefaultLightText = theme.light && (mod == null || mod.hudTextColor == null || mod.hudTextColor.isDefault());
+        return mod != null && mod.hudTextShadow != null && mod.hudTextShadow.get() && !usingDefaultLightText;
+    }
+
+    public static float resolveHudCornerRadius(MashModule mod) {
+        if (isUsingGlobalStyle(mod)) {
+            return PureFPSConfig.sanitizeFloat(PureFPSConfig.globalHudRadius, 0.0F, 12.0F, 4.0F);
+        }
         if (mod == null || mod.hudCornerRadius == null || !Float.isFinite(mod.hudCornerRadius.get())) {
             return 4.0F;
         }
-        float r = Math.max(0.0F, mod.hudCornerRadius.get());
-        // Style Opti Client : pilules nettes (4.0 px par défaut si l'utilisateur n'a pas modifié le réglage)
-        return Math.abs(r - 5.5F) < 0.01F ? 4.0F : r;
+        return Math.max(0.0F, mod.hudCornerRadius.get());
     }
 
     private static void emitHudWidget(
@@ -1270,41 +1486,22 @@ public final class MashHudRenderer {
             return;
         }
         String id = mod.getId();
-        float x = mod.getHudX();
-        float y = mod.getHudY();
-        float s = HudSnapEngine.sanitizeScale(mod.getScale());
+        float x = mod.getRenderedHudX(activeScreenW);
+        float y = mod.getRenderedHudY(activeScreenH);
+        float s = HudSnapEngine.sanitizeScale(mod.getEffectiveHudScale());
+        activeWidgetScale = s;
         alphaMul = Float.isFinite(alphaMul) ? NanoUiRenderer.clamp01(alphaMul) : 1.0F;
         UiThemePalette theme = UiThemePalette.current();
         int textCol = resolveHudTextColor(mod, theme, nowMs, id.hashCode() & 0x3FF, alphaMul);
         int accentCol = resolveHudAccentColor(mod, theme, nowMs, alphaMul);
-        boolean usingDefaultLightText = theme.light && !mod.hudTextColor.isChroma()
-                && mod.hudTextColor.getRawArgb() == DEFAULT_HUD_TEXT_ARGB;
-        boolean shadow = mod.hudTextShadow.get() && !usingDefaultLightText;
+        boolean shadow = resolveHudTextShadow(mod, theme);
         boolean en = PureFPSConfig.isEnglish();
         WidgetSettings ws = getWidgetSettings(mod);
 
         switch (id) {
-            case "hud_watermark": {
-                int style = wsMode(ws.mode1, 0);
-                boolean inlineFps = wsBool(ws.flag1, false);
-                if (!inlineFps) {
-                    String base = style == 1 ? "MASH \u2022 FPS" : (style == 2 ? "MASH" : "MashClient");
-                    drawStandardBadge(mc, mod, x, y, s, base, accentCol, textCol, shadow, true, alphaMul);
-                } else {
-                    if (style != cachedWmStyle || !cachedWmInline
-                            || (activeFastFormatTick && fps != cachedWmFps) || cachedWmFps == Integer.MIN_VALUE) {
-                        String base = style == 1 ? "MASH \u2022 FPS" : (style == 2 ? "MASH" : "MashClient");
-                        HUD_FMT_SB.setLength(0);
-                        HUD_FMT_SB.append(base).append("  \u2022  ").append(fps).append(" FPS");
-                        cachedWmText = HUD_FMT_SB.toString();
-                        cachedWmStyle = style;
-                        cachedWmInline = true;
-                        cachedWmFps = fps;
-                    }
-                    drawStandardBadge(mc, mod, x, y, s, cachedWmText, accentCol, textCol, shadow, true, alphaMul);
-                }
+            case "hud_watermark":
+                renderWatermarkWidget(mc, mod, ws, x, y, s, fps, accentCol, textCol, shadow, alphaMul);
                 return;
-            }
             case "hud_fps": {
                 int col = wsBool(ws.flag1, false)
                         ? NanoUiRenderer.mulAlpha(fps >= 144 ? theme.success : (fps >= 60 ? theme.warning : theme.danger), alphaMul)
@@ -1394,7 +1591,7 @@ public final class MashHudRenderer {
                 renderCoordsWidget(mc, mod, ws, x, y, s, accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_direction":
-                renderDirectionWidget(mc, mod, ws, x, y, s, accentCol, textCol, shadow, alphaMul);
+                renderDirectionWidget(mc, mod, ws, x, y, s, nowMs, accentCol, textCol, shadow, alphaMul);
                 return;
             case "hud_reach": {
                 float decayMs = wsNum(ws.num1, 3.5F) * 1000.0F;
@@ -1578,7 +1775,7 @@ public final class MashHudRenderer {
                 drawHudCard(mod, x, y, bw, bh, s, alphaMul);
                 queueItem(held, x + 4.0F * s, y + 3.0F * s, s, true);
                 if (showName) {
-                    queueText(nm, x + 23.0F * s, y + 7.0F * s, s, textCol, shadow, false);
+                    queueText(nm, x + 23.0F * s, centeredTextY(y, bh * s, s), s, textCol, shadow, false);
                 }
                 return;
             }
@@ -1844,10 +2041,12 @@ public final class MashHudRenderer {
                 }
                 if (showLetters && gs != null) {
                     float ls = s * 0.72F;
-                    queueText(cachedKeyLabel(0, gs.keyBindForward.getKeyCode(), "W"), x + 22.0F * s, y + 6.0F * s, ls, kw ? onTxt : textCol, false, true);
-                    queueText(cachedKeyLabel(1, gs.keyBindLeft.getKeyCode(), "A"), x + 10.0F * s, y + 18.0F * s, ls, ka ? onTxt : textCol, false, true);
-                    queueText(cachedKeyLabel(2, gs.keyBindBack.getKeyCode(), "S"), x + 22.0F * s, y + 18.0F * s, ls, ks ? onTxt : textCol, false, true);
-                    queueText(cachedKeyLabel(3, gs.keyBindRight.getKeyCode(), "D"), x + 34.0F * s, y + 18.0F * s, ls, kd ? onTxt : textCol, false, true);
+                    float topRowY = centeredTextY(y + 4.0F * s, ksz, ls);
+                    float botRowY = centeredTextY(y + 16.0F * s, ksz, ls);
+                    queueText(cachedKeyLabel(0, gs.keyBindForward.getKeyCode(), "W"), x + 22.0F * s, topRowY, ls, kw ? onTxt : textCol, false, true);
+                    queueText(cachedKeyLabel(1, gs.keyBindLeft.getKeyCode(), "A"), x + 10.0F * s, botRowY, ls, ka ? onTxt : textCol, false, true);
+                    queueText(cachedKeyLabel(2, gs.keyBindBack.getKeyCode(), "S"), x + 22.0F * s, botRowY, ls, ks ? onTxt : textCol, false, true);
+                    queueText(cachedKeyLabel(3, gs.keyBindRight.getKeyCode(), "D"), x + 34.0F * s, botRowY, ls, kd ? onTxt : textCol, false, true);
                 }
                 if (showBrackets) {
                     int bCol = NanoUiRenderer.mulAlpha(theme.accent, alphaMul * 0.65F);
@@ -1920,7 +2119,8 @@ public final class MashHudRenderer {
                     ws.lastIntVal = rem;
                     ws.cachedIntText = rem >= 0 ? formatSmallInt(rem) : "--";
                 }
-                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Weapon" : "Arme", ws.cachedIntText, accentCol, textCol, shadow, alphaMul);
+                int valCol = resolveDurabilityColor(held, theme, textCol, alphaMul);
+                drawPrefixedBadge(mc, mod, ws, x, y, s, en ? "Weapon" : "Arme", ws.cachedIntText, accentCol, valCol, shadow, alphaMul);
                 return;
             }
             case "hud_hotbar_mirror": {
@@ -1932,7 +2132,8 @@ public final class MashHudRenderer {
                 int sel = (mc.thePlayer != null && mc.thePlayer.inventory != null)
                         ? NanoUiRenderer.clamp(mc.thePlayer.inventory.currentItem, 0, 8) : 0;
                 if (wsBool(ws.flag1, true)) {
-                    NanoUiRenderer.drawRoundedRect(x + (3.0F + sel * 20.0F) * s, y + 2.0F * s, 18.0F * s, 18.0F * s, 3.5F * s, NanoUiRenderer.mulAlpha(theme.accentSoft, alphaMul), accentCol, 1.0F);
+                    float slotBorderPx = NanoUiRenderer.clamp(s * Math.max(1.0F, NanoUiRenderer.getScaleFactor() * 0.5F), 0.75F, 4.0F);
+                    NanoUiRenderer.drawRoundedRect(x + (3.0F + sel * 20.0F) * s, y + 2.0F * s, 18.0F * s, 18.0F * s, 3.5F * s, NanoUiRenderer.mulAlpha(theme.accentSoft, alphaMul), accentCol, slotBorderPx);
                 }
                 if (mc.thePlayer != null && mc.thePlayer.inventory != null && mc.thePlayer.inventory.mainInventory != null) {
                     ItemStack[] main = mc.thePlayer.inventory.mainInventory;
@@ -2071,7 +2272,92 @@ public final class MashHudRenderer {
             ws.lastIntVal = rem;
             ws.cachedIntText = rem >= 0 ? formatSmallInt(rem) : "--";
         }
-        drawPrefixedBadge(mc, mod, ws, x, y, s, label, ws.cachedIntText, accentCol, textCol, shadow, alphaMul);
+        int valCol = resolveDurabilityColor(st, UiThemePalette.current(), textCol, alphaMul);
+        drawPrefixedBadge(mc, mod, ws, x, y, s, label, ws.cachedIntText, accentCol, valCol, shadow, alphaMul);
+    }
+
+    private static int resolveDurabilityColor(ItemStack st, UiThemePalette theme, int textCol, float alphaMul) {
+        if (st == null || !st.isItemStackDamageable()) {
+            return textCol;
+        }
+        int max = st.getMaxDamage();
+        if (max <= 0) {
+            return textCol;
+        }
+        float ratio = (float) Math.max(0, max - st.getItemDamage()) / (float) max;
+        if (ratio < 0.20F) {
+            return NanoUiRenderer.mulAlpha(theme.danger, alphaMul);
+        }
+        if (ratio <= 0.50F) {
+            return NanoUiRenderer.mulAlpha(theme.warning, alphaMul);
+        }
+        return textCol;
+    }
+
+    private static void renderWatermarkWidget(
+            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s,
+            int fps, int accentCol, int textCol, boolean shadow, float alphaMul
+    ) {
+        UiThemePalette theme = UiThemePalette.current();
+        int style = wsMode(ws.mode1, 0);
+        boolean inlineFps = wsBool(ws.flag1, false);
+        if (inlineFps && (cachedWmFps == Integer.MIN_VALUE || (activeFastFormatTick && fps != cachedWmFps))) {
+            cachedWmFps = fps;
+            HUD_FMT_SB.setLength(0);
+            cachedWmFpsText = HUD_FMT_SB.append(fps).append(" FPS").toString();
+        }
+
+        String leadText = (style == 0) ? "MashClient" : "MASH";
+        String tailText = inlineFps ? cachedWmFpsText : (style == 1 ? "FPS" : null);
+        boolean hasSep = tailText != null;
+
+        float leftPad = 15.0F;
+        float rightPad = 8.0F;
+        float sepGap = 5.0F;
+        float leadW = measureText(mc, leadText);
+        float sepW = hasSep ? measureText(mc, "\u2022") : 0.0F;
+        float tailW = hasSep ? measureText(mc, tailText) : 0.0F;
+        float contentW = leadW + (hasSep ? (sepGap * 2.0F + sepW + tailW) : 0.0F);
+        float bw = Math.max(52.0F, leftPad + contentW + rightPad);
+        float bh = 19.0F;
+
+        mod.setBaseHudSize(bw, bh);
+        x = clampHudX(x, bw * s);
+        y = clampHudY(y, bh * s);
+        syncPreviewPosIfNeeded(mod, x, y);
+
+        drawHudPanel(mod, x, y, bw, bh, s, alphaMul);
+
+        // Pastille d'accent raffinée (halo doux + cœur net)
+        float dotCx = x + 7.8F * s;
+        float dotCy = y + bh * 0.5F * s;
+        NanoUiRenderer.drawCircle(dotCx, dotCy, 2.9F * s, NanoUiRenderer.mulAlpha(accentCol, 0.22F));
+        NanoUiRenderer.drawCircle(dotCx, dotCy, 1.65F * s, accentCol);
+
+        float textY = centeredTextY(y, bh * s, s);
+        float curX = x + leftPad * s;
+        queueText(leadText, curX, textY, s, textCol, shadow, false);
+        if (hasSep) {
+            curX += (leadW + sepGap) * s;
+            int sepCol = NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul * 0.78F);
+            queueText("\u2022", curX, textY, s, sepCol, false, false);
+            curX += (sepW + sepGap) * s;
+            queueText(tailText, curX, textY, s, textCol, shadow, false);
+        }
+    }
+
+    private static float stepKeyAnim(int idx, boolean down, float dt) {
+        float cur = KEY_PRESS_ANIM[idx];
+        if (down) {
+            if (cur < 0.55F) {
+                cur = 0.55F;
+            }
+            cur = Math.min(1.0F, cur + dt * 18.0F);
+        } else {
+            cur = Math.max(0.0F, cur - dt * 9.5F);
+        }
+        KEY_PRESS_ANIM[idx] = cur;
+        return cur;
     }
 
     private static void renderKeystrokesWidget(
@@ -2082,8 +2368,15 @@ public final class MashHudRenderer {
         boolean cpsOnMouse = wsBool(ws.flag2, true);
         boolean showSpace = wsBool(ws.flag3, true);
 
-        float bw = 78.0F;
-        float bh = 46.0F + (showMouse ? 20.0F : 0.0F) + (showSpace ? 17.0F : 0.0F);
+        float gap = 2.0F;
+        float keyW = 24.0F;
+        float keyH = 22.0F;
+        float bw = keyW * 3.0F + gap * 2.0F; // 76.0F symétrique exact (24 | 2 | 24 | 2 | 24)
+        float mouseH = cpsOnMouse ? 22.0F : 19.0F;
+        float spaceH = 15.0F;
+        float bh = (keyH * 2.0F + gap)
+                + (showMouse ? (gap + mouseH) : 0.0F)
+                + (showSpace ? (gap + spaceH) : 0.0F);
         mod.setBaseHudSize(bw, bh);
         x = clampHudX(x, bw * s);
         y = clampHudY(y, bh * s);
@@ -2102,6 +2395,15 @@ public final class MashHudRenderer {
         boolean ml = btnCount > 0 && mc.currentScreen == null && Mouse.isButtonDown(0);
         boolean mr = btnCount > 1 && mc.currentScreen == null && Mouse.isButtonDown(1);
 
+        float dt = activeAnimDt;
+        float animW = stepKeyAnim(0, kw, dt);
+        float animA = stepKeyAnim(1, ka, dt);
+        float animS = stepKeyAnim(2, ks, dt);
+        float animD = stepKeyAnim(3, kd, dt);
+        float animL = stepKeyAnim(4, ml, dt);
+        float animR = stepKeyAnim(5, mr, dt);
+        float animSpace = stepKeyAnim(6, kj, dt);
+
         UiThemePalette theme = UiThemePalette.current();
         boolean useThemePressed = (ws.color1 == null)
                 || (!ws.color1.isChroma() && ws.color1.getRawArgb() == DEFAULT_KEYSTROKE_PRESSED_ARGB);
@@ -2118,20 +2420,22 @@ public final class MashHudRenderer {
             int lum = (pr * 299 + pg * 587 + pb * 114) / 1000;
             pressedTextArgb = NanoUiRenderer.mulAlpha(lum >= 140 ? 0xFF09090B : 0xFFFAFAFA, alphaMul);
         }
-        int pressedBorderArgb = NanoUiRenderer.mulAlpha(theme.hudBorder, alphaMul);
-        float keyRadius = resolveHudCornerRadius(mod);
 
         String nw = cachedKeyLabel(0, gs.keyBindForward.getKeyCode(), "W");
         String na = cachedKeyLabel(1, gs.keyBindLeft.getKeyCode(), "A");
         String ns = cachedKeyLabel(2, gs.keyBindBack.getKeyCode(), "S");
         String nd = cachedKeyLabel(3, gs.keyBindRight.getKeyCode(), "D");
 
-        drawKeyCap(mod, x + 27.0F * s, y, 24.0F, 22.0F, s, keyRadius, kw, pressedArgb, pressedTextArgb, pressedBorderArgb, nw, textCol, shadow, alphaMul);
-        drawKeyCap(mod, x, y + 24.0F * s, 25.0F, 22.0F, s, keyRadius, ka, pressedArgb, pressedTextArgb, pressedBorderArgb, na, textCol, shadow, alphaMul);
-        drawKeyCap(mod, x + 27.0F * s, y + 24.0F * s, 24.0F, 22.0F, s, keyRadius, ks, pressedArgb, pressedTextArgb, pressedBorderArgb, ns, textCol, shadow, alphaMul);
-        drawKeyCap(mod, x + 53.0F * s, y + 24.0F * s, 25.0F, 22.0F, s, keyRadius, kd, pressedArgb, pressedTextArgb, pressedBorderArgb, nd, textCol, shadow, alphaMul);
+        float col1X = x + (keyW + gap) * s;
+        float col2X = x + (keyW * 2.0F + gap * 2.0F) * s;
+        float row2Y = y + (keyH + gap) * s;
 
-        float curY = 48.0F;
+        drawKeyCap(mod, theme, col1X, y, keyW, keyH, s, animW, pressedArgb, pressedTextArgb, nw, null, textCol, shadow, alphaMul);
+        drawKeyCap(mod, theme, x, row2Y, keyW, keyH, s, animA, pressedArgb, pressedTextArgb, na, null, textCol, shadow, alphaMul);
+        drawKeyCap(mod, theme, col1X, row2Y, keyW, keyH, s, animS, pressedArgb, pressedTextArgb, ns, null, textCol, shadow, alphaMul);
+        drawKeyCap(mod, theme, col2X, row2Y, keyW, keyH, s, animD, pressedArgb, pressedTextArgb, nd, null, textCol, shadow, alphaMul);
+
+        float curY = keyH * 2.0F + gap * 2.0F;
         if (showMouse) {
             if (cpsOnMouse) {
                 if (lCps != cachedKeyCpsL) {
@@ -2145,32 +2449,44 @@ public final class MashHudRenderer {
                     cachedKeyCpsRLabel = HUD_FMT_SB.append(rCps).append(" CPS").toString();
                 }
             }
-            drawKeyCap(mod, x, y + curY * s, 38.0F, 18.0F, s, keyRadius, ml, pressedArgb, pressedTextArgb, pressedBorderArgb, cpsOnMouse ? cachedKeyCpsLLabel : "LMB", textCol, shadow, alphaMul);
-            drawKeyCap(mod, x + 40.0F * s, y + curY * s, 38.0F, 18.0F, s, keyRadius, mr, pressedArgb, pressedTextArgb, pressedBorderArgb, cpsOnMouse ? cachedKeyCpsRLabel : "RMB", textCol, shadow, alphaMul);
-            curY += 20.0F;
+            float mouseW = (bw - gap) * 0.5F; // 37.0F exact
+            float mRowY = y + curY * s;
+            drawKeyCap(mod, theme, x, mRowY, mouseW, mouseH, s, animL, pressedArgb, pressedTextArgb, "LMB", cpsOnMouse ? cachedKeyCpsLLabel : null, textCol, shadow, alphaMul);
+            drawKeyCap(mod, theme, x + (mouseW + gap) * s, mRowY, mouseW, mouseH, s, animR, pressedArgb, pressedTextArgb, "RMB", cpsOnMouse ? cachedKeyCpsRLabel : null, textCol, shadow, alphaMul);
+            curY += mouseH + gap;
         }
         if (showSpace) {
-            if (kj) {
-                NanoUiRenderer.drawRoundedRect(x, y + curY * s, 78.0F * s, 15.0F * s, keyRadius * s, pressedArgb, pressedBorderArgb, 1.0F);
-            } else {
-                drawHudCard(mod, x, y + curY * s, 78.0F, 15.0F, s, alphaMul);
-            }
-            int barCol = kj ? pressedTextArgb : textCol;
-            NanoUiRenderer.drawRoundedRect(x + 20.0F * s, y + (curY + 6.5F) * s, 38.0F * s, 2.0F * s, 1.0F * s, barCol, 0, 0.0F);
+            float spaceY = y + curY * s;
+            drawHudPanelAnimated(mod, theme, x, spaceY, bw, spaceH, s, alphaMul, animSpace, pressedArgb);
+            float ease = animSpace * (2.0F - animSpace);
+            int barCol = NanoUiRenderer.lerpColor(textCol, pressedTextArgb, ease);
+            float barW = 36.0F;
+            float barH = 1.8F;
+            float barX = x + (bw - barW) * 0.5F * s;
+            float barY = spaceY + (spaceH - barH) * 0.5F * s;
+            NanoUiRenderer.drawRoundedRect(barX, barY, barW * s, barH * s, barH * 0.5F * s, barCol, 0, 0.0F);
         }
     }
 
     private static void drawKeyCap(
-            MashModule mod, float x, float y, float w, float h, float s, float keyRadius,
-            boolean down, int pressedArgb, int pressedTextArgb, int pressedBorderArgb,
-            String label, int textCol, boolean shadow, float alphaMul
+            MashModule mod, UiThemePalette theme, float x, float y, float w, float h, float s,
+            float pressAnim, int pressedArgb, int pressedTextArgb,
+            String label, String subLabel, int textCol, boolean shadow, float alphaMul
     ) {
-        if (down) {
-            NanoUiRenderer.drawRoundedRect(x, y, w * s, h * s, keyRadius * s, pressedArgb, pressedBorderArgb, 1.0F);
-            queueText(label, x + w * 0.5F * s, y + (h - 8.0F) * 0.5F * s, s, pressedTextArgb, false, true);
+        drawHudPanelAnimated(mod, theme, x, y, w, h, s, alphaMul, pressAnim, pressedArgb);
+        float ease = pressAnim * (2.0F - pressAnim);
+        int curTextCol = NanoUiRenderer.lerpColor(textCol, pressedTextArgb, ease);
+        boolean curShadow = shadow && ease < 0.55F;
+        float centerX = x + w * 0.5F * s;
+        if (subLabel == null) {
+            queueText(label, centerX, centeredTextY(y, h * s, s), s, curTextCol, curShadow, true);
         } else {
-            drawHudCard(mod, x, y, w, h, s, alphaMul);
-            queueText(label, x + w * 0.5F * s, y + (h - 8.0F) * 0.5F * s, s, textCol, shadow, true);
+            float primaryScale = s * 0.90F;
+            float subScale = s * 0.72F;
+            int restSubCol = NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul);
+            int curSubCol = NanoUiRenderer.lerpColor(restSubCol, NanoUiRenderer.mulAlpha(pressedTextArgb, 0.86F), ease);
+            queueText(label, centerX, centeredTextY(y + 1.5F * s, 10.5F * s, primaryScale), primaryScale, curTextCol, curShadow, true);
+            queueText(subLabel, centerX, centeredTextY(y + 11.5F * s, 9.0F * s, subScale), subScale, curSubCol, false, true);
         }
     }
 
@@ -2216,9 +2532,10 @@ public final class MashHudRenderer {
             return;
         }
 
+        UiThemePalette theme = UiThemePalette.current();
         int slots = incHand ? 5 : 4;
-        float bw = vertical ? (duraMode == 0 ? 24.0F : 58.0F) : (slots * 20.0F + 6.0F);
-        float bh = vertical ? (slots * 19.0F + 4.0F) : (duraMode == 0 ? 22.0F : 30.0F);
+        float bw = vertical ? (duraMode == 0 ? 24.0F : 60.0F) : (slots * 20.0F + 8.0F);
+        float bh = vertical ? (slots * 19.0F + 6.0F) : (duraMode == 0 ? 22.0F : 31.0F);
         mod.setBaseHudSize(bw, bh);
         x = clampHudX(x, bw * s);
         y = clampHudY(y, bh * s);
@@ -2233,16 +2550,20 @@ public final class MashHudRenderer {
                 continue;
             }
             if (!vertical) {
-                float ix = x + (4.0F + idx * 20.0F) * s;
+                float ix = x + (6.0F + idx * 20.0F) * s;
                 queueItem(st, ix, y + 3.0F * s, s, duraMode == 0);
                 if (duraMode > 0 && st.isItemStackDamageable()) {
-                    queueText(formatItemDura(idx, st, duraMode), ix + 8.0F * s, y + 20.5F * s, s * 0.85F, textCol, shadow, true);
+                    float dScale = s * 0.80F;
+                    int duraCol = resolveDurabilityColor(st, theme, textCol, alphaMul);
+                    queueText(formatItemDura(idx, st, duraMode), ix + 8.0F * s, centeredTextY(y + 19.5F * s, 10.0F * s, dScale), dScale, duraCol, shadow, true);
                 }
             } else {
-                float iy = y + (3.0F + idx * 19.0F) * s;
+                float iy = y + (4.0F + idx * 19.0F) * s;
                 queueItem(st, x + 4.0F * s, iy, s, duraMode == 0);
                 if (duraMode > 0 && st.isItemStackDamageable()) {
-                    queueText(formatItemDura(idx, st, duraMode), x + 23.0F * s, iy + 5.0F * s, s, textCol, shadow, false);
+                    float dScale = s * 0.92F;
+                    int duraCol = resolveDurabilityColor(st, theme, textCol, alphaMul);
+                    queueText(formatItemDura(idx, st, duraMode), x + 23.5F * s, centeredTextY(iy, 16.0F * s, dScale), dScale, duraCol, shadow, false);
                 }
             }
         }
@@ -2278,7 +2599,8 @@ public final class MashHudRenderer {
     ) {
         Collection<PotionEffect> effects = (mc.thePlayer != null) ? mc.thePlayer.getActivePotionEffects() : null;
         boolean compact = wsBool(ws.flag1, false);
-        float rowH = compact ? 12.0F : 14.5F;
+        float rowH = compact ? 12.5F : 15.0F;
+        UiThemePalette theme = UiThemePalette.current();
 
         if (effects == null || effects.isEmpty()) {
             cachedPotionCount = 0;
@@ -2286,23 +2608,28 @@ public final class MashHudRenderer {
                 mod.setBaseHudSize(112.0F, 34.0F);
                 return;
             }
+            float bw = 126.0F;
             float bh = rowH * 2.0F + 8.0F;
-            mod.setBaseHudSize(116.0F, bh);
-            x = clampHudX(x, 116.0F * s);
+            mod.setBaseHudSize(bw, bh);
+            x = clampHudX(x, bw * s);
             y = clampHudY(y, bh * s);
             syncPreviewPosIfNeeded(mod, x, y);
-            drawHudCard(mod, x, y, 116.0F, bh, s, alphaMul);
+            drawHudCard(mod, x, y, bw, bh, s, alphaMul);
             boolean en = PureFPSConfig.isEnglish();
-            queueText(en ? "Speed II  \u2022  01:24" : "Rapidité II  \u2022  01:24", x + 7.0F * s, y + 5.0F * s, s, accentCol, shadow, false);
-            queueText(en ? "Fire Resistance  \u2022  03:10" : "Résistance Feu  \u2022  03:10", x + 7.0F * s, y + (5.0F + rowH) * s, s, textCol, shadow, false);
+            float r0Y = y + 4.0F * s;
+            float r1Y = y + (4.0F + rowH) * s;
+            NanoUiRenderer.drawCircle(x + 7.8F * s, r0Y + rowH * 0.5F * s, 2.2F * s, NanoUiRenderer.mulAlpha(0xFF7CAFC6, alphaMul));
+            NanoUiRenderer.drawCircle(x + 7.8F * s, r1Y + rowH * 0.5F * s, 2.2F * s, NanoUiRenderer.mulAlpha(0xFFE49A3A, alphaMul));
+            queueText(en ? "Speed II  \u2022  01:24" : "Rapidité II  \u2022  01:24", x + 13.8F * s, centeredTextY(r0Y, rowH * s, s), s, textCol, shadow, false);
+            queueText(en ? "Fire Resistance  \u2022  03:10" : "Résistance Feu  \u2022  03:10", x + 13.8F * s, centeredTextY(r1Y, rowH * s, s), s, textCol, shadow, false);
             return;
         }
 
         int count = Math.min(POTION_LINES.length, effects.size());
         boolean blink = wsBool(ws.flag2, true);
         boolean blinkOn = blink && ((nowMs / 250L) & 1L) == 0L;
-        if (activeFastFormatTick || count != cachedPotionCount || blinkOn != cachedPotionBlink || cachedPotionCount <= 0) {
-            float maxW = 92.0F;
+        if (activeFastFormatTick || count != cachedPotionCount || cachedPotionCount <= 0) {
+            float maxW = 98.0F;
             int idx = 0;
             for (PotionEffect pe : effects) {
                 if (idx >= count) break;
@@ -2312,9 +2639,6 @@ public final class MashHudRenderer {
                 Potion pot = Potion.potionTypes[pid];
                 if (pot == null) continue;
                 HUD_FMT_SB.setLength(0);
-                if (blinkOn && pe.getDuration() < 160) {
-                    HUD_FMT_SB.append("\u00a7c");
-                }
                 HUD_FMT_SB.append(I18n.format(pot.getName()));
                 int amp = pe.getAmplifier();
                 if (amp == 1) HUD_FMT_SB.append(" II");
@@ -2322,29 +2646,38 @@ public final class MashHudRenderer {
                 else if (amp >= 3) HUD_FMT_SB.append(' ').append(amp + 1);
                 HUD_FMT_SB.append("  \u2022  ").append(Potion.getDurationString(pe));
                 String line = HUD_FMT_SB.toString();
-                POTION_LINES[idx++] = line;
-                maxW = Math.max(maxW, measureText(mc, line) + 14.0F);
+                POTION_LINES[idx] = line;
+                POTION_COLORS[idx] = pot.getLiquidColor() | 0xFF000000;
+                POTION_LOW[idx] = pe.getDuration() < 160;
+                idx++;
+                maxW = Math.max(maxW, measureText(mc, line) + 21.5F);
             }
             for (int i = idx; i < POTION_LINES.length; i++) {
                 POTION_LINES[i] = null;
+                POTION_COLORS[i] = 0;
+                POTION_LOW[i] = false;
             }
             cachedPotionCount = idx;
             cachedPotionMaxW = maxW;
-            cachedPotionBlink = blinkOn;
         }
         int idx = cachedPotionCount;
         if (idx <= 0) {
             return;
         }
         float maxW = cachedPotionMaxW;
-        float bh = idx * rowH + 7.0F;
+        float bh = idx * rowH + 8.0F;
         mod.setBaseHudSize(maxW, bh);
         x = clampHudX(x, maxW * s);
         y = clampHudY(y, bh * s);
         syncPreviewPosIfNeeded(mod, x, y);
         drawHudCard(mod, x, y, maxW, bh, s, alphaMul);
+        int lowCol = NanoUiRenderer.mulAlpha(theme.danger, alphaMul);
         for (int i = 0; i < idx; i++) {
-            queueText(POTION_LINES[i], x + 7.0F * s, y + (4.5F + i * rowH) * s, s, textCol, shadow, false);
+            float rowY = y + (4.0F + i * rowH) * s;
+            int dotCol = NanoUiRenderer.mulAlpha(POTION_COLORS[i], alphaMul);
+            NanoUiRenderer.drawCircle(x + 7.8F * s, rowY + rowH * 0.5F * s, 2.2F * s, dotCol);
+            int rowTextCol = (blinkOn && POTION_LOW[i]) ? lowCol : textCol;
+            queueText(POTION_LINES[i], x + 13.8F * s, centeredTextY(rowY, rowH * s, s), s, rowTextCol, shadow, false);
         }
     }
 
@@ -2405,29 +2738,32 @@ public final class MashHudRenderer {
             drawStandardBadge(mc, mod, x, y, s, cachedCoordInline, accentCol, textCol, shadow, true, alphaMul);
         } else {
             int rows = showY ? 3 : 2;
+            float rowH = 12.5F;
             float maxRowW = Math.max(measureText(mc, cachedCoordRowX), measureText(mc, cachedCoordRowZ));
             if (showY) {
                 maxRowW = Math.max(maxRowW, measureText(mc, cachedCoordRowY));
             }
-            float bw = Math.max(88.0F, maxRowW + 14.0F);
-            float bh = rows * 12.0F + 7.0F;
+            float bw = Math.max(88.0F, maxRowW + 19.0F);
+            float bh = rows * rowH + 8.0F;
             mod.setBaseHudSize(bw, bh);
             x = clampHudX(x, bw * s);
             y = clampHudY(y, bh * s);
             syncPreviewPosIfNeeded(mod, x, y);
             drawHudCard(mod, x, y, bw, bh, s, alphaMul);
-            queueText(cachedCoordRowX, x + 7.0F * s, y + 4.5F * s, s, textCol, shadow, false);
+            NanoUiRenderer.drawRoundedRect(x + 4.8F * s, y + 5.0F * s, 2.0F * s, (bh - 10.0F) * s, 1.0F * s, accentCol, 0, 0.0F);
+            float tx = x + 10.8F * s;
+            queueText(cachedCoordRowX, tx, centeredTextY(y + 4.0F * s, rowH * s, s), s, textCol, shadow, false);
             if (showY) {
-                queueText(cachedCoordRowY, x + 7.0F * s, y + 16.5F * s, s, textCol, shadow, false);
-                queueText(cachedCoordRowZ, x + 7.0F * s, y + 28.5F * s, s, textCol, shadow, false);
+                queueText(cachedCoordRowY, tx, centeredTextY(y + (4.0F + rowH) * s, rowH * s, s), s, textCol, shadow, false);
+                queueText(cachedCoordRowZ, tx, centeredTextY(y + (4.0F + rowH * 2.0F) * s, rowH * s, s), s, textCol, shadow, false);
             } else {
-                queueText(cachedCoordRowZ, x + 7.0F * s, y + 16.5F * s, s, textCol, shadow, false);
+                queueText(cachedCoordRowZ, tx, centeredTextY(y + (4.0F + rowH) * s, rowH * s, s), s, textCol, shadow, false);
             }
         }
     }
 
     private static void renderDirectionWidget(
-            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s,
+            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s, long nowMs,
             int accentCol, int textCol, boolean shadow, float alphaMul
     ) {
         float yaw = mc.thePlayer != null ? MathHelper.wrapAngleTo180_float(mc.thePlayer.rotationYaw) : 0.0F;
@@ -2460,18 +2796,41 @@ public final class MashHudRenderer {
             return;
         }
 
-        float bw = 122.0F;
-        float bh = 21.0F;
+        UiThemePalette theme = UiThemePalette.current();
+        float bw = 126.0F;
+        float bh = 22.0F;
         mod.setBaseHudSize(bw, bh);
         x = clampHudX(x, bw * s);
         y = clampHudY(y, bh * s);
         syncPreviewPosIfNeeded(mod, x, y);
         drawHudCard(mod, x, y, bw, bh, s, alphaMul);
-        int sideCol = NanoUiRenderer.mulAlpha(UiThemePalette.current().hudSubtext, alphaMul);
-        queueText(dirs[(idx + 7) & 7], x + 16.0F * s, y + 6.0F * s, s, sideCol, shadow, true);
-        queueText(cachedDirText, x + bw * 0.5F * s, y + 6.0F * s, s, accentCol, shadow, true);
-        queueText(dirs[(idx + 1) & 7], x + (bw - 16.0F) * s, y + 6.0F * s, s, sideCol, shadow, true);
-        NanoUiRenderer.drawCircle(x + bw * 0.5F * s, y + 2.5F * s, 1.5F * s, accentCol);
+
+        // Fines graduations tactiques sur le bord supérieur du ruban (0.8px)
+        float tickW = Math.max(0.65F, 0.8F * s);
+        float tickSpan = (bw - 28.0F) * s;
+        float tickStart = x + 14.0F * s;
+        float tickTop = y + 2.2F * s;
+        int majorTickCol = NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul * 0.56F);
+        int minorTickCol = NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul * 0.30F);
+        for (int t = 0; t <= 8; t++) {
+            float tx = tickStart + tickSpan * (t / 8.0F) - tickW * 0.5F;
+            if (t == 4) {
+                NanoUiRenderer.drawRoundedRect(tx - 0.15F * s, tickTop, tickW + 0.3F * s, 3.2F * s, tickW * 0.5F, accentCol, 0, 0.0F);
+            } else if ((t & 1) == 0) {
+                NanoUiRenderer.drawRoundedRect(tx, tickTop, tickW, 2.3F * s, tickW * 0.5F, majorTickCol, 0, 0.0F);
+            } else {
+                NanoUiRenderer.drawRoundedRect(tx, tickTop, tickW, 1.5F * s, tickW * 0.5F, minorTickCol, 0, 0.0F);
+            }
+        }
+
+        int sideCol = NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul);
+        int centerCol = resolveHudAccentTextColor(mod, theme, nowMs, alphaMul);
+        float sideScale = s * 0.88F;
+        float bandY = y + 6.2F * s;
+        float bandH = 14.0F * s;
+        queueText(dirs[(idx + 7) & 7], x + 18.0F * s, centeredTextY(bandY, bandH, sideScale), sideScale, sideCol, shadow, true);
+        queueText(cachedDirText, x + bw * 0.5F * s, centeredTextY(bandY, bandH, s), s, centerCol, shadow, true);
+        queueText(dirs[(idx + 1) & 7], x + (bw - 18.0F) * s, centeredTextY(bandY, bandH, sideScale), sideScale, sideCol, shadow, true);
     }
 
     private static void renderGraphWidget(
@@ -2479,32 +2838,50 @@ public final class MashHudRenderer {
             String title, String valueText, float[] ring, float maxScale,
             int accentCol, int textCol, boolean shadow, float alphaMul
     ) {
-        float bw = 112.0F;
-        float bh = 32.0F;
+        UiThemePalette theme = UiThemePalette.current();
+        float bw = 114.0F;
+        float bh = 34.0F;
         mod.setBaseHudSize(bw, bh);
         x = clampHudX(x, bw * s);
         y = clampHudY(y, bh * s);
         syncPreviewPosIfNeeded(mod, x, y);
         drawHudCard(mod, x, y, bw, bh, s, alphaMul);
-        queueText(title, x + 6.5F * s, y + 4.0F * s, s, NanoUiRenderer.mulAlpha(UiThemePalette.current().hudSubtext, alphaMul), shadow, false);
-        queueText(valueText, x + (bw - 6.0F) * s - measureText(mc, valueText) * s, y + 4.0F * s, s, textCol, shadow, false);
 
-        float gx0 = x + 6.0F * s;
-        float gy0 = y + 15.0F * s;
-        float gw = (bw - 12.0F) * s;
-        float gh = 13.0F * s;
+        float headerY = y + 2.5F * s;
+        float headerH = 11.0F * s;
+        float titleScale = s * 0.88F;
+        float valScale = s * 0.92F;
+        queueText(title, x + 6.5F * s, centeredTextY(headerY, headerH, titleScale), titleScale, NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul), shadow, false);
+        float valW = measureTextWidth(mc, valueText, valScale);
+        queueText(valueText, x + (bw - 6.5F) * s - valW, centeredTextY(headerY, headerH, valScale), valScale, textCol, shadow, false);
+
+        float gx0 = x + 6.5F * s;
+        float gy0 = y + 14.5F * s;
+        float gw = (bw - 13.0F) * s;
+        float gh = 15.0F * s;
+
+        // Ligne de référence subtile à 50 % (1 seul quad SDF pour tout le cadre)
+        float refThick = Math.max(0.55F, 0.6F * s);
+        int refCol = NanoUiRenderer.mulAlpha(theme.hudBorder, alphaMul * (theme.light ? 0.65F : 0.50F));
+        NanoUiRenderer.drawRoundedRect(gx0, gy0 + gh * 0.5F - refThick * 0.5F, gw, refThick, 0.0F, refCol, 0, 0.0F);
+
         float stepX = gw / (float) GRAPH_LEN;
         float barW = Math.max(1.0F * s, stepX * 0.78F);
         float safeMaxScale = (Float.isFinite(maxScale) && maxScale > 1.0F) ? maxScale : 1.0F;
         float invCeil = 1.0F / safeMaxScale;
         float minBarH = 1.2F * s;
         float barR = 0.6F * s;
+        float invDenom = 1.0F / (float) (GRAPH_LEN - 1);
 
+        // 1 seul quad SDF par barre (drawRoundedGradient), avec rampe chronologique 0.42 -> 1.0
         for (int i = 0; i < GRAPH_LEN; i++) {
             float v = ring[(graphCursor + i) % GRAPH_LEN];
             float frac = NanoUiRenderer.clamp(v * invCeil, 0.04F, 1.0F);
             float barH = Math.max(minBarH, gh * frac);
-            NanoUiRenderer.drawRoundedRect(gx0 + i * stepX, gy0 + gh - barH, barW, barH, barR, accentCol, 0, 0.0F);
+            float ageFade = 0.42F + 0.58F * ((float) i * invDenom);
+            int topBarCol = NanoUiRenderer.mulAlpha(accentCol, ageFade);
+            int botBarCol = NanoUiRenderer.mulAlpha(accentCol, ageFade * 0.38F);
+            NanoUiRenderer.drawRoundedGradient(gx0 + i * stepX, gy0 + gh - barH, barW, barH, barR, topBarCol, botBarCol, 0, 0.0F);
         }
     }
 
@@ -2515,7 +2892,7 @@ public final class MashHudRenderer {
         EntityLivingBase target = (lastTargetEntity != null && !lastTargetEntity.isDead && (nowMs - lastTargetSeenMs <= 3500L))
                 ? lastTargetEntity : null;
         if (target == null && !preview) {
-            mod.setBaseHudSize(128.0F, 34.0F);
+            mod.setBaseHudSize(138.0F, 38.0F);
             return;
         }
 
@@ -2542,51 +2919,125 @@ public final class MashHudRenderer {
             if (nickOn && playerName != null && !playerName.isEmpty() && clean.contains(playerName) && nickRep != null) {
                 clean = clean.replace(playerName, nickRep);
             }
+            if (clean.length() > 26) {
+                clean = clean.substring(0, 25) + "\u2026";
+            }
             cachedTargetNameClean = clean;
         }
         String name = cachedTargetNameClean;
-        float hp = target != null ? target.getHealth() : 15.4F;
+        float hp = target != null ? Math.max(0.0F, target.getHealth()) : 15.4F;
         float maxHp = target != null ? Math.max(1.0F, target.getMaxHealth()) : 20.0F;
         float dist = (target != null && mc.thePlayer != null) ? mc.thePlayer.getDistanceToEntity(target) : 2.84F;
+        float targetFrac = NanoUiRenderer.clamp01(hp / maxHp);
+
+        // Lissage de la barre de vie + traînée de dégâts (0 allocation)
+        int targetId = target != null ? target.getEntityId() : -1;
+        if (targetId != lastTrackedTargetId) {
+            lastTrackedTargetId = targetId;
+            smoothedTargetHpFrac = targetFrac;
+            targetDamageTrailFrac = (target == null && preview) ? Math.min(1.0F, targetFrac + 0.12F) : targetFrac;
+            targetTrailHoldUntilMs = 0L;
+        } else if (target != null) {
+            if (targetFrac < smoothedTargetHpFrac - 0.015F) {
+                if (targetDamageTrailFrac < smoothedTargetHpFrac) {
+                    targetDamageTrailFrac = smoothedTargetHpFrac;
+                }
+                targetTrailHoldUntilMs = nowMs + 120L;
+            }
+            float hpLerp = NanoUiRenderer.clamp01(activeAnimDt * 14.0F);
+            smoothedTargetHpFrac += (targetFrac - smoothedTargetHpFrac) * hpLerp;
+            if (Math.abs(targetFrac - smoothedTargetHpFrac) < 0.002F) {
+                smoothedTargetHpFrac = targetFrac;
+            }
+            if (targetDamageTrailFrac < smoothedTargetHpFrac) {
+                targetDamageTrailFrac = smoothedTargetHpFrac;
+            } else if (nowMs >= targetTrailHoldUntilMs) {
+                float trailLerp = NanoUiRenderer.clamp01(activeAnimDt * 4.2F);
+                targetDamageTrailFrac += (smoothedTargetHpFrac - targetDamageTrailFrac) * trailLerp;
+                if (Math.abs(smoothedTargetHpFrac - targetDamageTrailFrac) < 0.002F) {
+                    targetDamageTrailFrac = smoothedTargetHpFrac;
+                }
+            }
+        } else {
+            smoothedTargetHpFrac = targetFrac;
+            targetDamageTrailFrac = Math.min(1.0F, targetFrac + 0.12F);
+        }
+
+        boolean showDist = wsBool(ws.flag1, true);
+        boolean showBar = wsBool(ws.flag2, true);
+        int hpTenths = Math.round(hp * 10.0F);
+        int hpPct = Math.round(targetFrac * 100.0F);
+        int distTenths = Math.round(dist * 10.0F);
+        if (showDist != cachedTargetShowDist || en != cachedTargetEn || cachedTargetHpTenths == Integer.MIN_VALUE
+                || (activeFastFormatTick && (hpTenths != cachedTargetHpTenths || hpPct != cachedTargetHpPct || (showDist && distTenths != cachedTargetDistTenths)))) {
+            cachedTargetShowDist = showDist;
+            cachedTargetEn = en;
+            cachedTargetHpTenths = hpTenths;
+            cachedTargetHpPct = hpPct;
+            cachedTargetDistTenths = distTenths;
+
+            HUD_FMT_SB.setLength(0);
+            appendFixed1(HUD_FMT_SB, hp);
+            HUD_FMT_SB.append(en ? " HP" : " PV");
+            cachedTargetHpText = HUD_FMT_SB.toString();
+
+            HUD_FMT_SB.setLength(0);
+            if (showDist) {
+                appendFixed1(HUD_FMT_SB, dist);
+                HUD_FMT_SB.append("m  \u2022  ");
+            }
+            HUD_FMT_SB.append(hpPct).append('%');
+            cachedTargetSubText = HUD_FMT_SB.toString();
+        }
 
         UiThemePalette theme = UiThemePalette.current();
-        float bw = Math.max(132.0F, Math.min(220.0F, measureText(mc, name) + 16.0F));
-        float bh = 34.0F;
+        float nameW = measureText(mc, name);
+        float hpScale = s * 0.90F;
+        float hpWBase = measureText(mc, cachedTargetHpText) * 0.90F;
+        float bw = Math.max(138.0F, Math.min(228.0F, nameW + hpWBase + 32.0F));
+        float bh = showBar ? 38.0F : 28.0F;
         mod.setBaseHudSize(bw, bh);
         x = clampHudX(x, bw * s);
         y = clampHudY(y, bh * s);
         syncPreviewPosIfNeeded(mod, x, y);
         drawHudCard(mod, x, y, bw, bh, s, alphaMul);
 
-        queueText(name, x + 8.0F * s, y + 5.0F * s, s, textCol, shadow, false);
-        boolean showDist = wsBool(ws.flag1, true);
-        int hpTenths = Math.round(hp * 10.0F);
-        int distTenths = Math.round(dist * 10.0F);
-        if (showDist != cachedTargetShowDist || en != cachedTargetEn || cachedTargetHpTenths == Integer.MIN_VALUE
-                || (activeFastFormatTick && (hpTenths != cachedTargetHpTenths || (showDist && distTenths != cachedTargetDistTenths)))) {
-            cachedTargetShowDist = showDist;
-            cachedTargetEn = en;
-            cachedTargetHpTenths = hpTenths;
-            cachedTargetDistTenths = distTenths;
-            HUD_FMT_SB.setLength(0);
-            appendFixed1(HUD_FMT_SB, hp);
-            HUD_FMT_SB.append(en ? " HP" : " PV");
-            if (showDist) {
-                HUD_FMT_SB.append("  \u2022  ");
-                appendFixed1(HUD_FMT_SB, dist);
-                HUD_FMT_SB.append('m');
-            }
-            cachedTargetSubText = HUD_FMT_SB.toString();
-        }
-        queueText(cachedTargetSubText, x + 8.0F * s, y + 15.0F * s, s, NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul), shadow, false);
+        // Barre d'accent gauche arrondie (2.5px)
+        NanoUiRenderer.drawRoundedRect(x + 4.5F * s, y + 5.5F * s, 2.5F * s, (bh - 11.0F) * s, 1.25F * s, accentCol, 0, 0.0F);
 
-        if (wsBool(ws.flag2, true)) {
-            float barW = (bw - 16.0F) * s;
-            float frac = NanoUiRenderer.clamp01(hp / maxHp);
-            int trackBg = NanoUiRenderer.mulAlpha(NanoUiRenderer.withAlpha(theme.hudBorder, theme.light ? 0x38 : 0x55), alphaMul);
-            NanoUiRenderer.drawRoundedRect(x + 8.0F * s, y + 26.0F * s, barW, 3.5F * s, 1.75F * s, trackBg, 0, 0.0F);
-            if (frac > 0.01F) {
-                NanoUiRenderer.drawRoundedRect(x + 8.0F * s, y + 26.0F * s, Math.max(3.5F * s, barW * frac), 3.5F * s, 1.75F * s, accentCol, 0, 0.0F);
+        float contentX = x + 11.5F * s;
+        float rightEdgeX = x + (bw - 8.5F) * s;
+        float row1Y = y + 4.2F * s;
+        float row1H = 11.0F * s;
+        queueText(name, contentX, centeredTextY(row1Y, row1H, s), s, textCol, shadow, false);
+
+        int hpCol = targetFrac <= 0.25F
+                ? NanoUiRenderer.mulAlpha(theme.danger, alphaMul)
+                : (targetFrac <= 0.50F ? NanoUiRenderer.mulAlpha(theme.warning, alphaMul) : textCol);
+        float hpDrawW = measureTextWidth(mc, cachedTargetHpText, hpScale);
+        queueText(cachedTargetHpText, rightEdgeX - hpDrawW, centeredTextY(row1Y, row1H, hpScale), hpScale, hpCol, shadow, false);
+
+        float metaScale = s * 0.86F;
+        queueText(cachedTargetSubText, contentX, centeredTextY(y + 15.2F * s, 9.5F * s, metaScale), metaScale, NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul), shadow, false);
+
+        if (showBar) {
+            float barW = (bw - 20.0F) * s;
+            float barH = 4.5F * s;
+            float barR = barH * 0.5F;
+            float barY = y + 27.8F * s;
+            int trackBg = NanoUiRenderer.mulAlpha(NanoUiRenderer.withAlpha(theme.hudBorder, theme.light ? 0x42 : 0x5A), alphaMul);
+            NanoUiRenderer.drawRoundedRect(contentX, barY, barW, barH, barR, trackBg, 0, 0.0F);
+
+            float drawHpFrac = NanoUiRenderer.clamp01(smoothedTargetHpFrac);
+            float drawTrailFrac = NanoUiRenderer.clamp01(targetDamageTrailFrac);
+            if (drawTrailFrac > drawHpFrac + 0.005F) {
+                int trailCol = NanoUiRenderer.mulAlpha(theme.danger, alphaMul * 0.58F);
+                NanoUiRenderer.drawRoundedRect(contentX, barY, Math.max(barH, barW * drawTrailFrac), barH, barR, trailCol, 0, 0.0F);
+            }
+            if (drawHpFrac > 0.005F) {
+                int fillTop = accentCol;
+                int fillBot = NanoUiRenderer.lerpColor(accentCol, NanoUiRenderer.withAlpha(0x000000, (accentCol >>> 24) & 0xFF), 0.16F);
+                NanoUiRenderer.drawRoundedGradient(contentX, barY, Math.max(barH, barW * drawHpFrac), barH, barR, fillTop, fillBot, 0, 0.0F);
             }
         }
     }
@@ -2596,9 +3047,9 @@ public final class MashHudRenderer {
             String text, int dotArgb, int textArgb, boolean shadow, boolean showDot, float alphaMul
     ) {
         float textW = measureText(mc, text);
-        float leftPad = showDot ? 14.0F : 7.0F;
-        float bw = Math.max(44.0F, leftPad + textW + 7.0F);
-        float bh = 18.0F;
+        float leftPad = showDot ? 14.5F : 7.5F;
+        float bw = Math.max(46.0F, leftPad + textW + 7.5F);
+        float bh = 19.0F;
         mod.setBaseHudSize(bw, bh);
         x = clampHudX(x, bw * s);
         y = clampHudY(y, bh * s);
@@ -2606,28 +3057,128 @@ public final class MashHudRenderer {
 
         drawHudCard(mod, x, y, bw, bh, s, alphaMul);
         if (showDot) {
-            NanoUiRenderer.drawCircle(x + 7.2F * s, y + bh * 0.5F * s, 1.8F * s, dotArgb);
+            NanoUiRenderer.drawCircle(x + 7.5F * s, y + bh * 0.5F * s, 1.75F * s, dotArgb);
         }
-        queueText(text, x + leftPad * s, y + 5.0F * s, s, textArgb, shadow, false);
+        queueText(text, x + leftPad * s, centeredTextY(y, bh * s, s), s, textArgb, shadow, false);
     }
 
     private static void drawHudCard(MashModule mod, float x, float y, float bw, float bh, float s, float alphaMul) {
-        if (mod == null || mod.hudShowBg == null || !mod.hudShowBg.get()) {
+        drawHudPanel(mod, x, y, bw, bh, s, alphaMul);
+    }
+
+    private static void drawHudPanel(MashModule mod, float x, float y, float bw, float bh, float s, float alphaMul) {
+        drawHudPanelAnimated(mod, UiThemePalette.current(), x, y, bw, bh, s, alphaMul, 0.0F, 0);
+    }
+
+    private static void drawHudPanelAnimated(
+            MashModule mod, UiThemePalette theme, float x, float y, float bw, float bh, float s,
+            float alphaMul, float pressAnim, int pressedArgb
+    ) {
+        if (mod == null) {
             return;
         }
-        UiThemePalette theme = UiThemePalette.current();
-        float opacity = mod.hudBgOpacity != null ? mod.hudBgOpacity.get() : 80.0F;
-        int themeAlpha = (theme.hudBg >>> 24) & 0xFF;
-        float opacityScale = NanoUiRenderer.clamp(opacity / 80.0F, 0.0F, 1.35F);
-        int baseAlpha = NanoUiRenderer.clamp(Math.round(themeAlpha * opacityScale * alphaMul), 0, 255);
-        boolean border = mod.hudShowBorder != null && mod.hudShowBorder.get();
+        boolean showBg = resolveHudShowBg(mod);
+        boolean pressedActive = pressAnim > 0.004F;
+        if (!showBg && !pressedActive) {
+            return;
+        }
+
+        float sw = bw * s;
+        float sh = bh * s;
         float radius = resolveHudCornerRadius(mod);
-        NanoUiRenderer.drawRoundedRect(
-                x, y, bw * s, bh * s, radius * s,
-                NanoUiRenderer.withAlpha(theme.hudBg, baseAlpha),
-                border ? NanoUiRenderer.mulAlpha(theme.hudBorder, alphaMul) : 0,
-                border ? 1.0F : 0.0F
-        );
+        float sr = radius * s;
+        float effectiveRadius = Math.min(sr, Math.min(sw, sh) * 0.5F);
+
+        boolean border = resolveHudShowBorder(mod);
+        float borderPx = border ? resolveHudBorderPhysPx(mod, s) : 0.0F;
+        int borderCol = border ? resolveHudBorderColor(mod, theme, alphaMul) : 0;
+
+        int baseAlpha = 0;
+        int restTop = 0;
+        int restBot = 0;
+        if (showBg) {
+            int bgCol = resolveHudBgBaseColor(mod, theme);
+            float opacity = resolveHudBgOpacity(mod);
+            if (isUsingGlobalStyle(mod) && PureFPSConfig.globalHudBgColor != 0) {
+                int customA = (bgCol >>> 24) & 0xFF;
+                if (customA == 0) {
+                    customA = 255;
+                }
+                baseAlpha = NanoUiRenderer.clamp(Math.round(customA * (opacity / 100.0F) * alphaMul), 0, 255);
+            } else {
+                int themeAlpha = (bgCol >>> 24) & 0xFF;
+                float opacityScale = NanoUiRenderer.clamp(opacity / 80.0F, 0.0F, 1.35F);
+                baseAlpha = NanoUiRenderer.clamp(Math.round(themeAlpha * opacityScale * alphaMul), 0, 255);
+            }
+            if (baseAlpha >= 64) {
+                int topRgb = theme.light
+                        ? NanoUiRenderer.lerpColor(bgCol, 0xFFFFFFFF, 0.32F)
+                        : NanoUiRenderer.lerpColor(bgCol, 0xFFFFFFFF, 0.04F);
+                int botRgb = theme.light
+                        ? NanoUiRenderer.lerpColor(bgCol, 0xFFDADAE4, 0.16F)
+                        : NanoUiRenderer.lerpColor(bgCol, 0xFF000000, 0.03F);
+                restTop = NanoUiRenderer.withAlpha(topRgb, baseAlpha);
+                restBot = NanoUiRenderer.withAlpha(botRgb, baseAlpha);
+            } else {
+                restTop = NanoUiRenderer.withAlpha(bgCol, baseAlpha);
+                restBot = restTop;
+            }
+        }
+
+        int finalTop;
+        int finalBot;
+        int effAlpha;
+        float ease = pressedActive ? (pressAnim * (2.0F - pressAnim)) : 0.0F;
+        if (pressedActive) {
+            int pressA = (pressedArgb >>> 24) & 0xFF;
+            int pressTop = NanoUiRenderer.withAlpha(NanoUiRenderer.lerpColor(pressedArgb, 0xFFFFFFFF, 0.05F), pressA);
+            int pressBot = NanoUiRenderer.withAlpha(NanoUiRenderer.lerpColor(pressedArgb, 0xFF000000, 0.04F), pressA);
+            if (!showBg || baseAlpha == 0) {
+                restTop = NanoUiRenderer.withAlpha(pressTop, 0);
+                restBot = NanoUiRenderer.withAlpha(pressBot, 0);
+            }
+            finalTop = NanoUiRenderer.lerpColor(restTop, pressTop, ease);
+            finalBot = NanoUiRenderer.lerpColor(restBot, pressBot, ease);
+            effAlpha = Math.max((finalTop >>> 24) & 0xFF, (finalBot >>> 24) & 0xFF);
+            if (border && borderPx > 0.0F) {
+                borderCol = NanoUiRenderer.lerpColor(borderCol, NanoUiRenderer.withAlpha(pressedArgb, Math.min(255, ((borderCol >>> 24) & 0xFF) + 40)), ease * 0.40F);
+            }
+        } else {
+            finalTop = restTop;
+            finalBot = restBot;
+            effAlpha = baseAlpha;
+        }
+
+        if (effAlpha == 0 && (!border || borderPx <= 0.0F)) {
+            return;
+        }
+
+        // Ombre portée externe ultra-subtile, strictement bornée dans la marge HudCache (max(4, 3*s + 2))
+        if (effAlpha >= 38) {
+            float bgFactor = NanoUiRenderer.clamp01(effAlpha / 210.0F);
+            float shadowAlphaMul = bgFactor * alphaMul * (theme.light ? 0.72F : 0.36F) * (1.0F - ease * 0.50F);
+            int shadowCol = NanoUiRenderer.mulAlpha(theme.shadowColor, shadowAlphaMul);
+            if (((shadowCol >>> 24) & 0xFF) > 0) {
+                float shadowSpread = NanoUiRenderer.clamp(1.85F * s, 1.4F, 4.0F);
+                float shadowOffY = NanoUiRenderer.clamp(0.75F * s, 0.5F, 1.6F);
+                NanoUiRenderer.drawShadow(x, y, sw, sh, effectiveRadius, shadowSpread, shadowOffY, shadowCol);
+            }
+        }
+
+        NanoUiRenderer.drawRoundedGradient(x, y, sw, sh, effectiveRadius, finalTop, finalBot, borderCol, borderPx);
+
+        // Filet spéculaire interne supérieur (1px physique, uniquement si fond actif et opaque >= 25 %)
+        if (effAlpha >= 64 && sw > 6.0F) {
+            float sf = Math.max(1.0F, NanoUiRenderer.getScaleFactor());
+            float borderInsetGui = (border && borderPx > 1.0F) ? ((borderPx - 1.0F) / sf) : 0.0F;
+            if (sh > 6.0F + borderInsetGui * 2.0F) {
+                float hiScale = alphaMul * NanoUiRenderer.clamp01((effAlpha - 40.0F) / 160.0F) * (1.0F - ease * 0.45F);
+                int hiCol = NanoUiRenderer.mulAlpha(theme.hudInnerHighlight, hiScale);
+                if (((hiCol >>> 24) & 0xFF) > 0) {
+                    NanoUiRenderer.drawTopHighlight(x, y + borderInsetGui, sw, effectiveRadius, hiCol);
+                }
+            }
+        }
     }
 
     private static void renderCustomCrosshair(Minecraft mc, ScaledResolution sr, long nowMs) {
@@ -2749,12 +3300,15 @@ public final class MashHudRenderer {
         if (f > 1.0F) f = 1.0F;
         if (f <= 0.05F) return;
 
+        UiThemePalette theme = UiThemePalette.current();
         float cx = sr.getScaledWidth() * 0.5F;
         float cy = NanoUiRenderer.clamp(sr.getScaledHeight() * 0.5F + MashFlags.bowChargeRadius + 4.0F, 2.0F, Math.max(2.0F, sr.getScaledHeight() - 5.0F));
-        float w = 24.0F;
-        int barCol = f >= 0.99F ? 0xFF34D399 : (f >= 0.55F ? 0xFFF5B85C : 0xFFF87171);
-        NanoUiRenderer.drawRoundedRect(cx - w * 0.5F, cy, w, 2.8F, 1.4F, 0xAA0A0D14, 0x33FFFFFF, 1.0F);
-        NanoUiRenderer.drawRoundedRect(cx - w * 0.5F, cy, Math.max(2.8F, w * f), 2.8F, 1.4F, barCol, 0, 0.0F);
+        float w = 26.0F;
+        float h = 3.0F;
+        int barCol = f >= 0.99F ? theme.success : (f >= 0.55F ? theme.warning : theme.danger);
+        int trackBg = NanoUiRenderer.mulAlpha(theme.hudBg, 0.88F);
+        NanoUiRenderer.drawRoundedRect(cx - w * 0.5F, cy, w, h, h * 0.5F, trackBg, theme.hudBorder, 1.0F);
+        NanoUiRenderer.drawRoundedRect(cx - w * 0.5F, cy, Math.max(h, w * f), h, h * 0.5F, barCol, 0, 0.0F);
     }
 
     private static void renderCriticalHealthVignette(EntityPlayer player, ScaledResolution sr, long nowMs) {
@@ -2820,9 +3374,36 @@ public final class MashHudRenderer {
             return 0.0F;
         }
         if (useHudSmoothFont()) {
-            return SmoothFontRenderer.small().getStringWidth(text);
+            SmoothFontRenderer font = SmoothFontRenderer.selectHudAtlas(activeWidgetScale, activeGuiScaleFactor);
+            return font.getStringWidth(text) * font.getHudMetricScaleRelativeToSmall();
         }
         return mc != null && mc.fontRendererObj != null ? mc.fontRendererObj.getStringWidth(text) : text.length() * 5.5F;
+    }
+
+    private static float measureTextWidth(Minecraft mc, String text, float textScale) {
+        if (text == null || text.isEmpty() || !Float.isFinite(textScale) || textScale <= 0.0F) {
+            return 0.0F;
+        }
+        if (useHudSmoothFont()) {
+            SmoothFontRenderer font = SmoothFontRenderer.selectHudAtlas(textScale, activeGuiScaleFactor);
+            return font.getStringWidth(text) * textScale * font.getHudMetricScaleRelativeToSmall();
+        }
+        float raw = (mc != null && mc.fontRendererObj != null) ? mc.fontRendererObj.getStringWidth(text) : text.length() * 5.5F;
+        return raw * textScale;
+    }
+
+    /**
+     * Retourne la coordonnée Y optiquement centrée pour {@code textScale} dans la boîte {@code [boxY, boxY + boxH]}
+     * en utilisant {@link SmoothFontRenderer#getCenteredY(float, float)} (0 allocation, cohérent de 0.50x à 2.00x).
+     */
+    private static float centeredTextY(float boxY, float boxH, float textScale) {
+        if (useHudSmoothFont()) {
+            SmoothFontRenderer font = SmoothFontRenderer.selectHudAtlas(textScale, activeGuiScaleFactor);
+            float drawScale = textScale * font.getHudMetricScaleRelativeToSmall();
+            float capOffset = -font.getCenteredY(0.0F, 0.0F);
+            return boxY + boxH * 0.5F - capOffset * drawScale;
+        }
+        return boxY + boxH * 0.5F - 4.0F * textScale;
     }
 
     private static void queueText(String text, float x, float y, float scale, int argb, boolean shadow, boolean centered) {

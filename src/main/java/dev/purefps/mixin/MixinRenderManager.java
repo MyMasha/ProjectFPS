@@ -2,15 +2,18 @@ package dev.purefps.mixin;
 
 import dev.purefps.client.ComfortModules;
 import dev.purefps.config.PureFPSConfig;
+import dev.purefps.core.EntityModelBatcher;
 import dev.purefps.core.GpuUploadBudget;
 import dev.purefps.core.MixinBridges;
 import dev.purefps.core.OcclusionCuller;
 import dev.purefps.module.MashFlags;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.entity.AbstractClientPlayer;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.client.renderer.entity.Render;
 import net.minecraft.client.renderer.entity.RenderManager;
+import net.minecraft.client.renderer.entity.RenderPlayer;
 import net.minecraft.client.settings.GameSettings;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.item.EntityArmorStand;
@@ -32,6 +35,7 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Arrays;
+import java.util.Map;
 
 @Mixin(RenderManager.class)
 public abstract class MixinRenderManager {
@@ -42,6 +46,15 @@ public abstract class MixinRenderManager {
     private static final int PUREFPS$DIST_CACHE_MASK = PUREFPS$DIST_CACHE_SIZE - 1;
     @Unique
     private static final double PUREFPS$LOD_HYSTERESIS_BLOCKS = 2.0D;
+
+    @Shadow
+    public Map<Class<? extends Entity>, Render<? extends Entity>> entityRenderMap;
+
+    @Shadow
+    private Map<String, RenderPlayer> skinMap;
+
+    @Shadow
+    private RenderPlayer playerRenderer;
 
     @Shadow
     public World worldObj;
@@ -59,13 +72,37 @@ public abstract class MixinRenderManager {
     private boolean renderOutlines;
 
     @Shadow
-    public abstract <T extends Entity> Render<T> getEntityRenderObject(Entity entityIn);
+    public abstract <T extends Entity> Render<T> getEntityClassRenderObject(Class<? extends Entity> entityClass);
 
     @Unique
     private boolean purefps$skipNextLightmap = false;
 
     @Unique
     private World purefps$lastDistCacheWorld = null;
+
+    @Unique
+    private int purefps$cachedRenderMapSize = -1;
+
+    @Unique
+    private int purefps$renderMapGen = 0;
+
+    @Unique
+    private int purefps$cachedSkinMapSize = -1;
+
+    @Unique
+    private RenderPlayer purefps$defaultSkinRender = null;
+
+    @Unique
+    private RenderPlayer purefps$slimSkinRender = null;
+
+    @Unique
+    private Entity purefps$lastRenderEntity = null;
+
+    @Unique
+    private Render<?> purefps$lastRenderObj = null;
+
+    @Unique
+    private int purefps$lastRenderGen = -1;
 
     @Unique
     private final int[] purefps$distCullIds = new int[PUREFPS$DIST_CACHE_SIZE];
@@ -83,6 +120,20 @@ public abstract class MixinRenderManager {
                 | ((long) qz & 0x3FFFFFFL);
     }
 
+    /**
+     * Quantification caméra fine (0.125 bloc en XZ, 0.25 bloc en Y) : invalide instantanément
+     * le cache stationnaire étalé dès le moindre décalage caméra >= 0.125 bloc (zéro pop-in au peek).
+     */
+    @Unique
+    private static long purefps$packFineCamPos(double x, double y, double z) {
+        int cx = MathHelper.floor_double(x * 8.0D);
+        int cy = MathHelper.floor_double(y * 4.0D);
+        int cz = MathHelper.floor_double(z * 8.0D);
+        return (((long) cx & 0x3FFFFFFL) << 38)
+                | (((long) cy & 0xFFFL) << 26)
+                | ((long) cz & 0x3FFFFFFL);
+    }
+
     @Unique
     private boolean purefps$isBeyondWithHysteresis(Entity entity, double camX, double camY, double camZ, int maxDist) {
         if (entity == null || maxDist <= 0) {
@@ -90,6 +141,8 @@ public abstract class MixinRenderManager {
         }
         if (this.worldObj != this.purefps$lastDistCacheWorld) {
             this.purefps$lastDistCacheWorld = this.worldObj;
+            this.purefps$lastRenderEntity = null;
+            this.purefps$lastRenderObj = null;
             Arrays.fill(this.purefps$distCullIds, Integer.MIN_VALUE);
             Arrays.fill(this.purefps$distCullHidden, false);
         }
@@ -110,6 +163,11 @@ public abstract class MixinRenderManager {
 
     @Unique
     private static boolean purefps$isInvisibleHologram(Entity entity) {
+        if (entity instanceof EntityModelBatcher.ArmorStandStateCache) {
+            int kind = ((EntityModelBatcher.ArmorStandStateCache) entity).purefps$getArmorStandKind();
+            return kind == EntityModelBatcher.ArmorStandStateCache.KIND_EMPTY_MARKER
+                    || kind == EntityModelBatcher.ArmorStandStateCache.KIND_TEXT_HOLOGRAM;
+        }
         if (!(entity instanceof EntityArmorStand) || !entity.isInvisible()) {
             return false;
         }
@@ -134,6 +192,81 @@ public abstract class MixinRenderManager {
         return gs != null && gs.thirdPersonView != 0;
     }
 
+    /**
+     * @author PureFPS
+     * @reason Élimine les doubles HashMap.get(Class/String) sur shouldRender + doRenderEntity
+     *         via fast-path default/slim (joueurs) + cache O(1) direct sur Entity + MRU 1-slot
+     */
+    @Overwrite
+    @SuppressWarnings("unchecked")
+    public <T extends Entity> Render<T> getEntityRenderObject(Entity entityIn) {
+        if (entityIn == null) {
+            return null;
+        }
+        if (entityIn instanceof AbstractClientPlayer) {
+            String s = ((AbstractClientPlayer) entityIn).getSkinType();
+            if (PureFPSConfig.enabled && this.skinMap != null) {
+                int sz = this.skinMap.size();
+                if (sz != this.purefps$cachedSkinMapSize) {
+                    this.purefps$cachedSkinMapSize = sz;
+                    this.purefps$defaultSkinRender = this.skinMap.get("default");
+                    this.purefps$slimSkinRender = this.skinMap.get("slim");
+                }
+                if ("default".equals(s)) {
+                    RenderPlayer rp = this.purefps$defaultSkinRender;
+                    return (Render<T>) (rp != null ? rp : this.playerRenderer);
+                }
+                if ("slim".equals(s)) {
+                    RenderPlayer rp = this.purefps$slimSkinRender;
+                    return (Render<T>) (rp != null ? rp : this.playerRenderer);
+                }
+            }
+            RenderPlayer renderplayer = this.skinMap != null ? this.skinMap.get(s) : null;
+            return (Render<T>) (renderplayer != null ? renderplayer : this.playerRenderer);
+        }
+
+        if (PureFPSConfig.enabled && this.entityRenderMap != null) {
+            int mapSz = this.entityRenderMap.size();
+            if (mapSz != this.purefps$cachedRenderMapSize) {
+                this.purefps$cachedRenderMapSize = mapSz;
+                this.purefps$renderMapGen++;
+                this.purefps$lastRenderEntity = null;
+                this.purefps$lastRenderObj = null;
+            }
+            int gen = this.purefps$renderMapGen;
+            if (entityIn == this.purefps$lastRenderEntity && this.purefps$lastRenderGen == gen && this.purefps$lastRenderObj != null) {
+                return (Render<T>) this.purefps$lastRenderObj;
+            }
+            if (entityIn instanceof EntityModelBatcher.EntityRenderCache) {
+                EntityModelBatcher.EntityRenderCache cache = (EntityModelBatcher.EntityRenderCache) entityIn;
+                Render<?> cached = cache.purefps$getCachedRenderer((RenderManager) (Object) this, gen);
+                if (cached != null) {
+                    this.purefps$lastRenderEntity = entityIn;
+                    this.purefps$lastRenderObj = cached;
+                    this.purefps$lastRenderGen = gen;
+                    return (Render<T>) cached;
+                }
+                Render<T> resolved = this.getEntityClassRenderObject(entityIn.getClass());
+                if (resolved != null) {
+                    cache.purefps$setCachedRenderer((RenderManager) (Object) this, gen, resolved);
+                    this.purefps$lastRenderEntity = entityIn;
+                    this.purefps$lastRenderObj = resolved;
+                    this.purefps$lastRenderGen = gen;
+                }
+                return resolved;
+            }
+        }
+        return this.getEntityClassRenderObject(entityIn.getClass());
+    }
+
+    @Inject(method = "set", at = @At("HEAD"))
+    private void purefps$clearMruOnWorldSet(World worldIn, CallbackInfo ci) {
+        if (worldIn != this.worldObj) {
+            this.purefps$lastRenderEntity = null;
+            this.purefps$lastRenderObj = null;
+        }
+    }
+
     @Redirect(
             method = "renderEntityStatic",
             at = @At(
@@ -143,10 +276,12 @@ public abstract class MixinRenderManager {
     )
     private int purefps$skipHologramBrightness(Entity entity, float partialTicks) {
         this.purefps$skipNextLightmap = false;
-        // Ne sauter le lightmap des hologrammes que si fastNametags ou fullbright est actif
+        // Invariant 10 : ne sauter le lightmap des hologrammes que si fastNametags, transparentNametags ou fullbright 100 % est actif
         if (PureFPSConfig.enabled
                 && PureFPSConfig.fastArmorStands
-                && (PureFPSConfig.fastNametags || PureFPSConfig.fullbright)
+                && (PureFPSConfig.fastNametags
+                        || PureFPSConfig.transparentNametags
+                        || ((MashFlags.fullbrightEnabled || PureFPSConfig.fullbright) && MashFlags.fullbrightStrength >= 99.0F))
                 && purefps$isInvisibleHologram(entity)) {
             this.purefps$skipNextLightmap = !entity.isBurning();
             return 0;
@@ -164,11 +299,29 @@ public abstract class MixinRenderManager {
     private void purefps$skipHologramLightmap(int target, float x, float y) {
         if (this.purefps$skipNextLightmap) {
             this.purefps$skipNextLightmap = false;
-            if (PureFPSConfig.fastNametags || PureFPSConfig.fullbright) {
-                return;
-            }
+            return;
         }
         OpenGlHelper.setLightmapTextureCoords(target, x, y);
+    }
+
+    @Redirect(
+            method = "doRenderEntity",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/entity/Render;doRenderShadowAndFire(Lnet/minecraft/entity/Entity;DDDFF)V"
+            )
+    )
+    private void purefps$skipInvisibleArmorStandShadowAndFire(
+            Render<Entity> render, Entity entity, double x, double y, double z, float yaw, float partialTicks
+    ) {
+        if (PureFPSConfig.enabled
+                && PureFPSConfig.fastArmorStands
+                && entity instanceof EntityArmorStand
+                && entity.isInvisible()
+                && !entity.canRenderOnFire()) {
+            return;
+        }
+        render.doRenderShadowAndFire(entity, x, y, z, yaw, partialTicks);
     }
 
     /**
@@ -188,7 +341,8 @@ public abstract class MixinRenderManager {
 
     /**
      * @author PureFPS
-     * @reason Culling précoce avec hystérésis LOD + DDA 3D fail-open quantifié 0.25 bloc (bypass F5/Freelook)
+     * @reason Culling précoce avec hystérésis LOD strictement conditionné à entityDistanceCulling /
+     *         nametagDistanceCulling + cache 2-bits ArmorStand O(1) + DDA 3D fail-open quantifié 0.25 bloc
      */
     @Overwrite
     public boolean shouldRender(Entity entity, ICamera camera, double camX, double camY, double camZ) {
@@ -198,42 +352,60 @@ public abstract class MixinRenderManager {
         boolean optimizable = PureFPSConfig.enabled && !OcclusionCuller.isCriticalEntity(entity, this.livingPlayer);
         if (optimizable) {
             int effectiveMaxDist = Integer.MAX_VALUE;
-            if (PureFPSConfig.fastArmorStands) {
-                if (OcclusionCuller.isInvisibleEmptyArmorStand(entity)) {
-                    PureFPSConfig.frameEntitiesAccumulator++;
-                    return false;
-                }
-                if (entity instanceof EntityArmorStand && entity.isInvisible()) {
-                    EntityArmorStand stand = (EntityArmorStand) entity;
-                    int maxHoloDist = PureFPSConfig.maxNametagDistance;
-                    if (maxHoloDist > 0
-                            && stand.getAlwaysRenderNameTag()
-                            && OcclusionCuller.hasNoEquipment(stand)) {
-                        effectiveMaxDist = Math.min(effectiveMaxDist, maxHoloDist);
+            if (PureFPSConfig.fastArmorStands && entity instanceof EntityArmorStand) {
+                if (entity instanceof EntityModelBatcher.ArmorStandStateCache) {
+                    int kind = ((EntityModelBatcher.ArmorStandStateCache) entity).purefps$getArmorStandKind();
+                    if (kind == EntityModelBatcher.ArmorStandStateCache.KIND_EMPTY_MARKER) {
+                        boolean spectator = (this.livingPlayer instanceof EntityPlayer)
+                                && ((EntityPlayer) this.livingPlayer).isSpectator();
+                        if (!spectator) {
+                            PureFPSConfig.frameEntitiesAccumulator++;
+                            return false;
+                        }
+                    } else if (kind == EntityModelBatcher.ArmorStandStateCache.KIND_TEXT_HOLOGRAM
+                            && PureFPSConfig.nametagDistanceCulling
+                            && PureFPSConfig.maxNametagDistance > 0) {
+                        effectiveMaxDist = Math.min(effectiveMaxDist, PureFPSConfig.maxNametagDistance);
+                    }
+                } else {
+                    if (OcclusionCuller.isInvisibleEmptyArmorStand(entity)) {
+                        PureFPSConfig.frameEntitiesAccumulator++;
+                        return false;
+                    }
+                    if (PureFPSConfig.nametagDistanceCulling
+                            && PureFPSConfig.maxNametagDistance > 0
+                            && entity.isInvisible()) {
+                        EntityArmorStand stand = (EntityArmorStand) entity;
+                        if (stand.getAlwaysRenderNameTag() && OcclusionCuller.hasNoEquipment(stand)) {
+                            effectiveMaxDist = Math.min(effectiveMaxDist, PureFPSConfig.maxNametagDistance);
+                        }
                     }
                 }
             }
-            if (entity instanceof EntityXPOrb && PureFPSConfig.fastDroppedItems) {
-                int xpCap = Math.min(PureFPSConfig.maxEntityRenderDistance, 36);
-                if (xpCap > 0) {
-                    effectiveMaxDist = Math.min(effectiveMaxDist, xpCap);
+            // Culling de distance XP orbs / ItemFrames / entités strictement conditionné à entityDistanceCulling
+            if (PureFPSConfig.entityDistanceCulling) {
+                if (entity instanceof EntityXPOrb && PureFPSConfig.fastDroppedItems && PureFPSConfig.maxEntityRenderDistance > 0) {
+                    int xpCap = Math.min(PureFPSConfig.maxEntityRenderDistance, 36);
+                    if (xpCap > 0) {
+                        effectiveMaxDist = Math.min(effectiveMaxDist, xpCap);
+                    }
+                } else if (entity instanceof EntityItemFrame && PureFPSConfig.fastItemFrames && PureFPSConfig.maxItemFrameDistance > 0) {
+                    ItemStack displayed = ((EntityItemFrame) entity).getDisplayedItem();
+                    int maxDist = PureFPSConfig.maxItemFrameDistance;
+                    int cap = (displayed == null)
+                            ? Math.min(maxDist, 28)
+                            : ((displayed.getItem() == Items.filled_map || displayed.getItem() instanceof ItemMap)
+                                    ? Math.max(maxDist, 64)
+                                    : maxDist);
+                    if (cap > 0) {
+                        effectiveMaxDist = Math.min(effectiveMaxDist, cap);
+                    }
                 }
-            } else if (entity instanceof EntityItemFrame && PureFPSConfig.fastItemFrames) {
-                ItemStack displayed = ((EntityItemFrame) entity).getDisplayedItem();
-                int maxDist = PureFPSConfig.maxItemFrameDistance;
-                int cap = (displayed == null)
-                        ? Math.min(maxDist, 28)
-                        : ((displayed.getItem() == Items.filled_map || displayed.getItem() instanceof ItemMap)
-                                ? Math.max(maxDist, 64)
-                                : maxDist);
-                if (cap > 0) {
-                    effectiveMaxDist = Math.min(effectiveMaxDist, cap);
+                if (PureFPSConfig.maxEntityRenderDistance > 0) {
+                    int maxDist = PureFPSConfig.maxEntityRenderDistance;
+                    int generalDist = (entity instanceof EntityPlayer) ? Math.max(maxDist, 48) : maxDist;
+                    effectiveMaxDist = Math.min(effectiveMaxDist, generalDist);
                 }
-            }
-            if (PureFPSConfig.entityDistanceCulling && PureFPSConfig.maxEntityRenderDistance > 0) {
-                int maxDist = PureFPSConfig.maxEntityRenderDistance;
-                int generalDist = (entity instanceof EntityPlayer) ? Math.max(maxDist, 48) : maxDist;
-                effectiveMaxDist = Math.min(effectiveMaxDist, generalDist);
             }
             if (effectiveMaxDist < Integer.MAX_VALUE
                     && this.purefps$isBeyondWithHysteresis(entity, camX, camY, camZ, effectiveMaxDist)) {
@@ -259,7 +431,7 @@ public abstract class MixinRenderManager {
                 if (Double.isFinite(rayCamY) && Math.abs(rayCamY - Math.floor(rayCamY)) < 1.0E-4D) {
                     rayCamY = Math.floor(rayCamY) + 1.0E-3D;
                 }
-                long packedCam = purefps$packQuarterPos(camX, rayCamY, camZ);
+                long packedCam = purefps$packFineCamPos(camX, rayCamY, camZ);
                 long packedEnt = purefps$packQuarterPos(entity.posX, entity.posY + entity.height * 0.5D, entity.posZ);
                 int cached = cache.purefps$getCachedOcclusionState(tick, packedCam, packedEnt);
                 boolean occluded;

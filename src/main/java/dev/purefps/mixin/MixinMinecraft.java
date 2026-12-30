@@ -76,6 +76,12 @@ public abstract class MixinMinecraft {
     private boolean purefps$wasDisplayActive = false;
 
     @Unique
+    private boolean purefps$displayCreatedCached = false;
+
+    @Unique
+    private long purefps$lastDisplayPollNs = 0L;
+
+    @Unique
     private int purefps$schedTasksRan = 0;
 
     @Unique
@@ -197,7 +203,14 @@ public abstract class MixinMinecraft {
 
     @Inject(method = "createDisplay", at = @At("RETURN"))
     private void purefps$onDisplayCreated(CallbackInfo ci) {
-        BorderlessWindowHelper.updateCachedDisplayState(Display.isCreated(), Display.isCreated() && Display.isActive());
+        boolean created = Display.isCreated();
+        boolean active = created && Display.isActive();
+        this.purefps$displayCreatedCached = created;
+        this.purefps$wasDisplayActive = active;
+        this.purefps$lastDisplayPollNs = System.nanoTime();
+        BorderlessWindowHelper.updateCachedDisplayState(created, active);
+        dev.purefps.core.RenderHelperCache.reset();
+        dev.purefps.core.AdaptivePerformanceTuner.onDisplayCreated();
         dev.purefps.core.ChunkRegionManager.initCapabilitiesEarly();
         SeamlessLaunchTransition.onDisplayCreated((Minecraft) (Object) this);
         dev.purefps.core.ClientHangWatchdog.markPhase("createDisplay:done", true);
@@ -319,6 +332,7 @@ public abstract class MixinMinecraft {
 
     @Inject(method = "displayGuiScreen", at = @At("RETURN"))
     private void purefps$ensureCursorOnGuiOpen(GuiScreen guiScreenIn, CallbackInfo ci) {
+        this.purefps$lastDisplayPollNs = 0L;
         if (this.currentScreen != null) {
             BorderlessWindowHelper.ensureMenuCursorVisible();
         }
@@ -326,6 +340,7 @@ public abstract class MixinMinecraft {
 
     @Inject(method = "setIngameFocus", at = @At("RETURN"))
     private void purefps$resyncKeysAndMouseOnIngameFocus(CallbackInfo ci) {
+        this.purefps$lastDisplayPollNs = 0L;
         org.lwjgl.input.Keyboard.enableRepeatEvents(false);
         if (PureFPSConfig.enabled) {
             if (dev.purefps.module.MashFlags.cursorLockFix && org.lwjgl.input.Mouse.isCreated()) {
@@ -340,6 +355,7 @@ public abstract class MixinMinecraft {
 
     @Inject(method = "setIngameNotInFocus", at = @At("RETURN"))
     private void purefps$ensureCursorOnUngrab(CallbackInfo ci) {
+        this.purefps$lastDisplayPollNs = 0L;
         BorderlessWindowHelper.ensureMenuCursorVisible();
     }
 
@@ -352,13 +368,30 @@ public abstract class MixinMinecraft {
         this.purefps$schedTasksDeadlineNs = 0L;
         dev.purefps.core.ClientHangWatchdog.heartbeat();
         dev.purefps.core.ChunkRegionManager.onFrameStart();
-        boolean created = Display.isCreated();
-        boolean activeNow = created && Display.isActive();
-        BorderlessWindowHelper.updateCachedDisplayState(created, activeNow);
-        if (activeNow && !this.purefps$wasDisplayActive && this.currentScreen != null) {
-            BorderlessWindowHelper.ensureMenuCursorVisible();
+
+        // Réduit les acquisitions synchronized (GlobalLock.lock) de LWJGL Display.isCreated()/isActive()
+        // de ~3 000/s à <= 125/s (8 ms max sur Alt-Tab, 0 ms sur ouverture/fermeture GUI ou focus).
+        boolean created = this.purefps$displayCreatedCached;
+        if (!created) {
+            created = Display.isCreated();
+            this.purefps$displayCreatedCached = created;
         }
-        this.purefps$wasDisplayActive = activeNow;
+        if (created) {
+            long nowNs = System.nanoTime();
+            long lastPoll = this.purefps$lastDisplayPollNs;
+            if (lastPoll == 0L || (nowNs - lastPoll) >= 8_000_000L || nowNs < lastPoll) {
+                this.purefps$lastDisplayPollNs = nowNs;
+                boolean activeNow = Display.isActive();
+                BorderlessWindowHelper.updateCachedDisplayState(true, activeNow);
+                if (activeNow && !this.purefps$wasDisplayActive && this.currentScreen != null) {
+                    BorderlessWindowHelper.ensureMenuCursorVisible();
+                }
+                this.purefps$wasDisplayActive = activeNow;
+            }
+        } else {
+            BorderlessWindowHelper.updateCachedDisplayState(false, false);
+            this.purefps$wasDisplayActive = false;
+        }
     }
 
     @Redirect(
@@ -396,8 +429,10 @@ public abstract class MixinMinecraft {
             LiveFrameProfiler.flushOnce();
         }
         dev.purefps.core.ClientHangWatchdog.shutdown();
+        this.purefps$displayCreatedCached = false;
         if (Display.isCreated()) {
             try { GpuFramePacer.release(); } catch (Throwable ignored) {}
+            try { dev.purefps.core.HudCache.cleanup(); } catch (Throwable ignored) {}
             try { BlackHoleEmergenceRenderer.cleanup(); } catch (Throwable ignored) {}
             try { MenuCursorRenderer.cleanup(); } catch (Throwable ignored) {}
             try { dev.purefps.core.FboBlitHelper.cleanup(); } catch (Throwable ignored) {}
@@ -417,6 +452,7 @@ public abstract class MixinMinecraft {
         }
         try { dev.purefps.core.SkyColorCache.invalidate(); } catch (Throwable ignored) {}
         try { dev.purefps.core.RenderHelperCache.reset(); } catch (Throwable ignored) {}
+        try { dev.purefps.client.audio.MashAudioEngine.shutdown(); } catch (Throwable ignored) {}
         try { dev.purefps.client.ClientEventBridge.restoreTransientCameraPerspectives((Minecraft) (Object) this); } catch (Throwable ignored) {}
         try { dev.purefps.client.ZoomController.reset((Minecraft) (Object) this); } catch (Throwable ignored) {}
         PureFPSConfig.save();

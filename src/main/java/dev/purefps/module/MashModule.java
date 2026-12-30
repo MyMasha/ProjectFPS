@@ -58,20 +58,30 @@ public final class MashModule {
     private boolean enabled;
     private boolean favorite;
 
-    // Coordonnées et dimensions HUD (en pixels ScaledResolution)
+    public static final float HUD_REF_WIDTH = 960.0F;
+    public static final float HUD_REF_HEIGHT = 540.0F;
+
+    // Coordonnées canoniques (espace de référence 960x540), ancres normalisées [0..1] et position rendue non-destructive
     private final float defaultHudX;
     private final float defaultHudY;
     private float hudX;
     private float hudY;
+    private float hudAnchorX;
+    private float hudAnchorY;
+    private float renderedHudX;
+    private float renderedHudY;
+    private boolean hasRenderedHudPos = false;
     private float baseHudW;
     private float baseHudH;
 
     // Sous-paramètres universels pour les widgets HUD
+    public final MashSetting.BooleanSetting hudUseGlobal;
     public final MashSetting.NumberSetting hudScale;
     public final MashSetting.BooleanSetting hudShowBg;
     public final MashSetting.NumberSetting hudBgOpacity;
     public final MashSetting.NumberSetting hudCornerRadius;
     public final MashSetting.BooleanSetting hudShowBorder;
+    public final MashSetting.NumberSetting hudBorderWidth;
     public final MashSetting.BooleanSetting hudTextShadow;
     public final MashSetting.ColorSetting hudTextColor;
     public final MashSetting.ColorSetting hudAccentColor;
@@ -106,6 +116,10 @@ public final class MashModule {
         this.defaultHudY = Float.isFinite(defaultHudY) ? defaultHudY : 0.0F;
         this.hudX = this.defaultHudX;
         this.hudY = this.defaultHudY;
+        this.hudAnchorX = computeAnchorFromCanonical(this.hudX, HUD_REF_WIDTH);
+        this.hudAnchorY = computeAnchorFromCanonical(this.hudY, HUD_REF_HEIGHT);
+        this.renderedHudX = this.hudX;
+        this.renderedHudY = this.hudY;
         this.baseHudW = Float.isFinite(initialW) ? Math.max(24.0F, initialW) : 24.0F;
         this.baseHudH = Float.isFinite(initialH) ? Math.max(14.0F, initialH) : 14.0F;
 
@@ -151,20 +165,24 @@ public final class MashModule {
         this.fullWords = splitWords(this.normFull);
 
         if (hudWidget) {
+            this.hudUseGlobal = addSetting(new MashSetting.BooleanSetting("hud_use_global", "Style global", "Utilise les paramètres visuels globaux du HUD", true));
             this.hudScale = addSetting(new MashSetting.NumberSetting("hud_scale", "Échelle", "Taille de l'élément à l'écran", 1.0F, 0.50F, 2.00F, 0.05F, "x"));
             this.hudShowBg = addSetting(new MashSetting.BooleanSetting("hud_bg", "Arrière-plan", "Fond sombre derrière le texte", true));
             this.hudBgOpacity = addSetting(new MashSetting.NumberSetting("hud_bg_alpha", "Opacité du fond", "Transparence du fond", 80.0F, 0.0F, 100.0F, 5.0F, "%"));
-            this.hudCornerRadius = addSetting(new MashSetting.NumberSetting("hud_radius", "Arrondi", "Rayon des angles", 5.5F, 0.0F, 12.0F, 0.5F, "px"));
+            this.hudCornerRadius = addSetting(new MashSetting.NumberSetting("hud_radius", "Arrondi", "Rayon des angles", 4.0F, 0.0F, 12.0F, 0.5F, "px"));
             this.hudShowBorder = addSetting(new MashSetting.BooleanSetting("hud_border", "Bordure", "Contour fin autour du widget", true));
+            this.hudBorderWidth = addSetting(new MashSetting.NumberSetting("hud_border_width", "Épaisseur bordure", "Largeur du contour autour du widget", 1.0F, 0.5F, 3.0F, 0.5F, "px"));
             this.hudTextShadow = addSetting(new MashSetting.BooleanSetting("hud_shadow", "Ombre du texte", "Ombre portée sous les caractères", true));
             this.hudTextColor = addSetting(new MashSetting.ColorSetting("hud_text_col", "Couleur du texte", "Couleur principale ou mode Chroma", 0xFFF2F4F8, false));
             this.hudAccentColor = addSetting(new MashSetting.ColorSetting("hud_accent_col", "Couleur d'accent", "Couleur des repères du widget", 0xFFF5B85C, false));
         } else {
+            this.hudUseGlobal = null;
             this.hudScale = null;
             this.hudShowBg = null;
             this.hudBgOpacity = null;
             this.hudCornerRadius = null;
             this.hudShowBorder = null;
+            this.hudBorderWidth = null;
             this.hudTextShadow = null;
             this.hudTextColor = null;
             this.hudAccentColor = null;
@@ -258,6 +276,15 @@ public final class MashModule {
         return defaultHudY;
     }
 
+    private static float computeAnchorFromCanonical(float coord, float refSize) {
+        if (!Float.isFinite(coord) || refSize <= 0.0F) {
+            return 0.0F;
+        }
+        float effectiveRef = coord > refSize ? (refSize * 2.0F) : refSize;
+        float a = coord / effectiveRef;
+        return a < 0.0F ? 0.0F : (a > 1.0F ? 1.0F : a);
+    }
+
     public float getHudX() {
         return hudX;
     }
@@ -266,12 +293,23 @@ public final class MashModule {
         return hudY;
     }
 
+    public float getHudAnchorX() {
+        return hudAnchorX;
+    }
+
+    public float getHudAnchorY() {
+        return hudAnchorY;
+    }
+
     public void setHudPos(float x, float y) {
         if (!Float.isFinite(x) || !Float.isFinite(y)) {
             return;
         }
         this.hudX = x;
         this.hudY = y;
+        this.hudAnchorX = computeAnchorFromCanonical(x, HUD_REF_WIDTH);
+        this.hudAnchorY = computeAnchorFromCanonical(y, HUD_REF_HEIGHT);
+        this.hasRenderedHudPos = false;
         MashModules.markDirty();
     }
 
@@ -281,10 +319,108 @@ public final class MashModule {
         }
         this.hudX = x;
         this.hudY = y;
+        this.hudAnchorX = computeAnchorFromCanonical(x, HUD_REF_WIDTH);
+        this.hudAnchorY = computeAnchorFromCanonical(y, HUD_REF_HEIGHT);
+        this.hasRenderedHudPos = false;
+    }
+
+    /**
+     * Enregistre une position manipulée par l'utilisateur sur un écran de dimensions {@code screenW x screenH} :
+     * met à jour l'ancre normalisée {@code [0..1]} ET la coordonnée canonique {@code 960x540} (parité Launcher)
+     * sans jamais perdre la répartition relative lors d'un changement de résolution ou de {@code guiScale}.
+     */
+    public void setHudPosForScreen(float screenX, float screenY, float screenW, float screenH) {
+        if (!Float.isFinite(screenX) || !Float.isFinite(screenY)) {
+            return;
+        }
+        float safeW = (Float.isFinite(screenW) && screenW > 1.0F) ? screenW : HUD_REF_WIDTH;
+        float safeH = (Float.isFinite(screenH) && screenH > 1.0F) ? screenH : HUD_REF_HEIGHT;
+        float ax = screenX / safeW;
+        float ay = screenY / safeH;
+        this.hudAnchorX = ax < 0.0F ? 0.0F : (ax > 1.0F ? 1.0F : ax);
+        this.hudAnchorY = ay < 0.0F ? 0.0F : (ay > 1.0F ? 1.0F : ay);
+        this.hudX = this.hudAnchorX * HUD_REF_WIDTH;
+        this.hudY = this.hudAnchorY * HUD_REF_HEIGHT;
+        this.renderedHudX = screenX;
+        this.renderedHudY = screenY;
+        this.hasRenderedHudPos = true;
+        dev.purefps.core.HudCache.markDirty();
+        MashModules.markDirty();
+    }
+
+    /**
+     * Projette de manière non-destructive l'ancre normalisée vers les coordonnées d'écran actuelles,
+     * puis borne dans {@code [1, screenW - scaledW - 1]} sans jamais modifier {@link #hudX} / {@link #hudY}.
+     */
+    public float resolveScreenX(float screenW, float scaledW) {
+        float safeScreenW = (Float.isFinite(screenW) && screenW > 0.0F) ? screenW : HUD_REF_WIDTH;
+        float projected = this.hudAnchorX * safeScreenW;
+        return HudSnapEngine.clampCoordinate(projected, scaledW, safeScreenW, HudSnapEngine.MIN_CLAMP_MARGIN);
+    }
+
+    public float resolveScreenY(float screenH, float scaledH) {
+        float safeScreenH = (Float.isFinite(screenH) && screenH > 0.0F) ? screenH : HUD_REF_HEIGHT;
+        float projected = this.hudAnchorY * safeScreenH;
+        return HudSnapEngine.clampCoordinate(projected, scaledH, safeScreenH, HudSnapEngine.MIN_CLAMP_MARGIN);
+    }
+
+    public void setRenderedHudPos(float x, float y) {
+        if (!Float.isFinite(x) || !Float.isFinite(y)) {
+            return;
+        }
+        this.renderedHudX = x;
+        this.renderedHudY = y;
+        this.hasRenderedHudPos = true;
+    }
+
+    public void invalidateRenderedHudPos() {
+        this.hasRenderedHudPos = false;
+    }
+
+    public float getRenderedHudX(float screenW) {
+        if (this.hasRenderedHudPos && Float.isFinite(this.renderedHudX)) {
+            return HudSnapEngine.clampCoordinate(this.renderedHudX, getScaledHudW(), screenW, HudSnapEngine.MIN_CLAMP_MARGIN);
+        }
+        return resolveScreenX(screenW, getScaledHudW());
+    }
+
+    public float getRenderedHudY(float screenH) {
+        if (this.hasRenderedHudPos && Float.isFinite(this.renderedHudY)) {
+            return HudSnapEngine.clampCoordinate(this.renderedHudY, getScaledHudH(), screenH, HudSnapEngine.MIN_CLAMP_MARGIN);
+        }
+        return resolveScreenY(screenH, getScaledHudH());
+    }
+
+    public boolean usesGlobalHudStyle() {
+        return hudUseGlobal != null && hudUseGlobal.get();
+    }
+
+    public boolean isInheritingGlobalHudStyle() {
+        return hudWidget && dev.purefps.config.PureFPSConfig.globalHudStyleEnabled && usesGlobalHudStyle();
+    }
+
+    public float getBorderWidth() {
+        return hudBorderWidth != null ? hudBorderWidth.get() : 1.0F;
     }
 
     public float getScale() {
         return hudScale != null ? hudScale.get() : 1.0F;
+    }
+
+    public float getHudScale() {
+        return getScale();
+    }
+
+    public float getEffectiveHudScale() {
+        float local = HudSnapEngine.sanitizeScale(getScale());
+        float global = dev.purefps.config.PureFPSConfig.sanitizeFloat(
+                dev.purefps.config.PureFPSConfig.globalHudScale, 0.50F, 2.00F, 1.0F
+        );
+        float combined = local * global;
+        if (!Float.isFinite(combined)) {
+            return 1.0F;
+        }
+        return combined < 0.35F ? 0.35F : (combined > 3.0F ? 3.0F : combined);
     }
 
     public void setBaseHudSize(float w, float h) {
@@ -305,11 +441,19 @@ public final class MashModule {
     }
 
     public float getScaledHudW() {
-        return baseHudW * getScale();
+        return baseHudW * getEffectiveHudScale();
     }
 
     public float getScaledHudH() {
-        return baseHudH * getScale();
+        return baseHudH * getEffectiveHudScale();
+    }
+
+    public float getScaledHudWidth() {
+        return getScaledHudW();
+    }
+
+    public float getScaledHudHeight() {
+        return getScaledHudH();
     }
 
     public List<MashSetting> getSettings() {
@@ -613,6 +757,9 @@ public final class MashModule {
         }
         this.hudX = this.defaultHudX;
         this.hudY = this.defaultHudY;
+        this.hudAnchorX = computeAnchorFromCanonical(this.hudX, HUD_REF_WIDTH);
+        this.hudAnchorY = computeAnchorFromCanonical(this.hudY, HUD_REF_HEIGHT);
+        this.hasRenderedHudPos = false;
         if (this.hudScale != null) {
             this.hudScale.resetToDefaultSilent();
         }
@@ -623,6 +770,9 @@ public final class MashModule {
         this.enabled = this.defaultEnabled;
         this.hudX = this.defaultHudX;
         this.hudY = this.defaultHudY;
+        this.hudAnchorX = computeAnchorFromCanonical(this.hudX, HUD_REF_WIDTH);
+        this.hudAnchorY = computeAnchorFromCanonical(this.hudY, HUD_REF_HEIGHT);
+        this.hasRenderedHudPos = false;
         for (int i = 0; i < settings.size(); i++) {
             settings.get(i).resetToDefaultSilent();
         }
@@ -640,6 +790,8 @@ public final class MashModule {
         if (hudWidget) {
             obj.addProperty("x", hudX);
             obj.addProperty("y", hudY);
+            obj.addProperty("ax", hudAnchorX);
+            obj.addProperty("ay", hudAnchorY);
         }
         JsonObject cfg = new JsonObject();
         for (int i = 0; i < settings.size(); i++) {
@@ -658,12 +810,35 @@ public final class MashModule {
         if (hudWidget) {
             this.hudX = readJsonClampedFloat(obj, "x", this.hudX, 0.0F, 3840.0F);
             this.hudY = readJsonClampedFloat(obj, "y", this.hudY, 0.0F, 2160.0F);
+            float derivedAx = computeAnchorFromCanonical(this.hudX, HUD_REF_WIDTH);
+            float derivedAy = computeAnchorFromCanonical(this.hudY, HUD_REF_HEIGHT);
+            Double rawAx = MashSetting.readStrictJsonDouble(obj.get("ax"));
+            Double rawAy = MashSetting.readStrictJsonDouble(obj.get("ay"));
+            if (rawAx != null && rawAy != null) {
+                float parsedAx = (float) Math.max(0.0D, Math.min(1.0D, rawAx.doubleValue()));
+                float parsedAy = (float) Math.max(0.0D, Math.min(1.0D, rawAy.doubleValue()));
+                // Respecte les modifications externes de x/y par le Launcher si ax/ay n'ont pas été mis à jour
+                boolean syncedWithXY = Math.abs(parsedAx * HUD_REF_WIDTH - this.hudX) <= 1.5F
+                        && Math.abs(parsedAy * HUD_REF_HEIGHT - this.hudY) <= 1.5F;
+                this.hudAnchorX = syncedWithXY ? parsedAx : derivedAx;
+                this.hudAnchorY = syncedWithXY ? parsedAy : derivedAy;
+            } else {
+                this.hudAnchorX = derivedAx;
+                this.hudAnchorY = derivedAy;
+            }
+            this.hasRenderedHudPos = false;
         }
         JsonElement cfgEl = obj.get("settings");
         if (cfgEl != null && cfgEl.isJsonObject()) {
             JsonObject cfg = cfgEl.getAsJsonObject();
+            boolean legacyHudFormat = hudWidget && !cfg.has("hud_use_global");
             for (int i = 0; i < settings.size(); i++) {
                 settings.get(i).readJson(cfg);
+            }
+            // Migration rétro-compatible unique de l'ancien défaut 5.5px vers le nouveau défaut 4.0px
+            if (legacyHudFormat && this.hudCornerRadius != null
+                    && Math.abs(this.hudCornerRadius.get() - 5.5F) < 0.01F) {
+                this.hudCornerRadius.setSilent(4.0F);
             }
         }
     }

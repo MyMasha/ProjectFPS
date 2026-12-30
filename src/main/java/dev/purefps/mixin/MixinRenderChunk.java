@@ -10,6 +10,7 @@ import dev.purefps.core.FastVisGraphBFS;
 import dev.purefps.core.IslandCoreCuller;
 import dev.purefps.core.RegionCachePool;
 import dev.purefps.core.SmartAnimations;
+import dev.purefps.core.SmartChunkUpdateScheduler;
 import net.minecraft.block.Block;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.Minecraft;
@@ -160,6 +161,9 @@ public abstract class MixinRenderChunk implements MixinBridges.SealedCavityAcces
             for (int i = 0; i < limit; i++) {
                 purefps$releaseVbSlot(this.vertexBuffers[i]);
             }
+            if (this.lockCompileTask != null && this.setTileEntities != null && !this.setTileEntities.isEmpty()) {
+                this.purefps$syncGlobalTileEntities(null);
+            }
         }
     }
 
@@ -173,11 +177,21 @@ public abstract class MixinRenderChunk implements MixinBridges.SealedCavityAcces
             ChunkRegionManager.enqueueDeferredEmptyLayerCheck((RenderChunk) (Object) this);
             return;
         }
+        boolean allEmpty = (compiledChunkIn == null
+                || compiledChunkIn == CompiledChunk.DUMMY
+                || compiledChunkIn == SmartChunkUpdateScheduler.EMPTY_OPEN_COMPILED_CHUNK);
         EnumWorldBlockLayer[] layers = WorldLookupCaches.BLOCK_LAYERS;
         int limit = Math.min(3, Math.min(this.vertexBuffers.length, layers.length));
         for (int i = 0; i < limit; i++) {
-            if (compiledChunkIn == null || compiledChunkIn == CompiledChunk.DUMMY || compiledChunkIn.isLayerEmpty(layers[i])) {
-                purefps$releaseVbSlot(this.vertexBuffers[i]);
+            if (allEmpty || compiledChunkIn.isLayerEmpty(layers[i])) {
+                VertexBuffer vb = this.vertexBuffers[i];
+                if (vb != null) {
+                    MixinBridges.FastVertexBuffer fvb = (MixinBridges.FastVertexBuffer) vb;
+                    if (fvb.purefps$getArena() != null || fvb.purefps$getVertexCount() != 0) {
+                        fvb.purefps$releaseArenaSlot();
+                        fvb.purefps$setVertexCount(0);
+                    }
+                }
             }
         }
     }
@@ -198,7 +212,6 @@ public abstract class MixinRenderChunk implements MixinBridges.SealedCavityAcces
      */
     @Overwrite
     public void rebuildChunk(float x, float y, float z, ChunkCompileTaskGenerator generator) {
-        CompiledChunk compiledchunk = new CompiledChunk();
         BlockPos basePos = this.position;
         if (basePos == null || this.world == null || generator == null) {
             return;
@@ -208,7 +221,7 @@ public abstract class MixinRenderChunk implements MixinBridges.SealedCavityAcces
         int by0 = basePos.getY();
         int bz0 = basePos.getZ();
 
-        // Vérification précoce du sous-chunk vide AVANT createRegionRenderCache() (évite 64 Ko + Chunk[3][3] sur le vide)
+        // Vérification précoce du sous-chunk vide AVANT new CompiledChunk() et createRegionRenderCache()
         boolean earlyEmpty = false;
         if (PureFPSConfig.enabled) {
             int subY = by0 >> 4;
@@ -233,14 +246,15 @@ public abstract class MixinRenderChunk implements MixinBridges.SealedCavityAcces
                 if (generator.getStatus() != ChunkCompileTaskGenerator.Status.COMPILING) {
                     return;
                 }
-                generator.setCompiledChunk(compiledchunk);
+                generator.setCompiledChunk(SmartChunkUpdateScheduler.EMPTY_OPEN_COMPILED_CHUNK);
             } finally {
                 generator.getLock().unlock();
             }
-            compiledchunk.setVisibility(IslandCoreCuller.allOpenVisibility());
             this.purefps$syncGlobalTileEntities(null);
             return;
         }
+
+        CompiledChunk compiledchunk = new CompiledChunk();
 
         boolean biomeGridActive = PureFPSConfig.enabled && PureFPSConfig.fastBiomeColors;
         boolean pooledActive = PureFPSConfig.enabled;

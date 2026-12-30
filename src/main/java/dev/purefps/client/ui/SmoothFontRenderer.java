@@ -51,6 +51,14 @@ public final class SmoothFontRenderer {
     private static final int SLOT_GEAR = 263;      // ⚙
     private static final int SLOT_PLAY = 264;      // ▶
     private static final int SLOT_HEART = 265;     // ♥
+    private static final int SLOT_OE_LOWER = 266;  // œ
+    private static final int SLOT_OE_UPPER = 267;  // Œ
+    private static final int SLOT_ELLIPSIS = 268;  // …
+    private static final int SLOT_RSQUO = 269;     // ’
+
+    // Cache borné (512 entrées, zéro boxing) pour wrapTwoLines (0 allocation String en régime permanent)
+    private static final int WRAP_CACHE_SIZE = 512;
+    private static final int WRAP_CACHE_MASK = WRAP_CACHE_SIZE - 1;
 
     // Ring VBO partagé : 24 octets/sommet (XYZ 12B + UV 8B + RGBA 4B), 4 sommets/glyphe + QuadIndexBuffer
     private static final int VERT_STRIDE = 24;
@@ -98,7 +106,14 @@ public final class SmoothFontRenderer {
     private final int atlasHeight;
     private final Glyph[] glyphs = new Glyph[GLYPH_SLOTS];
     private final FastFontCaches.WidthCache widthCache = new FastFontCaches.WidthCache();
+    private final String[] wrapCacheText = new String[WRAP_CACHE_SIZE];
+    private final int[] wrapCacheW1 = new int[WRAP_CACHE_SIZE];
+    private final int[] wrapCacheW2 = new int[WRAP_CACHE_SIZE];
+    private final String[] wrapCacheL1 = new String[WRAP_CACHE_SIZE];
+    private final String[] wrapCacheL2 = new String[WRAP_CACHE_SIZE];
     private float fontHeightGui = 9.0F;
+    private float ascentGui = 7.0F;
+    private float capCenterOffsetGui = 4.2F;
     private int textureId = -1;
     private boolean metricsBaked = false;
     private BufferedImage pendingAtlasImage = null;
@@ -154,6 +169,40 @@ public final class SmoothFontRenderer {
             smallFont = new SmoothFontRenderer(Font.PLAIN, 22, HUD_SCALE_DIVISOR, 512, 512);
         }
         return smallFont;
+    }
+
+    /**
+     * Sélectionne dynamiquement l'atlas HUD le plus net ({@code small()} / {@code body()} / {@code subtitle()})
+     * selon {@code effectiveScale * guiScaleFactor} pour éviter tout flou au-delà de 1.4x.
+     */
+    public static SmoothFontRenderer selectHudAtlas(float effectiveScale, float guiScaleFactor) {
+        float safeScale = (Float.isFinite(effectiveScale) && effectiveScale > 0.0F) ? effectiveScale : 1.0F;
+        float safeGui = (Float.isFinite(guiScaleFactor) && guiScaleFactor > 0.0F) ? guiScaleFactor : 1.0F;
+        float combined = safeScale * safeGui;
+        if (combined > 3.60F || safeScale > 1.80F) {
+            return subtitle();
+        }
+        if (combined > 2.80F || safeScale > 1.40F) {
+            return body();
+        }
+        return small();
+    }
+
+    /**
+     * Ratio d'échelle permettant d'afficher cet atlas à la hauteur visuelle exacte de {@code small()},
+     * garantissant des métriques HUD cohérentes à toute échelle.
+     */
+    public float getHudMetricScaleRelativeToSmall() {
+        SmoothFontRenderer ref = small();
+        if (this == ref) {
+            return 1.0F;
+        }
+        float refH = ref.getHeight();
+        float myH = this.getHeight();
+        if (!Float.isFinite(refH) || !Float.isFinite(myH) || myH <= 0.01F) {
+            return 1.0F;
+        }
+        return refH / myH;
     }
 
     // =========================================================================
@@ -231,6 +280,14 @@ public final class SmoothFontRenderer {
             int ascent = primaryFm.getAscent();
             int lineH = primaryFm.getHeight();
             this.fontHeightGui = lineH / this.scaleDivisor;
+            this.ascentGui = ascent / this.scaleDivisor;
+            java.awt.geom.Rectangle2D capBounds = font.createGlyphVector(g.getFontRenderContext(), "H").getVisualBounds();
+            if (capBounds != null && capBounds.getHeight() > 0.5D) {
+                float capMidPx = ascent + (float) (capBounds.getMinY() + capBounds.getMaxY()) * 0.5F;
+                this.capCenterOffsetGui = (capMidPx - 3.0F) / this.scaleDivisor;
+            } else {
+                this.capCenterOffsetGui = (ascent * 0.64F - 3.0F) / this.scaleDivisor;
+            }
 
             int pad = 4;
             int penX = pad;
@@ -339,6 +396,9 @@ public final class SmoothFontRenderer {
         }
         this.pendingAtlasImage = null;
         this.widthCache.clear();
+        java.util.Arrays.fill(this.wrapCacheText, null);
+        java.util.Arrays.fill(this.wrapCacheL1, null);
+        java.util.Arrays.fill(this.wrapCacheL2, null);
     }
 
     /**
@@ -373,6 +433,458 @@ public final class SmoothFontRenderer {
             bakeAtlasImage();
         }
         return this.fontHeightGui;
+    }
+
+    public float getAscent() {
+        if (!this.metricsBaked) {
+            bakeAtlasImage();
+        }
+        return this.ascentGui;
+    }
+
+    /**
+     * Retourne la coordonnée Y optiquement centrée pour dessiner une ligne dans la boîte {@code [boxY, boxY + boxH]}.
+     */
+    public float getCenteredY(float boxY, float boxH) {
+        if (!this.metricsBaked) {
+            bakeAtlasImage();
+        }
+        return boxY + boxH * 0.5F - this.capCenterOffsetGui;
+    }
+
+    /**
+     * Dessine une chaîne centrée verticalement (optique sur hauteur de capitale) dans {@code [boxY, boxY + boxH]}.
+     */
+    public void drawVerticallyCentered(String text, float x, float boxY, float boxH, int argb, boolean centeredX) {
+        drawVerticallyCentered(text, x, boxY, boxH, argb, centeredX, false);
+    }
+
+    public void drawVerticallyCentered(
+            String text,
+            float x,
+            float boxY,
+            float boxH,
+            int argb,
+            boolean centeredX,
+            boolean shadow
+    ) {
+        if (text == null || text.isEmpty() || !Float.isFinite(x) || !Float.isFinite(boxY) || !Float.isFinite(boxH)) {
+            return;
+        }
+        String resolved = FastFontCaches.applyNickHider(text);
+        if (resolved == null || resolved.isEmpty()) {
+            return;
+        }
+        float drawY = getCenteredY(boxY, boxH);
+        float drawX = centeredX ? (x - getStringWidthRaw(resolved) * 0.5F) : x;
+        drawRawScaled(resolved, drawX, drawY, 1.0F, argb, shadow);
+    }
+
+    /**
+     * Découpe un texte en au plus 2 lignes avec cache borné (512 entrées, 0 allocation en régime permanent).
+     * Tronque proprement avec {@code …} uniquement si la ligne 2 dépasse {@code maxLine2W}.
+     */
+    public void wrapTwoLines(String text, float maxLine1W, float maxLine2W, String[] outLines) {
+        if (outLines == null || outLines.length < 2) {
+            return;
+        }
+        outLines[0] = "";
+        outLines[1] = "";
+        if (text == null || text.isEmpty()
+                || !Float.isFinite(maxLine1W) || maxLine1W <= 0.0F
+                || !Float.isFinite(maxLine2W) || maxLine2W <= 0.0F) {
+            return;
+        }
+        String resolved = FastFontCaches.applyNickHider(text);
+        if (resolved == null || resolved.isEmpty()) {
+            return;
+        }
+        if (!this.metricsBaked) {
+            bakeAtlasImage();
+        }
+        int qW1 = Math.max(1, Math.round(maxLine1W * 2.0F));
+        int qW2 = Math.max(1, Math.round(maxLine2W * 2.0F));
+        int h = resolved.hashCode() * 31 + qW1 * 17 + qW2;
+        int slot = (h ^ (h >>> 9)) & WRAP_CACHE_MASK;
+        String cachedKey = this.wrapCacheText[slot];
+        if (cachedKey != null
+                && this.wrapCacheW1[slot] == qW1
+                && this.wrapCacheW2[slot] == qW2
+                && (cachedKey == resolved || cachedKey.equals(resolved))) {
+            outLines[0] = this.wrapCacheL1[slot];
+            outLines[1] = this.wrapCacheL2[slot];
+            return;
+        }
+
+        String line1;
+        String line2;
+        if (getStringWidthRaw(resolved) <= maxLine1W && resolved.indexOf('\n') < 0) {
+            line1 = resolved;
+            line2 = "";
+        } else {
+            int len = resolved.length();
+            int start = skipLeadingSpaces(resolved, 0, len);
+            long packed = findWrappedLineBreakPacked(resolved, start, len, maxLine1W);
+            int l1End = (int) (packed >>> 32);
+            int l2Start = skipLeadingSpaces(resolved, (int) packed, len);
+            line1 = trimTrailingSpaces(resolved, start, l1End);
+            if (l2Start >= len) {
+                line2 = "";
+            } else {
+                String rest = resolved.substring(l2Start).replace('\n', ' ').trim();
+                line2 = trimToWidthEllipsisRaw(rest, maxLine2W);
+            }
+        }
+
+        this.wrapCacheText[slot] = resolved;
+        this.wrapCacheW1[slot] = qW1;
+        this.wrapCacheW2[slot] = qW2;
+        this.wrapCacheL1[slot] = line1;
+        this.wrapCacheL2[slot] = line2;
+        outLines[0] = line1;
+        outLines[1] = line2;
+    }
+
+    /**
+     * Dessine un texte multi-lignes avec retour à la ligne sur les espaces et troncature {@code …} uniquement
+     * en cas de dépassement de {@code maxLines}. Chemin 100 % zéro-allocation par frame.
+     *
+     * @return le nombre de lignes effectivement dessinées
+     */
+    public int drawWrappedText(
+            String text,
+            float x,
+            float y,
+            float maxWidth,
+            int maxLines,
+            float lineHeight,
+            int color,
+            boolean shadow
+    ) {
+        if (text == null || text.isEmpty() || maxLines <= 0
+                || !Float.isFinite(x) || !Float.isFinite(y)
+                || !Float.isFinite(maxWidth) || maxWidth <= 0.0F
+                || !Float.isFinite(lineHeight)) {
+            return 0;
+        }
+        String resolved = FastFontCaches.applyNickHider(text);
+        if (resolved == null || resolved.isEmpty()) {
+            return 0;
+        }
+        if (!this.metricsBaked) {
+            bakeAtlasImage();
+        }
+        boolean autoBatch = !this.batching;
+        if (autoBatch) {
+            beginBatch();
+            if (!this.batching) {
+                return 0;
+            }
+        }
+        int linesDrawn = 0;
+        try {
+            int len = resolved.length();
+            int cursor = skipLeadingSpaces(resolved, 0, len);
+            int curColor = color;
+            float curY = y;
+            Glyph ellipsisGlyph = this.glyphs[SLOT_ELLIPSIS];
+            float ellipsisW = ellipsisGlyph != null ? ellipsisGlyph.advanceGui : getStringWidthRaw("...");
+
+            while (cursor < len && linesDrawn < maxLines) {
+                boolean lastLine = (linesDrawn == maxLines - 1);
+                int lineStart = cursor;
+                int lineEnd;
+                int nextCursor;
+                boolean appendEllipsis = false;
+
+                if (lastLine) {
+                    // Vérifie si tout le reste tient sur la dernière ligne (jusqu'à la fin ou au prochain '\n')
+                    float fullW = 0.0F;
+                    boolean hasOverflow = false;
+                    int nlIdx = -1;
+                    for (int i = lineStart; i < len; i++) {
+                        char c = resolved.charAt(i);
+                        if (c == '\n') {
+                            nlIdx = i;
+                            if (skipLeadingSpaces(resolved, i + 1, len) < len) {
+                                hasOverflow = true;
+                            }
+                            break;
+                        }
+                        if (c == '\u00a7') {
+                            i += consumeColorCodeStep(resolved, i, len);
+                            continue;
+                        }
+                        int step = charStep(resolved, i, len);
+                        if (step == 1 && isIgnorableChar(c)) {
+                            continue;
+                        }
+                        Glyph g = (step == 2) ? this.glyphs['?'] : lookupGlyph(c);
+                        if (g != null) {
+                            fullW += g.advanceGui;
+                        }
+                        if (fullW > maxWidth) {
+                            hasOverflow = true;
+                            break;
+                        }
+                        i += (step - 1);
+                    }
+                    if (!hasOverflow) {
+                        lineEnd = (nlIdx >= 0) ? nlIdx : len;
+                        while (lineEnd > lineStart && resolved.charAt(lineEnd - 1) == ' ') {
+                            lineEnd--;
+                        }
+                        nextCursor = len;
+                    } else {
+                        float limit = Math.max(0.0F, maxWidth - ellipsisW);
+                        float w = 0.0F;
+                        int cut = lineStart;
+                        for (int i = lineStart; i < len; i++) {
+                            char c = resolved.charAt(i);
+                            if (c == '\n') {
+                                break;
+                            }
+                            if (c == '\u00a7') {
+                                int extra = consumeColorCodeStep(resolved, i, len);
+                                if (extra > 0) {
+                                    i += extra;
+                                    cut = i + 1;
+                                }
+                                continue;
+                            }
+                            int step = charStep(resolved, i, len);
+                            if (step == 1 && isIgnorableChar(c)) {
+                                cut = i + 1;
+                                continue;
+                            }
+                            Glyph g = (step == 2) ? this.glyphs['?'] : lookupGlyph(c);
+                            float adv = g != null ? g.advanceGui : 0.0F;
+                            if (w + adv > limit) {
+                                break;
+                            }
+                            w += adv;
+                            i += (step - 1);
+                            cut = i + 1;
+                        }
+                        while (cut > lineStart && resolved.charAt(cut - 1) == ' ') {
+                            cut--;
+                        }
+                        lineEnd = cut;
+                        appendEllipsis = true;
+                        nextCursor = len;
+                    }
+                } else {
+                    float w = 0.0F;
+                    int lastBreakEnd = -1;
+                    int lastBreakNext = -1;
+                    int hardCut = lineStart;
+                    int newlineIdx = -1;
+                    boolean overflowed = false;
+                    for (int i = lineStart; i < len; i++) {
+                        char c = resolved.charAt(i);
+                        if (c == '\n') {
+                            newlineIdx = i;
+                            break;
+                        }
+                        if (c == '\u00a7') {
+                            int extra = consumeColorCodeStep(resolved, i, len);
+                            if (extra > 0) {
+                                i += extra;
+                                hardCut = i + 1;
+                            }
+                            continue;
+                        }
+                        int step = charStep(resolved, i, len);
+                        if (step == 1 && isIgnorableChar(c)) {
+                            hardCut = i + 1;
+                            continue;
+                        }
+                        Glyph g = (step == 2) ? this.glyphs['?'] : lookupGlyph(c);
+                        float adv = g != null ? g.advanceGui : 0.0F;
+                        if (c == ' ' || c == '\t') {
+                            lastBreakEnd = i;
+                            lastBreakNext = i + 1;
+                        }
+                        if (w + adv > maxWidth && hardCut > lineStart) {
+                            overflowed = true;
+                            break;
+                        }
+                        w += adv;
+                        i += (step - 1);
+                        hardCut = i + 1;
+                    }
+                    if (newlineIdx >= 0) {
+                        lineEnd = newlineIdx;
+                        nextCursor = newlineIdx + 1;
+                    } else if (overflowed) {
+                        if (lastBreakEnd > lineStart) {
+                            lineEnd = lastBreakEnd;
+                            nextCursor = lastBreakNext;
+                        } else {
+                            lineEnd = Math.max(lineStart + 1, hardCut);
+                            nextCursor = lineEnd;
+                        }
+                    } else {
+                        lineEnd = len;
+                        nextCursor = len;
+                    }
+                    while (lineEnd > lineStart && resolved.charAt(lineEnd - 1) == ' ') {
+                        lineEnd--;
+                    }
+                }
+
+                if (lineEnd > lineStart || appendEllipsis) {
+                    drawRawSliceScaled(resolved, lineStart, lineEnd, appendEllipsis, x, curY, 1.0F, curColor, shadow);
+                    curColor = trackTrailingColor(resolved, lineStart, lineEnd, curColor, color);
+                }
+                linesDrawn++;
+                curY += lineHeight;
+                cursor = skipLeadingSpaces(resolved, nextCursor, len);
+            }
+        } finally {
+            if (autoBatch) {
+                endBatch();
+            }
+        }
+        return linesDrawn;
+    }
+
+    /**
+     * Tronque un texte à {@code maxWidthGui} en utilisant le vrai glyphe typographique {@code …}.
+     */
+    public String trimToWidthEllipsis(String text, float maxWidthGui) {
+        if (text == null || text.isEmpty() || Float.isNaN(maxWidthGui) || maxWidthGui <= 0.0F) {
+            return "";
+        }
+        String resolved = FastFontCaches.applyNickHider(text);
+        if (resolved == null || resolved.isEmpty()) {
+            return "";
+        }
+        return trimToWidthEllipsisRaw(resolved, maxWidthGui);
+    }
+
+    private String trimToWidthEllipsisRaw(String text, float maxWidthGui) {
+        if (text == null || text.isEmpty() || maxWidthGui <= 0.0F) {
+            return "";
+        }
+        if (maxWidthGui == Float.POSITIVE_INFINITY || getStringWidthRaw(text) <= maxWidthGui) {
+            return text;
+        }
+        if (!this.metricsBaked) {
+            bakeAtlasImage();
+        }
+        Glyph ellipsisGlyph = this.glyphs[SLOT_ELLIPSIS];
+        float ellipsisW = ellipsisGlyph != null ? ellipsisGlyph.advanceGui : getStringWidthRaw("...");
+        float limit = Math.max(0.0F, maxWidthGui - ellipsisW);
+        float w = 0.0F;
+        int len = text.length();
+        int cut = 0;
+        for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
+            if (c == '\u00a7') {
+                int extra = consumeColorCodeStep(text, i, len);
+                if (extra > 0) {
+                    i += extra;
+                    cut = i + 1;
+                }
+                continue;
+            }
+            int step = charStep(text, i, len);
+            if (step == 1 && isIgnorableChar(c)) {
+                cut = i + 1;
+                continue;
+            }
+            Glyph g = (step == 2) ? this.glyphs['?'] : lookupGlyph(c);
+            float adv = g != null ? g.advanceGui : 0.0F;
+            if (w + adv > limit) {
+                break;
+            }
+            w += adv;
+            i += (step - 1);
+            cut = i + 1;
+        }
+        while (cut > 0 && text.charAt(cut - 1) == ' ') {
+            cut--;
+        }
+        return text.substring(0, cut) + "\u2026";
+    }
+
+    private long findWrappedLineBreakPacked(String text, int start, int len, float maxWidth) {
+        float w = 0.0F;
+        int lastBreakEnd = -1;
+        int lastBreakNext = -1;
+        int hardCut = start;
+        for (int i = start; i < len; i++) {
+            char c = text.charAt(i);
+            if (c == '\n') {
+                return (((long) i) << 32) | ((i + 1) & 0xFFFFFFFFL);
+            }
+            if (c == '\u00a7') {
+                int extra = consumeColorCodeStep(text, i, len);
+                if (extra > 0) {
+                    i += extra;
+                    hardCut = i + 1;
+                }
+                continue;
+            }
+            int step = charStep(text, i, len);
+            if (step == 1 && isIgnorableChar(c)) {
+                hardCut = i + 1;
+                continue;
+            }
+            Glyph g = (step == 2) ? this.glyphs['?'] : lookupGlyph(c);
+            float adv = g != null ? g.advanceGui : 0.0F;
+            if (c == ' ' || c == '\t') {
+                lastBreakEnd = i;
+                lastBreakNext = i + 1;
+            }
+            if (w + adv > maxWidth && hardCut > start) {
+                if (lastBreakEnd > start) {
+                    return (((long) lastBreakEnd) << 32) | (lastBreakNext & 0xFFFFFFFFL);
+                }
+                int cut = Math.max(start + 1, hardCut);
+                return (((long) cut) << 32) | (cut & 0xFFFFFFFFL);
+            }
+            w += adv;
+            i += (step - 1);
+            hardCut = i + 1;
+        }
+        return (((long) len) << 32) | (len & 0xFFFFFFFFL);
+    }
+
+    private static int skipLeadingSpaces(String text, int idx, int len) {
+        int i = idx;
+        while (i < len && (text.charAt(i) == ' ' || text.charAt(i) == '\t')) {
+            i++;
+        }
+        return i;
+    }
+
+    private static String trimTrailingSpaces(String text, int start, int end) {
+        int e = end;
+        while (e > start && (text.charAt(e - 1) == ' ' || text.charAt(e - 1) == '\t')) {
+            e--;
+        }
+        return text.substring(start, e);
+    }
+
+    private static int trackTrailingColor(String text, int start, int end, int curArgb, int defaultArgb) {
+        int alpha = curArgb & 0xFF000000;
+        int cur = curArgb;
+        for (int i = start; i < end; i++) {
+            if (text.charAt(i) == '\u00a7') {
+                int extra = consumeColorCodeStep(text, i, end);
+                if (extra == 1) {
+                    char code = Character.toLowerCase(text.charAt(i + 1));
+                    int rgb = mcColorCodeToRgb(code, defaultArgb & 0xFFFFFF);
+                    if (rgb >= 0) {
+                        cur = alpha | (rgb & 0xFFFFFF);
+                    }
+                }
+                i += extra;
+            }
+        }
+        return cur;
     }
 
     public float getStringWidth(String text) {
@@ -774,7 +1286,24 @@ public final class SmoothFontRenderer {
     }
 
     private void drawRawScaled(String text, float x, float y, float scale, int argb, boolean shadow) {
-        if (text == null || text.isEmpty()
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+        drawRawSliceScaled(text, 0, text.length(), false, x, y, scale, argb, shadow);
+    }
+
+    private void drawRawSliceScaled(
+            String text,
+            int startIdx,
+            int endIdx,
+            boolean appendEllipsis,
+            float x,
+            float y,
+            float scale,
+            int argb,
+            boolean shadow
+    ) {
+        if (text == null || (endIdx <= startIdx && !appendEllipsis)
                 || !Float.isFinite(scale) || scale <= 0.0F
                 || !Float.isFinite(x) || !Float.isFinite(y)) {
             return;
@@ -803,9 +1332,9 @@ public final class SmoothFontRenderer {
                         : (baseAlpha * 115) / 255;
                 int shadowArgb = NanoUiRenderer.withAlpha(0x05070D, shadowAlpha);
                 float shOff = (1.65F / this.scaleDivisor) * scale;
-                emitVertices(text, x + shOff, y + shOff, scale, shadowArgb, true);
+                emitVerticesSlice(text, startIdx, endIdx, appendEllipsis, x + shOff, y + shOff, scale, shadowArgb, true);
             }
-            emitVertices(text, x, y, scale, argb, false);
+            emitVerticesSlice(text, startIdx, endIdx, appendEllipsis, x, y, scale, argb, false);
         } finally {
             if (autoBatch) {
                 endBatch();
@@ -814,7 +1343,24 @@ public final class SmoothFontRenderer {
     }
 
     private void emitVertices(String text, float x, float y, float scale, int argb, boolean ignoreColorCodes) {
-        if (text == null || text.isEmpty()
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+        emitVerticesSlice(text, 0, text.length(), false, x, y, scale, argb, ignoreColorCodes);
+    }
+
+    private void emitVerticesSlice(
+            String text,
+            int startIdx,
+            int endIdx,
+            boolean appendEllipsis,
+            float x,
+            float y,
+            float scale,
+            int argb,
+            boolean ignoreColorCodes
+    ) {
+        if (text == null || (endIdx <= startIdx && !appendEllipsis)
                 || !Float.isFinite(scale) || scale <= 0.0F
                 || !Float.isFinite(x) || !Float.isFinite(y)) {
             return;
@@ -836,11 +1382,12 @@ public final class SmoothFontRenderer {
         WorldRenderer wr = useVbo ? null : Tessellator.getInstance().getWorldRenderer();
         ByteBuffer buf = CPU_VERTS;
 
-        int len = text.length();
-        for (int i = 0; i < len; i++) {
+        int safeStart = Math.max(0, startIdx);
+        int safeEnd = Math.min(text.length(), endIdx);
+        for (int i = safeStart; i < safeEnd; i++) {
             char c = text.charAt(i);
             if (c == '\u00a7') {
-                int extra = consumeColorCodeStep(text, i, len);
+                int extra = consumeColorCodeStep(text, i, safeEnd);
                 if (extra == 1) {
                     char code = Character.toLowerCase(text.charAt(i + 1));
                     int colorRgb = mcColorCodeToRgb(code, (argb & 0xFFFFFF));
@@ -855,7 +1402,7 @@ public final class SmoothFontRenderer {
                 continue;
             }
 
-            int step = charStep(text, i, len);
+            int step = charStep(text, i, safeEnd);
             Glyph g;
             if (step == 2) {
                 i++;
@@ -869,34 +1416,58 @@ public final class SmoothFontRenderer {
             if (g == null) {
                 continue;
             }
-            float gx0 = cursorX - padOffset;
-            float gy0 = cursorY;
-            float gx1 = gx0 + g.widthGui * scale;
-            float gy1 = gy0 + g.heightGui * scale;
-
-            if (useVbo) {
-                if (queuedQuads >= MAX_BATCH_QUADS || cpuWriteOff + 96 > buf.capacity()) {
-                    flushVboQuads();
-                }
-                int off = cpuWriteOff;
-                if (off + 96 > buf.limit()) {
-                    buf.clear();
-                }
-                buf.putFloat(off, gx0);      buf.putFloat(off + 4, gy1);  buf.putFloat(off + 8, 0.0F);  buf.putFloat(off + 12, g.u0); buf.putFloat(off + 16, g.v1); buf.putInt(off + 20, packedColor);
-                buf.putFloat(off + 24, gx1); buf.putFloat(off + 28, gy1); buf.putFloat(off + 32, 0.0F); buf.putFloat(off + 36, g.u1); buf.putFloat(off + 40, g.v1); buf.putInt(off + 44, packedColor);
-                buf.putFloat(off + 48, gx1); buf.putFloat(off + 52, gy0); buf.putFloat(off + 56, 0.0F); buf.putFloat(off + 60, g.u1); buf.putFloat(off + 64, g.v0); buf.putInt(off + 68, packedColor);
-                buf.putFloat(off + 72, gx0); buf.putFloat(off + 76, gy0); buf.putFloat(off + 80, 0.0F); buf.putFloat(off + 84, g.u0); buf.putFloat(off + 88, g.v0); buf.putInt(off + 92, packedColor);
-                cpuWriteOff = off + 96;
-                queuedQuads++;
-            } else {
-                wr.pos(gx0, gy1, 0.0D).tex(g.u0, g.v1).color(curR, curG, curB, alphaInt).endVertex();
-                wr.pos(gx1, gy1, 0.0D).tex(g.u1, g.v1).color(curR, curG, curB, alphaInt).endVertex();
-                wr.pos(gx1, gy0, 0.0D).tex(g.u1, g.v0).color(curR, curG, curB, alphaInt).endVertex();
-                wr.pos(gx0, gy0, 0.0D).tex(g.u0, g.v0).color(curR, curG, curB, alphaInt).endVertex();
-            }
-
-            cursorX += g.advanceGui * scale;
+            cursorX = emitSingleGlyph(g, cursorX, cursorY, padOffset, scale, useVbo, wr, buf, curR, curG, curB, alphaInt, packedColor);
         }
+
+        if (appendEllipsis) {
+            Glyph eg = this.glyphs[SLOT_ELLIPSIS];
+            if (eg != null) {
+                emitSingleGlyph(eg, cursorX, cursorY, padOffset, scale, useVbo, wr, buf, curR, curG, curB, alphaInt, packedColor);
+            }
+        }
+    }
+
+    private float emitSingleGlyph(
+            Glyph g,
+            float cursorX,
+            float cursorY,
+            float padOffset,
+            float scale,
+            boolean useVbo,
+            WorldRenderer wr,
+            ByteBuffer buf,
+            int curR,
+            int curG,
+            int curB,
+            int alphaInt,
+            int packedColor
+    ) {
+        float gx0 = cursorX - padOffset;
+        float gy0 = cursorY;
+        float gx1 = gx0 + g.widthGui * scale;
+        float gy1 = gy0 + g.heightGui * scale;
+
+        if (useVbo) {
+            if (queuedQuads >= MAX_BATCH_QUADS || cpuWriteOff + 96 > buf.capacity()) {
+                flushVboQuads();
+            }
+            int off = cpuWriteOff;
+            if (off + 96 > buf.limit()) {
+                buf.clear();
+            }
+            buf.putFloat(off, gx0);      buf.putFloat(off + 4, gy1);  buf.putFloat(off + 8, 0.0F);  buf.putFloat(off + 12, g.u0); buf.putFloat(off + 16, g.v1); buf.putInt(off + 20, packedColor);
+            buf.putFloat(off + 24, gx1); buf.putFloat(off + 28, gy1); buf.putFloat(off + 32, 0.0F); buf.putFloat(off + 36, g.u1); buf.putFloat(off + 40, g.v1); buf.putInt(off + 44, packedColor);
+            buf.putFloat(off + 48, gx1); buf.putFloat(off + 52, gy0); buf.putFloat(off + 56, 0.0F); buf.putFloat(off + 60, g.u1); buf.putFloat(off + 64, g.v0); buf.putInt(off + 68, packedColor);
+            buf.putFloat(off + 72, gx0); buf.putFloat(off + 76, gy0); buf.putFloat(off + 80, 0.0F); buf.putFloat(off + 84, g.u0); buf.putFloat(off + 88, g.v0); buf.putInt(off + 92, packedColor);
+            cpuWriteOff = off + 96;
+            queuedQuads++;
+        } else {
+            wr.pos(gx0, gy1, 0.0D).tex(g.u0, g.v1).color(curR, curG, curB, alphaInt).endVertex();
+            wr.pos(gx1, gy1, 0.0D).tex(g.u1, g.v1).color(curR, curG, curB, alphaInt).endVertex();
+            wr.pos(gx1, gy0, 0.0D).tex(g.u1, g.v0).color(curR, curG, curB, alphaInt).endVertex();
+            wr.pos(gx0, gy0, 0.0D).tex(g.u0, g.v0).color(curR, curG, curB, alphaInt).endVertex();
+        }
+        return cursorX + g.advanceGui * scale;
     }
 
     private static int consumeColorCodeStep(String text, int sectionIdx, int len) {
@@ -984,6 +1555,16 @@ public final class SmoothFontRenderer {
             slot = SLOT_PLAY;
         } else if (ch == '\u2665') {
             slot = SLOT_HEART;
+        } else if (ch == '\u0153') {
+            slot = SLOT_OE_LOWER;
+        } else if (ch == '\u0152') {
+            slot = SLOT_OE_UPPER;
+        } else if (ch == '\u2026') {
+            slot = SLOT_ELLIPSIS;
+        } else if (ch == '\u2019' || ch == '\u2018') {
+            slot = SLOT_RSQUO;
+        } else if (ch == '\u201C' || ch == '\u201D') {
+            slot = '"';
         } else if (ch >= 32 && ch < 256) {
             slot = (int) ch;
         } else {
@@ -1005,6 +1586,10 @@ public final class SmoothFontRenderer {
             case SLOT_GEAR: return '\u2699';
             case SLOT_PLAY: return '\u25B6';
             case SLOT_HEART: return '\u2665';
+            case SLOT_OE_LOWER: return '\u0153';
+            case SLOT_OE_UPPER: return '\u0152';
+            case SLOT_ELLIPSIS: return '\u2026';
+            case SLOT_RSQUO: return '\u2019';
             default: return (char) slot;
         }
     }

@@ -15,13 +15,14 @@ import java.util.List;
 /**
  * Batcher différé zéro-allocation pour le texte 3D des panneaux ({@link TileEntitySign}) :
  * - Collecte les panneaux visibles entre {@code TileEntityRendererDispatcher.preDrawBatch()} et {@code drawBatch()}.
- * - Transforme les 4 lignes de chaque panneau via la base 3D CPU de {@link FastFontBatcher},
- *   fusionnant tous les panneaux noirs (et ceux partageant la même lumière colorée) en un minimum de draw calls.
- * - Met à jour la lightmap uniquement lorsqu'un panneau contient un code de formatage '§' ET que sa lumière diffère.
+ * - Pré-calcule cos/sin pour les 16 orientations de panneaux sur pied (0 Math.cos/Math.sin par frame).
+ * - Partitionne les panneaux noirs (0 changement lightmap) puis regroupe les panneaux colorés par lumière
+ *   combinée afin de minimiser les flushes intermédiaires {@link FastFontBatcher}.
+ * - Respecte strictement les Invariants 2 & 3 (flushIfPending avant/après + unbindVertexArray en finally).
  */
 public final class TileEntityBatcher {
 
-    private static final int MAX_DEFERRED_SIGNS = 512;
+    private static final int MAX_DEFERRED_SIGNS = 1024;
     private static final float SIGN_SCALE = 0.6666667F;
     private static final float TEXT_SCALE = 0.015625F * SIGN_SCALE;
     private static final float SIGN_Y_OFFSET = 0.75F * SIGN_SCALE;
@@ -32,12 +33,24 @@ public final class TileEntityBatcher {
     private static final float DEG_TO_RAD = 0.017453292519943295F;
     private static final char FORMAT_CHAR = '\u00a7';
 
+    private static final float[] STANDING_COS = new float[16];
+    private static final float[] STANDING_SIN = new float[16];
+
     private static final SignTextEntry[] SIGN_POOL = new SignTextEntry[MAX_DEFERRED_SIGNS];
+    private static final int[] FORMATTED_INDICES = new int[MAX_DEFERRED_SIGNS];
     private static int deferredCount = 0;
+    private static int formattedCount = 0;
     private static boolean active = false;
     private static int currentLight = 0;
+    private static FontRenderer batchFontRenderer = null;
 
     static {
+        for (int i = 0; i < 16; i++) {
+            float yawDeg = (float) (i * 360) / 16.0F;
+            float thetaRad = -yawDeg * DEG_TO_RAD;
+            STANDING_COS[i] = (float) Math.cos(thetaRad);
+            STANDING_SIN[i] = (float) Math.sin(thetaRad);
+        }
         for (int i = 0; i < MAX_DEFERRED_SIGNS; i++) {
             SIGN_POOL[i] = new SignTextEntry();
         }
@@ -78,6 +91,7 @@ public final class TileEntityBatcher {
 
     public static void beginBatch() {
         clearDeferredSigns();
+        batchFontRenderer = resolveFontRenderer();
         active = true;
     }
 
@@ -113,9 +127,13 @@ public final class TileEntityBatcher {
         if (lineCount <= 0) {
             return;
         }
-        FontRenderer fontRenderer = resolveFontRenderer();
+        FontRenderer fontRenderer = batchFontRenderer;
         if (fontRenderer == null) {
-            return;
+            fontRenderer = resolveFontRenderer();
+            batchFontRenderer = fontRenderer;
+            if (fontRenderer == null) {
+                return;
+            }
         }
 
         MixinBridges.SignTextCacheAccess cache = (te instanceof MixinBridges.SignTextCacheAccess)
@@ -123,7 +141,10 @@ public final class TileEntityBatcher {
                 : null;
 
         SignTextEntry entry = SIGN_POOL[deferredCount];
-        entry.clear();
+        entry.line0 = null;
+        entry.line1 = null;
+        entry.line2 = null;
+        entry.line3 = null;
         boolean anyVisible = false;
         boolean hasFormatting = false;
 
@@ -187,6 +208,9 @@ public final class TileEntityBatcher {
         entry.standing = standing;
         entry.combinedLight = combinedLight;
         entry.hasFormatting = hasFormatting;
+        if (hasFormatting) {
+            FORMATTED_INDICES[formattedCount++] = deferredCount;
+        }
         deferredCount++;
     }
 
@@ -194,21 +218,23 @@ public final class TileEntityBatcher {
         active = false;
         int count = deferredCount;
         if (count <= 0) {
+            batchFontRenderer = null;
             return;
         }
         if (!PureFPSConfig.enabled || !PureFPSConfig.fastFontRenderer) {
+            batchFontRenderer = null;
             clearDeferredSigns();
             return;
         }
-        FontRenderer fontRenderer = resolveFontRenderer();
+        FontRenderer fontRenderer = batchFontRenderer != null ? batchFontRenderer : resolveFontRenderer();
         if (fontRenderer == null) {
+            batchFontRenderer = null;
             clearDeferredSigns();
             return;
         }
 
         float prevLightX = OpenGlHelper.lastBrightnessX;
         float prevLightY = OpenGlHelper.lastBrightnessY;
-        int lastAppliedLight = -1;
         boolean lightChanged = false;
 
         FastFontBatcher.flushIfPending();
@@ -217,72 +243,44 @@ public final class TileEntityBatcher {
         GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         FastFontBatcher.beginOuterBatch();
         try {
-            for (int i = 0; i < count; i++) {
-                SignTextEntry e = SIGN_POOL[i];
-
-                if (e.hasFormatting && e.combinedLight != lastAppliedLight) {
-                    FastFontBatcher.flushIfPending();
-                    int lx = e.combinedLight & 0xFFFF;
-                    int ly = (e.combinedLight >>> 16) & 0xFFFF;
-                    OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, (float) lx, (float) ly);
-                    lastAppliedLight = e.combinedLight;
-                    lightChanged = true;
-                }
-
-                float cos;
-                float sin;
-                float localY;
-                float localZ;
-                if (e.standing) {
-                    float yawDeg = (float) (e.blockMeta * 360) / 16.0F;
-                    float thetaRad = -yawDeg * DEG_TO_RAD;
-                    cos = (float) Math.cos(thetaRad);
-                    sin = (float) Math.sin(thetaRad);
-                    localY = STANDING_LOCAL_Y;
-                    localZ = STANDING_LOCAL_Z;
-                } else {
-                    switch (e.blockMeta) {
-                        case 2:
-                            cos = -1.0F;
-                            sin = 0.0F;
-                            break;
-                        case 4:
-                            cos = 0.0F;
-                            sin = -1.0F;
-                            break;
-                        case 5:
-                            cos = 0.0F;
-                            sin = 1.0F;
-                            break;
-                        default:
-                            cos = 1.0F;
-                            sin = 0.0F;
-                            break;
+            // Passe 1 : tous les panneaux texte noir pur (insensibles à la lightmap -> 0 changement d'état)
+            if (formattedCount < count) {
+                for (int i = 0; i < count; i++) {
+                    SignTextEntry e = SIGN_POOL[i];
+                    if (!e.hasFormatting) {
+                        emitSignEntry(fontRenderer, e);
                     }
-                    localY = WALL_LOCAL_Y;
-                    localZ = WALL_LOCAL_Z;
                 }
+            }
 
-                float ox = (float) e.x + 0.5F + localZ * sin;
-                float oy = (float) e.y + SIGN_Y_OFFSET + localY;
-                float oz = (float) e.z + 0.5F + localZ * cos;
-
-                float rx = TEXT_SCALE * cos;
-                float rz = -TEXT_SCALE * sin;
-
-                FastFontBatcher.setCpuBasis3D(ox, oy, oz, rx, 0.0F, rz, 0.0F, -TEXT_SCALE, 0.0F);
-
-                if (e.line0 != null) {
-                    fontRenderer.drawString(e.line0, -e.halfW0, -20, 0);
+            // Passe 2 : panneaux colorés regroupés par lumière combinée (1 seul flush sous Fullbright)
+            int fmtCount = formattedCount;
+            if (fmtCount > 0) {
+                if (fmtCount > 1) {
+                    // Tri par insertion sur les indices formatés (quasi-O(N) quand la lumière est homogène)
+                    for (int i = 1; i < fmtCount; i++) {
+                        int curIdx = FORMATTED_INDICES[i];
+                        int curLight = SIGN_POOL[curIdx].combinedLight;
+                        int j = i - 1;
+                        while (j >= 0 && SIGN_POOL[FORMATTED_INDICES[j]].combinedLight > curLight) {
+                            FORMATTED_INDICES[j + 1] = FORMATTED_INDICES[j];
+                            j--;
+                        }
+                        FORMATTED_INDICES[j + 1] = curIdx;
+                    }
                 }
-                if (e.line1 != null) {
-                    fontRenderer.drawString(e.line1, -e.halfW1, -10, 0);
-                }
-                if (e.line2 != null) {
-                    fontRenderer.drawString(e.line2, -e.halfW2, 0, 0);
-                }
-                if (e.line3 != null) {
-                    fontRenderer.drawString(e.line3, -e.halfW3, 10, 0);
+                int lastAppliedLight = Integer.MIN_VALUE;
+                for (int i = 0; i < fmtCount; i++) {
+                    SignTextEntry e = SIGN_POOL[FORMATTED_INDICES[i]];
+                    if (e.combinedLight != lastAppliedLight) {
+                        FastFontBatcher.flushIfPending();
+                        int lx = e.combinedLight & 0xFFFF;
+                        int ly = (e.combinedLight >>> 16) & 0xFFFF;
+                        OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, (float) lx, (float) ly);
+                        lastAppliedLight = e.combinedLight;
+                        lightChanged = true;
+                    }
+                    emitSignEntry(fontRenderer, e);
                 }
             }
         } finally {
@@ -296,14 +294,74 @@ public final class TileEntityBatcher {
             GlStateManager.depthMask(true);
             GlStateManager.enableLighting();
             GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            batchFontRenderer = null;
             clearDeferredSigns();
+        }
+    }
+
+    private static void emitSignEntry(FontRenderer fontRenderer, SignTextEntry e) {
+        float cos;
+        float sin;
+        float localY;
+        float localZ;
+        if (e.standing) {
+            int idx = e.blockMeta & 15;
+            cos = STANDING_COS[idx];
+            sin = STANDING_SIN[idx];
+            localY = STANDING_LOCAL_Y;
+            localZ = STANDING_LOCAL_Z;
+        } else {
+            switch (e.blockMeta) {
+                case 2:
+                    cos = -1.0F;
+                    sin = 0.0F;
+                    break;
+                case 4:
+                    cos = 0.0F;
+                    sin = -1.0F;
+                    break;
+                case 5:
+                    cos = 0.0F;
+                    sin = 1.0F;
+                    break;
+                default:
+                    cos = 1.0F;
+                    sin = 0.0F;
+                    break;
+            }
+            localY = WALL_LOCAL_Y;
+            localZ = WALL_LOCAL_Z;
+        }
+
+        float ox = (float) e.x + 0.5F + localZ * sin;
+        float oy = (float) e.y + SIGN_Y_OFFSET + localY;
+        float oz = (float) e.z + 0.5F + localZ * cos;
+
+        float rx = TEXT_SCALE * cos;
+        float rz = -TEXT_SCALE * sin;
+
+        FastFontBatcher.setCpuBasis3D(ox, oy, oz, rx, 0.0F, rz, 0.0F, -TEXT_SCALE, 0.0F);
+
+        if (e.line0 != null) {
+            fontRenderer.drawString(e.line0, -e.halfW0, -20, 0);
+        }
+        if (e.line1 != null) {
+            fontRenderer.drawString(e.line1, -e.halfW1, -10, 0);
+        }
+        if (e.line2 != null) {
+            fontRenderer.drawString(e.line2, -e.halfW2, 0, 0);
+        }
+        if (e.line3 != null) {
+            fontRenderer.drawString(e.line3, -e.halfW3, 10, 0);
         }
     }
 
     public static void cleanup() {
         active = false;
         currentLight = 0;
+        batchFontRenderer = null;
         clearDeferredSigns();
+        StaticSkullVbo.onWorldChange();
     }
 
     private static void clearDeferredSigns() {
@@ -311,6 +369,7 @@ public final class TileEntityBatcher {
             SIGN_POOL[i].clear();
         }
         deferredCount = 0;
+        formattedCount = 0;
     }
 
     private static FontRenderer resolveFontRenderer() {

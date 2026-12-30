@@ -8,8 +8,8 @@
 //!   remplacement de l'écran "Mojang" par la caméra du joueur qui sort du Trou Noir à 100+ FPS constants.
 
 use MashClient::{
-    auth, config, diagnostics, events, fs_utils, mods_manager, platform, runner, runtimes, updater,
-    AppEvent,
+    auth, config, diagnostics, events, fs_utils, mods_manager, music, platform, runner, runtimes,
+    updater, AppEvent,
 };
 
 use auth::{
@@ -17,7 +17,8 @@ use auth::{
     refresh_microsoft_session, start_device_code_flow, DeviceCodeChallenge,
 };
 use config::{
-    apply_module_entry_to_pure_settings, app_storage_dir, builtin_quick_servers, clamp_ram_mb,
+    apply_global_hud_style_to_all_modules, apply_module_entry_to_pure_settings, app_storage_dir,
+    builtin_quick_servers, clamp_ram_mb,
     clear_microsoft_account, delete_custom_profile_entry, empty_modules_json,
     export_profile_bundle_to_path, has_verified_minecraft_account,
     import_profile_bundle_from_path, load_account_store, load_custom_profiles, load_launcher_prefs,
@@ -40,11 +41,11 @@ use runner::{
 };
 use serde::Serialize;
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, Size};
 use tao::event::{Event, WindowEvent};
@@ -263,6 +264,7 @@ struct UiStateSnapshot<'a> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum WebviewPushPayload<'a> {
     State { data: &'a UiStateSnapshot<'a> },
+    MusicState { data: &'a music::MusicStateSnapshot },
     LaunchProgress { progress: &'a LaunchProgressInfo },
     Crash { report: &'a CrashReportInfo },
     Toast { message: &'a str, is_error: bool },
@@ -417,6 +419,26 @@ fn build_webview_push_script(serialized: &str) -> String {
     script
 }
 
+/// Construit un appel JS sûr `window.onSkinHeadReady(uuid, dataUrl)` protégé contre toute injection
+/// (validation stricte UUID hexadécimal + Data URL PNG base64 pur + sérialisation JSON).
+fn build_skin_head_ready_script(uuid: &str, data_url: &str) -> Option<String> {
+    let clean_uuid = uuid.trim();
+    if clean_uuid.is_empty()
+        || clean_uuid.len() > 64
+        || !clean_uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return None;
+    }
+    if !auth::is_valid_png_data_url(data_url) {
+        return None;
+    }
+    let uuid_json = serde_json::to_string(clean_uuid).ok()?;
+    let url_json = serde_json::to_string(data_url).ok()?;
+    Some(format!(
+        "if(window.onSkinHeadReady)window.onSkinHeadReady({uuid_json},{url_json});"
+    ))
+}
+
 /// Langue de l'interface, tenue à jour par `Controller::push_full_state`.
 static UI_IN_ENGLISH: AtomicBool = AtomicBool::new(false);
 
@@ -483,10 +505,16 @@ struct Controller {
     deferred_logs: VecDeque<String>,
     last_log_flush: Instant,
     pending_prev_hang: Option<CrashReportInfo>,
+    skin_head_cache: HashMap<String, String>,
+    skin_head_requested: HashSet<String>,
+    skin_head_tx: mpsc::Sender<(String, String)>,
+    skin_head_rx: mpsc::Receiver<(String, String)>,
+    music_bridge: music::MusicBridge,
+    music_state: music::MusicStateSnapshot,
 }
 
 impl Controller {
-    fn new() -> Self {
+    fn new(proxy: EventLoopProxy<AppEvent>) -> Self {
         let mut prefs = load_launcher_prefs();
         if prefs.instance_flavor == InstanceFlavor::VulkanBeta {
             let _ = runtimes::ensure_vulkan_instance_initialized(&prefs);
@@ -522,8 +550,15 @@ impl Controller {
             let _ = save_launcher_prefs(&prefs);
         }
         let (java_status_label, java_needs_upgrade) = probe_java_status(&prefs.java_path);
+        let (skin_head_tx, skin_head_rx) = mpsc::channel();
+        let music_bridge = music::MusicBridge::new(
+            proxy,
+            PathBuf::from(&active_dir),
+            prefs.music_module_enabled,
+        );
+        let music_state = music_bridge.current_snapshot();
 
-        Self {
+        let mut ctrl = Self {
             update_view: UiUpdateView::initial(&active_dir),
             installed_mods: mods_manager::list_installed_mods(&active_dir),
             prefs,
@@ -562,7 +597,15 @@ impl Controller {
             deferred_logs: VecDeque::with_capacity(240),
             last_log_flush: Instant::now(),
             pending_prev_hang: diagnostics::take_previous_session_ui_hang(),
-        }
+            skin_head_cache: HashMap::new(),
+            skin_head_requested: HashSet::new(),
+            skin_head_tx,
+            skin_head_rx,
+            music_bridge,
+            music_state,
+        };
+        ctrl.hydrate_skin_heads_from_disk();
+        ctrl
     }
 
     fn is_fr(&self) -> bool {
@@ -760,6 +803,145 @@ impl Controller {
             self.prefs.launch_mode = LaunchMode::DirectMicrosoft;
             let _ = save_launcher_prefs(&self.prefs);
         }
+        self.hydrate_skin_heads_from_disk();
+    }
+
+    fn hydrate_skin_heads_from_disk(&mut self) {
+        let game_dir = PathBuf::from(self.active_game_dir());
+        let mut uuids: Vec<String> = self.accounts.iter().map(|a| a.uuid.clone()).collect();
+        if let Some(ref active) = self.account {
+            uuids.push(active.uuid.clone());
+        }
+        for raw_uuid in uuids {
+            let clean = auth::normalize_mc_uuid(&raw_uuid);
+            if !fs_utils::is_hex_of_len(&clean, 32) {
+                continue;
+            }
+            if !self.skin_head_cache.contains_key(&clean) {
+                if let Some(cached) = auth::load_cached_skin_head(&game_dir, &clean) {
+                    if auth::is_valid_png_data_url(&cached.data_url) {
+                        self.skin_head_cache.insert(clean.clone(), cached.data_url);
+                    }
+                }
+            }
+        }
+        for acc in &mut self.accounts {
+            let clean = auth::normalize_mc_uuid(&acc.uuid);
+            acc.skin_head_data_url = self.skin_head_cache.get(&clean).cloned();
+        }
+    }
+
+    fn public_active_account(&self) -> Option<PublicAccountView> {
+        self.account.as_ref().map(|acc| {
+            let clean = auth::normalize_mc_uuid(&acc.uuid);
+            let mut view = PublicAccountView::from(acc);
+            view.skin_head_data_url = self.skin_head_cache.get(&clean).cloned();
+            view
+        })
+    }
+
+    /// Lance en arrière-plan (thread dédié, sans jamais bloquer le démarrage ni WebView2)
+    /// le téléchargement et la composition des têtes de skin manquantes ou expirées (> 24h).
+    fn schedule_skin_head_fetches(
+        &mut self,
+        proxy: &EventLoopProxy<AppEvent>,
+        force_uuid: Option<&str>,
+    ) {
+        let game_dir = PathBuf::from(self.active_game_dir());
+        let force_norm = force_uuid.map(auth::normalize_mc_uuid);
+        let mut ordered_uuids: Vec<String> = Vec::with_capacity(self.accounts.len() + 1);
+        if let Some(ref active) = self.account {
+            ordered_uuids.push(active.uuid.clone());
+        }
+        for acc in &self.accounts {
+            ordered_uuids.push(acc.uuid.clone());
+        }
+
+        let mut seen = HashSet::new();
+        let mut to_fetch = Vec::new();
+        for raw in ordered_uuids {
+            let clean = auth::normalize_mc_uuid(&raw);
+            if !fs_utils::is_hex_of_len(&clean, 32) || !seen.insert(clean.clone()) {
+                continue;
+            }
+            let forced = force_norm.as_deref() == Some(clean.as_str());
+            if let Some(cached) = auth::load_cached_skin_head(&game_dir, &clean) {
+                if auth::is_valid_png_data_url(&cached.data_url) {
+                    self.skin_head_cache
+                        .insert(clean.clone(), cached.data_url.clone());
+                    for acc in &mut self.accounts {
+                        if auth::normalize_mc_uuid(&acc.uuid) == clean {
+                            acc.skin_head_data_url = Some(cached.data_url.clone());
+                        }
+                    }
+                    if cached.is_fresh && !forced {
+                        self.skin_head_requested.insert(clean);
+                        continue;
+                    }
+                }
+            }
+            if forced || self.skin_head_requested.insert(clean.clone()) {
+                self.skin_head_requested.insert(clean.clone());
+                to_fetch.push(clean);
+            }
+        }
+
+        if to_fetch.is_empty() {
+            return;
+        }
+
+        let tx = self.skin_head_tx.clone();
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            for uuid in to_fetch {
+                if let Ok(data_url) = auth::fetch_and_cache_skin_head(&game_dir, &uuid) {
+                    if auth::is_valid_png_data_url(&data_url) {
+                        if tx.send((uuid, data_url)).is_err() {
+                            break;
+                        }
+                        let _ = p.send_event(AppEvent::UiTick);
+                    }
+                }
+            }
+        });
+    }
+
+    fn drain_ready_skin_heads(&mut self, webview: &wry::WebView) {
+        let mut ready_updates: Vec<(String, String)> = Vec::new();
+        while let Ok((clean_uuid, data_url)) = self.skin_head_rx.try_recv() {
+            if !fs_utils::is_hex_of_len(&clean_uuid, 32) || !auth::is_valid_png_data_url(&data_url)
+            {
+                continue;
+            }
+            self.skin_head_cache
+                .insert(clean_uuid.clone(), data_url.clone());
+            let mut display_uuid: Option<String> = None;
+            for acc in &mut self.accounts {
+                if auth::normalize_mc_uuid(&acc.uuid) == clean_uuid {
+                    acc.skin_head_data_url = Some(data_url.clone());
+                    if display_uuid.is_none() {
+                        display_uuid = Some(acc.uuid.clone());
+                    }
+                }
+            }
+            if display_uuid.is_none() {
+                if let Some(ref active) = self.account {
+                    if auth::normalize_mc_uuid(&active.uuid) == clean_uuid {
+                        display_uuid = Some(active.uuid.clone());
+                    }
+                }
+            }
+            ready_updates.push((display_uuid.unwrap_or(clean_uuid), data_url));
+        }
+
+        if !ready_updates.is_empty() && !self.hidden_in_tray {
+            for (uuid, data_url) in &ready_updates {
+                if let Some(script) = build_skin_head_ready_script(uuid, data_url) {
+                    let _ = webview.evaluate_script(&script);
+                }
+            }
+            self.push_full_state(webview);
+        }
     }
 
     fn refresh_custom_profiles_cache(&mut self) {
@@ -823,7 +1005,9 @@ impl Controller {
     }
 
     fn push_webview_event(webview: &wry::WebView, payload: &WebviewPushPayload<'_>) {
-        let serialized = if UI_IN_ENGLISH.load(Ordering::Relaxed) {
+        let serialized = if UI_IN_ENGLISH.load(Ordering::Relaxed)
+            && !matches!(payload, WebviewPushPayload::MusicState { .. })
+        {
             serde_json::to_value(payload).and_then(|mut v| {
                 translate_payload(&mut v);
                 serde_json::to_string(&v)
@@ -834,6 +1018,18 @@ impl Controller {
         if let Ok(serialized) = serialized {
             let _ = webview.evaluate_script(&build_webview_push_script(&serialized));
         }
+    }
+
+    fn push_music_state(&self, webview: &wry::WebView) {
+        if self.hidden_in_tray {
+            return;
+        }
+        Self::push_webview_event(
+            webview,
+            &WebviewPushPayload::MusicState {
+                data: &self.music_state,
+            },
+        );
     }
 
     fn push_full_state(&self, webview: &wry::WebView) {
@@ -850,7 +1046,7 @@ impl Controller {
             modules: mods_ref,
             prefs: &self.prefs,
             active_game_dir: &active_dir,
-            account: self.account.as_ref().map(PublicAccountView::from),
+            account: self.public_active_account(),
             accounts: &self.accounts,
             offline_unlocked: self.offline_unlocked,
             active_custom_profile_id: self.active_custom_profile_id.as_deref(),
@@ -1013,6 +1209,7 @@ impl Controller {
     ) {
         self.reset_curtain_state(false, true);
         self.launch_progress = LaunchProgressInfo::inactive();
+        self.music_bridge.set_background_mode(true);
 
         Self::set_webview_suspended(webview, true);
         window.set_always_on_top(false);
@@ -1047,6 +1244,9 @@ impl Controller {
         Self::push_plunge_command(webview, "reset");
         self.push_launch_progress(webview);
         self.push_full_state(webview);
+        self.music_bridge.set_background_mode(false);
+        self.push_music_state(webview);
+        self.music_bridge.request_poll();
         self.flush_deferred_logs(webview);
         tray.set_game_running_mode(self.game_running);
 
@@ -1395,8 +1595,13 @@ impl IpcContext<'_> {
     // -- Window & Lifecycle ---------------------------------------------------
 
     fn on_ui_ready(&mut self) -> IpcOutcome {
+        self.ctrl.hydrate_skin_heads_from_disk();
         self.ctrl.push_full_state(self.webview);
         self.ctrl.push_launch_progress(self.webview);
+        self.ctrl.music_bridge.start_if_enabled();
+        self.ctrl.music_state = self.ctrl.music_bridge.current_snapshot();
+        self.ctrl.push_music_state(self.webview);
+        self.ctrl.schedule_skin_head_fetches(self.proxy, None);
         if let Some(prev_hang) = self.ctrl.pending_prev_hang.take() {
             Controller::push_crash(self.webview, &prev_hang);
         }
@@ -1645,6 +1850,41 @@ impl IpcContext<'_> {
     // -- Settings, Modules & HUD ----------------------------------------------
 
     fn on_set_setting(&mut self, key: String, value: serde_json::Value) -> IpcOutcome {
+        if key == "apply_global_hud_style_all" {
+            let mut hud_ids: Vec<&str> = Vec::new();
+            if let Some(arr) = value.as_array() {
+                for item in arr.iter().take(events::MAX_HUD_LAYOUT_ENTRIES) {
+                    if let Some(s) = item.as_str() {
+                        let trimmed = s.trim();
+                        if trimmed.starts_with("hud_")
+                            && trimmed.len() <= events::MAX_IPC_ID_LEN
+                            && !trimmed.chars().any(char::is_control)
+                        {
+                            hud_ids.push(trimmed);
+                        }
+                    }
+                }
+            }
+            apply_global_hud_style_to_all_modules(
+                &mut self.ctrl.settings,
+                &mut self.ctrl.modules_json,
+                &hud_ids,
+            );
+            if let Err(e) = self.ctrl.save_active_configs() {
+                Controller::push_toast(self.webview, &e, true);
+            } else {
+                Controller::push_toast(
+                    self.webview,
+                    self.ctrl.tr(
+                        "Style visuel global appliqué à tous les modules HUD.",
+                        "Global visual style applied to all HUD modules.",
+                    ),
+                    false,
+                );
+            }
+            self.ctrl.push_full_state(self.webview);
+            return IpcOutcome::Continue;
+        }
         if self.ctrl.settings.set_field(&key, &value) {
             if key == "language" {
                 self.ctrl.prefs.language = self.ctrl.settings.language.clone();
@@ -1953,6 +2193,9 @@ impl IpcContext<'_> {
         self.ctrl.prefs.instance_flavor = flavor;
         let _ = save_launcher_prefs(&self.ctrl.prefs);
         self.ctrl.reload_active_instance_state();
+        self.ctrl
+            .music_bridge
+            .set_game_dir(PathBuf::from(self.ctrl.active_game_dir()));
         let label = match flavor {
             InstanceFlavor::Standard => self.ctrl.tr(
                 "Instance 1.8.9 PureFPS active.",
@@ -2051,8 +2294,14 @@ impl IpcContext<'_> {
                 self.ctrl.prefs.game_dir = valid_dir;
                 self.ctrl.prefs.game_dir_user_set = true;
                 self.ctrl.reload_active_instance_state();
+                self.ctrl
+                    .music_bridge
+                    .set_game_dir(PathBuf::from(self.ctrl.active_game_dir()));
+                self.ctrl.skin_head_requested.clear();
+                self.ctrl.hydrate_skin_heads_from_disk();
                 let _ = save_launcher_prefs(&self.ctrl.prefs);
                 self.ctrl.push_full_state(self.webview);
+                self.ctrl.schedule_skin_head_fetches(self.proxy, None);
             }
             Err(e) => Controller::push_toast(self.webview, &e, true),
         }
@@ -2362,6 +2611,7 @@ impl IpcContext<'_> {
                 };
                 Controller::push_toast(self.webview, &msg, false);
                 self.ctrl.push_full_state(self.webview);
+                self.ctrl.schedule_skin_head_fetches(self.proxy, None);
             }
             Err(e) => Controller::push_toast(self.webview, &e, true),
         }
@@ -2500,6 +2750,31 @@ impl IpcContext<'_> {
             .restore_normal_window(self.window, self.webview, self.tray);
         IpcOutcome::Continue
     }
+
+    // -- Music Module (Windows SMTC + LRCLIB) ---------------------------------
+
+    fn on_music_toggle(&mut self, enabled: bool) -> IpcOutcome {
+        self.ctrl.prefs.music_module_enabled = enabled;
+        let _ = save_launcher_prefs(&self.ctrl.prefs);
+        self.ctrl.music_state = self.ctrl.music_bridge.set_enabled(enabled);
+        self.ctrl.push_full_state(self.webview);
+        self.ctrl.push_music_state(self.webview);
+        IpcOutcome::Continue
+    }
+
+    fn on_music_control(&mut self, action: String) -> IpcOutcome {
+        if let Some(act) = music::MusicControlAction::parse(&action) {
+            self.ctrl.music_bridge.send_control(act);
+        }
+        IpcOutcome::Continue
+    }
+
+    fn on_music_refresh(&mut self) -> IpcOutcome {
+        self.ctrl.music_state = self.ctrl.music_bridge.current_snapshot();
+        self.ctrl.push_music_state(self.webview);
+        self.ctrl.music_bridge.request_poll();
+        IpcOutcome::Continue
+    }
 }
 
 /// Routeur IPC exhaustif et extensible : chaque variante validée d'`IpcCommand` est
@@ -2593,6 +2868,11 @@ fn dispatch_ipc(cmd: IpcCommand, ctx: &mut IpcContext<'_>) -> IpcOutcome {
         IpcCommand::LaunchGame => ctx.on_launch_game(),
         IpcCommand::PlungeDarknessReached => ctx.on_plunge_darkness_reached(),
         IpcCommand::AbortLaunchCurtain => ctx.on_abort_launch_curtain(),
+
+        // Music Module
+        IpcCommand::MusicToggle { enabled } => ctx.on_music_toggle(enabled),
+        IpcCommand::MusicControl { action } => ctx.on_music_control(action),
+        IpcCommand::MusicRefresh => ctx.on_music_refresh(),
     }
 }
 
@@ -2803,7 +3083,7 @@ fn main() -> wry::Result<()> {
     let _keep_fallback_ctx = &fallback_context_holder;
 
     ui_watchdog.set_op("Chargement de la configuration et des mods");
-    let mut ctrl = Controller::new();
+    let mut ctrl = Controller::new(proxy.clone());
     platform::ui::set_ui_language(&ctrl.prefs.language);
     tray.set_language(&ctrl.prefs.language);
     ui_watchdog.set_op("Boucle principale UI prête");
@@ -2888,6 +3168,7 @@ fn main() -> wry::Result<()> {
             stop_tick_thread();
             ui_watchdog.stop();
             ctrl.auth_cancel.store(true, Ordering::Release);
+            ctrl.music_bridge.shutdown();
             *cf = ControlFlow::Exit;
         };
 
@@ -2896,6 +3177,7 @@ fn main() -> wry::Result<()> {
                 stop_tick_thread();
                 ui_watchdog.stop();
                 ctrl.auth_cancel.store(true, Ordering::Release);
+                ctrl.music_bridge.shutdown();
                 tray.shutdown();
                 single_instance.release();
             }
@@ -2920,6 +3202,7 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(app_evt) => match app_evt {
                 AppEvent::UiTick => {
+                    ctrl.drain_ready_skin_heads(&webview);
                     if !ctrl.hidden_in_tray {
                         ctrl.flush_deferred_logs(&webview);
                     }
@@ -3066,6 +3349,7 @@ fn main() -> wry::Result<()> {
                             ctrl.prefs.launch_mode = LaunchMode::DirectMicrosoft;
                             let _ = save_launcher_prefs(&ctrl.prefs);
                             ctrl.push_full_state(&webview);
+                            ctrl.schedule_skin_head_fetches(&proxy, Some(&acc.uuid));
                             let msg = if ctrl.is_fr() {
                                 format!("Connecté à Microsoft : {}", acc.username)
                             } else {
@@ -3467,6 +3751,10 @@ fn main() -> wry::Result<()> {
                 AppEvent::Toast { message, is_error } => {
                     Controller::push_toast(&webview, &message, is_error);
                 }
+                AppEvent::MusicStateChanged(snapshot) => {
+                    ctrl.music_state = snapshot;
+                    ctrl.push_music_state(&webview);
+                }
             },
             _ => {}
         }
@@ -3575,5 +3863,63 @@ mod tests {
             root.get("version").and_then(|v| v.as_str()),
             Some(env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn test_build_skin_head_ready_script_and_public_account_dto() {
+        let valid_url = "data:image/png;base64,iVBORw0KGgo=";
+        let script = build_skin_head_ready_script("069a79f444e94726a5befca90e38aaf5", valid_url)
+            .expect("valid uuid + png data url must produce JS callback");
+        assert_eq!(
+            script,
+            r#"if(window.onSkinHeadReady)window.onSkinHeadReady("069a79f444e94726a5befca90e38aaf5","data:image/png;base64,iVBORw0KGgo=");"#
+        );
+
+        // Reject any JS injection attempt in UUID or data URL
+        assert!(build_skin_head_ready_script("abc');alert(1)//", valid_url).is_none());
+        assert!(build_skin_head_ready_script("", valid_url).is_none());
+        assert!(build_skin_head_ready_script(
+            "069a79f444e94726a5befca90e38aaf5",
+            "data:image/png;base64,AAAA');alert(1)//"
+        )
+        .is_none());
+        assert!(build_skin_head_ready_script(
+            "069a79f444e94726a5befca90e38aaf5",
+            "data:image/svg+xml;base64,AAAA"
+        )
+        .is_none());
+        assert!(build_skin_head_ready_script(
+            "069a79f444e94726a5befca90e38aaf5",
+            "https://evil.example/a.png"
+        )
+        .is_none());
+
+        // PublicAccountView DTO serialization: omit when None, emit when Some
+        let mut view = PublicAccountView {
+            username: "Notch".to_owned(),
+            uuid: "069a79f444e94726a5befca90e38aaf5".to_owned(),
+            active: true,
+            skin_head_data_url: None,
+        };
+        let without_skin = serde_json::to_value(&view).unwrap();
+        assert!(without_skin.get("skin_head_data_url").is_none());
+        view.skin_head_data_url = Some(valid_url.to_owned());
+        let with_skin = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            with_skin.get("skin_head_data_url").and_then(|v| v.as_str()),
+            Some(valid_url)
+        );
+    }
+
+    #[test]
+    fn test_webview_push_payload_music_state_wire_contract() {
+        let snap = music::MusicStateSnapshot::idle(true, true);
+        let val = serde_json::to_value(WebviewPushPayload::MusicState { data: &snap }).unwrap();
+        assert_eq!(val["kind"], "music_state");
+        assert_eq!(val["data"]["enabled"], true);
+        assert_eq!(val["data"]["available"], true);
+        assert_eq!(val["data"]["status"], "idle");
+        assert_eq!(val["data"]["source"], "none");
+        assert_eq!(val["data"]["lyrics_status"], "idle");
     }
 }

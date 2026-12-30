@@ -114,6 +114,9 @@ public abstract class MixinFontRenderer {
     private final FastFontCaches.WidthCache purefps$widthCache = new FastFontCaches.WidthCache();
 
     @Unique
+    private volatile Thread purefps$mainThread = null;
+
+    @Unique
     private int purefps$asciiGlTextureId = -1;
 
     @Unique
@@ -480,7 +483,7 @@ public abstract class MixinFontRenderer {
 
     /**
      * @author PureFPS
-     * @reason Cache O(1) zéro-allocation (supprime les 2 CallbackInfoReturnable + Integer.valueOf par appel)
+     * @reason Cache O(1) zéro-allocation découplé de fastFontRenderer + check thread client O(1) sans Minecraft.getMinecraft()
      */
     @Overwrite
     public int getStringWidth(String text) {
@@ -491,11 +494,18 @@ public abstract class MixinFontRenderer {
         if (text == null) {
             return 0;
         }
-        Minecraft mc = Minecraft.getMinecraft();
-        final boolean useCache = PureFPSConfig.enabled
-                && PureFPSConfig.fastFontRenderer
-                && mc != null
-                && mc.isCallingFromMinecraftThread();
+        boolean useCache = false;
+        if (PureFPSConfig.enabled) {
+            Thread main = this.purefps$mainThread;
+            if (main == null) {
+                Minecraft mc = Minecraft.getMinecraft();
+                if (mc != null && mc.isCallingFromMinecraftThread()) {
+                    main = Thread.currentThread();
+                    this.purefps$mainThread = main;
+                }
+            }
+            useCache = (main != null && Thread.currentThread() == main);
+        }
         if (useCache) {
             int cached = this.purefps$widthCache.get(text);
             if (cached >= 0) {
@@ -643,7 +653,7 @@ public abstract class MixinFontRenderer {
         if (text == null) {
             return "";
         }
-        return (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) ? text : text.toLowerCase(locale);
+        return PureFPSConfig.enabled ? text : text.toLowerCase(locale);
     }
 
     @Redirect(
@@ -656,7 +666,7 @@ public abstract class MixinFontRenderer {
             )
     )
     private int purefps$fastFormatCodeIndex(String formatAlphabet, int ch) {
-        if (PureFPSConfig.enabled && PureFPSConfig.fastFontRenderer) {
+        if (PureFPSConfig.enabled) {
             return FastFontCaches.lookupFormatIndex(ch);
         }
         return formatAlphabet != null ? formatAlphabet.indexOf(ch) : -1;

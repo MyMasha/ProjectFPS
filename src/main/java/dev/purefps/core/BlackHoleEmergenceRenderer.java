@@ -53,6 +53,7 @@ public final class BlackHoleEmergenceRenderer {
             + "uniform vec2 uMouse;\n"
             + "uniform float uOffsetX;\n"
             + "uniform vec3 uThemeTint;\n"
+            + "uniform float uLightMode;\n"
             + "uniform sampler2D uNoiseTex;\n"
             + "\n"
             + "// Hash Without Sine (hash33) by David Hoskins — MIT License\n"
@@ -220,6 +221,8 @@ public final class BlackHoleEmergenceRenderer {
             + "        }\n"
             + "    }\n"
             + "\n"
+            + "    vec3 diskColorRaw = accumColor;\n"
+            + "    float diskCoverage = clamp(1.0 - transmittance, 0.0, 1.0);\n"
             + "    float photonGlow = exp(-max(closestR - 1.50, 0.0) * 8.4) * (1.0 - captured);\n"
             + "    vec3 photonCol = mix(vec3(1.05, 1.02, 0.98), themeCol * 0.96, 0.65);\n"
             + "    accumColor += photonCol * photonGlow * 0.42 * transmittance;\n"
@@ -232,6 +235,44 @@ public final class BlackHoleEmergenceRenderer {
             + "    vec3 x = max(vec3(0.0, 0.0, 0.0), accumColor);\n"
             + "    vec3 mapped = (x * (2.51 * x + vec3(0.03, 0.03, 0.03))) / (x * (2.43 * x + vec3(0.59, 0.59, 0.59)) + vec3(0.14, 0.14, 0.14));\n"
             + "    mapped = pow(clamp(mapped, 0.0, 1.0), vec3(0.92, 0.92, 0.92));\n"
+            + "\n"
+            + "    float lightMix = clamp(uLightMode, 0.0, 1.0);\n"
+            + "    if (lightMix > 0.001) {\n"
+            + "        // Horizon Daylight atmosphérique (#E6ECF6 -> #D7E2F2) + éclipse lumineuse cobalt/argent\n"
+            + "        float screenY = clamp(gl_FragCoord.y / max(uRes.y, 1.0), 0.0, 1.0);\n"
+            + "        vec3 daySky = mix(vec3(0.843, 0.886, 0.949), vec3(0.902, 0.925, 0.965), smoothstep(0.0, 1.0, screenY));\n"
+            + "        float radDist = length(uv);\n"
+            + "        float sunHalo = exp(-radDist * radDist * 2.35);\n"
+            + "        daySky = mix(daySky, vec3(0.945, 0.965, 0.992), sunHalo * 0.44);\n"
+            + "\n"
+            + "        float impactNorm = clamp(sqrt(max(h2, 0.0)) / 2.598, 0.0, 1.0);\n"
+            + "        float limbPow = pow(max(impactNorm, 0.0001), 2.15);\n"
+            + "        vec3 eclipseCore = mix(vec3(0.765, 0.827, 0.914), vec3(0.545, 0.675, 0.870), limbPow);\n"
+            + "        vec3 dayCol = mix(daySky, eclipseCore, captured * transmittance * 0.64);\n"
+            + "\n"
+            + "        float coronaMist = exp(-max(closestR - 1.50, 0.0) * 2.2) * (1.0 - captured);\n"
+            + "        dayCol = mix(dayCol, vec3(0.955, 0.975, 1.000), coronaMist * 0.34 * transmittance);\n"
+            + "\n"
+            + "        vec3 dSilver = vec3(0.580, 0.639, 0.722);\n"
+            + "        vec3 dSky = vec3(0.376, 0.647, 0.980);\n"
+            + "        vec3 dRoyal = vec3(0.145, 0.388, 0.922);\n"
+            + "        vec3 dGleam = vec3(0.875, 0.930, 1.000);\n"
+            + "        float diskLum = clamp(dot(diskColorRaw, vec3(0.299, 0.587, 0.114)), 0.0, 2.6);\n"
+            + "        float diskHeat = clamp(diskLum / (0.62 + diskLum), 0.0, 1.0);\n"
+            + "        vec3 ringCol = mix(dSilver, dSky, smoothstep(0.08, 0.46, diskHeat));\n"
+            + "        ringCol = mix(ringCol, dRoyal, smoothstep(0.40, 0.82, diskHeat));\n"
+            + "        ringCol = mix(ringCol, dGleam, smoothstep(0.82, 1.0, diskHeat) * 0.38);\n"
+            + "        float ringAlpha = clamp(diskCoverage * (0.34 + 0.42 * diskHeat), 0.0, 0.66);\n"
+            + "        dayCol = mix(dayCol, ringCol, ringAlpha);\n"
+            + "\n"
+            + "        float eclipseRing = exp(-max(closestR - 1.50, 0.0) * 9.2) * (1.0 - captured);\n"
+            + "        vec3 photonDayCol = mix(dSky, dRoyal, clamp(eclipseRing * 1.15, 0.0, 1.0));\n"
+            + "        dayCol = mix(dayCol, photonDayCol, clamp(eclipseRing * 0.62, 0.0, 0.62) * transmittance);\n"
+            + "        float innerRim = smoothstep(0.85, 0.995, impactNorm) * captured;\n"
+            + "        dayCol = mix(dayCol, dRoyal, innerRim * 0.24 * transmittance);\n"
+            + "\n"
+            + "        mapped = mix(mapped, clamp(dayCol, 0.0, 1.0), lightMix);\n"
+            + "    }\n"
             + "    mapped *= smoothstep(0.01, 0.16, e);\n"
             + "    gl_FragColor = vec4(mapped, 1.0);\n"
             + "}\n";
@@ -249,6 +290,7 @@ public final class BlackHoleEmergenceRenderer {
         int uMouse = -1;
         int uOffsetX = -1;
         int uThemeTint = -1;
+        int uLightMode = -1;
         int uNoise = -1;
 
         boolean init() {
@@ -275,6 +317,7 @@ public final class BlackHoleEmergenceRenderer {
                 this.uMouse = GL20.glGetUniformLocation(p, "uMouse");
                 this.uOffsetX = GL20.glGetUniformLocation(p, "uOffsetX");
                 this.uThemeTint = GL20.glGetUniformLocation(p, "uThemeTint");
+                this.uLightMode = GL20.glGetUniformLocation(p, "uLightMode");
                 this.uNoise = GL20.glGetUniformLocation(p, "uNoiseTex");
                 return true;
             } catch (Exception | LinkageError t) {
@@ -353,7 +396,7 @@ public final class BlackHoleEmergenceRenderer {
         }
 
         void draw(int w, int h, float timeSec, float emergence, float mx, float my, float offsetX,
-                  float tintR, float tintG, float tintB) {
+                  float tintR, float tintG, float tintB, float lightMode) {
             if (this.prog <= 0) {
                 return;
             }
@@ -367,6 +410,7 @@ public final class BlackHoleEmergenceRenderer {
             float safeTintR = sanitizeTintChannel(tintR, 0.92F);
             float safeTintG = sanitizeTintChannel(tintG, 0.92F);
             float safeTintB = sanitizeTintChannel(tintB, 0.96F);
+            float safeLightMode = PureFPSMath.clamp01(Float.isFinite(lightMode) ? lightMode : 0.0F);
 
             int geomMode = ensureTriGeometry();
 
@@ -390,6 +434,9 @@ public final class BlackHoleEmergenceRenderer {
                     GL20.glUniform1f(this.uOffsetX, safeOffX);
                     if (this.uThemeTint >= 0) {
                         GL20.glUniform3f(this.uThemeTint, safeTintR, safeTintG, safeTintB);
+                    }
+                    if (this.uLightMode >= 0) {
+                        GL20.glUniform1f(this.uLightMode, safeLightMode);
                     }
                     GL20.glUniform1i(this.uNoise, 0);
 
@@ -459,6 +506,7 @@ public final class BlackHoleEmergenceRenderer {
             this.uMouse = -1;
             this.uOffsetX = -1;
             this.uThemeTint = -1;
+            this.uLightMode = -1;
             this.uNoise = -1;
         }
     }
@@ -507,6 +555,7 @@ public final class BlackHoleEmergenceRenderer {
     private static float smoothTintR = 0.92F;
     private static float smoothTintG = 0.92F;
     private static float smoothTintB = 0.96F;
+    private static float smoothLightMode = 0.0F;
     private static long lastMenuFboRenderNs = 0L;
 
     private static ByteBuffer cachedNoisePixels = null;
@@ -523,6 +572,7 @@ public final class BlackHoleEmergenceRenderer {
         handoffWaitStartMs = -1L;
         bootEmergenceCompleted = false;
         hasSmoothTint = false;
+        smoothLightMode = 0.0F;
         lastMenuFboRenderNs = 0L;
         MashAudioEngine.resetBootState();
     }
@@ -594,7 +644,8 @@ public final class BlackHoleEmergenceRenderer {
             float tr = palette != null ? sanitizeTintChannel(palette.shaderTintR, 0.92F) : 0.92F;
             float tg = palette != null ? sanitizeTintChannel(palette.shaderTintG, 0.92F) : 0.92F;
             float tb = palette != null ? sanitizeTintChannel(palette.shaderTintB, 0.96F) : 0.96F;
-            SPLASH_SHADER.draw(fbW, fbH, timeSec, latestEmergence, 0.0F, 0.0F, 0.0F, tr, tg, tb);
+            float lightMode = (palette != null && palette.light) ? 1.0F : 0.0F;
+            SPLASH_SHADER.draw(fbW, fbH, timeSec, latestEmergence, 0.0F, 0.0F, 0.0F, tr, tg, tb, lightMode);
         } else {
             GL11.glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
             GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
@@ -704,22 +755,25 @@ public final class BlackHoleEmergenceRenderer {
                     float targetTintR = palette != null ? sanitizeTintChannel(palette.shaderTintR, 0.92F) : 0.92F;
                     float targetTintG = palette != null ? sanitizeTintChannel(palette.shaderTintG, 0.92F) : 0.92F;
                     float targetTintB = palette != null ? sanitizeTintChannel(palette.shaderTintB, 0.96F) : 0.96F;
+                    float targetLight = (palette != null && palette.light) ? 1.0F : 0.0F;
                     if (!hasSmoothTint) {
                         smoothTintR = targetTintR;
                         smoothTintG = targetTintG;
                         smoothTintB = targetTintB;
+                        smoothLightMode = targetLight;
                         hasSmoothTint = true;
                     } else {
                         smoothTintR += (targetTintR - smoothTintR) * 0.18F;
                         smoothTintG += (targetTintG - smoothTintG) * 0.18F;
                         smoothTintB += (targetTintB - smoothTintB) * 0.18F;
+                        smoothLightMode += (targetLight - smoothLightMode) * 0.18F;
                     }
                     menuFbo.bindFramebuffer(true);
                     try {
                         MAIN_SHADER.draw(
                                 fboW, fboH, timeSec, emergence,
                                 smoothMouseX, -smoothMouseY, 0.14F,
-                                smoothTintR, smoothTintG, smoothTintB
+                                smoothTintR, smoothTintG, smoothTintB, smoothLightMode
                         );
                     } finally {
                         GlStateManager.bindTexture(0);
@@ -757,7 +811,8 @@ public final class BlackHoleEmergenceRenderer {
             }
         }
 
-        Gui.drawRect(0, 0, guiWidth, guiHeight, 0xFF000000);
+        UiThemePalette fallbackPal = UiThemePalette.current();
+        Gui.drawRect(0, 0, guiWidth, guiHeight, (fallbackPal != null && fallbackPal.light) ? 0xFFE8EDF5 : 0xFF000000);
         return computeCameraUiAlpha(emergence);
     }
 

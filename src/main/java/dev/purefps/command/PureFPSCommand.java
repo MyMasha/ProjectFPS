@@ -3,7 +3,9 @@ package dev.purefps.command;
 import dev.purefps.PureFPSMod;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.config.PureFPSProfile;
+import dev.purefps.core.AdaptivePerformanceTuner;
 import dev.purefps.core.AsyncScreenshotManager;
+import dev.purefps.core.HudCache;
 import dev.purefps.core.VulkanBackendHelper;
 import dev.purefps.gui.GuiMashClientMenu;
 import dev.purefps.module.MashCategory;
@@ -196,11 +198,225 @@ public class PureFPSCommand extends CommandBase {
             @Override
             public void execute(ICommandSender sender, String[] args) {
                 PureFPSConfig.hudCache = !PureFPSConfig.hudCache;
-                PureFPSConfig.save();
+                PureFPSConfig.markDirty();
+                MashModules.saveConfigAndModulesNow();
                 boolean on = PureFPSConfig.hudCache;
                 send(sender, PureFPSConfig.isEnglish()
                         ? "\u00a7fHUD cache: " + (on ? "\u00a7aon" : "\u00a7coff")
                         : "\u00a7fCache du HUD : " + (on ? "\u00a7aactivé" : "\u00a7ccoupé"));
+            }
+        });
+
+        registerSubcommand(new Subcommand() {
+            @Override
+            public String getName() {
+                return "hudscale";
+            }
+
+            @Override
+            public List<String> getAliases() {
+                return Collections.singletonList("scale");
+            }
+
+            @Override
+            public String getUsage() {
+                return "/mashclient hudscale <0.5..2.0|reset>";
+            }
+
+            @Override
+            public String getDescription() {
+                return PureFPSConfig.isEnglish()
+                        ? "Set or reset the global HUD scale multiplier"
+                        : "Règle ou réinitialise l'échelle globale du HUD";
+            }
+
+            @Override
+            public void execute(ICommandSender sender, String[] args) {
+                boolean en = PureFPSConfig.isEnglish();
+                if (args.length == 0 || args[0] == null || args[0].trim().isEmpty()) {
+                    int pct = Math.round(PureFPSConfig.globalHudScale * 100.0F);
+                    send(sender, "\u00a77" + (en ? "Global HUD scale: \u00a7e" : "Échelle HUD globale : \u00a7e")
+                            + pct + "% (" + String.format(Locale.ROOT, "%.2fx", PureFPSConfig.globalHudScale) + ")"
+                            + " \u00a78| \u00a77" + (en ? "Usage: " : "Utilisation : ") + "\u00a7e" + getUsage());
+                    return;
+                }
+                String raw = args[0].trim().toLowerCase(Locale.ROOT);
+                if ("reset".equals(raw) || "default".equals(raw)) {
+                    MashModules.resetGlobalHudScale();
+                    send(sender, "\u00a7a" + (en ? "Global HUD scale reset to \u00a7e100% (1.00x)" : "Échelle HUD globale réinitialisée à \u00a7e100% (1.00x)"));
+                    return;
+                }
+                boolean isPercent = raw.endsWith("%");
+                String cleaned = raw;
+                if (cleaned.endsWith("%") || cleaned.endsWith("x")) {
+                    cleaned = cleaned.substring(0, cleaned.length() - 1).trim();
+                }
+                try {
+                    float parsed = Float.parseFloat(cleaned);
+                    if (isPercent || parsed > 10.0F) {
+                        parsed *= 0.01F;
+                    }
+                    if (!Float.isFinite(parsed) || parsed < 0.50F || parsed > 2.00F) {
+                        send(sender, "\u00a7c" + (en ? "Scale must be between 0.50 and 2.00 (50%..200%)."
+                                : "L'échelle doit être comprise entre 0.50 et 2.00 (50%..200%)."));
+                        return;
+                    }
+                    PureFPSConfig.setGlobalHudScale(parsed);
+                    MashModules.saveConfigAndModulesNow();
+                    int pct = Math.round(PureFPSConfig.globalHudScale * 100.0F);
+                    send(sender, "\u00a7f" + (en ? "Global HUD scale set to \u00a7a" : "Échelle HUD globale réglée sur \u00a7a")
+                            + pct + "% (" + String.format(Locale.ROOT, "%.2fx", PureFPSConfig.globalHudScale) + ")");
+                } catch (NumberFormatException ignored) {
+                    send(sender, "\u00a7c" + (en ? "Invalid scale: \u00a7f" : "Échelle invalide : \u00a7f")
+                            + args[0] + "\u00a77. " + (en ? "Usage: \u00a7e" : "Utilisation : \u00a7e") + getUsage());
+                }
+            }
+
+            @Override
+            public List<String> tabComplete(ICommandSender sender, String[] args) {
+                if (args.length == 1) {
+                    return getListOfStringsMatchingLastWord(args, "0.75", "1.0", "1.25", "1.5", "2.0", "reset");
+                }
+                return Collections.emptyList();
+            }
+        });
+
+        registerSubcommand(new Subcommand() {
+            @Override
+            public String getName() {
+                return "hudsync";
+            }
+
+            @Override
+            public List<String> getAliases() {
+                return Collections.singletonList("hudstyle");
+            }
+
+            @Override
+            public String getUsage() {
+                return "/mashclient hudsync <on|off|apply|reset>";
+            }
+
+            @Override
+            public String getDescription() {
+                return PureFPSConfig.isEnglish()
+                        ? "Toggle or apply global HUD visual style across all widgets"
+                        : "Active, applique ou réinitialise le style visuel global du HUD";
+            }
+
+            @Override
+            public void execute(ICommandSender sender, String[] args) {
+                boolean en = PureFPSConfig.isEnglish();
+                if (args.length == 0 || args[0] == null || args[0].trim().isEmpty()) {
+                    send(sender, "\u00a77" + (en ? "Global HUD sync: " : "Sync Globale HUD : ")
+                            + formatStateBadge(PureFPSConfig.globalHudStyleEnabled, en)
+                            + " \u00a78| \u00a77" + (en ? "Usage: " : "Utilisation : ") + "\u00a7e" + getUsage());
+                    return;
+                }
+                String action = args[0].trim().toLowerCase(Locale.ROOT);
+                switch (action) {
+                    case "on":
+                    case "enable":
+                    case "true":
+                        PureFPSConfig.globalHudStyleEnabled = true;
+                        HudCache.markDirty();
+                        PureFPSConfig.markDirty();
+                        MashModules.saveConfigAndModulesNow();
+                        send(sender, "\u00a7f" + (en ? "Global HUD sync: \u00a7aENABLED" : "Sync Globale HUD : \u00a7aACTIVÉE"));
+                        break;
+                    case "off":
+                    case "disable":
+                    case "false":
+                        PureFPSConfig.globalHudStyleEnabled = false;
+                        HudCache.markDirty();
+                        PureFPSConfig.markDirty();
+                        MashModules.saveConfigAndModulesNow();
+                        send(sender, "\u00a7f" + (en ? "Global HUD sync: \u00a7cDISABLED" : "Sync Globale HUD : \u00a7cDÉSACTIVÉE"));
+                        break;
+                    case "apply":
+                    case "all":
+                        MashModules.applyGlobalHudStyleToAll();
+                        send(sender, "\u00a7a" + (en
+                                ? "Global HUD style applied to all \u00a7e" + MashModules.getHudModules().size() + "\u00a7a HUD widgets."
+                                : "Style HUD global appliqué aux \u00a7e" + MashModules.getHudModules().size() + "\u00a7a widgets HUD."));
+                        break;
+                    case "reset":
+                        MashModules.resetGlobalHudStyle();
+                        send(sender, "\u00a7a" + (en ? "Global HUD style reset to defaults." : "Style HUD global réinitialisé par défaut."));
+                        break;
+                    default:
+                        send(sender, "\u00a7c" + (en ? "Invalid action: \u00a7f" : "Action invalide : \u00a7f")
+                                + args[0] + "\u00a77. " + (en ? "Expected: \u00a7eon|off|apply|reset" : "Attendu : \u00a7eon|off|apply|reset"));
+                        break;
+                }
+            }
+
+            @Override
+            public List<String> tabComplete(ICommandSender sender, String[] args) {
+                if (args.length == 1) {
+                    return getListOfStringsMatchingLastWord(args, "on", "off", "apply", "reset");
+                }
+                return Collections.emptyList();
+            }
+        });
+
+        registerSubcommand(new Subcommand() {
+            @Override
+            public String getName() {
+                return "tier";
+            }
+
+            @Override
+            public List<String> getAliases() {
+                return Arrays.asList("hw", "hardware");
+            }
+
+            @Override
+            public String getUsage() {
+                return "/mashclient tier <auto|low|mid|high>";
+            }
+
+            @Override
+            public String getDescription() {
+                return PureFPSConfig.isEnglish()
+                        ? "Select adaptive hardware performance tier (auto/low/mid/high)"
+                        : "Choisit le profil matériel adaptatif (auto/low/mid/high)";
+            }
+
+            @Override
+            public void execute(ICommandSender sender, String[] args) {
+                boolean en = PureFPSConfig.isEnglish();
+                if (args.length == 0 || args[0] == null || args[0].trim().isEmpty()) {
+                    AdaptivePerformanceTuner.HardwareTier eff = AdaptivePerformanceTuner.getEffectiveTier();
+                    send(sender, "\u00a77" + (en ? "Hardware tier: \u00a7e" : "Profil matériel : \u00a7e")
+                            + PureFPSConfig.adaptivePerformanceTier.toUpperCase(Locale.ROOT)
+                            + " \u00a78(" + (en ? "active: " : "actif : ") + "\u00a7b" + eff.name() + "\u00a78)"
+                            + " \u00a78| \u00a77" + (en ? "Usage: " : "Utilisation : ") + "\u00a7e" + getUsage());
+                    return;
+                }
+                AdaptivePerformanceTuner.PerformanceTierMode parsed =
+                        AdaptivePerformanceTuner.PerformanceTierMode.parseOrNull(args[0]);
+                if (parsed == null) {
+                    send(sender, "\u00a7c" + (en ? "Unknown tier: \u00a7f" : "Profil matériel inconnu : \u00a7f")
+                            + args[0] + "\u00a77. "
+                            + (en ? "Valid: \u00a7eauto, low, mid, high" : "Valides : \u00a7eauto, low, mid, high"));
+                    return;
+                }
+                PureFPSConfig.setAdaptivePerformanceTier(parsed.getId());
+                HudCache.markDirty();
+                MashModules.saveConfigAndModulesNow();
+                AdaptivePerformanceTuner.HardwareTier eff = AdaptivePerformanceTuner.getEffectiveTier();
+                send(sender, "\u00a7f" + (en ? "Adaptive hardware tier set to \u00a7a" : "Profil matériel réglé sur \u00a7a")
+                        + parsed.getId().toUpperCase(Locale.ROOT)
+                        + " \u00a78(" + (en ? "active: " : "actif : ") + "\u00a7b" + eff.name() + "\u00a78)");
+            }
+
+            @Override
+            public List<String> tabComplete(ICommandSender sender, String[] args) {
+                if (args.length == 1) {
+                    return getListOfStringsMatchingLastWord(args, "auto", "low", "mid", "high");
+                }
+                return Collections.emptyList();
             }
         });
 

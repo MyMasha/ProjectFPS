@@ -1,8 +1,8 @@
-# État du projet (29 décembre 2026)
+# État du projet (30 décembre 2026)
 
-Dernière version : **1.0.16**.
+Dernière version : **1.0.17**.
 
-## Historique récent (1.0.12 → 1.0.16)
+## Historique récent (1.0.12 → 1.0.17)
 
 - **1.0.12** : audit complet corrigé, réglages FPS au lancement (GPU dédié Windows, `options.txt` assaini, mémoire bornée), `client/ComfortModules.java`, `core/MashLog.java`, traduction anglaise launcher (`launcher/src/i18n.rs`).
 - **1.0.13** :
@@ -18,6 +18,12 @@ Dernière version : **1.0.16**.
   - **UI « Opti Client » & 6 thèmes officiels synchronisés** (`carbon`, `obsidian_gold`, `nord_slate`, `crimson_noir`, `emerald_matte`, `arctic_light`) entre les écrans in-game (`client/ui/UiThemePalette.java`, `gui/GuiMashClientMenu.java` grille 4 colonnes, `gui/GuiPureMainMenu.java`, `module/MashHudRenderer.java`), le shader Trou Noir et le Launcher (`launcher/src/ui.html`, IPC `SetTheme`).
   - **Audio organique procédural** : refonte DSP micro-percussive anti-slop (`client/audio/MashAudioEngine.java` + `MashSfx` dans `ui.html`), fin de clip 0 LSB, boucle ambiante overlap-add sans couture, synchronisation Master Volume Minecraft, `sfxEnabled` et `blackHoleMenuSound`.
   - **Documentation `.agents/` unifiée** : suivi vivant (`regles.md`, `etat.md`, `taches/01..06.md`) combiné avec les 7 guides d'ingénierie et invariants (`ARCHITECTURE.md` → `ROADMAP_AND_TODO.md`).
+- **1.0.17** : optimisations RD=16 360° & mouvement, correctifs Audio OpenAL, refonte HUD/UI et module Musique :
+  - **Performances mesurées (lobby BedWars Hypixel, PC de référence, OpenGL sans bordure)** : **1784.86 FPS** à RD=8 et **1773.60 FPS** à RD=16 (rotation 360° tout visible) ; correctifs de fluidité en mouvement **F1/F2/F3**, profil matériel adaptatif (`core/AdaptivePerformanceTuner.java`), batching nametags/particules (`core/NametagBillboardEngine.java`, `core/ParticleBatcher.java`).
+  - **8 correctifs Audio OpenAL** : stabilisation WASAPI (`4 × 512`, stéréo `int16`, 48 kHz), suppression des coupures/underruns et des `IllegalStateException` OpenAL, rechargement Resource Packs sans perte audio (`LowLatencyAudioConfigurator.java`, `MashAudioEngine.java`, `MixinSoundManager.java`, `MixinSoundHandler.java`).
+  - **HUD, ClickGUI & Resource Packs** : échelle globale du HUD (`50%–200%` + anti-chevauchement) et synchronisation du Style Visuel Global (jeu ↔ Studio HUD 16:9), ClickGUI `RSHIFT` compact, navigateur Custom Resource Packs avec recherche temps réel et sous-dossiers.
+  - **Launcher & thèmes** : nouveau thème **Daylight**, vraie tête du skin joueur dans le launcher, module **Musique** intégré (Spotify / Apple Music + paroles synchronisées **LRCLIB** via `launcher/src/music.rs`).
+  - **Compatibilité Hypixel documentée** : inventaire exhaustif des 167 modules et protection automatique `pvp_freelook` sur `*.hypixel.net` dans `docs/hypixel-modules-compatibility.md`.
 
 ## Où se trouve quoi
 | Sujet | Fichier (sous `src/main/java/dev/purefps/`) |
@@ -67,7 +73,9 @@ Le processeur est donc le frein, pas la carte graphique. La demi-seconde mesuré
 
 1340 FPS affichés avec F3, **1570 FPS sans F3**. Le HUD passe de 0,48 à 0,04 ms. Les autres postes ont aussi baissé alors que le code n'a pas changé : la demi-seconde mesurée en 1.0.13 était plus lente que la moyenne, les deux lignes ne se comparent donc pas poste par poste.
 
-> **À mesurer en 1.0.16** : les relevés sur le PC de référence avec `TranslucentBatch` (1.0.15) et les correctifs 1.0.16 (ligne `[Monde]` dans F3 + FPS sans F3) restent à effectuer.
+### Mesures 1.0.17 (PC de référence, OpenGL sans bordure, lobby BedWars Hypixel)
+- **RD=8** : **1784.86 FPS** mesurés.
+- **RD=16 (rotation 360° tout visible)** : **1773.60 FPS** mesurés (avec correctifs mouvement F1/F2/F3 et batchers 1.0.17).
 
 ### Mesures à ne pas utiliser
 - Avec le menu pause ou un menu ouvert : le client ralentit exprès le rendu du monde.

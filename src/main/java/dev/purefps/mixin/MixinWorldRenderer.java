@@ -53,6 +53,13 @@ public class MixinWorldRenderer {
     @Shadow
     private int drawMode;
 
+    @Inject(method = "setVertexState", at = @At("RETURN"))
+    private void purefps$internBlockVertexFormat(WorldRenderer.State state, CallbackInfo ci) {
+        if (this.vertexFormat != DefaultVertexFormats.BLOCK && DefaultVertexFormats.BLOCK.equals(this.vertexFormat)) {
+            this.vertexFormat = DefaultVertexFormats.BLOCK;
+        }
+    }
+
     @Inject(method = "sortVertexData", at = @At("HEAD"), cancellable = true)
     private void purefps$fastSortVertexData(float x, float y, float z, CallbackInfo ci) {
         if (PureFPSConfig.enabled && PureFPSConfig.fastWorldVertexSort) {
@@ -70,7 +77,12 @@ public class MixinWorldRenderer {
             float camX = (float) ((double) x + this.xOffset);
             float camY = (float) ((double) y + this.yOffset);
             float camZ = (float) ((double) z + this.zOffset);
-            if (this.vertexFormat == DefaultVertexFormats.BLOCK
+            boolean isBlockFormat = (this.vertexFormat == DefaultVertexFormats.BLOCK);
+            if (!isBlockFormat && DefaultVertexFormats.BLOCK.equals(this.vertexFormat)) {
+                this.vertexFormat = DefaultVertexFormats.BLOCK;
+                isBlockFormat = true;
+            }
+            if (isBlockFormat
                     && this.drawMode == GL11.GL_QUADS
                     && PureFPSConfig.regionMultiDraw
                     && ChunkRegionManager.isTranslucentIndexSortReadyForWorkers()

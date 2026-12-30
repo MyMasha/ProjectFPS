@@ -100,10 +100,10 @@ public final class NanoUiRenderer {
             + "        return;\n"
             + "    }\n"
             + "\n"
-            + "    float outerMask = 1.0 - smoothstep(-0.65, 0.65, d);\n"
+            + "    float outerMask = 1.0 - smoothstep(-0.52, 0.52, d);\n"
             + "    vec4 col = fillCol;\n"
             + "    if (borderPx > 0.05 && vBorderCol.a > 0.002) {\n"
-            + "        float innerMask = 1.0 - smoothstep(-0.65, 0.65, d + borderPx);\n"
+            + "        float innerMask = 1.0 - smoothstep(-0.52, 0.52, d + borderPx);\n"
             + "        float bf = clamp(outerMask - innerMask, 0.0, 1.0);\n"
             + "        vec3 mixedRgb = mix(fillCol.rgb, vBorderCol.rgb, bf);\n"
             + "        float mixedA = mix(fillCol.a, max(fillCol.a, vBorderCol.a), bf);\n"
@@ -704,6 +704,19 @@ public final class NanoUiRenderer {
     }
 
     public static void drawShadow(float x, float y, float w, float h, float radiusGui, float spreadGui, int shadowArgb) {
+        drawShadow(x, y, w, h, radiusGui, spreadGui, 1.5F, shadowArgb);
+    }
+
+    public static void drawShadow(
+            float x,
+            float y,
+            float w,
+            float h,
+            float radiusGui,
+            float spreadGui,
+            float offsetYGui,
+            int shadowArgb
+    ) {
         if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w) || !Float.isFinite(h)
                 || w <= 0.0F || h <= 0.0F
                 || ((shadowArgb >>> 24) & 0xFF) == 0
@@ -712,12 +725,13 @@ public final class NanoUiRenderer {
         }
         float safeRadius = Float.isFinite(radiusGui) ? Math.max(0.0F, radiusGui) : 0.0F;
         float safeSpread = Float.isFinite(spreadGui) ? Math.max(0.0F, spreadGui) : 0.0F;
+        float safeOffY = Float.isFinite(offsetYGui) ? offsetYGui : 0.0F;
         float sf = cachedScaleFactor;
         float padGui = safeSpread + 2.0F;
         float qx0 = x - padGui;
-        float qy0 = y - padGui + 1.5F;
+        float qy0 = y - padGui + safeOffY;
         float qx1 = x + w + padGui;
-        float qy1 = y + h + padGui + 1.5F;
+        float qy1 = y + h + padGui + safeOffY;
 
         float halfQuadWpx = (qx1 - qx0) * sf * 0.5F;
         float halfQuadHpx = (qy1 - qy0) * sf * 0.5F;
@@ -738,6 +752,431 @@ public final class NanoUiRenderer {
                     shadowArgb,
                     0
             );
+        } finally {
+            if (autoFlush) {
+                endBatch();
+            }
+        }
+    }
+
+    /**
+     * Ombre d'élévation multi-couches (contact serré + ambiante douce) dans le même lot SDF (0 allocation).
+     */
+    public static void drawElevationShadow(
+            float x,
+            float y,
+            float w,
+            float h,
+            float radiusGui,
+            UiThemePalette theme,
+            boolean elevated,
+            float alphaFactor
+    ) {
+        float a = clamp01(alphaFactor);
+        if (a <= 0.004F || !Float.isFinite(w) || !Float.isFinite(h) || w <= 0.0F || h <= 0.0F) {
+            return;
+        }
+        UiThemePalette pal = theme != null ? theme : UiThemePalette.current();
+        float ambSpread = elevated ? 22.0F : 12.0F;
+        float ambOffY = elevated ? 6.0F : 3.0F;
+        float ambMul = elevated ? (pal.light ? 0.92F : 0.88F) : (pal.light ? 0.65F : 0.62F);
+        float contactSpread = elevated ? 5.5F : 3.5F;
+        float contactOffY = elevated ? 1.5F : 1.0F;
+        float contactMul = elevated ? (pal.light ? 0.72F : 0.78F) : (pal.light ? 0.52F : 0.55F);
+
+        boolean autoFlush = !batchActive;
+        if (autoFlush) {
+            beginBatch();
+        }
+        try {
+            drawShadow(x, y, w, h, radiusGui, ambSpread, ambOffY, mulAlpha(pal.shadowColor, a * ambMul));
+            drawShadow(x, y, w, h, radiusGui, contactSpread, contactOffY, mulAlpha(pal.shadowColor, a * contactMul));
+        } finally {
+            if (autoFlush) {
+                endBatch();
+            }
+        }
+    }
+
+    /**
+     * Filet spéculaire interne supérieur 1px le long de l'arête haute d'une surface arrondie (0 allocation).
+     */
+    public static void drawTopHighlight(float x, float y, float w, float radiusGui, int colorArgb) {
+        if (((colorArgb >>> 24) & 0xFF) == 0
+                || !Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w)
+                || w <= 4.0F) {
+            return;
+        }
+        float safeRadius = Float.isFinite(radiusGui) ? Math.max(0.0F, radiusGui) : 0.0F;
+        float inset = Math.min(w * 0.35F, Math.max(2.0F, safeRadius * 0.60F));
+        float lineW = w - inset * 2.0F;
+        if (lineW <= 1.0F) {
+            return;
+        }
+        float sf = Math.max(1.0F, cachedScaleFactor);
+        float px = Math.max(0.65F, 1.0F / sf);
+        drawRoundedRect(x + inset, y + px, lineW, px, px * 0.5F, colorArgb, 0, 0.0F);
+    }
+
+    /**
+     * Panneau de surface mat + dégradé subtil + bordure hairline + filet spéculaire haut dans le même lot SDF.
+     */
+    public static void drawSurfacePanel(
+            float x,
+            float y,
+            float w,
+            float h,
+            float radiusGui,
+            int fillTopArgb,
+            int fillBottomArgb,
+            int borderArgb,
+            int highlightArgb,
+            float borderPhysPx
+    ) {
+        if (!Float.isFinite(w) || !Float.isFinite(h) || w <= 0.0F || h <= 0.0F) {
+            return;
+        }
+        boolean autoFlush = !batchActive;
+        if (autoFlush) {
+            beginBatch();
+        }
+        try {
+            drawRoundedGradient(x, y, w, h, radiusGui, fillTopArgb, fillBottomArgb, borderArgb, borderPhysPx);
+            if (((highlightArgb >>> 24) & 0xFF) != 0) {
+                drawTopHighlight(x, y, w, radiusGui, highlightArgb);
+            }
+        } finally {
+            if (autoFlush) {
+                endBatch();
+            }
+        }
+    }
+
+    /**
+     * Carte élevée standard Linear/Opti Client : ombre douce multi-couches + fond arrondi + hairline 1px + filet spéculaire.
+     */
+    public static void drawElevatedCard(
+            float x,
+            float y,
+            float w,
+            float h,
+            float radiusGui,
+            UiThemePalette theme,
+            boolean elevated,
+            boolean active,
+            boolean hovered,
+            float alphaFactor
+    ) {
+        UiThemePalette pal = theme != null ? theme : UiThemePalette.current();
+        int fill = elevated
+                ? pal.surfaceElevated
+                : (active ? pal.cardBgActive : (hovered ? pal.cardBgHover : pal.cardBg));
+        int border = active
+                ? pal.cardBorderActive
+                : (hovered ? pal.cardBorderHover : (elevated ? pal.shellBorder : pal.cardBorder));
+        int highlight = (elevated || active) ? pal.innerHighlight : mulAlpha(pal.innerHighlight, 0.72F);
+        drawElevatedCard(x, y, w, h, radiusGui, fill, border, highlight, pal, elevated, alphaFactor);
+    }
+
+    /**
+     * Carte élevée avec couleurs explicites : ombre douce multi-couches + fond arrondi + hairline 1px + filet spéculaire.
+     */
+    public static void drawElevatedCard(
+            float x,
+            float y,
+            float w,
+            float h,
+            float radiusGui,
+            int fillArgb,
+            int borderArgb,
+            int highlightArgb,
+            UiThemePalette theme,
+            boolean elevated,
+            float alphaFactor
+    ) {
+        float a = clamp01(alphaFactor);
+        if (a <= 0.004F || !Float.isFinite(w) || !Float.isFinite(h) || w <= 0.0F || h <= 0.0F) {
+            return;
+        }
+        UiThemePalette pal = theme != null ? theme : UiThemePalette.current();
+        boolean autoFlush = !batchActive;
+        if (autoFlush) {
+            beginBatch();
+        }
+        try {
+            drawElevationShadow(x, y, w, h, radiusGui, pal, elevated, a);
+            drawSurfacePanel(
+                    x, y, w, h, radiusGui,
+                    mulAlpha(fillArgb, a),
+                    mulAlpha(fillArgb, a),
+                    mulAlpha(borderArgb, a),
+                    mulAlpha(highlightArgb, a),
+                    1.0F
+            );
+        } finally {
+            if (autoFlush) {
+                endBatch();
+            }
+        }
+    }
+
+    /**
+     * Barre de défilement verticale discrète (piste fine + curseur pilule avec états hover/drag, 0 allocation).
+     */
+    public static void drawScrollbar(
+            float trackX,
+            float trackY,
+            float trackW,
+            float trackH,
+            float scroll,
+            float maxScroll,
+            float visibleH,
+            boolean hovered,
+            boolean dragging,
+            UiThemePalette theme,
+            float alphaFactor
+    ) {
+        float a = clamp01(alphaFactor);
+        if (a <= 0.004F
+                || !Float.isFinite(trackX) || !Float.isFinite(trackY)
+                || !Float.isFinite(trackW) || !Float.isFinite(trackH)
+                || !Float.isFinite(scroll) || !Float.isFinite(maxScroll)
+                || trackW <= 0.5F || trackH <= 6.0F || maxScroll <= 0.5F) {
+            return;
+        }
+        UiThemePalette pal = theme != null ? theme : UiThemePalette.current();
+        float safeVis = (Float.isFinite(visibleH) && visibleH > 1.0F) ? visibleH : trackH;
+        float totalH = safeVis + maxScroll;
+        float ratio = clamp(safeVis / Math.max(1.0F, totalH), 0.10F, 1.0F);
+        float minThumb = Math.min(trackH, 20.0F);
+        float thumbH = clamp(trackH * ratio, minThumb, trackH);
+        float frac = clamp01(scroll / maxScroll);
+        float thumbY = trackY + (trackH - thumbH) * frac;
+
+        float effW = (hovered || dragging) ? Math.max(trackW, 3.8F) : trackW;
+        float effX = trackX - (effW - trackW) * 0.5F;
+        float radius = effW * 0.5F;
+        int thumbCol = dragging
+                ? pal.accentFg
+                : (hovered ? lerpColor(pal.scrollbarThumb, pal.textPrimary, 0.35F) : pal.scrollbarThumb);
+
+        boolean autoFlush = !batchActive;
+        if (autoFlush) {
+            beginBatch();
+        }
+        try {
+            drawRoundedRect(effX, trackY, effW, trackH, radius, mulAlpha(pal.scrollbarTrack, a), 0, 0.0F);
+            drawRoundedRect(effX, thumbY, effW, thumbH, radius, mulAlpha(thumbCol, a), 0, 0.0F);
+        } finally {
+            if (autoFlush) {
+                endBatch();
+            }
+        }
+    }
+
+    /**
+     * Surcharge compacte de barre de défilement verticale pour grilles et tiroirs (piste 3px / 4px au survol).
+     */
+    public static void drawVerticalScrollbar(
+            float trackX,
+            float trackY,
+            float trackH,
+            float scroll,
+            float maxScroll,
+            float contentH,
+            boolean hovered,
+            UiThemePalette theme,
+            float alphaFactor
+    ) {
+        if (!Float.isFinite(maxScroll) || maxScroll <= 0.5F) {
+            return;
+        }
+        float totalH = (Float.isFinite(contentH) && contentH > maxScroll + 1.0F) ? contentH : (trackH + maxScroll);
+        float visibleH = Math.max(1.0F, totalH - maxScroll);
+        drawScrollbar(trackX, trackY, 3.0F, trackH, scroll, maxScroll, visibleH, hovered, false, theme, alphaFactor);
+    }
+
+    /**
+     * Fondus de bord supérieur/inférieur (14px) signalant visuellement du contenu défilable hors cadre.
+     */
+    public static void drawScrollEdgeFades(
+            float x,
+            float y,
+            float w,
+            float h,
+            float scroll,
+            float maxScroll,
+            int fadeColorArgb
+    ) {
+        if (((fadeColorArgb >>> 24) & 0xFF) == 0
+                || !Float.isFinite(x) || !Float.isFinite(y)
+                || !Float.isFinite(w) || !Float.isFinite(h)
+                || !Float.isFinite(scroll) || !Float.isFinite(maxScroll)
+                || w <= 0.0F || h <= 6.0F || maxScroll <= 0.5F) {
+            return;
+        }
+        float fadeH = Math.min(14.0F, h * 0.25F);
+        int transparent = withAlpha(fadeColorArgb, 0);
+        boolean showTop = scroll > 2.0F;
+        boolean showBot = scroll < maxScroll - 2.0F;
+        if (!showTop && !showBot) {
+            return;
+        }
+        boolean autoFlush = !batchActive;
+        if (autoFlush) {
+            beginBatch();
+        }
+        try {
+            if (showTop) {
+                drawRoundedGradient(x, y, w, fadeH, 0.0F, fadeColorArgb, transparent, 0, 0.0F);
+            }
+            if (showBot) {
+                drawRoundedGradient(x, y + h - fadeH, w, fadeH, 0.0F, transparent, fadeColorArgb, 0, 0.0F);
+            }
+        } finally {
+            if (autoFlush) {
+                endBatch();
+            }
+        }
+    }
+
+    /**
+     * Anneau de focus clavier/sélection net autour d'un contrôle arrondi (0 allocation).
+     */
+    public static void drawFocusRing(
+            float x,
+            float y,
+            float w,
+            float h,
+            float radiusGui,
+            UiThemePalette theme,
+            float alphaFactor
+    ) {
+        UiThemePalette pal = theme != null ? theme : UiThemePalette.current();
+        float sf = Math.max(1.0F, cachedScaleFactor);
+        drawFocusRing(x, y, w, h, radiusGui, mulAlpha(pal.focusRing, alphaFactor), 1.5F * sf);
+    }
+
+    /**
+     * Anneau de focus clavier/sélection avec couleur et épaisseur explicites.
+     */
+    public static void drawFocusRing(
+            float x,
+            float y,
+            float w,
+            float h,
+            float radiusGui,
+            int ringArgb,
+            float strokePhysPx
+    ) {
+        if (((ringArgb >>> 24) & 0xFF) == 0
+                || !Float.isFinite(x) || !Float.isFinite(y)
+                || !Float.isFinite(w) || !Float.isFinite(h)
+                || w <= 0.0F || h <= 0.0F) {
+            return;
+        }
+        float safeRadius = Float.isFinite(radiusGui) ? Math.max(0.0F, radiusGui) : 0.0F;
+        float outset = 1.5F;
+        drawRoundedRect(
+                x - outset,
+                y - outset,
+                w + outset * 2.0F,
+                h + outset * 2.0F,
+                safeRadius + outset,
+                0x00000000,
+                ringArgb,
+                Math.max(1.0F, strokePhysPx)
+        );
+    }
+
+    /**
+     * Séparateur hairline net 1px physique (horizontal ou vertical).
+     */
+    public static void drawHairlineDivider(float x, float y, float length, boolean vertical, int colorArgb) {
+        if (((colorArgb >>> 24) & 0xFF) == 0
+                || !Float.isFinite(x) || !Float.isFinite(y)
+                || !Float.isFinite(length) || length <= 0.0F) {
+            return;
+        }
+        float thickness = Math.max(0.65F, 1.0F / Math.max(1.0F, cachedScaleFactor));
+        if (vertical) {
+            drawRoundedRect(x, y, thickness, length, 0.0F, colorArgb, 0, 0.0F);
+        } else {
+            drawRoundedRect(x, y, length, thickness, 0.0F, colorArgb, 0, 0.0F);
+        }
+    }
+
+    /**
+     * Badge pilule arrondi complet avec bordure hairline 1px optionnelle.
+     */
+    public static void drawPillBadge(
+            float x,
+            float y,
+            float w,
+            float h,
+            int fillArgb,
+            int borderArgb,
+            float alphaFactor
+    ) {
+        float a = clamp01(alphaFactor);
+        if (a <= 0.004F || !Float.isFinite(w) || !Float.isFinite(h) || w <= 0.0F || h <= 0.0F) {
+            return;
+        }
+        float radius = h * 0.5F;
+        float borderPx = ((borderArgb >>> 24) & 0xFF) != 0 ? 1.0F : 0.0F;
+        drawRoundedRect(x, y, w, h, radius, mulAlpha(fillArgb, a), mulAlpha(borderArgb, a), borderPx);
+    }
+
+    /**
+     * Piste segmentée (tabs / sélecteur multi-choix) avec curseur actif animable ({@code activePos} dans {@code [0, segmentCount-1]}).
+     */
+    public static void drawSegmentedTrack(
+            float x,
+            float y,
+            float w,
+            float h,
+            float radiusGui,
+            int segmentCount,
+            float activePos,
+            boolean accentActive,
+            UiThemePalette theme,
+            float alphaFactor
+    ) {
+        float a = clamp01(alphaFactor);
+        if (a <= 0.004F || segmentCount <= 0
+                || !Float.isFinite(w) || !Float.isFinite(h)
+                || w <= 4.0F || h <= 4.0F) {
+            return;
+        }
+        UiThemePalette pal = theme != null ? theme : UiThemePalette.current();
+        float pad = 2.0F;
+        float innerW = Math.max(1.0F, w - pad * 2.0F);
+        float innerH = Math.max(1.0F, h - pad * 2.0F);
+        float segW = innerW / (float) segmentCount;
+        float pos = clamp(activePos, 0.0F, (float) (segmentCount - 1));
+        float thumbX = x + pad + segW * pos;
+        float thumbY = y + pad;
+        float thumbR = Math.max(0.0F, Math.min(radiusGui - 1.5F, innerH * 0.5F));
+
+        int trackFill = pal.light ? pal.pillBg : pal.inputBg;
+        int thumbFill = accentActive ? pal.pillBgActive : pal.cardBgActive;
+        int thumbBorder = accentActive ? 0 : pal.cardBorderHover;
+
+        boolean autoFlush = !batchActive;
+        if (autoFlush) {
+            beginBatch();
+        }
+        try {
+            drawRoundedRect(x, y, w, h, radiusGui, mulAlpha(trackFill, a), mulAlpha(pal.cardBorder, a), 1.0F);
+            drawRoundedRect(
+                    thumbX, thumbY, segW, innerH, thumbR,
+                    mulAlpha(thumbFill, a),
+                    mulAlpha(thumbBorder, a),
+                    accentActive ? 0.0F : 1.0F
+            );
+            if (!accentActive) {
+                drawTopHighlight(thumbX, thumbY, segW, thumbR, mulAlpha(pal.innerHighlight, a));
+            }
         } finally {
             if (autoFlush) {
                 endBatch();
@@ -973,10 +1412,20 @@ public final class NanoUiRenderer {
                 mulAlpha(borderCol, alphaFactor),
                 1.0F
         );
-        float knobR = Math.max(2.0F, h * 0.34F);
+        float knobR = Math.max(2.0F, h * 0.36F);
         float pad = h * 0.5F;
         float knobCx = (x + pad) + (w - pad * 2.0F) * t;
-        drawCircle(knobCx, y + h * 0.5F, knobR, mulAlpha(knobCol, alphaFactor));
+        float knobCy = y + h * 0.5F;
+        drawCircle(knobCx, knobCy, knobR, mulAlpha(knobCol, alphaFactor));
+        if (pal.light) {
+            drawRing(
+                    knobCx,
+                    knobCy,
+                    knobR,
+                    0.85F,
+                    mulAlpha(pal.cardBorderHover, alphaFactor * (1.0F - t * 0.45F))
+            );
+        }
     }
 
     public static void drawSlider(float x, float y, float w, float fraction, int accentArgb, boolean hovered) {
@@ -985,25 +1434,28 @@ public final class NanoUiRenderer {
         }
         UiThemePalette pal = UiThemePalette.current();
         float clamped = clamp01(fraction);
-        float trackH = 5.0F;
+        float trackH = 4.0F;
+        float trackY = y + 0.5F;
         int alpha = (accentArgb >>> 24) & 0xFF;
         float alphaFactor = alpha / 255.0F;
         drawRoundedRect(
-                x, y, w, trackH, trackH * 0.5F,
+                x, trackY, w, trackH, trackH * 0.5F,
                 mulAlpha(pal.toggleTrackOff, alphaFactor),
                 mulAlpha(hovered ? pal.cardBorderHover : pal.cardBorder, alphaFactor),
                 1.0F
         );
         float fillW = Math.min(w, Math.max(trackH, w * clamped));
         if (clamped > 0.005F) {
-            drawRoundedRect(x, y, fillW, trackH, trackH * 0.5F, accentArgb, 0, 0.0F);
+            drawRoundedRect(x, trackY, fillW, trackH, trackH * 0.5F, accentArgb, 0, 0.0F);
         }
         float knobX = x + w * clamped;
-        float knobY = y + trackH * 0.5F;
+        float knobY = trackY + trackH * 0.5F;
+        float knobR = hovered ? 5.4F : 4.6F;
+        drawCircle(knobX, knobY + 0.7F, knobR + 0.6F, mulAlpha(pal.shadowColor, alphaFactor * (pal.light ? 0.55F : 0.42F)));
         int outerKnob = pal.light ? pal.shellBg : pal.textPrimary;
-        drawCircle(knobX, knobY, hovered ? 6.2F : 5.4F, mulAlpha(outerKnob, alphaFactor));
-        drawRing(knobX, knobY, hovered ? 6.2F : 5.4F, 1.1F, mulAlpha(pal.cardBorderHover, alphaFactor));
-        drawCircle(knobX, knobY, hovered ? 2.8F : 2.3F, accentArgb);
+        int ringCol = hovered ? accentArgb : pal.cardBorderHover;
+        drawCircle(knobX, knobY, knobR, mulAlpha(outerKnob, alphaFactor));
+        drawRing(knobX, knobY, knobR, 1.0F, mulAlpha(ringCol, alphaFactor));
     }
 
     private static final ResourceLocation MASH_MARK_TEX =
@@ -1084,23 +1536,90 @@ public final class NanoUiRenderer {
     }
 
     /**
-     * Icône vectorielle Play (triangle orienté à droite, anti-aliasé SDF, zéro police Unicode).
+     * Icône vectorielle Play (triangle net à 3 arêtes SDF + cœur plein, zéro crénelage ni police Unicode).
      */
     public static void drawPlayIcon(float cx, float cy, float size, int argb) {
         if (((argb >>> 24) & 0xFF) == 0 || size <= 0.0F) {
             return;
         }
-        float x0 = cx - size * 0.34F;
-        float x1 = cx + size * 0.44F;
-        float maxHalfH = size * 0.45F;
-        int slices = 10;
-        float bw = ((x1 - x0) / slices) * 1.68F;
-        for (int i = 0; i < slices; i++) {
-            float t = i / (float) (slices - 1);
-            float sx = x0 + (x1 - x0) * t;
-            float halfH = Math.max(0.70F, maxHalfH * (1.0F - t * 0.88F));
-            float r = Math.min(bw * 0.5F, halfH);
-            drawRoundedRect(sx - bw * 0.5F, cy - halfH, bw, halfH * 2.0F, r, argb, 0, 0.0F);
+        float stroke = Math.max(1.35F, size * 0.16F);
+        float xLeft = cx - size * 0.28F;
+        float xTip = cx + size * 0.36F;
+        float yHalf = size * 0.36F;
+        // 3 arêtes SDF propres + cœur rempli (4 quads au total au lieu de 10 tranches)
+        drawLine(xLeft, cy - yHalf, xLeft, cy + yHalf, stroke, argb);
+        drawLine(xLeft, cy - yHalf, xTip, cy, stroke, argb);
+        drawLine(xLeft, cy + yHalf, xTip, cy, stroke, argb);
+        drawLine(xLeft + stroke * 0.42F, cy, xTip - stroke * 0.45F, cy, Math.max(1.5F, yHalf * 0.88F), argb);
+    }
+
+    /**
+     * Icône vectorielle Chevron bas (popover de thème / déroulant).
+     */
+    public static void drawChevronDownIcon(float cx, float cy, float size, int argb) {
+        if (((argb >>> 24) & 0xFF) == 0 || size <= 0.0F) {
+            return;
+        }
+        float hw = size * 0.34F;
+        float hh = size * 0.18F;
+        float stroke = Math.max(1.15F, size * 0.14F);
+        drawLine(cx - hw, cy - hh, cx, cy + hh, stroke, argb);
+        drawLine(cx, cy + hh, cx + hw, cy - hh, stroke, argb);
+    }
+
+    /**
+     * Icône vectorielle Réinitialiser (flèche circulaire anti-horaire SDF).
+     */
+    public static void drawResetIcon(float cx, float cy, float size, int argb) {
+        if (((argb >>> 24) & 0xFF) == 0 || size <= 0.0F) {
+            return;
+        }
+        float sf = Math.max(1.0F, cachedScaleFactor);
+        float stroke = Math.max(1.15F, size * 0.12F);
+        float r = size * 0.34F;
+        drawRing(cx, cy, r, stroke * sf, argb);
+        // Pointe de flèche en haut-gauche
+        float tipX = cx - r * 0.78F;
+        float tipY = cy - r * 0.62F;
+        drawLine(tipX, tipY, tipX - size * 0.16F, tipY + size * 0.18F, stroke, argb);
+        drawLine(tipX, tipY, tipX + size * 0.20F, tipY + size * 0.08F, stroke, argb);
+    }
+
+    /**
+     * Icône vectorielle Dossier arrondi SDF (navigateur Resource Packs, parent ou sous-dossier).
+     */
+    public static void drawFolderIcon(
+            float cx,
+            float cy,
+            float size,
+            boolean parent,
+            int tabArgb,
+            int bodyArgb,
+            int accentArgb
+    ) {
+        if (size <= 0.0F) {
+            return;
+        }
+        float w = size * 0.78F;
+        float h = size * 0.56F;
+        float left = cx - w * 0.5F;
+        float top = cy - h * 0.5F;
+        float tabW = w * 0.44F;
+        float tabH = Math.max(2.0F, h * 0.24F);
+        // Onglet supérieur du dossier
+        drawRoundedRect(left, top - tabH * 0.45F, tabW, tabH + 1.5F, 1.5F, tabArgb, 0, 0.0F);
+        // Corps principal du dossier
+        drawRoundedRect(left, top + tabH * 0.30F, w, h - tabH * 0.30F, 2.0F, bodyArgb, 0, 0.0F);
+        // Panneau avant / flèche retour parent
+        if (parent) {
+            float ay = cy + h * 0.06F;
+            float aw = size * 0.14F;
+            float stroke = Math.max(1.1F, size * 0.08F);
+            drawLine(cx - aw, ay + aw * 0.35F, cx, ay - aw * 0.65F, stroke, accentArgb);
+            drawLine(cx, ay - aw * 0.65F, cx + aw, ay + aw * 0.35F, stroke, accentArgb);
+            drawLine(cx, ay - aw * 0.55F, cx, ay + aw * 0.95F, stroke, accentArgb);
+        } else {
+            drawTopHighlight(left, top + tabH * 0.30F, w, 2.0F, accentArgb);
         }
     }
 

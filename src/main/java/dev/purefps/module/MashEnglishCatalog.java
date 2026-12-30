@@ -223,11 +223,13 @@ public final class MashEnglishCatalog {
         // =====================================================================
         // 7. SETTING NAMES (FR -> EN)
         // =====================================================================
+        putSettingName("Style global", "Use Global Style");
         putSettingName("Échelle", "Scale");
         putSettingName("Arrière-plan", "Background");
         putSettingName("Opacité du fond", "Background Opacity");
         putSettingName("Arrondi", "Corner Radius");
         putSettingName("Bordure", "Border");
+        putSettingName("Épaisseur bordure", "Border Width");
         putSettingName("Ombre du texte", "Text Shadow");
         putSettingName("Couleur du texte", "Text Color");
         putSettingName("Couleur d'accent", "Accent Color");
@@ -439,11 +441,13 @@ public final class MashEnglishCatalog {
         // =====================================================================
         // 8. SETTING DESCRIPTIONS (FR -> EN)
         // =====================================================================
+        putSettingDesc("Utilise les paramètres visuels globaux du HUD", "Inherits the global HUD visual style settings");
         putSettingDesc("Taille de l'élément à l'écran", "Widget size multiplier on screen");
         putSettingDesc("Fond sombre derrière le texte", "Dark card background behind text");
         putSettingDesc("Transparence du fond", "Background card opacity");
         putSettingDesc("Rayon des angles", "Card corner rounding radius");
         putSettingDesc("Contour fin autour du widget", "Thin border outline around the widget");
+        putSettingDesc("Largeur du contour autour du widget", "Border stroke width around the widget");
         putSettingDesc("Ombre portée sous les caractères", "Drop shadow under text characters");
         putSettingDesc("Couleur principale ou mode Chroma", "Primary color or rainbow Chroma mode");
         putSettingDesc("Couleur des repères du widget", "Widget accent indicator color");

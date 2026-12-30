@@ -20,6 +20,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import paulscode.sound.SoundSystem;
@@ -33,12 +34,14 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * Pipeline audio temps réel pour Minecraft 1.8.9 (MashClient 4.4.6) :
- * 1. Configure OpenAL Soft (WASAPI mmdevapi, tampons courts ~20 ms au lieu de ~93-180 ms) AVANT AL.create().
- * 2. Monte le plafond Paulscode de 28 à 64 canaux normaux (+ 8 streaming) pour éliminer les coupures/retards en PvP.
- * 3. Élève la priorité du CommandThread Paulscode à MAX_PRIORITY - 1 et pré-décode progressivement les sons
- *    clés de combat/pas/blocs/explosions dans ALBufferMap afin d'éliminer les gels CodecJOrbis au premier impact.
- * 4. Filtre les mises à jour redondantes de listener et plafonne les rafales d'un même son par tick (wld_sound_limiter).
+ * Pipeline audio temps réel sécurisé pour Minecraft 1.8.9 :
+ * 1. Configure OpenAL Soft (WASAPI mmdevapi stable 4x512, sélection de périphérique avant AL.create()).
+ * 2. Sérialise et coalesce les chargements Sound Library Loader (zéro IllegalStateException OpenAL).
+ * 3. Monte le plafond Paulscode de 28 à 64 canaux normaux (+ 8 streaming) et pré-décode les OGG critiques.
+ * 4. Throttle setListener() au plafond dur 60 Hz (16 ms) en mouvement/rotation continu (bypass
+ *    immédiat uniquement sur téléportation > 8.0 blocs, court-circuit immédiat immobile) pour
+ *    éliminer les 1 500–3 000 locks/s sur THREAD_SYNC + CommandQueue en vol.
+ * 5. Limite les rafales via horloge monotone (fonctionne en pause) et synchronise Master Volume partout.
  */
 @Mixin(SoundManager.class)
 public abstract class MixinSoundManager {
@@ -67,6 +70,11 @@ public abstract class MixinSoundManager {
     };
 
     @Unique
+    private static final long PUREFPS_LISTENER_MIN_INTERVAL_NS = 16_000_000L; // Plafond dur 60 Hz (16 ms)
+    @Unique
+    private static final float PUREFPS_LISTENER_TELEPORT_POS_SQ = 8.0F * 8.0F; // Bypass immédiat uniquement sur téléportation > 8.0 blocs
+
+    @Unique
     private static volatile Field purefps$sndSystemField;
     @Unique
     private static volatile boolean purefps$sndSystemFieldResolved = false;
@@ -74,6 +82,10 @@ public abstract class MixinSoundManager {
     @Shadow
     @Final
     public SoundHandler sndHandler;
+
+    @Shadow
+    @Final
+    private GameSettings options;
 
     @Shadow
     private boolean loaded;
@@ -105,6 +117,8 @@ public abstract class MixinSoundManager {
     @Unique
     private float purefps$lastListPitch;
     @Unique
+    private long purefps$lastListenerUpdateNs = 0L;
+    @Unique
     private float purefps$lastSyncedMasterVol = -1.0F;
 
     @Inject(method = "<init>", at = @At("RETURN"))
@@ -112,42 +126,122 @@ public abstract class MixinSoundManager {
         Minecraft mc = Minecraft.getMinecraft();
         LowLatencyAudioConfigurator.applyBeforeOpenALInit(mc != null ? mc.mcDataDir : null);
         purefps$applyChannelLimits();
+        LowLatencyAudioConfigurator.installDeviceAwareOpenALLibrary();
         purefps$syncMasterVolumeFrom(settings);
     }
 
-    @Inject(method = "loadSoundSystem", at = @At("HEAD"))
+    @Inject(method = "reloadSoundSystem", at = @At("HEAD"), cancellable = true)
+    private void purefps$serializeReloadSoundSystemHead(CallbackInfo ci) {
+        if (LowLatencyAudioConfigurator.tryDeferOverlappingReload((SoundManager) (Object) this)) {
+            ci.cancel();
+            return;
+        }
+        dev.purefps.core.FastResourcePackReload.setOpenAlLoaded(false);
+        MashAudioEngine.setOpenALReloading(true);
+    }
+
+    @Inject(method = "loadSoundSystem", at = @At("HEAD"), cancellable = true)
     private void purefps$onLoadSoundSystemHead(CallbackInfo ci) {
+        if (LowLatencyAudioConfigurator.isLoaderThreadRunning()) {
+            ci.cancel();
+            return;
+        }
         Minecraft mc = Minecraft.getMinecraft();
         LowLatencyAudioConfigurator.applyBeforeOpenALInit(mc != null ? mc.mcDataDir : null);
         purefps$applyChannelLimits();
+        LowLatencyAudioConfigurator.installDeviceAwareOpenALLibrary();
+        MashAudioEngine.setOpenALReloading(true);
         this.purefps$engineTuned = false;
         this.purefps$hasLastListener = false;
+        this.purefps$lastListenerUpdateNs = 0L;
         this.purefps$lastSyncedMasterVol = -1.0F;
         this.purefps$prewarmQueue.clear();
+    }
+
+    @Redirect(
+            method = "loadSoundSystem",
+            at = @At(value = "INVOKE", target = "Ljava/lang/Thread;start()V", remap = false)
+    )
+    private void purefps$startSerializedLoaderThread(Thread loaderThread) {
+        LowLatencyAudioConfigurator.startSerializedSoundLoader(
+                (SoundManager) (Object) this,
+                loaderThread,
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        purefps$onSerializedLoaderFinished();
+                    }
+                }
+        );
+    }
+
+    @Inject(method = "loadSoundSystem", at = @At("RETURN"))
+    private void purefps$onLoadSoundSystemReturn(CallbackInfo ci) {
+        if (!LowLatencyAudioConfigurator.isLoaderThreadRunning()) {
+            LowLatencyAudioConfigurator.clearReloadInProgressIfIdle();
+            if (this.loaded) {
+                purefps$onSerializedLoaderFinished();
+            }
+        }
     }
 
     @Inject(method = "unloadSoundSystem", at = @At("HEAD"))
     private void purefps$onUnloadSoundSystemHead(CallbackInfo ci) {
         dev.purefps.core.FastResourcePackReload.setOpenAlLoaded(false);
+        MashAudioEngine.setOpenALReloading(true);
+        LowLatencyAudioConfigurator.awaitInFlightLoadBeforeUnload(2500L);
         MashAudioEngine.onOpenALUnloading();
         LowLatencyAudioConfigurator.resetLimiterState();
         this.purefps$engineTuned = false;
         this.purefps$hasLastListener = false;
+        this.purefps$lastListenerUpdateNs = 0L;
         this.purefps$lastSyncedMasterVol = -1.0F;
         this.purefps$prewarmQueue.clear();
+    }
+
+    @Inject(method = "unloadSoundSystem", at = @At("RETURN"))
+    private void purefps$onUnloadSoundSystemReturn(CallbackInfo ci) {
+        if (!this.loaded && !LowLatencyAudioConfigurator.isLoaderThreadRunning()) {
+            LowLatencyAudioConfigurator.destroyDanglingOpenALIfNotLoaded(false);
+        }
+    }
+
+    @Inject(method = "setSoundCategoryVolume", at = @At("HEAD"))
+    private void purefps$syncMasterCategoryVolumeHead(SoundCategory category, float volume, CallbackInfo ci) {
+        if (category == SoundCategory.MASTER) {
+            purefps$applyMasterVolumeValue(volume);
+        }
+    }
+
+    @Inject(method = "setSoundCategoryVolume", at = @At("RETURN"))
+    private void purefps$preserveUnfocusedMuteAfterMasterChange(SoundCategory category, float volume, CallbackInfo ci) {
+        if (category == SoundCategory.MASTER && LowLatencyAudioConfigurator.isUnfocusedMuted()) {
+            LowLatencyAudioConfigurator.reapplyUnfocusedGainIfNeeded();
+        }
     }
 
     @Inject(method = "updateAllSounds", at = @At("HEAD"))
     private void purefps$onUpdateAllSoundsHead(CallbackInfo ci) {
         purefps$syncMasterVolume();
+        LowLatencyAudioConfigurator.pumpPendingReloadIfReady(Minecraft.getMinecraft());
         LowLatencyAudioConfigurator.onSoundTick(this.playTime + 1);
-        dev.purefps.core.FastResourcePackReload.setOpenAlLoaded(this.loaded);
-        if (!this.loaded) {
+        boolean ready = this.loaded && !LowLatencyAudioConfigurator.isReloadInProgress();
+        dev.purefps.core.FastResourcePackReload.setOpenAlLoaded(ready);
+        if (!ready) {
             return;
+        }
+        if (!MashAudioEngine.isSoundSystemLoaded() && !LowLatencyAudioConfigurator.hasPendingReload()) {
+            try {
+                if (org.lwjgl.openal.AL.isCreated() && org.lwjgl.openal.AL.getContext() != null) {
+                    MashAudioEngine.setSoundSystemLoaded(true);
+                }
+            } catch (Exception | LinkageError ignored) {
+            }
         }
         if (!this.purefps$engineTuned) {
             this.purefps$engineTuned = true;
             LowLatencyAudioConfigurator.ensureOpenALBoundToConfiguredDevice();
+            LowLatencyAudioConfigurator.reapplyUnfocusedGainIfNeeded();
             SoundSystem sys = purefps$resolveSoundSystem();
             purefps$boostPaulscodeThreadPriority(sys);
             MashAudioEngine.migrateToOpenALIfReady();
@@ -187,7 +281,8 @@ public abstract class MixinSoundManager {
             return;
         }
         boolean repeating = sound.canRepeat() && sound.getRepeatDelay() == 0;
-        if (!LowLatencyAudioConfigurator.shouldAllowGameSound(this.playTime, loc.toString(), repeating)) {
+        // Horloge monotone (System.nanoTime()) : ne gèle jamais lorsque le jeu est en pause
+        if (!LowLatencyAudioConfigurator.shouldAllowGameSoundMonotonic(loc.toString(), repeating)) {
             ci.cancel();
         }
     }
@@ -230,7 +325,16 @@ public abstract class MixinSoundManager {
 
     @Inject(method = "setListener", at = @At("HEAD"), cancellable = true)
     private void purefps$skipRedundantListenerQueueSpam(EntityPlayer player, float partialTicks, CallbackInfo ci) {
+        // Synchronisation Master Volume + pompe reload même lorsque le jeu est en pause (zéro allocation)
+        purefps$syncMasterVolume();
+        if (LowLatencyAudioConfigurator.hasPendingReload()) {
+            LowLatencyAudioConfigurator.pumpPendingReloadIfReady(Minecraft.getMinecraft());
+        }
         if (!this.loaded || player == null || !PureFPSConfig.enabled) {
+            return;
+        }
+        if (LowLatencyAudioConfigurator.isReloadInProgress()) {
+            ci.cancel();
             return;
         }
         float pitch = player.prevRotationPitch + (player.rotationPitch - player.prevRotationPitch) * partialTicks;
@@ -242,14 +346,38 @@ public abstract class MixinSoundManager {
             return;
         }
 
-        if (this.purefps$hasLastListener
-                && Math.abs(x - this.purefps$lastListX) < 1.0E-4F
-                && Math.abs(y - this.purefps$lastListY) < 1.0E-4F
-                && Math.abs(z - this.purefps$lastListZ) < 1.0E-4F
-                && Math.abs(yaw - this.purefps$lastListYaw) < 1.0E-3F
-                && Math.abs(pitch - this.purefps$lastListPitch) < 1.0E-3F) {
-            ci.cancel();
-            return;
+        if (this.purefps$hasLastListener) {
+            float dx = x - this.purefps$lastListX;
+            float dy = y - this.purefps$lastListY;
+            float dz = z - this.purefps$lastListZ;
+            float dyaw = Math.abs(yaw - this.purefps$lastListYaw);
+            float dpitch = Math.abs(pitch - this.purefps$lastListPitch);
+
+            // 1. Immobile : court-circuit immédiat sans lire System.nanoTime()
+            if (Math.abs(dx) < 1.0E-4F
+                    && Math.abs(dy) < 1.0E-4F
+                    && Math.abs(dz) < 1.0E-4F
+                    && dyaw < 1.0E-3F
+                    && dpitch < 1.0E-3F) {
+                ci.cancel();
+                return;
+            }
+
+            // 2. Plafond dur 60 Hz (16 ms) pendant le mouvement/rotation continu ;
+            //    bypass immédiat uniquement sur téléportation réelle (> 8.0 blocs : lobby/spawn).
+            float distSq = dx * dx + dy * dy + dz * dz;
+            boolean teleported = distSq > PUREFPS_LISTENER_TELEPORT_POS_SQ;
+            long nowNs = System.nanoTime();
+            if (!teleported) {
+                long elapsedNs = nowNs - this.purefps$lastListenerUpdateNs;
+                if (elapsedNs >= 0L && elapsedNs < PUREFPS_LISTENER_MIN_INTERVAL_NS) {
+                    ci.cancel();
+                    return;
+                }
+            }
+            this.purefps$lastListenerUpdateNs = nowNs;
+        } else {
+            this.purefps$lastListenerUpdateNs = System.nanoTime();
         }
 
         this.purefps$hasLastListener = true;
@@ -261,12 +389,38 @@ public abstract class MixinSoundManager {
     }
 
     @Unique
-    private void purefps$syncMasterVolume() {
-        Minecraft mc = Minecraft.getMinecraft();
-        if (mc == null || mc.gameSettings == null) {
-            return;
+    private void purefps$onSerializedLoaderFinished() {
+        boolean alReady = false;
+        try {
+            alReady = org.lwjgl.openal.AL.isCreated()
+                    && org.lwjgl.openal.AL.getContext() != null
+                    && org.lwjgl.openal.AL.getDevice() != null;
+        } catch (Exception | LinkageError ignored) {
         }
-        purefps$syncMasterVolumeFrom(mc.gameSettings);
+        if (this.loaded && alReady) {
+            LowLatencyAudioConfigurator.clearAudioErrorFlag();
+            purefps$syncMasterVolumeFrom(this.options);
+            LowLatencyAudioConfigurator.reapplyUnfocusedGainIfNeeded();
+            dev.purefps.core.FastResourcePackReload.setOpenAlLoaded(true);
+            if (!LowLatencyAudioConfigurator.hasPendingReload()) {
+                MashAudioEngine.setSoundSystemLoaded(true);
+            }
+        } else {
+            LowLatencyAudioConfigurator.markAudioErrorDetected();
+            dev.purefps.core.FastResourcePackReload.setOpenAlLoaded(false);
+            MashAudioEngine.setSoundSystemLoaded(false);
+            MashAudioEngine.setOpenALReloading(false);
+        }
+    }
+
+    @Unique
+    private void purefps$syncMasterVolume() {
+        GameSettings gs = this.options;
+        if (gs == null) {
+            Minecraft mc = Minecraft.getMinecraft();
+            gs = mc != null ? mc.gameSettings : null;
+        }
+        purefps$syncMasterVolumeFrom(gs);
     }
 
     @Unique
@@ -274,10 +428,16 @@ public abstract class MixinSoundManager {
         if (settings == null) {
             return;
         }
-        float masterVol = MashAudioEngine.clampVolume(settings.getSoundLevel(SoundCategory.MASTER));
+        purefps$applyMasterVolumeValue(settings.getSoundLevel(SoundCategory.MASTER));
+    }
+
+    @Unique
+    private void purefps$applyMasterVolumeValue(float rawMasterVol) {
+        float masterVol = MashAudioEngine.clampVolume(rawMasterVol);
         if (this.purefps$lastSyncedMasterVol < 0.0F
                 || Math.abs(masterVol - this.purefps$lastSyncedMasterVol) > 1.0E-4F) {
             this.purefps$lastSyncedMasterVol = masterVol;
+            LowLatencyAudioConfigurator.updateTargetMasterGain(masterVol);
             MashAudioEngine.setMasterVolume(masterVol);
         }
     }

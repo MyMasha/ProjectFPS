@@ -12,7 +12,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Évite la destruction et recréation complète d'OpenAL lors d'un changement de Resource Pack
- * lorsque les packs actifs ne modifient aucun fichier audio (.ogg / sounds.json).
+ * uniquement visuel, tout en autorisant un vrai rechargement OpenAL sur F3+T / F3+S, demande explicite
+ * ou contexte OpenAL non initialisé / en erreur.
  */
 @Mixin(SoundHandler.class)
 public class MixinSoundHandler {
@@ -23,7 +24,8 @@ public class MixinSoundHandler {
             FastResourcePackReload.resetState();
             return;
         }
-        if (FastResourcePackReload.shouldSkipSoundReload(Minecraft.getMinecraft())) {
+        Minecraft mc = Minecraft.getMinecraft();
+        if (FastResourcePackReload.shouldSkipSoundReload(mc)) {
             ci.cancel();
         }
     }

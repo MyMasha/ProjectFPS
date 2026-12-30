@@ -92,6 +92,86 @@ fn parse_json_i32(value: &serde_json::Value) -> Option<i32> {
     }
 }
 
+fn parse_json_f32(value: &serde_json::Value) -> Option<f32> {
+    value
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .map(|f| f as f32)
+}
+
+fn parse_json_argb_i32(value: &serde_json::Value) -> Option<i32> {
+    if let Some(n) = value.as_i64() {
+        if n >= i64::from(i32::MIN) && n <= i64::from(i32::MAX) {
+            return Some(n as i32);
+        }
+        if n >= 0 && n <= i64::from(u32::MAX) {
+            return Some((n as u32) as i32);
+        }
+        return Some(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+    }
+    if let Some(n) = value.as_u64() {
+        if n <= u64::from(u32::MAX) {
+            return Some((n as u32) as i32);
+        }
+        return Some(i32::MAX);
+    }
+    value.as_f64().filter(|f| f.is_finite()).map(|f| {
+        let r = f.round();
+        if r >= f64::from(i32::MIN) && r <= f64::from(i32::MAX) {
+            r as i32
+        } else if r >= 0.0 && r <= f64::from(u32::MAX) {
+            (r as u32) as i32
+        } else {
+            r.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+        }
+    })
+}
+
+pub fn sanitize_f32(val: f32, min: f32, max: f32, default: f32) -> f32 {
+    if !val.is_finite() {
+        return default;
+    }
+    let clamped = val.clamp(min, max);
+    if clamped == 0.0 {
+        0.0
+    } else {
+        clamped
+    }
+}
+
+fn format_prop_f32(val: f32, min: f32, max: f32, default: f32) -> String {
+    let clamped = sanitize_f32(val, min, max, default);
+    let rounded = (f64::from(clamped) * 100.0).round() / 100.0;
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    let mut s = format!("{rounded}");
+    if !s.contains('.') {
+        s.push_str(".0");
+    }
+    s
+}
+
+fn parse_prop_u32_clamped(raw: &str, min: u32, max: u32) -> Option<u32> {
+    let t = raw.trim();
+    if let Ok(n) = t.parse::<i64>() {
+        return Some(n.clamp(i64::from(min), i64::from(max)) as u32);
+    }
+    t.parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite())
+        .map(|f| f.round().clamp(f64::from(min), f64::from(max)) as u32)
+}
+
+fn parse_prop_argb_i32(raw: &str) -> Option<i32> {
+    let t = raw.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok().map(|v| v as i32);
+    }
+    if let Ok(v) = t.parse::<i32>() {
+        return Some(v);
+    }
+    t.parse::<u32>().ok().map(|v| v as i32)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PureProfile {
@@ -318,6 +398,43 @@ pub fn normalize_ui_theme(raw: &str) -> String {
     parse_ui_theme(raw).unwrap_or("carbon").to_owned()
 }
 
+/// Paliers matériels adaptatifs partagés entre le Launcher et le client Minecraft.
+pub const VALID_ADAPTIVE_PERFORMANCE_TIERS: [&str; 4] = ["auto", "low", "mid", "high"];
+
+pub fn default_adaptive_performance_tier() -> String {
+    "auto".to_owned()
+}
+
+/// Normalise un palier matériel adaptatif (`"auto"`, `"low"`, `"mid"`, `"high"` ; défaut `"auto"`).
+pub fn normalize_adaptive_performance_tier(raw: &str) -> String {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("low") {
+        "low".to_owned()
+    } else if t.eq_ignore_ascii_case("mid") || t.eq_ignore_ascii_case("medium") {
+        "mid".to_owned()
+    } else if t.eq_ignore_ascii_case("high") {
+        "high".to_owned()
+    } else {
+        "auto".to_owned()
+    }
+}
+
+fn default_global_hud_scale() -> f32 {
+    1.0
+}
+
+fn default_global_hud_bg_alpha() -> u32 {
+    80
+}
+
+fn default_global_hud_border_width() -> f32 {
+    1.0
+}
+
+fn default_global_hud_radius() -> f32 {
+    4.0
+}
+
 pub fn normalize_display_mode(raw: &str) -> String {
     let t = raw.trim();
     if t.eq_ignore_ascii_case("windowed") {
@@ -372,6 +489,9 @@ pub struct LauncherPrefs {
     /// Vrai dès que l'utilisateur a choisi lui-même son dossier de jeu : ce choix n'est plus jamais remplacé.
     #[serde(default)]
     pub game_dir_user_set: bool,
+    /// Active le module musique temps réel (détection Windows SMTC Spotify/Apple Music + paroles LRCLIB).
+    #[serde(default = "default_true")]
+    pub music_module_enabled: bool,
 }
 
 /// Detects and ranks all available 64-bit Java 8 installations on the machine,
@@ -547,6 +667,7 @@ impl Default for LauncherPrefs {
             display_mode: default_display_mode(),
             borderless_dwm_safe: true,
             game_dir_user_set: false,
+            music_module_enabled: true,
         }
     }
 }
@@ -628,6 +749,8 @@ pub struct PublicAccountView {
     pub username: String,
     pub uuid: String,
     pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skin_head_data_url: Option<String>,
 }
 
 impl From<&MicrosoftAccount> for PublicAccountView {
@@ -636,6 +759,7 @@ impl From<&MicrosoftAccount> for PublicAccountView {
             username: acc.username.clone(),
             uuid: acc.uuid.clone(),
             active: true,
+            skin_head_data_url: None,
         }
     }
 }
@@ -680,6 +804,7 @@ macro_rules! for_each_pure_setting {
         $cb! {
             ui_strings: [
                 (ui_theme, "uiTheme", normalize_ui_theme),
+                (adaptive_performance_tier, "adaptivePerformanceTier", normalize_adaptive_performance_tier),
             ],
             ui_bools: [
                 (custom_main_menu, "customMainMenu"),
@@ -696,6 +821,11 @@ macro_rules! for_each_pure_setting {
                 (hud_sprint_status, "hudSprintStatus"),
                 (hud_keystrokes, "hudKeystrokes"),
                 (hud_armor, "hudArmor"),
+                (hud_anti_overlap, "hudAntiOverlap"),
+                (global_hud_style_enabled, "globalHudStyleEnabled"),
+                (global_hud_bg, "globalHudBg"),
+                (global_hud_border, "globalHudBorder"),
+                (global_hud_shadow, "globalHudShadow"),
                 (toggle_sprint, "toggleSprint"),
                 (sprint_toggled_active, "sprintToggledActive"),
                 (zoom_enabled, "zoomEnabled"),
@@ -706,6 +836,20 @@ macro_rules! for_each_pure_setting {
                 (static_fov, "staticFov"),
                 (transparent_chat, "transparentChat"),
                 (transparent_nametags, "transparentNametags"),
+            ],
+            ui_u32s: [
+                (global_hud_bg_alpha, "globalHudBgAlpha", 0u32, 100u32),
+            ],
+            ui_argb_i32s: [
+                (global_hud_bg_color, "globalHudBgColor"),
+                (global_hud_border_color, "globalHudBorderColor"),
+                (global_hud_text_color, "globalHudTextColor"),
+                (global_hud_accent_color, "globalHudAccentColor"),
+            ],
+            ui_f32s: [
+                (global_hud_scale, "globalHudScale", 0.50f32, 2.00f32, 1.0f32),
+                (global_hud_border_width, "globalHudBorderWidth", 0.5f32, 3.0f32, 1.0f32),
+                (global_hud_radius, "globalHudRadius", 0.0f32, 12.0f32, 4.0f32),
             ],
             engine_bools: [
                 (enabled, "enabled"),
@@ -791,6 +935,36 @@ pub struct PureClientSettings {
     pub hud_sprint_status: bool,
     pub hud_keystrokes: bool,
     pub hud_armor: bool,
+    // Échelle globale HUD & Style Visuel Global partagé
+    #[serde(default = "default_global_hud_scale")]
+    pub global_hud_scale: f32,
+    #[serde(default = "default_true")]
+    pub hud_anti_overlap: bool,
+    #[serde(default)]
+    pub global_hud_style_enabled: bool,
+    #[serde(default = "default_true")]
+    pub global_hud_bg: bool,
+    #[serde(default = "default_global_hud_bg_alpha")]
+    pub global_hud_bg_alpha: u32,
+    #[serde(default)]
+    pub global_hud_bg_color: i32,
+    #[serde(default = "default_true")]
+    pub global_hud_border: bool,
+    #[serde(default)]
+    pub global_hud_border_color: i32,
+    #[serde(default = "default_global_hud_border_width")]
+    pub global_hud_border_width: f32,
+    #[serde(default = "default_global_hud_radius")]
+    pub global_hud_radius: f32,
+    #[serde(default = "default_true")]
+    pub global_hud_shadow: bool,
+    #[serde(default)]
+    pub global_hud_text_color: i32,
+    #[serde(default)]
+    pub global_hud_accent_color: i32,
+    // Profil matériel adaptatif Multi-PC
+    #[serde(default = "default_adaptive_performance_tier")]
+    pub adaptive_performance_tier: String,
     pub toggle_sprint: bool,
     pub sprint_toggled_active: bool,
     pub zoom_enabled: bool,
@@ -896,6 +1070,20 @@ impl Default for PureClientSettings {
             hud_sprint_status: true,
             hud_keystrokes: false,
             hud_armor: true,
+            global_hud_scale: default_global_hud_scale(),
+            hud_anti_overlap: true,
+            global_hud_style_enabled: false,
+            global_hud_bg: true,
+            global_hud_bg_alpha: default_global_hud_bg_alpha(),
+            global_hud_bg_color: 0,
+            global_hud_border: true,
+            global_hud_border_color: 0,
+            global_hud_border_width: default_global_hud_border_width(),
+            global_hud_radius: default_global_hud_radius(),
+            global_hud_shadow: true,
+            global_hud_text_color: 0,
+            global_hud_accent_color: 0,
+            adaptive_performance_tier: default_adaptive_performance_tier(),
             toggle_sprint: true,
             sprint_toggled_active: true,
             zoom_enabled: true,
@@ -961,12 +1149,17 @@ macro_rules! impl_pure_settings_generated {
     (
         ui_strings: [$(($us_field:ident, $us_prop:literal, $us_norm:ident)),* $(,)?],
         ui_bools: [$(($ub_field:ident, $ub_prop:literal)),* $(,)?],
+        ui_u32s: [$(($uu_field:ident, $uu_prop:literal, $uu_min:expr, $uu_max:expr)),* $(,)?],
+        ui_argb_i32s: [$(($uc_field:ident, $uc_prop:literal)),* $(,)?],
+        ui_f32s: [$(($uf_field:ident, $uf_prop:literal, $uf_min:expr, $uf_max:expr, $uf_def:expr)),* $(,)?],
         engine_bools: [$(($eb_field:ident, $eb_prop:literal)),* $(,)?],
         engine_ints: [$(($ei_field:ident, $ei_prop:literal, $ei_min:expr, $ei_max:expr)),* $(,)?],
     ) => {
         impl PureClientSettings {
             pub fn sanitize_bounds(&mut self) {
                 $(self.$ei_field = self.$ei_field.clamp($ei_min, $ei_max);)*
+                $(self.$uu_field = self.$uu_field.clamp($uu_min, $uu_max);)*
+                $(self.$uf_field = sanitize_f32(self.$uf_field, $uf_min, $uf_max, $uf_def);)*
                 $(self.$us_field = $us_norm(&self.$us_field);)*
                 self.language = normalize_language(&self.language);
                 self.display_mode = normalize_display_mode(&self.display_mode);
@@ -1008,6 +1201,27 @@ macro_rules! impl_pure_settings_generated {
                         }
                     )*
                     $(
+                        stringify!($uu_field) => {
+                            let Some(n) = parse_json_i32(value) else { return false; };
+                            self.$uu_field = n.clamp($uu_min as i32, $uu_max as i32) as u32;
+                            true
+                        }
+                    )*
+                    $(
+                        stringify!($uc_field) => {
+                            let Some(n) = parse_json_argb_i32(value) else { return false; };
+                            self.$uc_field = n;
+                            true
+                        }
+                    )*
+                    $(
+                        stringify!($uf_field) => {
+                            let Some(v) = parse_json_f32(value) else { return false; };
+                            self.$uf_field = sanitize_f32(v, $uf_min, $uf_max, $uf_def);
+                            true
+                        }
+                    )*
+                    $(
                         stringify!($eb_field) => {
                             let Some(b) = value.as_bool() else { return false; };
                             self.$eb_field = b;
@@ -1045,6 +1259,21 @@ macro_rules! impl_pure_settings_generated {
                     }
                 )*
                 $(
+                    if let Some(n) = map.get($uu_prop).and_then(|v| parse_prop_u32_clamped(v, $uu_min, $uu_max)) {
+                        self.$uu_field = n;
+                    }
+                )*
+                $(
+                    if let Some(n) = map.get($uc_prop).and_then(|v| parse_prop_argb_i32(v)) {
+                        self.$uc_field = n;
+                    }
+                )*
+                $(
+                    if let Some(v) = map.get($uf_prop).and_then(|raw| raw.trim().parse::<f32>().ok()) {
+                        self.$uf_field = sanitize_f32(v, $uf_min, $uf_max, $uf_def);
+                    }
+                )*
+                $(
                     if let Some(v) = map.get($eb_prop) {
                         self.$eb_field = v.eq_ignore_ascii_case("true");
                     }
@@ -1073,6 +1302,9 @@ macro_rules! impl_pure_settings_generated {
                 map.insert("displayMode", Cow::Owned(normalize_display_mode(&self.display_mode)));
                 $(map.insert($us_prop, Cow::Owned($us_norm(&self.$us_field)));)*
                 $(map.insert($ub_prop, b_str(self.$ub_field));)*
+                $(map.insert($uu_prop, Cow::Owned(self.$uu_field.clamp($uu_min, $uu_max).to_string()));)*
+                $(map.insert($uc_prop, Cow::Owned(self.$uc_field.to_string()));)*
+                $(map.insert($uf_prop, Cow::Owned(format_prop_f32(self.$uf_field, $uf_min, $uf_max, $uf_def)));)*
                 $(map.insert($eb_prop, b_str(self.$eb_field));)*
                 $(map.insert($ei_prop, Cow::Owned(self.$ei_field.clamp($ei_min, $ei_max).to_string()));)*
             }
@@ -1707,6 +1939,40 @@ define_module_bidirectional_sync! {
     ],
 }
 
+/// Active le style visuel global HUD et bascule `hud_use_global = true` sur tous les
+/// modules HUD fournis ainsi que sur toute entrée `hud_*` déjà présente dans `modules_json`.
+pub fn apply_global_hud_style_to_all_modules(
+    settings: &mut PureClientSettings,
+    modules_json: &mut serde_json::Value,
+    hud_mod_ids: &[&str],
+) -> usize {
+    settings.global_hud_style_enabled = true;
+    let Some(mods) = normalize_modules_root(modules_json) else {
+        return 0;
+    };
+    let mut target_ids: Vec<String> = mods
+        .keys()
+        .filter(|k| k.starts_with("hud_"))
+        .cloned()
+        .collect();
+    for &id in hud_mod_ids {
+        let trimmed = id.trim();
+        if trimmed.starts_with("hud_") && !target_ids.iter().any(|k| k == trimmed) {
+            target_ids.push(trimmed.to_owned());
+        }
+    }
+    let count = target_ids.len();
+    for mod_id in target_ids {
+        set_mod_setting_in_map(
+            mods,
+            &mod_id,
+            "hud_use_global",
+            serde_json::Value::Bool(true),
+        );
+    }
+    count
+}
+
 /// Sauvegarde `purefps.properties` PUIS `mashclient_modules.json` afin que l'horodatage de
 /// `mashclient_modules.json` soit toujours >= `purefps.properties` au chargement de `MashModules`.
 pub fn save_all_client_configs(
@@ -2206,6 +2472,7 @@ pub fn public_account_views(store: &AccountStore) -> Vec<PublicAccountView> {
             username: a.username.clone(),
             uuid: a.uuid.clone(),
             active: !active_id.is_empty() && uuids_equal(&a.uuid, active_id),
+            skin_head_data_url: None,
         })
         .collect()
 }
@@ -3017,6 +3284,22 @@ mod tests {
         assert_eq!(normalize_display_mode("invalid"), "borderless");
         assert_eq!(LauncherPrefs::default().display_mode, "borderless");
         assert!(LauncherPrefs::default().borderless_dwm_safe);
+        assert!(LauncherPrefs::default().music_module_enabled);
+
+        // Backward compatibility: legacy launcher.json without `music_module_enabled` defaults to `true`,
+        // and explicit `false` round-trips cleanly.
+        let mut prefs_val = serde_json::to_value(LauncherPrefs::default()).unwrap();
+        prefs_val.as_object_mut().unwrap().remove("music_module_enabled");
+        let legacy_loaded: LauncherPrefs = serde_json::from_value(prefs_val).unwrap();
+        assert!(legacy_loaded.music_module_enabled);
+
+        let disabled_prefs = LauncherPrefs {
+            music_module_enabled: false,
+            ..LauncherPrefs::default()
+        };
+        let disabled_json = serde_json::to_string(&disabled_prefs).unwrap();
+        let disabled_reloaded: LauncherPrefs = serde_json::from_str(&disabled_json).unwrap();
+        assert!(!disabled_reloaded.music_module_enabled);
 
         assert_eq!(sanitize_offline_username("  Steve_123  "), Some("Steve_123".to_owned()));
         assert_eq!(
@@ -3413,6 +3696,21 @@ mod tests {
         let catalog: serde_json::Value =
             serde_json::from_str(&UI_HTML[cat_start..cat_start + cat_line_end])
                 .expect("MASH_CATALOG must be valid JSON");
+        let hud_common = catalog["hudCommon"]
+            .as_array()
+            .expect("MASH_CATALOG.hudCommon must be an array");
+        let hud_common_ids: Vec<&str> = hud_common
+            .iter()
+            .filter_map(|entry| entry.get(1).and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(
+            hud_common_ids.contains(&"hud_use_global"),
+            "MASH_CATALOG.hudCommon missing hud_use_global"
+        );
+        assert!(
+            hud_common_ids.contains(&"hud_border_width"),
+            "MASH_CATALOG.hudCommon missing hud_border_width"
+        );
         let modules = catalog["modules"]
             .as_array()
             .expect("MASH_CATALOG.modules must be an array");
@@ -3503,5 +3801,242 @@ mod tests {
                 "ui.html still contains removed placebo module id: {legacy_id}"
             );
         }
+
+        // 6. Global HUD scale, global visual style & adaptive hardware tier controls wired in ui.html
+        for expected_key in [
+            "global_hud_scale",
+            "hud_anti_overlap",
+            "global_hud_style_enabled",
+            "global_hud_bg",
+            "global_hud_bg_alpha",
+            "global_hud_bg_color",
+            "global_hud_border",
+            "global_hud_border_color",
+            "global_hud_border_width",
+            "global_hud_radius",
+            "global_hud_shadow",
+            "global_hud_text_color",
+            "global_hud_accent_color",
+            "adaptive_performance_tier",
+            "apply_global_hud_style_all",
+        ] {
+            assert!(
+                UI_HTML.contains(expected_key),
+                "ui.html missing control wiring for {expected_key}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_global_hud_and_adaptive_tier_properties_roundtrip_and_clamping() {
+        let tmp = std::env::temp_dir().join("mashclient_global_hud_adaptive_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir_str = tmp.to_string_lossy().into_owned();
+
+        // 1. Exact defaults match purefps.properties contract
+        let def = PureClientSettings::default();
+        assert!((def.global_hud_scale - 1.0).abs() < 1e-5);
+        assert!(def.hud_anti_overlap);
+        assert!(!def.global_hud_style_enabled);
+        assert!(def.global_hud_bg);
+        assert_eq!(def.global_hud_bg_alpha, 80);
+        assert_eq!(def.global_hud_bg_color, 0);
+        assert!(def.global_hud_border);
+        assert_eq!(def.global_hud_border_color, 0);
+        assert!((def.global_hud_border_width - 1.0).abs() < 1e-5);
+        assert!((def.global_hud_radius - 4.0).abs() < 1e-5);
+        assert!(def.global_hud_shadow);
+        assert_eq!(def.global_hud_text_color, 0);
+        assert_eq!(def.global_hud_accent_color, 0);
+        assert_eq!(def.adaptive_performance_tier, "auto");
+
+        // 2. Round-trip write & read of all 14 keys in config/purefps.properties
+        let mut cfg = PureClientSettings {
+            global_hud_scale: 1.25,
+            hud_anti_overlap: false,
+            global_hud_style_enabled: true,
+            global_hud_bg: false,
+            global_hud_bg_alpha: 65,
+            global_hud_bg_color: -15_658_735, // 0xFF111111
+            global_hud_border: false,
+            global_hud_border_color: -1_523_366, // 0xFFE8C15A
+            global_hud_border_width: 2.5,
+            global_hud_radius: 7.5,
+            global_hud_shadow: false,
+            global_hud_text_color: -1, // 0xFFFFFFFF
+            global_hud_accent_color: -13_315_175, // 0xFF34D399
+            adaptive_performance_tier: "high".to_owned(),
+            ..PureClientSettings::default()
+        };
+
+        cfg.save_to_game_dir(&dir_str).unwrap();
+        let props_text =
+            std::fs::read_to_string(tmp.join("config").join("purefps.properties")).unwrap();
+        for expected_line in [
+            "globalHudScale=1.25",
+            "hudAntiOverlap=false",
+            "globalHudStyleEnabled=true",
+            "globalHudBg=false",
+            "globalHudBgAlpha=65",
+            "globalHudBgColor=-15658735",
+            "globalHudBorder=false",
+            "globalHudBorderColor=-1523366",
+            "globalHudBorderWidth=2.5",
+            "globalHudRadius=7.5",
+            "globalHudShadow=false",
+            "globalHudTextColor=-1",
+            "globalHudAccentColor=-13315175",
+            "adaptivePerformanceTier=high",
+        ] {
+            assert!(
+                props_text.contains(expected_line),
+                "purefps.properties missing '{expected_line}'\ncontent:\n{props_text}"
+            );
+        }
+
+        let reloaded = PureClientSettings::load_from_game_dir(&dir_str);
+        assert!((reloaded.global_hud_scale - 1.25).abs() < 1e-5);
+        assert!(!reloaded.hud_anti_overlap);
+        assert!(reloaded.global_hud_style_enabled);
+        assert!(!reloaded.global_hud_bg);
+        assert_eq!(reloaded.global_hud_bg_alpha, 65);
+        assert_eq!(reloaded.global_hud_bg_color, -15_658_735);
+        assert!(!reloaded.global_hud_border);
+        assert_eq!(reloaded.global_hud_border_color, -1_523_366);
+        assert!((reloaded.global_hud_border_width - 2.5).abs() < 1e-5);
+        assert!((reloaded.global_hud_radius - 7.5).abs() < 1e-5);
+        assert!(!reloaded.global_hud_shadow);
+        assert_eq!(reloaded.global_hud_text_color, -1);
+        assert_eq!(reloaded.global_hud_accent_color, -13_315_175);
+        assert_eq!(reloaded.adaptive_performance_tier, "high");
+
+        // 3. Strict clamping via set_field & purefps.properties on out-of-range / invalid values
+        let mut clamp_cfg = PureClientSettings::default();
+        assert!(!clamp_cfg.set_field("global_hud_scale", &serde_json::json!("bad")));
+        assert!(!clamp_cfg.set_field("global_hud_bg_alpha", &serde_json::json!("bad")));
+        assert!(!clamp_cfg.set_field("adaptive_performance_tier", &serde_json::json!(42)));
+
+        assert!(clamp_cfg.set_field("global_hud_scale", &serde_json::json!(5.0)));
+        assert!((clamp_cfg.global_hud_scale - 2.0).abs() < 1e-5);
+        assert!(clamp_cfg.set_field("global_hud_scale", &serde_json::json!(0.1)));
+        assert!((clamp_cfg.global_hud_scale - 0.5).abs() < 1e-5);
+
+        assert!(clamp_cfg.set_field("global_hud_bg_alpha", &serde_json::json!(250)));
+        assert_eq!(clamp_cfg.global_hud_bg_alpha, 100);
+        assert!(clamp_cfg.set_field("global_hud_bg_alpha", &serde_json::json!(-20)));
+        assert_eq!(clamp_cfg.global_hud_bg_alpha, 0);
+
+        assert!(clamp_cfg.set_field("global_hud_border_width", &serde_json::json!(9.0)));
+        assert!((clamp_cfg.global_hud_border_width - 3.0).abs() < 1e-5);
+        assert!(clamp_cfg.set_field("global_hud_border_width", &serde_json::json!(0.0)));
+        assert!((clamp_cfg.global_hud_border_width - 0.5).abs() < 1e-5);
+
+        assert!(clamp_cfg.set_field("global_hud_radius", &serde_json::json!(99.0)));
+        assert!((clamp_cfg.global_hud_radius - 12.0).abs() < 1e-5);
+        assert!(clamp_cfg.set_field("global_hud_radius", &serde_json::json!(-5.0)));
+        assert!((clamp_cfg.global_hud_radius - 0.0).abs() < 1e-5);
+
+        assert!(clamp_cfg.set_field("adaptive_performance_tier", &serde_json::json!("LOW")));
+        assert_eq!(clamp_cfg.adaptive_performance_tier, "low");
+        assert!(clamp_cfg.set_field("adaptive_performance_tier", &serde_json::json!("mid")));
+        assert_eq!(clamp_cfg.adaptive_performance_tier, "mid");
+        assert!(clamp_cfg.set_field("adaptive_performance_tier", &serde_json::json!("ultra")));
+        assert_eq!(clamp_cfg.adaptive_performance_tier, "auto");
+        // HUD appearance & adaptive tier edits must not clobber active profile
+        assert_eq!(clamp_cfg.active_profile, PureProfile::Balanced);
+
+        // Unsigned 32-bit ARGB input from JSON converts losslessly to signed i32
+        assert!(clamp_cfg.set_field("global_hud_accent_color", &serde_json::json!(0xFF34_D399u32)));
+        assert_eq!(clamp_cfg.global_hud_accent_color, 0xFF34_D399u32 as i32);
+
+        // Disk out-of-range + NaN + hex ARGB clamping
+        std::fs::write(
+            tmp.join("config").join("purefps.properties"),
+            "globalHudScale=9.5\n\
+             globalHudBgAlpha=-15\n\
+             globalHudBorderWidth=0.1\n\
+             globalHudRadius=42.0\n\
+             globalHudBgColor=0xCC111114\n\
+             adaptivePerformanceTier=unknown_tier\n",
+        )
+        .unwrap();
+        let disk_clamped = PureClientSettings::load_from_game_dir(&dir_str);
+        assert!((disk_clamped.global_hud_scale - 2.0).abs() < 1e-5);
+        assert_eq!(disk_clamped.global_hud_bg_alpha, 0);
+        assert!((disk_clamped.global_hud_border_width - 0.5).abs() < 1e-5);
+        assert!((disk_clamped.global_hud_radius - 12.0).abs() < 1e-5);
+        assert_eq!(disk_clamped.global_hud_bg_color, 0xCC11_1114u32 as i32);
+        assert_eq!(disk_clamped.adaptive_performance_tier, "auto");
+
+        // NaN/Inf sanitization
+        let mut nan_cfg = PureClientSettings {
+            global_hud_scale: f32::NAN,
+            global_hud_border_width: f32::INFINITY,
+            global_hud_radius: f32::NEG_INFINITY,
+            ..PureClientSettings::default()
+        };
+        nan_cfg.sanitize_bounds();
+        assert!((nan_cfg.global_hud_scale - 1.0).abs() < 1e-5);
+        assert!((nan_cfg.global_hud_border_width - 1.0).abs() < 1e-5);
+        assert!((nan_cfg.global_hud_radius - 4.0).abs() < 1e-5);
+
+        // 4. Backward-compatible serde deserialization when all 14 fields are absent + profile bundle round-trip
+        let mut serialized = serde_json::to_value(&cfg).unwrap();
+        let obj = serialized.as_object_mut().unwrap();
+        for key in [
+            "global_hud_scale",
+            "hud_anti_overlap",
+            "global_hud_style_enabled",
+            "global_hud_bg",
+            "global_hud_bg_alpha",
+            "global_hud_bg_color",
+            "global_hud_border",
+            "global_hud_border_color",
+            "global_hud_border_width",
+            "global_hud_radius",
+            "global_hud_shadow",
+            "global_hud_text_color",
+            "global_hud_accent_color",
+            "adaptive_performance_tier",
+        ] {
+            obj.remove(key);
+        }
+        let compat: PureClientSettings = serde_json::from_value(serialized).unwrap();
+        assert!((compat.global_hud_scale - 1.0).abs() < 1e-5);
+        assert!(compat.hud_anti_overlap);
+        assert!(!compat.global_hud_style_enabled);
+        assert_eq!(compat.global_hud_bg_alpha, 80);
+        assert_eq!(compat.adaptive_performance_tier, "auto");
+
+        let export_path = tmp.join("global_hud_profile.json");
+        let mut mods = empty_modules_json();
+        mods["modules"]["hud_fps"] = serde_json::json!({
+            "enabled": true,
+            "x": 24.0,
+            "y": 32.0,
+            "settings": { "hud_use_global": false }
+        });
+        let updated_count = apply_global_hud_style_to_all_modules(
+            &mut cfg,
+            &mut mods,
+            &["hud_fps", "hud_cps", "hud_ping", "pvp_zoom"],
+        );
+        assert_eq!(updated_count, 3);
+        assert!(cfg.global_hud_style_enabled);
+        assert_eq!(mods["modules"]["hud_fps"]["settings"]["hud_use_global"], true);
+        assert_eq!(mods["modules"]["hud_fps"]["x"], 24.0);
+        assert_eq!(mods["modules"]["hud_cps"]["settings"]["hud_use_global"], true);
+        assert_eq!(mods["modules"]["hud_ping"]["settings"]["hud_use_global"], true);
+        assert!(mods["modules"].get("pvp_zoom").is_none());
+
+        export_profile_bundle_to_path(&export_path, "Global HUD Preset", &cfg, &mods).unwrap();
+        let imported = import_profile_bundle_from_path_in_dir(&tmp, &export_path).unwrap();
+        assert!((imported.settings.global_hud_scale - 1.25).abs() < 1e-5);
+        assert!(imported.settings.global_hud_style_enabled);
+        assert_eq!(imported.settings.global_hud_bg_alpha, 65);
+        assert_eq!(imported.settings.adaptive_performance_tier, "high");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

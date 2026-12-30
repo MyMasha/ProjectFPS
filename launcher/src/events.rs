@@ -65,6 +65,7 @@ pub enum AppEvent {
         message: String,
         is_error: bool,
     },
+    MusicStateChanged(crate::music::MusicStateSnapshot),
 }
 
 /// Catégorie fonctionnelle d'une commande IPC (utile pour le routage, l'audit et la télémétrie).
@@ -80,6 +81,7 @@ pub enum IpcCategory {
     Auth,
     Updater,
     Launch,
+    Music,
 }
 
 /// Protocole IPC typé WebView2 -> Rust (`{ "cmd": "...", ... }`).
@@ -222,6 +224,13 @@ pub enum IpcCommand {
     LaunchGame,
     PlungeDarknessReached,
     AbortLaunchCurtain,
+    MusicToggle {
+        enabled: bool,
+    },
+    MusicControl {
+        action: String,
+    },
+    MusicRefresh,
 }
 
 fn validate_no_nul_bounded(s: &str, max_len: usize, field: &str) -> Result<(), String> {
@@ -337,6 +346,9 @@ impl IpcCommand {
             Self::LaunchGame => "launch_game",
             Self::PlungeDarknessReached => "plunge_darkness_reached",
             Self::AbortLaunchCurtain => "abort_launch_curtain",
+            Self::MusicToggle { .. } => "music_toggle",
+            Self::MusicControl { .. } => "music_control",
+            Self::MusicRefresh => "music_refresh",
         }
     }
 
@@ -408,6 +420,10 @@ impl IpcCommand {
 
             Self::LaunchGame | Self::PlungeDarknessReached | Self::AbortLaunchCurtain => {
                 IpcCategory::Launch
+            }
+
+            Self::MusicToggle { .. } | Self::MusicControl { .. } | Self::MusicRefresh => {
+                IpcCategory::Music
             }
         }
     }
@@ -503,6 +519,15 @@ impl IpcCommand {
                 Ok(())
             }
             Self::SetDisplayMode { mode } => validate_identifier(mode, "mode", false),
+            Self::MusicControl { action } => {
+                validate_identifier(action, "action", false)?;
+                if crate::music::MusicControlAction::parse(action).is_none() {
+                    return Err(format!(
+                        "Action musique invalide '{action}' (attendu: play_pause, next, previous, refresh_lyrics)."
+                    ));
+                }
+                Ok(())
+            }
             Self::UiReady
             | Self::DragWindow
             | Self::Minimize
@@ -532,7 +557,9 @@ impl IpcCommand {
             | Self::SetBorderlessDwmSafe { .. }
             | Self::LaunchGame
             | Self::PlungeDarknessReached
-            | Self::AbortLaunchCurtain => Ok(()),
+            | Self::AbortLaunchCurtain
+            | Self::MusicToggle { .. }
+            | Self::MusicRefresh => Ok(()),
         }
     }
 
@@ -598,6 +625,22 @@ mod tests {
             IpcCommand::parse_and_validate(r#"{"cmd":"set_theme","theme":"OBSIDIAN_GOLD"}"#)
                 .unwrap();
         assert_eq!(upper_theme.name(), "set_theme");
+
+        let mt = IpcCommand::parse_and_validate(r#"{"cmd":"music_toggle","enabled":false}"#)
+            .unwrap();
+        assert_eq!(mt.name(), "music_toggle");
+        assert_eq!(mt.category(), IpcCategory::Music);
+
+        for action in ["play_pause", "next", "previous", "refresh_lyrics"] {
+            let raw = format!(r#"{{"cmd":"music_control","action":"{action}"}}"#);
+            let mc = IpcCommand::parse_and_validate(&raw).unwrap();
+            assert_eq!(mc.name(), "music_control");
+            assert_eq!(mc.category(), IpcCategory::Music);
+        }
+
+        let mr = IpcCommand::parse_and_validate(r#"{"cmd":"music_refresh"}"#).unwrap();
+        assert_eq!(mr.name(), "music_refresh");
+        assert_eq!(mr.category(), IpcCategory::Music);
     }
 
     #[test]
@@ -651,5 +694,18 @@ mod tests {
         }
         entries.push_str("}}");
         assert!(IpcCommand::parse_and_validate(&entries).is_err());
+
+        // Invalid / empty / NUL music_control actions
+        assert!(
+            IpcCommand::parse_and_validate(r#"{"cmd":"music_control","action":"stop_all"}"#)
+                .is_err()
+        );
+        assert!(
+            IpcCommand::parse_and_validate(r#"{"cmd":"music_control","action":""}"#).is_err()
+        );
+        assert!(IpcCommand::parse_and_validate(
+            r#"{"cmd":"music_control","action":"next\u0000"}"#
+        )
+        .is_err());
     }
 }

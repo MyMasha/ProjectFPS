@@ -61,16 +61,17 @@ public final class ChunkRegionManager {
     public static final float ANTI_SEAM_SCALE = 1.000001F;
     private static final float ANTI_SEAM_BIAS = 8.0F - 8.0F * ANTI_SEAM_SCALE;
     public static final int INDIRECT_CMD_BYTES = 20;
-    private static final int INDIRECT_RING_CAPACITY_CMDS = 32768; // 640 Ko x 3 = 1.875 Mo (Zink BAR friendly)
-    private static final int INDIRECT_RING_CAPACITY_BYTES = INDIRECT_RING_CAPACITY_CMDS * INDIRECT_CMD_BYTES;
+    public static final int INDIRECT_RING_CAPACITY_CMDS_GL = 131072;   // 2.5 Mo x 3 = 7.5 Mo (RD=16 360° Freelook sans wrap)
+    public static final int INDIRECT_RING_CAPACITY_CMDS_ZINK = 65536;  // 1.25 Mo x 3 = 3.75 Mo (Zink BAR heap=3 friendly)
 
     public static final float[] STATIC_ANTI_SEAM_MATRIX = computeStaticAntiSeamMatrix();
 
     private static final Set<ByteBuffer> WORKER_BAKED_BUFFERS =
             Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<ByteBuffer, Boolean>()));
 
-    private static final Map<Long, RegionLayerArena> ARENAS = new HashMap<Long, RegionLayerArena>();
-    private static final List<RegionLayerArena> ACTIVE_BATCH_ARENAS = new ArrayList<RegionLayerArena>(8);
+    private static final Map<Long, RegionLayerArena> ARENAS = new HashMap<Long, RegionLayerArena>(128);
+    private static final List<RegionLayerArena> ACTIVE_BATCH_ARENAS = new ArrayList<RegionLayerArena>(32);
+    private static double[] arenaSortDistScratch = new double[64];
 
     // Pool lock-free partitionné en 3 buckets (64 Ko / 256 Ko / 512 Ko) pour éliminer les rejets de taille
     private static final int[] BUCKET_MAX = {64 * 1024, 256 * 1024, 512 * 1024};
@@ -94,14 +95,58 @@ public final class ChunkRegionManager {
     private static final ArrayDeque<DeferredSlotFree> DEFERRED_FREES = new ArrayDeque<DeferredSlotFree>(64);
     private static final ArrayDeque<DeferredGlDelete> DEFERRED_BUFFER_DELETES = new ArrayDeque<DeferredGlDelete>(32);
     private static final ArrayDeque<DeferredGlDelete> DEFERRED_VAO_DELETES = new ArrayDeque<DeferredGlDelete>(32);
-    private static final List<RecycledArenaBuffer> RECYCLED_ARENAS = new ArrayList<RecycledArenaBuffer>(6);
-    private static final int MAX_RECYCLED_ARENAS = 6;
+    private static final List<RecycledArenaBuffer> RECYCLED_ARENAS = new ArrayList<RecycledArenaBuffer>(16);
+    private static final int MAX_RECYCLED_ARENAS = 16;
     private static long currentFrameIndex = 0L;
     private static long lastArenaPruneMs = 0L;
-    private static final long EMPTY_ARENA_GRACE_MS = 500L;
-    private static final long EMPTY_ARENA_RECYCLE_TTL_MS = 5_000L;
+    private static final long EMPTY_ARENA_GRACE_MS = 1_500L;
+    private static final long EMPTY_ARENA_IN_RADIUS_GRACE_MS = 15_000L;
+    private static final long EMPTY_ARENA_RECYCLE_TTL_MS = 10_000L;
     private static final int DENSE_FACE_CULL_THRESHOLD_QUADS = 256;
     public static final double FACE_CULL_MARGIN = 2.05D;
+
+    // Suivi du lot d'uploads courant (distingue RESORT_TRANSPARENCY index-only d'un upload structurel)
+    private static int batchStructuralUploads = 0;
+    private static int batchIndexOnlyTranslucentUploads = 0;
+
+    // Cache O(12 arènes) par couche opaque (0..2) : évite le scan O(1500) sur les frames sans BFS
+    private static int arenaMutationRev = 1;
+    private static boolean currentLayerListRevValid = false;
+    private static int currentLayerListOrd = -1;
+    private static int currentLayerListRev = 0;
+    private static int currentLayerListCount = -1;
+
+    private static final class LayerArenaCache {
+        final ArrayList<RegionLayerArena> arenas = new ArrayList<RegionLayerArena>(32);
+        int drawnSections = 0;
+        int layerListRev = Integer.MIN_VALUE;
+        int renderChunksCount = -1;
+        int arenaMutationRev = Integer.MIN_VALUE;
+        boolean canFaceCull = false;
+        int camCellX = 0;
+        int camCellY = 0;
+        int camCellZ = 0;
+        boolean valid = false;
+
+        void clear() {
+            arenas.clear();
+            drawnSections = 0;
+            layerListRev = Integer.MIN_VALUE;
+            renderChunksCount = -1;
+            arenaMutationRev = Integer.MIN_VALUE;
+            canFaceCull = false;
+            valid = false;
+        }
+    }
+
+    private static final LayerArenaCache[] LAYER_ARENA_CACHES = new LayerArenaCache[]{
+            new LayerArenaCache(), new LayerArenaCache(), new LayerArenaCache()
+    };
+
+    // Centre de rétention 360° (aucune région dans le rayon renderDistance + marge n'est évincée derrière la caméra)
+    private static double retentionCenterX = Double.NaN;
+    private static double retentionCenterZ = Double.NaN;
+    private static int retentionRenderDistanceChunks = 16;
 
     // État du tri alpha index-only (EBO 16-bit + VAO par chunk TRANSLUCENT)
     private static final int TRANSLUCENT_INDEX_POOL_CAP = 32;
@@ -128,7 +173,7 @@ public final class ChunkRegionManager {
     private static final long COPY_BOXES_QUIET_FRAMES = 32L;
     private static final PersistentRingBuffer STAGING_RING =
             new PersistentRingBuffer(GL31.GL_COPY_READ_BUFFER, STAGING_RING_REGION_BYTES, STAGING_RING_ALIGN_BYTES);
-    private static final List<RegionLayerArena> PENDING_UPLOAD_ARENAS = new ArrayList<RegionLayerArena>(16);
+    private static final List<RegionLayerArena> PENDING_UPLOAD_ARENAS = new ArrayList<RegionLayerArena>(32);
     private static final Map<RegionLayerArena, CopyBoxState> ARENA_COPY_BOXES =
             new IdentityHashMap<RegionLayerArena, CopyBoxState>();
     private static int pendingArenaCopyCount = 0;
@@ -168,22 +213,50 @@ public final class ChunkRegionManager {
     public static final int FACE_UNASSIGNED = 6;
     public static final int FACE_BUCKET_COUNT = 7;
 
+    public static void beginChunkUploadBatch() {
+        batchStructuralUploads = 0;
+        batchIndexOnlyTranslucentUploads = 0;
+    }
+
+    public static boolean wasLastUploadBatchIndexOnlyTranslucent() {
+        return batchIndexOnlyTranslucentUploads > 0 && batchStructuralUploads == 0;
+    }
+
+    public static void setCurrentLayerListRevision(int layerOrd, int revision, int count) {
+        currentLayerListOrd = layerOrd;
+        currentLayerListRev = revision;
+        currentLayerListCount = count;
+        currentLayerListRevValid = (layerOrd >= 0 && layerOrd < 3 && count > 0);
+    }
+
+    public static void clearCurrentLayerListRevision() {
+        currentLayerListRevValid = false;
+        currentLayerListOrd = -1;
+        currentLayerListCount = -1;
+    }
+
     /**
      * Calcule le masque 7 bits des seaux de faces visibles d'un sous-chunk [min, min+16] depuis la position
      * réelle de la caméra monde (camX, camY, camZ), avec une marge conservatrice de 2.05 blocs couvrant
      * zNear (0.05) et les modèles 3D JSON débordant hors [0..1] ([-16..32]/16).
      */
     public static int computeVisibleFaceMask(double camX, double camY, double camZ, int minX, int minY, int minZ) {
+        return computeVisibleFaceMaskWithMargin(camX, camY, camZ, minX, minY, minZ, FACE_CULL_MARGIN);
+    }
+
+    private static int computeVisibleFaceMaskWithMargin(
+            double camX, double camY, double camZ, int minX, int minY, int minZ, double margin
+    ) {
         if (!Double.isFinite(camX) || !Double.isFinite(camY) || !Double.isFinite(camZ)) {
             return 0x7F;
         }
         int mask = 1 << FACE_UNASSIGNED;
-        if (camY < (double) (minY + 16) + FACE_CULL_MARGIN) mask |= (1 << FACE_DOWN);
-        if (camY > (double) minY - FACE_CULL_MARGIN)        mask |= (1 << FACE_UP);
-        if (camZ < (double) (minZ + 16) + FACE_CULL_MARGIN) mask |= (1 << FACE_NORTH);
-        if (camZ > (double) minZ - FACE_CULL_MARGIN)        mask |= (1 << FACE_SOUTH);
-        if (camX < (double) (minX + 16) + FACE_CULL_MARGIN) mask |= (1 << FACE_WEST);
-        if (camX > (double) minX - FACE_CULL_MARGIN)        mask |= (1 << FACE_EAST);
+        if (camY < (double) (minY + 16) + margin) mask |= (1 << FACE_DOWN);
+        if (camY > (double) minY - margin)        mask |= (1 << FACE_UP);
+        if (camZ < (double) (minZ + 16) + margin) mask |= (1 << FACE_NORTH);
+        if (camZ > (double) minZ - margin)        mask |= (1 << FACE_SOUTH);
+        if (camX < (double) (minX + 16) + margin) mask |= (1 << FACE_WEST);
+        if (camX > (double) minX - margin)        mask |= (1 << FACE_EAST);
         return mask;
     }
 
@@ -209,19 +282,103 @@ public final class ChunkRegionManager {
 
     private static final int INITIAL_STAGING_BUFFER_BYTES = 262144;
     private static final int MAX_STAGING_BUFFER_BYTES = 16 * 1024 * 1024;
-    private static final int INITIAL_INDIRECT_SCRATCH_CMDS = 4096;
+    private static final int INITIAL_INDIRECT_SCRATCH_CMDS = 8192;
     private static final int INITIAL_INDIRECT_SCRATCH_BYTES = INITIAL_INDIRECT_SCRATCH_CMDS * INDIRECT_CMD_BYTES;
-    private static final int MAX_INDIRECT_SCRATCH_BYTES = 4 * 1024 * 1024;
-    private static final int INITIAL_MULTIDRAW_SCRATCH_INTS = 512;
+    private static final int MAX_INDIRECT_SCRATCH_BYTES = 8 * 1024 * 1024;
+    private static final int INITIAL_MULTIDRAW_SCRATCH_INTS = 1024;
 
     private static ByteBuffer stagingBuffer = ByteBuffer.allocateDirect(INITIAL_STAGING_BUFFER_BYTES).order(ByteOrder.nativeOrder());
     private static ByteBuffer indirectCmdScratch = ByteBuffer.allocateDirect(INITIAL_INDIRECT_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
     private static IntBuffer multiFirstBuf = BufferUtils.createIntBuffer(INITIAL_MULTIDRAW_SCRATCH_INTS);
     private static IntBuffer multiCountBuf = BufferUtils.createIntBuffer(INITIAL_MULTIDRAW_SCRATCH_INTS);
 
-    private static final PersistentRingBuffer INDIRECT_RING =
-            new PersistentRingBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, INDIRECT_RING_CAPACITY_BYTES, INDIRECT_CMD_BYTES);
+    private static PersistentRingBuffer indirectRing = null;
     private static volatile boolean indirectRingFailed = false;
+
+    private static PersistentRingBuffer getIndirectRing() {
+        PersistentRingBuffer ring = indirectRing;
+        if (ring == null) {
+            int cmds = VulkanBackendHelper.isVulkanActive()
+                    ? INDIRECT_RING_CAPACITY_CMDS_ZINK
+                    : INDIRECT_RING_CAPACITY_CMDS_GL;
+            ring = new PersistentRingBuffer(
+                    GL40.GL_DRAW_INDIRECT_BUFFER,
+                    cmds * INDIRECT_CMD_BYTES,
+                    INDIRECT_CMD_BYTES
+            );
+            indirectRing = ring;
+        }
+        return ring;
+    }
+
+    /**
+     * Met à jour la position du joueur et la render distance active afin de garantir la rétention VRAM 360°
+     * de toutes les régions dans le rayon autour du joueur (Freelook instantané sans éviction prématurée).
+     */
+    public static void updateRetentionCenter(double viewX, double viewZ, int renderDistanceChunks) {
+        if (Double.isFinite(viewX) && Double.isFinite(viewZ)) {
+            retentionCenterX = viewX;
+            retentionCenterZ = viewZ;
+        }
+        if (renderDistanceChunks > 0) {
+            retentionRenderDistanceChunks = renderDistanceChunks;
+        }
+    }
+
+    static boolean isArenaWithinRetentionRadius(RegionLayerArena arena) {
+        if (arena == null || !Double.isFinite(retentionCenterX) || !Double.isFinite(retentionCenterZ)) {
+            return false;
+        }
+        double radius = (double) (Math.max(8, retentionRenderDistanceChunks) + 2) * 16.0D + (double) REGION_SIZE;
+        double centerX = (double) arena.originX + 64.0D;
+        double centerZ = (double) arena.originZ + 64.0D;
+        return Math.abs(centerX - retentionCenterX) <= radius
+                && Math.abs(centerZ - retentionCenterZ) <= radius;
+    }
+
+    /**
+     * Trie les arènes opaques visibles par distance² croissante à la caméra (Front-to-Back, zéro allocation)
+     * afin de maximiser le rejet Early-Z / Hi-Z matériel GPU sur la couche SOLID sans discard.
+     */
+    static void sortArenasFrontToBack(List<RegionLayerArena> arenas, double refX, double refZ) {
+        if (arenas == null || !Double.isFinite(refX) || !Double.isFinite(refZ)) {
+            return;
+        }
+        int n = arenas.size();
+        if (n <= 1) {
+            return;
+        }
+        if (arenaSortDistScratch.length < n) {
+            arenaSortDistScratch = new double[Math.max(n, arenaSortDistScratch.length << 1)];
+        }
+        double[] dists = arenaSortDistScratch;
+        for (int i = 0; i < n; i++) {
+            RegionLayerArena arena = arenas.get(i);
+            double minX = (double) arena.originX;
+            double maxX = minX + (double) REGION_SIZE;
+            double minZ = (double) arena.originZ;
+            double maxZ = minZ + (double) REGION_SIZE;
+            double cx = refX < minX ? minX : (refX > maxX ? maxX : refX);
+            double cz = refZ < minZ ? minZ : (refZ > maxZ ? maxZ : refZ);
+            double dx = refX - cx;
+            double dz = refZ - cz;
+            double cdx = (minX + 64.0D) - refX;
+            double cdz = (minZ + 64.0D) - refZ;
+            dists[i] = (dx * dx + dz * dz) + (cdx * cdx + cdz * cdz) * 1.0E-4D;
+        }
+        for (int i = 1; i < n; i++) {
+            RegionLayerArena keyArena = arenas.get(i);
+            double keyDist = dists[i];
+            int j = i - 1;
+            while (j >= 0 && dists[j] > keyDist) {
+                arenas.set(j + 1, arenas.get(j));
+                dists[j + 1] = dists[j];
+                j--;
+            }
+            arenas.set(j + 1, keyArena);
+            dists[j + 1] = keyDist;
+        }
+    }
 
     private static volatile boolean glCapsInitialized = false;
     private static volatile boolean hasGL15 = false;
@@ -465,6 +622,8 @@ public final class ChunkRegionManager {
                         if (fvb.purefps$getArena() != null) {
                             fvb.purefps$releaseArenaSlot();
                             fvb.purefps$setVertexCount(0);
+                            batchStructuralUploads++;
+                            arenaMutationRev++;
                         }
                     }
                 }
@@ -476,6 +635,7 @@ public final class ChunkRegionManager {
         if (arena == null || arena.vboId <= 0 || firstVertex < 0 || allocVertices <= 0) {
             return;
         }
+        arenaMutationRev++;
         DEFERRED_FREES.addLast(new DeferredSlotFree(arena, firstVertex, allocVertices, currentFrameIndex + DEFERRED_FREE_FRAMES));
     }
 
@@ -556,9 +716,12 @@ public final class ChunkRegionManager {
                         && !arena.pendingUploadQueued
                         && arena.pendingCopyCount == 0
                         && !hasPendingDeferredFree(arena)) {
+                    long graceMs = isArenaWithinRetentionRadius(arena)
+                            ? EMPTY_ARENA_IN_RADIUS_GRACE_MS
+                            : EMPTY_ARENA_GRACE_MS;
                     if (arena.emptySinceMs == 0L || nowMs < arena.emptySinceMs) {
                         arena.emptySinceMs = nowMs;
-                    } else if ((nowMs - arena.emptySinceMs) >= EMPTY_ARENA_GRACE_MS) {
+                    } else if ((nowMs - arena.emptySinceMs) >= graceMs) {
                         if (arena.vboId > 0 && RECYCLED_ARENAS.size() < MAX_RECYCLED_ARENAS) {
                             RECYCLED_ARENAS.add(new RecycledArenaBuffer(
                                     arena.vboId, arena.vaoId, arena.capacityVertices, arena.indexedQuads, nowMs
@@ -573,6 +736,7 @@ public final class ChunkRegionManager {
                         }
                         ARENA_COPY_BOXES.remove(arena);
                         it.remove();
+                        arenaMutationRev++;
                     }
                 } else {
                     arena.emptySinceMs = 0L;
@@ -1962,6 +2126,7 @@ public final class ChunkRegionManager {
     }
 
     public static void invalidateTranslucentState(VertexBuffer vb) {
+        batchStructuralUploads++;
         if (vb == null) {
             return;
         }
@@ -2129,6 +2294,11 @@ public final class ChunkRegionManager {
                     && (state.vaoId <= 0 || state.vaoVboId != curVbo || state.vaoEboId != eboId)) {
                 rebuildTranslucentVao(state, curVbo, eboId);
             }
+            if (vboMatches) {
+                batchIndexOnlyTranslucentUploads++;
+            } else {
+                batchStructuralUploads++;
+            }
             return true;
         } finally {
             releaseTranslucentIndexBuffer(entry.indexBuffer);
@@ -2142,6 +2312,8 @@ public final class ChunkRegionManager {
      * - Libération différée de 3 frames sur l'ancien créneau + copie GPU via staging VBO.
      */
     public static void uploadChunkLayerToArena(MixinBridges.FastVertexBuffer fvb, RenderChunk rc, ByteBuffer srcBytes) {
+        batchStructuralUploads++;
+        arenaMutationRev++;
         if (fvb == null) {
             return;
         }
@@ -2253,23 +2425,29 @@ public final class ChunkRegionManager {
         fvb.purefps$setFaceRanges(faceStarts, faceCounts);
     }
 
-    /** Vrai si des commandes envoyées avec ce jeton sont toujours en place dans l'anneau. */
+    /** Vrai si des commandes envoyées avec ce jeton sont toujours en place dans leur région de l'anneau. */
     static boolean isIndirectOffsetValid(int[] token) {
-        int region = INDIRECT_RING.getRegionIndex();
-        return INDIRECT_RING.isPersistent()
+        PersistentRingBuffer ring = indirectRing;
+        if (ring == null || token == null || token.length < 4) {
+            return false;
+        }
+        int savedRegion = token[2];
+        return ring.isPersistent()
                 && token[0] > 0
-                && token[0] == INDIRECT_RING.getBufferId()
-                && token[1] == INDIRECT_RING.getGeneration()
-                && token[2] == region
-                && token[3] == INDIRECT_RING.getRegionEpoch(region);
+                && token[0] == ring.getBufferId()
+                && token[1] == ring.getGeneration()
+                && savedRegion >= 0
+                && token[3] >= 0
+                && token[3] == ring.getRegionEpoch(savedRegion);
     }
 
     static void captureIndirectToken(int[] token) {
-        int region = INDIRECT_RING.getRegionIndex();
-        token[0] = INDIRECT_RING.getBufferId();
-        token[1] = INDIRECT_RING.getGeneration();
+        PersistentRingBuffer ring = getIndirectRing();
+        int region = ring.getRegionIndex();
+        token[0] = ring.getBufferId();
+        token[1] = ring.getGeneration();
         token[2] = region;
-        token[3] = INDIRECT_RING.getRegionEpoch(region);
+        token[3] = ring.getRegionEpoch(region);
     }
 
     /**
@@ -2363,6 +2541,7 @@ public final class ChunkRegionManager {
                     pos.getX(), pos.getY(), pos.getZ());
             TranslucentBatch.setCommand(n++, ts.slot, vCount);
         }
+        TranslucentBatch.flushCopies();
         if (!TerrainShaderProgram.beginLayer(true)) {
             return -1;
         }
@@ -2374,14 +2553,6 @@ public final class ChunkRegionManager {
             }
         } finally {
             TerrainShaderProgram.endLayer();
-        }
-        if (trackAnims) {
-            for (int i = 0; i < count; i++) {
-                RenderChunk rc = renderChunks.get(i);
-                if (rc != null) {
-                    SmartAnimations.markCompiledChunkVisible(rc.getCompiledChunk());
-                }
-            }
         }
         return n;
     }
@@ -2397,9 +2568,10 @@ public final class ChunkRegionManager {
         int byteLen = (int) byteLenLong;
 
         try {
-            long byteOffset = INDIRECT_RING.upload(cmdBytes, byteLen, true);
+            PersistentRingBuffer ring = getIndirectRing();
+            long byteOffset = ring.upload(cmdBytes, byteLen, true);
             if (byteOffset < 0L) {
-                if (INDIRECT_RING.isFailed()) {
+                if (ring.isFailed()) {
                     indirectRingFailed = true;
                 }
                 return -1L;
@@ -2438,6 +2610,12 @@ public final class ChunkRegionManager {
         }
 
         int layerOrd = layer.ordinal();
+        boolean hasLayerRev = currentLayerListRevValid
+                && currentLayerListOrd == layerOrd
+                && currentLayerListCount == count;
+        int activeLayerListRev = currentLayerListRev;
+        currentLayerListRevValid = false;
+
         boolean useMultiDraw = layerOrd < 3 && PureFPSConfig.regionMultiDraw && isMultiDrawSupported();
         boolean trackAnims = PureFPSConfig.enabled && PureFPSConfig.smartAnimations;
         boolean callerSkippedVao0 = canSkipVao0ClientStates(layer);
@@ -2447,6 +2625,10 @@ public final class ChunkRegionManager {
         boolean hasFallbackChunks = false;
 
         if (useMultiDraw) {
+            if (!Double.isFinite(retentionCenterX) && Double.isFinite(viewX) && Double.isFinite(viewZ)) {
+                retentionCenterX = viewX;
+                retentionCenterZ = viewZ;
+            }
             // viewX/viewY/viewZ sont les coordonnées interpolées des pieds (utilisées pour uRegionOrigin/glTranslatef).
             // Pour le culling directionnel des 6 faces, on reconstruit la vraie position caméra monde via ActiveRenderInfo.
             boolean canFaceCull = false;
@@ -2470,14 +2652,140 @@ public final class ChunkRegionManager {
                 }
             }
 
+            // Cellule quantifiée 4x4x4 blocs avec marge conservatrice FACE_CULL_MARGIN + 2.0D = 4.05D
+            // (sur-ensemble strict de 2.05D pour tout point dans la cellule : préserve 100 % Invariant FACE_UP).
+            int camCellX = 0;
+            int camCellY = 0;
+            int camCellZ = 0;
+            double faceCullX = camX;
+            double faceCullY = camY;
+            double faceCullZ = camZ;
+            double faceCullMargin = FACE_CULL_MARGIN;
+            if (canFaceCull) {
+                camCellX = (int) Math.floor(camX * 0.25D);
+                camCellY = (int) Math.floor(camY * 0.25D);
+                camCellZ = (int) Math.floor(camZ * 0.25D);
+                if (hasLayerRev) {
+                    faceCullX = (double) (camCellX << 2) + 2.0D;
+                    faceCullY = (double) (camCellY << 2) + 2.0D;
+                    faceCullZ = (double) (camCellZ << 2) + 2.0D;
+                    faceCullMargin = FACE_CULL_MARGIN + 2.0D;
+                }
+            }
+
+            boolean allowVao = hasGL30Vao && PureFPSConfig.hardwareRegionVao;
+            boolean allowIndirect = allowVao && (hasGL43Indirect || hasArbIndirect) && !indirectRingFailed;
+            LayerArenaCache layerCache = (layerOrd >= 0 && layerOrd < 3) ? LAYER_ARENA_CACHES[layerOrd] : null;
+
+            // Fast-path O(12 arènes) : réutilise directement les arènes et commandes indirectes en anneau
+            // sans parcourir les ~1 500 sections quand la liste de couche, les arènes et la cellule 4x4x4 n'ont pas changé.
+            if (hasLayerRev && allowIndirect && layerCache != null && layerCache.valid
+                    && layerCache.layerListRev == activeLayerListRev
+                    && layerCache.renderChunksCount == count
+                    && layerCache.arenaMutationRev == arenaMutationRev
+                    && layerCache.canFaceCull == canFaceCull
+                    && (!canFaceCull
+                            || (layerCache.camCellX == camCellX
+                                    && layerCache.camCellY == camCellY
+                                    && layerCache.camCellZ == camCellZ))) {
+                PersistentRingBuffer ring = indirectRing;
+                int cachedCount = layerCache.arenas.size();
+                if (ring != null && ring.isPersistent() && ring.getBufferId() > 0 && cachedCount > 0) {
+                    boolean allCachedValid = true;
+                    for (int a = 0; a < cachedCount; a++) {
+                        RegionLayerArena arena = layerCache.arenas.get(a);
+                        if (arena == null || arena.vboId <= 0 || arena.vaoId <= 0
+                                || !arena.indexedQuads || !arena.isCachedIndirectBatchValid(ring)) {
+                            allCachedValid = false;
+                            break;
+                        }
+                    }
+                    if (allCachedValid) {
+                        if (cachedCount > 1) {
+                            sortArenasFrontToBack(layerCache.arenas, camX, camZ);
+                        }
+                        OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
+                        boolean usingShader = TerrainShaderProgram.beginLayer();
+                        if (!usingShader) {
+                            GlStateManager.pushMatrix();
+                        }
+                        boolean fastNormalExit = false;
+                        boolean indirectBound = false;
+                        try {
+                            GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, ring.getBufferId());
+                            indirectBound = true;
+                            boolean hasPrevOrigin = false;
+                            float prevTx = 0.0F;
+                            float prevTy = 0.0F;
+                            float prevTz = 0.0F;
+                            final float ty = (float) (-viewY);
+                            for (int a = 0; a < cachedCount; a++) {
+                                RegionLayerArena arena = layerCache.arenas.get(a);
+                                float tx = (float) ((double) arena.originX - viewX);
+                                float tz = (float) ((double) arena.originZ - viewZ);
+                                if (usingShader) {
+                                    if (!hasPrevOrigin || tx != prevTx || ty != prevTy || tz != prevTz) {
+                                        TerrainShaderProgram.setRegionOrigin(tx, ty, tz);
+                                        prevTx = tx;
+                                        prevTy = ty;
+                                        prevTz = tz;
+                                        hasPrevOrigin = true;
+                                    }
+                                } else {
+                                    float dx = tx - prevTx;
+                                    float dy = ty - prevTy;
+                                    float dz = tz - prevTz;
+                                    if (dx != 0.0F || dy != 0.0F || dz != 0.0F) {
+                                        GL11.glTranslatef(dx, dy, dz);
+                                        prevTx = tx;
+                                        prevTy = ty;
+                                        prevTz = tz;
+                                    }
+                                }
+                                GlStateCache.bindVertexArray(arena.vaoId);
+                                if (hasGL43Indirect) {
+                                    GL43.glMultiDrawElementsIndirect(
+                                            GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_SHORT,
+                                            arena.cachedIndirectOffset, arena.cachedIndirectEmitted, 0
+                                    );
+                                } else {
+                                    ARBMultiDrawIndirect.glMultiDrawElementsIndirect(
+                                            GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_SHORT,
+                                            arena.cachedIndirectOffset, arena.cachedIndirectEmitted, 0
+                                    );
+                                }
+                                onArenaDrawn(arena);
+                                PureFPSConfig.frameMultiDrawsAccumulator++;
+                            }
+                            fastNormalExit = true;
+                        } finally {
+                            if (indirectBound) {
+                                GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, 0);
+                            }
+                            GlStateCache.unbindVertexArray();
+                            if (usingShader) {
+                                if (fastNormalExit) {
+                                    TerrainShaderProgram.endLayer(true);
+                                } else {
+                                    TerrainShaderProgram.endOpaqueTerrainPass();
+                                }
+                            } else {
+                                GlStateManager.popMatrix();
+                            }
+                        }
+                        if (layerCache.drawnSections > 0) {
+                            PureFPSConfig.frameChunksBatchedAccumulator += layerCache.drawnSections;
+                        }
+                        return;
+                    }
+                }
+            }
+
             ACTIVE_BATCH_ARENAS.clear();
             for (int i = 0; i < count; i++) {
                 RenderChunk rc = renderChunks.get(i);
                 if (rc == null) {
                     continue;
-                }
-                if (trackAnims) {
-                    SmartAnimations.markCompiledChunkVisible(rc.getCompiledChunk());
                 }
                 VertexBuffer vb = rc.getVertexBufferByLayer(layerOrd);
                 if (vb == null) {
@@ -2506,7 +2814,9 @@ public final class ChunkRegionManager {
                             && faceCounts.length >= FACE_BUCKET_COUNT
                             && bp != null) {
                         int minX = bp.getX(), minY = bp.getY(), minZ = bp.getZ();
-                        int visibleMask = computeVisibleFaceMask(camX, camY, camZ, minX, minY, minZ);
+                        int visibleMask = computeVisibleFaceMaskWithMargin(
+                                faceCullX, faceCullY, faceCullZ, minX, minY, minZ, faceCullMargin
+                        );
                         if (faceCounts[0] > 0 && (visibleMask & (1 << FACE_DOWN)) != 0)  arena.addDrawCommand(firstVert + faceStarts[0], faceCounts[0]);
                         if (faceCounts[1] > 0 && (visibleMask & (1 << FACE_UP)) != 0)    arena.addDrawCommand(firstVert + faceStarts[1], faceCounts[1]);
                         if (faceCounts[2] > 0 && (visibleMask & (1 << FACE_NORTH)) != 0) arena.addDrawCommand(firstVert + faceStarts[2], faceCounts[2]);
@@ -2527,8 +2837,12 @@ public final class ChunkRegionManager {
             }
 
             int arenaCount = ACTIVE_BATCH_ARENAS.size();
+            boolean allArenasIndirectCached = hasLayerRev && allowIndirect && !hasFallbackChunks && arenaCount > 0;
             if (arenaCount > 0) {
-                boolean allowVao = hasGL30Vao && PureFPSConfig.hardwareRegionVao;
+                // Tri Front-to-Back zéro-allocation des régions opaques pour maximiser Early-Z / Hi-Z matériel
+                if (arenaCount > 1) {
+                    sortArenasFrontToBack(ACTIVE_BATCH_ARENAS, camX, camZ);
+                }
                 boolean anyVaoBound = false;
                 boolean vaoCurrentlyBound = false;
                 boolean indirectBufferBound = false;
@@ -2540,6 +2854,7 @@ public final class ChunkRegionManager {
                 if (!usingShader) {
                     GlStateManager.pushMatrix();
                 }
+                boolean multiDrawNormalExit = false;
                 try {
                     boolean hasPrevOrigin = false;
                     float prevTx = 0.0F;
@@ -2552,6 +2867,7 @@ public final class ChunkRegionManager {
                         int n = arena.batchSize;
                         arena.batchSize = 0;
                         if (n <= 0 || arena.vboId <= 0) {
+                            allArenasIndirectCached = false;
                             continue;
                         }
 
@@ -2582,6 +2898,7 @@ public final class ChunkRegionManager {
                             vaoCurrentlyBound = true;
                             anyVaoBound = true;
                         } else {
+                            allArenasIndirectCached = false;
                             if (vaoCurrentlyBound) {
                                 GlStateCache.unbindVertexArray();
                                 vaoCurrentlyBound = false;
@@ -2596,13 +2913,12 @@ public final class ChunkRegionManager {
                         }
 
                         if (arena.indexedQuads && vaoCurrentlyBound && (hasGL43Indirect || hasArbIndirect) && !indirectRingFailed) {
-                            int ringBufId = INDIRECT_RING.getBufferId();
-                            int ringGen = INDIRECT_RING.getGeneration();
-                            int ringRegion = INDIRECT_RING.getRegionIndex();
-                            int ringEpoch = INDIRECT_RING.getRegionEpoch(ringRegion);
-                            boolean cacheHit = INDIRECT_RING.isPersistent()
+                            PersistentRingBuffer ring = getIndirectRing();
+                            int ringBufId = ring.getBufferId();
+                            // Validation par époque de la région stockée (aucune invalidation globale au wrap de l'anneau)
+                            boolean cacheHit = ring.isPersistent()
                                     && ringBufId > 0
-                                    && arena.matchesCachedIndirectBatch(n, ringBufId, ringGen, ringRegion, ringEpoch);
+                                    && arena.matchesCachedIndirectBatch(n, ring);
                             if (cacheHit) {
                                 if (!indirectBufferBound || boundIndirectBufId != ringBufId) {
                                     GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, ringBufId);
@@ -2625,6 +2941,7 @@ public final class ChunkRegionManager {
                                     }
                                 }
                                 long maxCmdBytesLong = Math.max(neededCmdsLong, (long) n) * (long) INDIRECT_CMD_BYTES;
+                                boolean uploadedOk = false;
                                 if (maxCmdBytesLong > 0L && maxCmdBytesLong <= Integer.MAX_VALUE) {
                                     int maxCmdBytes = (int) maxCmdBytesLong;
                                     if (indirectCmdScratch.capacity() < maxCmdBytes) {
@@ -2636,14 +2953,15 @@ public final class ChunkRegionManager {
                                     if (emitted > 0) {
                                         long byteOffset = uploadIndirectCommandsToRing(indirectCmdScratch, emitted);
                                         if (byteOffset >= 0L) {
-                                            int postBufId = INDIRECT_RING.getBufferId();
-                                            int postGen = INDIRECT_RING.getGeneration();
-                                            int postRegion = INDIRECT_RING.getRegionIndex();
-                                            int postEpoch = INDIRECT_RING.getRegionEpoch(postRegion);
+                                            int postBufId = ring.getBufferId();
+                                            int postGen = ring.getGeneration();
+                                            int postRegion = ring.getRegionIndex();
+                                            int postEpoch = ring.getRegionEpoch(postRegion);
                                             indirectBufferBound = true;
                                             boundIndirectBufId = postBufId;
-                                            if (INDIRECT_RING.isPersistent()) {
+                                            if (ring.isPersistent()) {
                                                 arena.storeCachedIndirectBatch(n, byteOffset, emitted, postBufId, postGen, postRegion, postEpoch);
+                                                uploadedOk = true;
                                             }
                                             if (hasGL43Indirect) {
                                                 GL43.glMultiDrawElementsIndirect(GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_SHORT, byteOffset, emitted, 0);
@@ -2653,8 +2971,12 @@ public final class ChunkRegionManager {
                                         }
                                     }
                                 }
+                                if (!uploadedOk) {
+                                    allArenasIndirectCached = false;
+                                }
                             }
                         } else if (arena.indexedQuads) {
+                            allArenasIndirectCached = false;
                             // Repli sécurisé si VAO indisponible ou indirect non disponible sur une arène indexée
                             if (!vaoCurrentlyBound) {
                                 GlStateCache.unbindVertexArray();
@@ -2686,6 +3008,7 @@ public final class ChunkRegionManager {
                                 }
                             }
                         } else {
+                            allArenasIndirectCached = false;
                             if (n == 1) {
                                 GL11.glDrawArrays(GL11.GL_TRIANGLES, arena.batchFirst[0], arena.batchCount[0]);
                             } else {
@@ -2710,6 +3033,7 @@ public final class ChunkRegionManager {
                         onArenaDrawn(arena);
                         PureFPSConfig.frameMultiDrawsAccumulator++;
                     }
+                    multiDrawNormalExit = true;
                 } finally {
                     for (int a = 0; a < arenaCount; a++) {
                         ACTIVE_BATCH_ARENAS.get(a).batchSize = 0;
@@ -2724,12 +3048,35 @@ public final class ChunkRegionManager {
                         OpenGlHelper.glBindBuffer(OpenGlHelper.GL_ARRAY_BUFFER, 0);
                     }
                     if (usingShader) {
-                        TerrainShaderProgram.endLayer();
+                        if (multiDrawNormalExit) {
+                            TerrainShaderProgram.endLayer(true);
+                        } else {
+                            TerrainShaderProgram.endOpaqueTerrainPass();
+                        }
                     } else {
                         GlStateManager.popMatrix();
                     }
+                    if (layerCache != null) {
+                        if (multiDrawNormalExit && allArenasIndirectCached) {
+                            layerCache.arenas.clear();
+                            layerCache.arenas.addAll(ACTIVE_BATCH_ARENAS);
+                            layerCache.drawnSections = drawnSections;
+                            layerCache.layerListRev = activeLayerListRev;
+                            layerCache.renderChunksCount = count;
+                            layerCache.arenaMutationRev = arenaMutationRev;
+                            layerCache.canFaceCull = canFaceCull;
+                            layerCache.camCellX = camCellX;
+                            layerCache.camCellY = camCellY;
+                            layerCache.camCellZ = camCellZ;
+                            layerCache.valid = true;
+                        } else {
+                            layerCache.valid = false;
+                        }
+                    }
                     ACTIVE_BATCH_ARENAS.clear();
                 }
+            } else if (layerCache != null) {
+                layerCache.valid = false;
             }
 
             if (!hasFallbackChunks) {
@@ -2788,6 +3135,7 @@ public final class ChunkRegionManager {
         }
         int fallbackDrawn = 0;
         boolean onLightmapUnit = false;
+        boolean fallbackNormalExit = false;
         try {
             boolean hasPrevPos = false;
             int prevPosX = 0;
@@ -2801,9 +3149,6 @@ public final class ChunkRegionManager {
                 RenderChunk rc = renderChunks.get(i);
                 if (rc == null) {
                     continue;
-                }
-                if (!useMultiDraw && trackAnims) {
-                    SmartAnimations.markCompiledChunkVisible(rc.getCompiledChunk());
                 }
                 VertexBuffer vb = rc.getVertexBufferByLayer(layerOrd);
                 if (vb == null) {
@@ -2984,6 +3329,7 @@ public final class ChunkRegionManager {
                 }
                 fallbackDrawn++;
             }
+            fallbackNormalExit = true;
         } finally {
             // Délier tout VAO AVANT de toucher GL_ELEMENT_ARRAY_BUFFER pour ne jamais corrompre son EBO
             GlStateCache.unbindVertexArray();
@@ -2997,7 +3343,11 @@ public final class ChunkRegionManager {
                 OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
             }
             if (usingShader) {
-                TerrainShaderProgram.endLayer();
+                if (fallbackNormalExit && layerOrd < 3) {
+                    TerrainShaderProgram.endLayer(true);
+                } else {
+                    TerrainShaderProgram.endLayer();
+                }
             } else {
                 GlStateManager.popMatrix();
             }
@@ -3026,6 +3376,12 @@ public final class ChunkRegionManager {
 
     public static void clearAll() {
         clearPendingPrebakedUpload();
+        beginChunkUploadBatch();
+        clearCurrentLayerListRevision();
+        arenaMutationRev++;
+        for (int i = 0; i < LAYER_ARENA_CACHES.length; i++) {
+            LAYER_ARENA_CACHES[i].clear();
+        }
         pendingStaticTranslucentVbo = false;
         PENDING_EMPTY_LAYER_CHUNKS.clear();
         WORKER_BAKED_BUFFERS.clear();
@@ -3129,8 +3485,13 @@ public final class ChunkRegionManager {
         TranslucentBatch.destroy();
         STAGING_RING.destroy();
         stagingRingFailed = false;
-        INDIRECT_RING.destroy();
+        if (indirectRing != null) {
+            indirectRing.destroy();
+            indirectRing = null;
+        }
         indirectRingFailed = false;
+        retentionCenterX = Double.NaN;
+        retentionCenterZ = Double.NaN;
         QuadIndexBuffer.releaseLargeIndexBuffer();
     }
 }

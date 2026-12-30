@@ -402,6 +402,45 @@ public final class RegionLayerArena {
         pendingCopyCount++;
     }
 
+    /**
+     * Vérifie que les commandes indirectes déjà écrites dans la région stockée de l'anneau persistant
+     * sont toujours valides (validation par époque de la région stockée — zéro invalidation globale au wrap).
+     */
+    public boolean isCachedIndirectBatchValid(PersistentRingBuffer ring) {
+        int savedRegion = this.cachedIndirectRingRegion;
+        return ring != null
+                && ring.isPersistent()
+                && this.cachedIndirectOffset >= 0L
+                && this.cachedIndirectEmitted > 0
+                && this.cachedIndirectRingBufId > 0
+                && this.cachedIndirectRingBufId == ring.getBufferId()
+                && this.cachedIndirectRingGen == ring.getGeneration()
+                && savedRegion >= 0
+                && this.cachedIndirectRingEpoch >= 0
+                && this.cachedIndirectRingEpoch == ring.getRegionEpoch(savedRegion);
+    }
+
+    public boolean matchesCachedIndirectBatch(int n, PersistentRingBuffer ring) {
+        if (!isCachedIndirectBatchValid(ring)
+                || this.cachedBatchSize != n
+                || this.cachedBatchFirst == null
+                || this.cachedBatchCount == null
+                || this.cachedBatchFirst.length < n
+                || this.cachedBatchCount.length < n) {
+            return false;
+        }
+        int[] f = this.batchFirst;
+        int[] c = this.batchCount;
+        int[] cf = this.cachedBatchFirst;
+        int[] cc = this.cachedBatchCount;
+        for (int i = 0; i < n; i++) {
+            if (f[i] != cf[i] || c[i] != cc[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public boolean matchesCachedIndirectBatch(int n, int ringBufId, int ringGen, int ringRegion, int ringEpoch) {
         if (this.cachedIndirectOffset < 0L
                 || this.cachedIndirectEmitted <= 0

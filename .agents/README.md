@@ -1,4 +1,4 @@
-# MashClient / ProjectFPS — Guide Agent (`.agents/` — v1.0.16)
+# MashClient / ProjectFPS — Guide Agent (`.agents/` — v1.0.17)
 
 Bienvenue dans **ProjectFPS (MashClient)** — client Minecraft Forge **1.8.9** haute performance orienté PvP/Hypixel, couplé à un **Launcher Bureau natif Windows (Rust + WebView2)** avec transition sans couture (*Singularity Curtain*) et support optionnel **Vulkan/Zink (Mesa3D 26.3.0)**.
 
@@ -11,12 +11,12 @@ Ce dossier `.agents/` est le point d'entrée canonique unique pour tout agent in
 À lire en premier pour reprendre le dépôt dans l'ordre :
 
 1. **[`regles.md`](regles.md)** : règles avec le propriétaire, vérifications avant push et procédure de publication.
-2. **[`etat.md`](etat.md)** : état vivant (**v1.0.16**), historique 1.0.12–1.0.16, mesures de référence (dont **1570 FPS** en 1.0.14) et carte rapide « où se trouve quoi ».
+2. **[`etat.md`](etat.md)** : état vivant (**v1.0.17**), historique 1.0.12–1.0.17, mesures de référence (dont **1784.86 FPS** à RD=8 et **1773.60 FPS** à RD=16 360° en 1.0.17) et carte rapide « où se trouve quoi ».
 3. Une tâche prioritaire ci-dessous (et les guides d'ingénierie correspondants en §2) :
 
 | Ordre | Tâche | État |
 | :---: | :--- | :--- |
-| 1 | [Atteindre 1600 FPS en OpenGL](taches/01-atteindre-1600-fps.md) | 1570 FPS mesurés en 1.0.14 ; `TranslucentBatch` ajouté en 1.0.15, reste à mesurer et optimiser le rendu du monde |
+| 1 | [Atteindre 1600 FPS en OpenGL](taches/01-atteindre-1600-fps.md) | Objectif dépassé en 1.0.17 : **1784.86 FPS** mesurés à RD=8 et **1773.60 FPS** à RD=16 360° (lobby BedWars Hypixel, OpenGL sans bordure) |
 | 2 | [Réduire l'écart du mode Vulkan](taches/02-vulkan.md) | à faire après la 1 |
 | 3 | [Bug du plein écran](taches/03-plein-ecran.md) | symptôme exact inconnu |
 | 4 | [Banc de mesure dans le dépôt](taches/04-banc-de-mesure.md) | à faire |
@@ -34,7 +34,7 @@ Ce dossier `.agents/` est le point d'entrée canonique unique pour tout agent in
 | Document | Quand le lire ? | Contenu clé |
 | :--- | :--- | :--- |
 | **[regles.md](regles.md)** | **Toujours en premier** | Communication en français simple, règles FPS/mesures, discipline OpenGL + Vulkan, commandes pré-push et procédure de release. |
-| **[etat.md](etat.md)** | Avant toute optimisation ou reprise de session | Bilan v1.0.16, historique 1.0.12–1.0.15, mesures sur le PC de référence (1570 FPS sans F3), répartition `[Image]`/`[Monde]` et table « où se trouve quoi ». |
+| **[etat.md](etat.md)** | Avant toute optimisation ou reprise de session | Bilan v1.0.17, historique 1.0.12–1.0.17, mesures sur le PC de référence (1784.86 FPS RD=8 / 1773.60 FPS RD=16), répartition `[Image]`/`[Monde]` et table « où se trouve quoi ». |
 | **[taches/](taches/01-atteindre-1600-fps.md)** | Pour choisir ou faire avancer un chantier ouvert | 6 fiches détaillées (`01-atteindre-1600-fps.md` → `06-erreurs-silencieuses.md`). |
 
 ### 2.2 Guides Techniques d'Ingénierie & Invariants

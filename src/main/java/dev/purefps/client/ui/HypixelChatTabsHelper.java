@@ -5,7 +5,6 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.module.MashFlags;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
-import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.renderer.GlStateManager;
@@ -25,24 +24,38 @@ public final class HypixelChatTabsHelper {
     private static final String[] CHANNEL_LABELS = {"ALL", "TEAM", "PARTY"};
     private static final int CHANNEL_COUNT = CHANNEL_LABELS.length;
     private static final int MAX_UNREAD_COUNT = 99;
+    private static final int BAR_HEIGHT = 13;
+    private static final int BAR_BOTTOM_OFFSET = 29;
+    private static final int TAB_PADDING_X = 14;
+    private static final int TAB_GAP_X = 3;
+    private static final float TAB_CORNER_RADIUS = 3.5F;
     private static final String SESSION_DISCONNECTED = "__disconnected__";
 
-    private static final int[] CHANNEL_ACCENTS = {
+    // Accents WCAG AA calibrés séparément pour thèmes sombres (>= 6.38:1) et Arctic Light (>= 5.00:1)
+    private static final int[] CHANNEL_ACCENTS_DARK = {
             0xFF38BDF8, // ALL - Sky Blue
             0xFF34D399, // TEAM - Emerald Green
-            0xFFA855F7  // PARTY - Royal Purple
+            0xFFC084FC  // PARTY - Soft Violet
+    };
+
+    private static final int[] CHANNEL_ACCENTS_LIGHT = {
+            0xFF0369A1, // ALL - Deep Sky (5.50 / 5.00)
+            0xFF046C4E, // TEAM - Deep Emerald (5.97 / 5.42)
+            0xFF7E22CE  // PARTY - Deep Violet (6.47 / 5.88)
     };
 
     private static final int[] TAB_XS_SCRATCH = new int[CHANNEL_COUNT];
     private static final int[] TAB_WS_SCRATCH = new int[CHANNEL_COUNT];
     private static final int[] TEXT_WS_SCRATCH = new int[CHANNEL_COUNT];
     private static final boolean[] HOVERED_SCRATCH = new boolean[CHANNEL_COUNT];
+    private static final float[] TAB_HOVER_ANIM = new float[CHANNEL_COUNT];
     private static final String[] TAB_TEXT_SCRATCH = new String[CHANNEL_COUNT];
     private static final int[] UNREAD_COUNTS = new int[CHANNEL_COUNT];
 
     private static int activeChannel = CHANNEL_ALL;
     private static String lastSessionKey = null;
     private static volatile boolean teamGameDetected = false;
+    private static long lastRenderNs = 0L;
 
     private HypixelChatTabsHelper() {
     }
@@ -199,6 +212,18 @@ public final class HypixelChatTabsHelper {
         return PureFPSConfig.enabled && MashFlags.hypChatTabs;
     }
 
+    private static int resolveChannelAccent(int channel, UiThemePalette theme) {
+        int idx = (channel >= 0 && channel < CHANNEL_COUNT) ? channel : CHANNEL_ALL;
+        return (theme != null && theme.light) ? CHANNEL_ACCENTS_LIGHT[idx] : CHANNEL_ACCENTS_DARK[idx];
+    }
+
+    private static int resolveGuiScaleFactor(Minecraft mc, int screenWidth) {
+        if (mc == null || mc.displayWidth <= 0 || screenWidth <= 0) {
+            return 1;
+        }
+        return NanoUiRenderer.clamp(Math.round((float) mc.displayWidth / (float) screenWidth), 1, 8);
+    }
+
     public static void renderChatTabs(int screenWidth, int screenHeight, int mouseX, int mouseY, FontRenderer font) {
         if (!isModuleActive() || font == null || screenWidth <= 0 || screenHeight <= 0) {
             return;
@@ -206,95 +231,145 @@ public final class HypixelChatTabsHelper {
         Minecraft mc = safeGetMinecraft();
         syncSessionState(mc);
         int current = sanitizeChannel(activeChannel);
-        UiThemePalette theme = UiThemePalette.current();
+        UiThemePalette theme = UiThemePalette.active();
         boolean hypixel = isOnHypixelServer(mc);
+
+        long nowNs = System.nanoTime();
+        float dt = (lastRenderNs == 0L || nowNs < lastRenderNs)
+                ? 0.016F
+                : NanoUiRenderer.clamp((nowNs - lastRenderNs) * 1.0E-9F, 0.001F, 0.1F);
+        lastRenderNs = nowNs;
+        float hoverStep = Math.min(1.0F, dt * 16.0F);
+
+        int barY = Math.max(0, screenHeight - BAR_BOTTOM_OFFSET);
+        int barH = BAR_HEIGHT;
+        int curX = 2;
+
+        for (int i = 0; i < CHANNEL_COUNT; i++) {
+            String label = formatTabLabel(i, current);
+            int textW = font.getStringWidth(label);
+            int tabW = textW + TAB_PADDING_X;
+            boolean hovered = mouseX >= curX && mouseX < curX + tabW && mouseY >= barY && mouseY < barY + barH;
+
+            TAB_TEXT_SCRATCH[i] = label;
+            TAB_XS_SCRATCH[i] = curX;
+            TAB_WS_SCRATCH[i] = tabW;
+            TEXT_WS_SCRATCH[i] = textW;
+            HOVERED_SCRATCH[i] = hovered;
+
+            float target = hovered ? 1.0F : 0.0F;
+            float curAnim = TAB_HOVER_ANIM[i];
+            float nextAnim = curAnim + (target - curAnim) * hoverStep;
+            TAB_HOVER_ANIM[i] = Math.abs(target - nextAnim) < 0.005F ? target : nextAnim;
+
+            curX += tabW + TAB_GAP_X;
+        }
+
+        String statusText;
+        if (current == CHANNEL_PARTY) {
+            statusText = PureFPSConfig.isEnglish() ? "Party Chat (/pc)" : "Canal Groupe (/pc)";
+        } else if (current == CHANNEL_TEAM) {
+            if (hypixel) {
+                statusText = PureFPSConfig.isEnglish() ? "Team Chat (/ac)" : "Canal \u00c9quipe (/ac)";
+            } else {
+                statusText = PureFPSConfig.isEnglish() ? "Team Chat" : "Canal \u00c9quipe";
+            }
+        } else if (hypixel && teamGameDetected) {
+            statusText = PureFPSConfig.isEnglish() ? "All Chat (/shout)" : "Canal Global (/shout)";
+        } else if (hypixel) {
+            statusText = PureFPSConfig.isEnglish() ? "All Chat (/ac)" : "Canal Global (/ac)";
+        } else {
+            statusText = PureFPSConfig.isEnglish() ? "All Chat" : "Canal Global";
+        }
+        int statusPillX = curX + 2;
+        int statusTextW = font.getStringWidth(statusText);
+        int statusPillW = statusTextW + 17;
+        int activeAccent = resolveChannelAccent(current, theme);
 
         GlStateManager.pushMatrix();
         try {
-            GlStateManager.enableAlpha();
-            GlStateManager.enableBlend();
-            GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
-            GlStateManager.enableTexture2D();
-            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            NanoUiRenderer.setScaleFactor(resolveGuiScaleFactor(mc, screenWidth));
 
-            int barY = Math.max(0, screenHeight - 28);
-            int barH = 12;
-            int curX = 2;
+            // Passe 1 : surfaces arrondies SDF + bordures hairline 1px + filet spéculaire + indicateur d'accent
+            NanoUiRenderer.beginBatch();
+            try {
+                for (int i = 0; i < CHANNEL_COUNT; i++) {
+                    int tx = TAB_XS_SCRATCH[i];
+                    int tw = TAB_WS_SCRATCH[i];
+                    boolean selected = (current == i);
+                    float hovT = TAB_HOVER_ANIM[i];
+                    int accent = resolveChannelAccent(i, theme);
 
-            // Passe 1 : tous les fonds mats & bordures hairline 1px style Opti Client
-            int baseBg = theme.hudBg;
-            int hoverBg = theme.cardBgHover;
-            int activeBg = theme.cardBgActive;
-            int borderCol = theme.hudBorder;
-            for (int i = 0; i < CHANNEL_COUNT; i++) {
-                String label = formatTabLabel(i, current);
-                int textW = font.getStringWidth(label);
-                int tabW = textW + 14;
-                boolean selected = (current == i);
-                boolean hovered = mouseX >= curX && mouseX < curX + tabW && mouseY >= barY && mouseY < barY + barH;
+                    int fill;
+                    int border;
+                    if (selected) {
+                        fill = NanoUiRenderer.lerpColor(theme.cardBgActive, NanoUiRenderer.withAlpha(accent, (theme.cardBgActive >>> 24) & 0xFF), theme.light ? 0.08F : 0.12F);
+                        border = NanoUiRenderer.lerpColor(theme.cardBorderHover, accent, 0.45F);
+                    } else {
+                        fill = NanoUiRenderer.lerpColor(theme.hudBg, theme.cardBgHover, hovT);
+                        border = NanoUiRenderer.lerpColor(theme.hudBorder, theme.cardBorderHover, hovT);
+                    }
 
-                TAB_TEXT_SCRATCH[i] = label;
-                TAB_XS_SCRATCH[i] = curX;
-                TAB_WS_SCRATCH[i] = tabW;
-                TEXT_WS_SCRATCH[i] = textW;
-                HOVERED_SCRATCH[i] = hovered;
-
-                int bg = selected ? activeBg : (hovered ? hoverBg : baseBg);
-                Gui.drawRect(curX, barY, curX + tabW, barY + barH, bg);
-                // Bordure hairline 1px
-                Gui.drawRect(curX, barY, curX + tabW, barY + 1, borderCol);
-                Gui.drawRect(curX, barY, curX + 1, barY + barH, borderCol);
-                Gui.drawRect(curX + tabW - 1, barY, curX + tabW, barY + barH, borderCol);
-
-                int accent = CHANNEL_ACCENTS[i];
-                if (selected) {
-                    Gui.drawRect(curX, barY + barH - 2, curX + tabW, barY + barH, accent);
-                } else if (hovered) {
-                    Gui.drawRect(curX, barY + barH - 1, curX + tabW, barY + barH, NanoUiRenderer.withAlpha(accent, 0x99));
-                } else {
-                    Gui.drawRect(curX, barY + barH - 1, curX + tabW, barY + barH, borderCol);
+                    NanoUiRenderer.drawRoundedRect(tx, barY, tw, barH, TAB_CORNER_RADIUS, fill, border, 1.0F);
+                    if (selected) {
+                        NanoUiRenderer.drawTopHighlight(tx, barY, tw, TAB_CORNER_RADIUS, theme.hudInnerHighlight);
+                        float indW = Math.max(8.0F, tw - 8.0F);
+                        NanoUiRenderer.drawRoundedRect(
+                                tx + (tw - indW) * 0.5F,
+                                barY + barH - 2.1F,
+                                indW,
+                                1.7F,
+                                0.85F,
+                                accent,
+                                0,
+                                0.0F
+                        );
+                    } else if (hovT > 0.02F) {
+                        float indW = Math.max(6.0F, (tw - 10.0F) * (0.45F + 0.55F * hovT));
+                        NanoUiRenderer.drawRoundedRect(
+                                tx + (tw - indW) * 0.5F,
+                                barY + barH - 1.8F,
+                                indW,
+                                1.3F,
+                                0.65F,
+                                NanoUiRenderer.mulAlpha(accent, 0.60F * hovT),
+                                0,
+                                0.0F
+                        );
+                    }
                 }
-                curX += tabW + 3;
+
+                // Pilule de statut du canal actif (dot coloré + texte calibré WCAG AA sur les 6 thèmes)
+                NanoUiRenderer.drawRoundedRect(
+                        statusPillX, barY, statusPillW, barH, TAB_CORNER_RADIUS,
+                        theme.hudBg, theme.hudBorder, 1.0F
+                );
+                NanoUiRenderer.drawTopHighlight(statusPillX, barY, statusPillW, TAB_CORNER_RADIUS, theme.hudInnerHighlight);
+                NanoUiRenderer.drawCircle(statusPillX + 6.5F, barY + barH * 0.5F, 2.0F, activeAccent);
+            } finally {
+                NanoUiRenderer.endBatch();
             }
 
-            String statusText;
-            if (current == CHANNEL_PARTY) {
-                statusText = PureFPSConfig.isEnglish() ? "\u00a7dParty Chat (/pc)" : "\u00a7dCanal Groupe (/pc)";
-            } else if (current == CHANNEL_TEAM) {
-                if (hypixel) {
-                    statusText = PureFPSConfig.isEnglish() ? "\u00a7aTeam Chat (/ac)" : "\u00a7aCanal Équipe (/ac)";
-                } else {
-                    statusText = PureFPSConfig.isEnglish() ? "\u00a7aTeam Chat" : "\u00a7aCanal Équipe";
-                }
-            } else if (hypixel && teamGameDetected) {
-                statusText = PureFPSConfig.isEnglish() ? "\u00a7bAll Chat (/shout)" : "\u00a7bCanal Global (/shout)";
-            } else if (hypixel) {
-                statusText = PureFPSConfig.isEnglish() ? "\u00a7bAll Chat (/ac)" : "\u00a7bCanal Global (/ac)";
-            } else {
-                statusText = PureFPSConfig.isEnglish() ? "\u00a7bAll Chat" : "\u00a7bCanal Global";
-            }
-            int statusW = font.getStringWidth(statusText) + 8;
-            Gui.drawRect(curX + 2, barY, curX + 2 + statusW, barY + barH, baseBg);
-            Gui.drawRect(curX + 2, barY, curX + 2 + statusW, barY + 1, borderCol);
-            Gui.drawRect(curX + 2, barY + barH - 1, curX + 2 + statusW, barY + barH, borderCol);
-
-            // Passe 2 : tout le texte en 1 seul draw call GPU avec état GL proprement rétabli après Gui.drawRect
+            // Passe 2 : tout le texte en 1 seul draw call GPU (sans codes § illisibles en mode clair)
             GlStateManager.enableAlpha();
             GlStateManager.enableBlend();
             GlStateManager.tryBlendFuncSeparate(770, 771, 1, 0);
             GlStateManager.enableTexture2D();
             GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
             boolean textShadow = !theme.light;
+            float textY = barY + 2.5F;
             dev.purefps.core.FastFontBatcher.beginOuterBatch();
             try {
                 for (int i = 0; i < CHANNEL_COUNT; i++) {
                     boolean selected = (current == i);
-                    boolean hovered = HOVERED_SCRATCH[i];
-                    int textColor = selected ? theme.hudText : (hovered ? theme.textPrimary : theme.hudSubtext);
+                    float hovT = TAB_HOVER_ANIM[i];
+                    int textColor = selected
+                            ? theme.hudText
+                            : NanoUiRenderer.lerpColor(theme.hudSubtext, theme.textPrimary, hovT);
                     int textX = TAB_XS_SCRATCH[i] + (TAB_WS_SCRATCH[i] - TEXT_WS_SCRATCH[i]) / 2;
-                    font.drawString(TAB_TEXT_SCRATCH[i], (float) textX, (float) (barY + 2), textColor, textShadow);
+                    font.drawString(TAB_TEXT_SCRATCH[i], (float) textX, textY, textColor, textShadow);
                 }
-                font.drawString(statusText, (float) (curX + 6), (float) (barY + 2), theme.hudText, textShadow);
+                font.drawString(statusText, (float) (statusPillX + 11.5F), textY, activeAccent, textShadow);
             } finally {
                 dev.purefps.core.FastFontBatcher.endOuterBatch();
             }
@@ -317,15 +392,15 @@ public final class HypixelChatTabsHelper {
         syncSessionState(mc);
         int current = sanitizeChannel(activeChannel);
         FontRenderer font = mc.fontRendererObj;
-        int barY = Math.max(0, screenHeight - 28);
-        int barH = 12;
+        int barY = Math.max(0, screenHeight - BAR_BOTTOM_OFFSET);
+        int barH = BAR_HEIGHT;
         if (mouseY < barY || mouseY >= barY + barH) {
             return false;
         }
 
         int curX = 2;
         for (int i = 0; i < CHANNEL_COUNT; i++) {
-            int tabW = font.getStringWidth(formatTabLabel(i, current)) + 14;
+            int tabW = font.getStringWidth(formatTabLabel(i, current)) + TAB_PADDING_X;
             if (mouseX >= curX && mouseX < curX + tabW) {
                 if (current != i) {
                     activeChannel = i;
@@ -335,7 +410,7 @@ public final class HypixelChatTabsHelper {
                 }
                 return true;
             }
-            curX += tabW + 3;
+            curX += tabW + TAB_GAP_X;
         }
         return false;
     }

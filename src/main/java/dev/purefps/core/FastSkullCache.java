@@ -27,9 +27,9 @@ import java.util.UUID;
  */
 public final class FastSkullCache {
 
-    private static final int SIZE = 1024;
+    private static final int SIZE = 2048;
     private static final int MASK = SIZE - 1;
-    private static final int CONTENT_SIZE = 512;
+    private static final int CONTENT_SIZE = 1024;
     private static final int CONTENT_MASK = CONTENT_SIZE - 1;
 
     public static final MinecraftProfileTexture SENTINEL_TEXTURE =
@@ -140,12 +140,12 @@ public final class FastSkullCache {
             return null;
         }
         int h = System.identityHashCode(skullOwnerTag);
-        int slot0 = (h ^ (h >>> 11)) & MASK;
+        int slot0 = ((h ^ (h >>> 11)) & MASK) & ~1;
         TagEntry e0 = TAG_ENTRIES[slot0];
         if (e0 != null && e0.key == skullOwnerTag) {
             return e0.profile;
         }
-        int slot1 = (slot0 + 1) & MASK;
+        int slot1 = slot0 | 1;
         TagEntry e1 = TAG_ENTRIES[slot1];
         if (e1 != null && e1.key == skullOwnerTag) {
             return e1.profile;
@@ -173,7 +173,7 @@ public final class FastSkullCache {
         }
 
         int h = System.identityHashCode(profile);
-        int slot0 = (h ^ (h >>> 11)) & MASK;
+        int slot0 = ((h ^ (h >>> 11)) & MASK) & ~1;
         long nowMs = -1L;
         ProfileEntry e0 = PROFILE_ENTRIES[slot0];
         if (e0 != null && e0.key == profile && e0.location != null) {
@@ -185,7 +185,7 @@ public final class FastSkullCache {
                 return e0.location;
             }
         }
-        int slot1 = (slot0 + 1) & MASK;
+        int slot1 = slot0 | 1;
         ProfileEntry e1 = PROFILE_ENTRIES[slot1];
         if (e1 != null && e1.key == profile && e1.location != null) {
             if (e1.retryMs == Long.MAX_VALUE) {
@@ -273,12 +273,12 @@ public final class FastSkullCache {
             return null;
         }
         int h = key.hashCode();
-        int c0 = (h ^ (h >>> 11)) & CONTENT_MASK;
+        int c0 = ((h ^ (h >>> 11)) & CONTENT_MASK) & ~1;
         ContentEntry ce0 = CONTENT_ENTRIES[c0];
         if (ce0 != null && key.equals(ce0.key)) {
             return ce0.location;
         }
-        int c1 = (c0 + 1) & CONTENT_MASK;
+        int c1 = c0 | 1;
         ContentEntry ce1 = CONTENT_ENTRIES[c1];
         if (ce1 != null && key.equals(ce1.key)) {
             return ce1.location;
@@ -291,10 +291,10 @@ public final class FastSkullCache {
             return;
         }
         int h = key.hashCode();
-        int c0 = (h ^ (h >>> 11)) & CONTENT_MASK;
+        int c0 = ((h ^ (h >>> 11)) & CONTENT_MASK) & ~1;
         ContentEntry existing = CONTENT_ENTRIES[c0];
         if (existing != null && !key.equals(existing.key)) {
-            CONTENT_ENTRIES[(c0 + 1) & CONTENT_MASK] = existing;
+            CONTENT_ENTRIES[c0 | 1] = existing;
         }
         CONTENT_ENTRIES[c0] = new ContentEntry(key, loc);
     }

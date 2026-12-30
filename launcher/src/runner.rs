@@ -1715,11 +1715,13 @@ pub fn detect_recent_crash_in_dirs(
 }
 
 pub fn build_low_latency_alsoft_ini() -> &'static str {
-    "# MashClient 1.0.0 — Profil OpenAL Soft WASAPI Basse Latence\n\
+    "# MashClient — Profil OpenAL Soft WASAPI Stable (48 kHz sans underruns)\n\
 [general]\n\
 drivers = mmdevapi,dsound\n\
-periods = 3\n\
-period_size = 320\n\
+channels = stereo\n\
+sample-type = int16\n\
+periods = 4\n\
+period_size = 512\n\
 sources = 256\n\
 slots = 4\n\
 cf_level = 0\n"
@@ -3899,9 +3901,15 @@ mod tests {
         let ini = build_low_latency_alsoft_ini();
         assert!(ini.contains("[general]"));
         assert!(ini.contains("drivers = mmdevapi,dsound"));
-        assert!(ini.contains("periods = 3"));
-        assert!(ini.contains("period_size = 320"));
+        assert!(ini.contains("channels = stereo"));
+        assert!(ini.contains("sample-type = int16"));
+        assert!(ini.contains("periods = 4"));
+        assert!(ini.contains("period_size = 512"));
         assert!(ini.contains("sources = 256"));
+        assert!(ini.contains("slots = 4"));
+        assert!(ini.contains("cf_level = 0"));
+        assert!(!ini.contains("periods = 3"));
+        assert!(!ini.contains("period_size = 320"));
     }
 
 

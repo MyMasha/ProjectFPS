@@ -1,5 +1,6 @@
 package dev.purefps.config;
 
+import dev.purefps.core.AdaptivePerformanceTuner;
 import dev.purefps.core.MashLog;
 import dev.purefps.PureFPSMod;
 import dev.purefps.core.GlStateCache;
@@ -216,6 +217,60 @@ public final class PureFPSConfig {
     public static boolean staticFov = false;
     public static boolean transparentChat = false;
 
+    // Échelle globale & Style visuel global du HUD (synchronisés avec le Launcher Rust)
+    public static volatile float globalHudScale = 1.0F;
+    public static volatile boolean hudAntiOverlap = true;
+    public static volatile boolean globalHudStyleEnabled = false;
+    public static volatile boolean globalHudBg = true;
+    public static volatile int globalHudBgAlpha = 80;
+    public static volatile int globalHudBgColor = 0; // 0 = suit le thème actif (theme.hudBg)
+    public static volatile boolean globalHudBorder = true;
+    public static volatile int globalHudBorderColor = 0; // 0 = suit le thème actif (theme.hudBorder)
+    public static volatile float globalHudBorderWidth = 1.0F;
+    public static volatile float globalHudRadius = 4.0F;
+    public static volatile boolean globalHudShadow = true;
+    public static volatile int globalHudTextColor = 0; // 0 = suit le thème actif (theme.hudText)
+    public static volatile int globalHudAccentColor = 0; // 0 = suit le thème actif (theme.accent)
+    public static volatile String adaptivePerformanceTier = "auto";
+
+    public static String normalizeAdaptivePerformanceTier(String raw) {
+        return AdaptivePerformanceTuner.PerformanceTierMode.fromString(raw).getId();
+    }
+
+    public static void setAdaptivePerformanceTier(String raw) {
+        String normalized = normalizeAdaptivePerformanceTier(raw);
+        adaptivePerformanceTier = normalized;
+        AdaptivePerformanceTuner.setModeOverride(normalized);
+        markDirty();
+    }
+
+    public static void setGlobalHudScale(float scale) {
+        globalHudScale = round2(sanitizeFloat(scale, 0.50F, 2.00F, 1.0F));
+        HudCache.markDirty();
+        markDirty();
+    }
+
+    public static void resetGlobalHudStyleDefaults() {
+        globalHudStyleEnabled = false;
+        globalHudBg = true;
+        globalHudBgAlpha = 80;
+        globalHudBgColor = 0;
+        globalHudBorder = true;
+        globalHudBorderColor = 0;
+        globalHudBorderWidth = 1.0F;
+        globalHudRadius = 4.0F;
+        globalHudShadow = true;
+        globalHudTextColor = 0;
+        globalHudAccentColor = 0;
+        hudAntiOverlap = true;
+        HudCache.markDirty();
+        markDirty();
+    }
+
+    public static boolean hasConfigFile() {
+        return configFile != null;
+    }
+
     // Positions HUD héritées
     public static int hudFpsX = 8;
     public static int hudFpsY = 8;
@@ -299,7 +354,8 @@ public final class PureFPSConfig {
             "customMainMenu", "smoothClientFont", "sfxEnabled", "blackHoleMenuSound", "tntTimer",
             "hudEnabled", "hudFpsCps", "hudPing", "hudSprintStatus", "hudKeystrokes", "hudArmor",
             "toggleSprint", "sprintToggledActive", "zoomEnabled", "zoomSmoothCamera", "fullbright",
-            "lowFire", "noHurtCam", "staticFov", "transparentChat"
+            "lowFire", "noHurtCam", "staticFov", "transparentChat",
+            "hudAntiOverlap", "globalHudStyleEnabled", "globalHudBg", "globalHudBorder", "globalHudShadow"
     };
 
     private static final class IntProp {
@@ -325,6 +381,7 @@ public final class PureFPSConfig {
             new IntProp("maxNametagDistance", 8, 64),
             new IntProp("maxParticlesPerLayer", 100, 4000),
             new IntProp("unfocusedFpsLimit", 5, 60),
+            new IntProp("globalHudBgAlpha", 0, 100),
             new IntProp("hudFpsX", 2, 3840),
             new IntProp("hudFpsY", 2, 2160),
             new IntProp("hudPingX", 2, 3840),
@@ -422,6 +479,21 @@ public final class PureFPSConfig {
         hudSprintY = 66;
         hudKeystrokesX = 8;
         hudKeystrokesY = 92;
+
+        globalHudScale = 1.0F;
+        hudAntiOverlap = true;
+        globalHudStyleEnabled = false;
+        globalHudBg = true;
+        globalHudBgAlpha = 80;
+        globalHudBgColor = 0;
+        globalHudBorder = true;
+        globalHudBorderColor = 0;
+        globalHudBorderWidth = 1.0F;
+        globalHudRadius = 4.0F;
+        globalHudShadow = true;
+        globalHudTextColor = 0;
+        globalHudAccentColor = 0;
+        adaptivePerformanceTier = "auto";
 
         sanitizeAll();
         markDirty();
@@ -770,6 +842,12 @@ public final class PureFPSConfig {
         audioOutputDevice = sanitizeSingleLine(audioOutputDevice, MAX_STRING_VALUE_LEN);
         lastServerIp = sanitizeSingleLine(lastServerIp, MAX_STRING_VALUE_LEN);
         lastServerName = sanitizeSingleLine(lastServerName, MAX_STRING_VALUE_LEN);
+        globalHudScale = round2(sanitizeFloat(globalHudScale, 0.50F, 2.00F, 1.0F));
+        globalHudBgAlpha = clampInt(globalHudBgAlpha, 0, 100);
+        globalHudBorderWidth = round2(sanitizeFloat(globalHudBorderWidth, 0.5F, 3.0F, 1.0F));
+        globalHudRadius = round2(sanitizeFloat(globalHudRadius, 0.0F, 12.0F, 4.0F));
+        adaptivePerformanceTier = normalizeAdaptivePerformanceTier(adaptivePerformanceTier);
+        AdaptivePerformanceTuner.setModeOverride(adaptivePerformanceTier);
         for (IntProp p : INT_PROPS) {
             try {
                 int current = p.field.getInt(null);
@@ -828,6 +906,16 @@ public final class PureFPSConfig {
                 int currentDefault = clampInt(p.field.getInt(null), p.min, p.max);
                 p.field.setInt(null, parseIntClamped(props.getProperty(p.key), p.min, p.max, currentDefault));
             }
+            globalHudScale = round2(parseFloatClamped(props.getProperty("globalHudScale"), 0.50F, 2.00F, globalHudScale));
+            globalHudBgColor = parseArgbOrZero(props.getProperty("globalHudBgColor"), globalHudBgColor);
+            globalHudBorderColor = parseArgbOrZero(props.getProperty("globalHudBorderColor"), globalHudBorderColor);
+            globalHudBorderWidth = round2(parseFloatClamped(props.getProperty("globalHudBorderWidth"), 0.5F, 3.0F, globalHudBorderWidth));
+            globalHudRadius = round2(parseFloatClamped(props.getProperty("globalHudRadius"), 0.0F, 12.0F, globalHudRadius));
+            globalHudTextColor = parseArgbOrZero(props.getProperty("globalHudTextColor"), globalHudTextColor);
+            globalHudAccentColor = parseArgbOrZero(props.getProperty("globalHudAccentColor"), globalHudAccentColor);
+            adaptivePerformanceTier = normalizeAdaptivePerformanceTier(
+                    props.getProperty("adaptivePerformanceTier", adaptivePerformanceTier)
+            );
             lastServerIp = sanitizeSingleLine(props.getProperty("lastServerIp", lastServerIp), MAX_STRING_VALUE_LEN);
             lastServerName = sanitizeSingleLine(props.getProperty("lastServerName", lastServerName), MAX_STRING_VALUE_LEN);
             language = normalizeLanguage(props.getProperty("language", language));
@@ -906,6 +994,14 @@ public final class PureFPSConfig {
                 }
             } catch (IllegalAccessException ignored) {
             }
+            props.setProperty("globalHudScale", Float.toString(round2(globalHudScale)));
+            props.setProperty("globalHudBgColor", Integer.toString(globalHudBgColor));
+            props.setProperty("globalHudBorderColor", Integer.toString(globalHudBorderColor));
+            props.setProperty("globalHudBorderWidth", Float.toString(round2(globalHudBorderWidth)));
+            props.setProperty("globalHudRadius", Float.toString(round2(globalHudRadius)));
+            props.setProperty("globalHudTextColor", Integer.toString(globalHudTextColor));
+            props.setProperty("globalHudAccentColor", Integer.toString(globalHudAccentColor));
+            props.setProperty("adaptivePerformanceTier", normalizeAdaptivePerformanceTier(adaptivePerformanceTier));
             props.setProperty("lastServerIp", lastServerIp);
             props.setProperty("lastServerName", lastServerName);
 
@@ -1084,5 +1180,47 @@ public final class PureFPSConfig {
         } catch (NumberFormatException ignored) {
             return sanitizeDouble(fallback, min, max, fallback);
         }
+    }
+
+    public static int parseArgbOrZero(String raw, int fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        String s = raw.trim();
+        if (s.isEmpty()) {
+            return fallback;
+        }
+        if (s.startsWith("#") || s.startsWith("0x") || s.startsWith("0X")) {
+            String hex = s.startsWith("#") ? s.substring(1) : s.substring(2);
+            if (hex.length() == 6 || hex.length() == 8) {
+                try {
+                    long parsed = Long.parseLong(hex, 16);
+                    if (hex.length() == 6) {
+                        parsed |= 0xFF000000L;
+                    }
+                    return (int) (parsed & 0xFFFFFFFFL);
+                } catch (NumberFormatException ignored) {
+                    return fallback;
+                }
+            }
+            return fallback;
+        }
+        try {
+            long parsed = Long.parseLong(s);
+            if (parsed >= Integer.MIN_VALUE && parsed <= 0xFFFFFFFFL) {
+                return (int) (parsed & 0xFFFFFFFFL);
+            }
+            return fallback;
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    private static float round2(float val) {
+        if (!Float.isFinite(val)) {
+            return 0.0F;
+        }
+        float r = Math.round(val * 100.0F) * 0.01F;
+        return r == 0.0F ? 0.0F : r;
     }
 }

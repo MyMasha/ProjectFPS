@@ -3,7 +3,7 @@
 //! MashClient — Bibliothèque Rust testable du Launcher natif Minecraft 1.8.9.
 //!
 //! Expose l'ensemble des modules métier (`auth`, `config`, `diagnostics`, `events`,
-//! `fs_utils`, `mods_manager`, `net`, `platform`, `runner`, `runtimes`, `updater`)
+//! `fs_utils`, `mods_manager`, `music`, `net`, `platform`, `runner`, `runtimes`, `updater`)
 //! ainsi que les ré-exports racine (`AppEvent`, `IpcCommand`, `IpcCategory`, `LAUNCHER_VERSION`)
 //! consommés par l'exécutable `main.rs` et par les tests d'intégration.
 
@@ -14,6 +14,7 @@ pub mod events;
 pub mod fs_utils;
 pub mod i18n;
 pub mod mods_manager;
+pub mod music;
 pub mod net;
 pub mod platform;
 pub mod runner;

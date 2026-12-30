@@ -24,7 +24,6 @@ public final class RenderHelperCache {
     private static final FloatBuffer SPECULAR_BUF;
     private static final FloatBuffer MODEL_AMBIENT_BUF;
 
-    private static Object cachedCapabilities = null;
     private static Thread cachedThread = null;
     private static volatile boolean invariantsUploaded = false;
 
@@ -51,7 +50,6 @@ public final class RenderHelperCache {
     }
 
     public static void reset() {
-        cachedCapabilities = null;
         cachedThread = null;
         invariantsUploaded = false;
     }
@@ -63,15 +61,16 @@ public final class RenderHelperCache {
         GlStateManager.enableColorMaterial();
         GlStateManager.colorMaterial(GL11.GL_FRONT_AND_BACK, GL11.GL_AMBIENT_AND_DIFFUSE);
 
-        Object caps = null;
-        try {
-            caps = GLContext.getCapabilities();
-        } catch (Throwable ignored) {
-            caps = null;
-        }
+        // Évite le lookup ThreadLocal GLContext.getCapabilities() sur chaque appel du thread principal
+        // une fois les invariants uploadés (invalidé par reset() à la création/fermeture du Display).
         Thread curThread = Thread.currentThread();
-
-        if (!invariantsUploaded || caps == null || caps != cachedCapabilities || curThread != cachedThread) {
+        if (!invariantsUploaded || curThread != cachedThread) {
+            Object caps = null;
+            try {
+                caps = GLContext.getCapabilities();
+            } catch (Throwable ignored) {
+                caps = null;
+            }
             GL11.glLight(GL11.GL_LIGHT0, GL11.GL_DIFFUSE, DIFFUSE_BUF);
             GL11.glLight(GL11.GL_LIGHT0, GL11.GL_AMBIENT, AMBIENT_BUF);
             GL11.glLight(GL11.GL_LIGHT0, GL11.GL_SPECULAR, SPECULAR_BUF);
@@ -80,7 +79,6 @@ public final class RenderHelperCache {
             GL11.glLight(GL11.GL_LIGHT1, GL11.GL_SPECULAR, SPECULAR_BUF);
             GL11.glLightModel(GL11.GL_LIGHT_MODEL_AMBIENT, MODEL_AMBIENT_BUF);
             if (caps != null) {
-                cachedCapabilities = caps;
                 cachedThread = curThread;
                 invariantsUploaded = true;
             }

@@ -16,6 +16,8 @@ import org.lwjgl.opengl.GLContext;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
+import java.util.Arrays;
 
 /**
  * Dessine toutes les sections transparentes (vitres, glace, eau) en un seul appel au lieu d'un par section.
@@ -27,7 +29,16 @@ import java.nio.FloatBuffer;
  * La position de chaque section passe par un attribut d'instance (baseInstance). Les tampons se remplissent de
  * façon linéaire ; une fois pleins, ils sont agrandis ou vidés, puis les sections visibles y sont recopiées.
  */
-final class TranslucentBatch {
+public final class TranslucentBatch {
+
+    /** Seuil de déplacement² (1.5 blocs) pour re-trier les sections translucides proches (<= 48 blocs). */
+    public static final double PARALLAX_NEAR_MOVE_SQ = 2.25D;
+    /** Seuil de déplacement² (6.0 blocs) pour re-trier les sections translucides lointaines (> 48 blocs). */
+    public static final double PARALLAX_FAR_MOVE_SQ = 36.0D;
+    /** Rayon² séparant les sections translucides proches et lointaines (48 blocs). */
+    public static final double PARALLAX_NEAR_RADIUS_SQ = 48.0D * 48.0D;
+    /** Plafond de sections translucides re-triées par événement de mouvement. */
+    public static final int PARALLAX_MAX_RESORTS = 8;
 
     /** Emplacement d'une section dans les tampons communs. */
     static final class Slot {
@@ -46,8 +57,8 @@ final class TranslucentBatch {
     static final int OFFSET_ATTRIB = 7;
 
     static final int CMD_INTS = 5;
-    static final int MAX_VERTICES = 1 << 20;
-    static final int MAX_INSTANCES = 4096;
+    static final int MAX_VERTICES = 1 << 21;
+    static final int MAX_INSTANCES = 8192;
     /** Au-delà, l'origine est déplacée pour garder des coordonnées précises. */
     static final double MAX_ANCHOR_DISTANCE = 256.0D;
     private static final int INITIAL_VERTICES = 1 << 16;
@@ -70,8 +81,9 @@ final class TranslucentBatch {
     private static int anchorX;
     private static int anchorZ;
 
-    private static final FloatBuffer OFFSET = BufferUtils.createFloatBuffer(3);
+    private static FloatBuffer offsetUploadBuf = BufferUtils.createFloatBuffer(256 * 3);
     private static ByteBuffer commands = newCommandBuffer(256);
+    private static IntBuffer commandsInt = commands.asIntBuffer();
     private static int[] current = new int[256 * CMD_INTS];
     private static int[] uploaded = new int[256 * CMD_INTS];
     private static int uploadedCount;
@@ -79,7 +91,43 @@ final class TranslucentBatch {
     /** Tampon, génération, région et époque de l'anneau au moment de l'envoi. */
     private static final int[] uploadedToken = {-1, -1, -1, -1};
 
+    // Files de copies GPU groupées (1 glBindBuffer(GL_COPY_WRITE_BUFFER) par tampon cible : vbo, ebo, offsetVbo)
+    private static int[] pendingVboSrc = new int[64];
+    private static long[] pendingVboDst = new long[64];
+    private static long[] pendingVboLen = new long[64];
+    private static int pendingVboCount = 0;
+
+    private static int[] pendingEboSrc = new int[64];
+    private static long[] pendingEboDst = new long[64];
+    private static long[] pendingEboLen = new long[64];
+    private static int pendingEboCount = 0;
+
+    private static int[] pendingOffInst = new int[64];
+    private static float[] pendingOffX = new float[64];
+    private static float[] pendingOffY = new float[64];
+    private static float[] pendingOffZ = new float[64];
+    private static int pendingOffCount = 0;
+
     private TranslucentBatch() {
+    }
+
+    /**
+     * Détermine si une section translucide située à (chunkX, chunkY, chunkZ) mérite un re-tri alpha
+     * compte tenu de sa parallaxe angulaire (1.5 blocs si <= 48 blocs, 6.0 blocs au-delà).
+     */
+    public static boolean shouldResortChunk(
+            double entityX, double entityY, double entityZ,
+            int chunkX, int chunkY, int chunkZ,
+            boolean nearMoved, boolean farMoved
+    ) {
+        if (!nearMoved && !farMoved) {
+            return false;
+        }
+        double dx = ((double) chunkX + 8.0D) - entityX;
+        double dy = ((double) chunkY + 8.0D) - entityY;
+        double dz = ((double) chunkZ + 8.0D) - entityZ;
+        double distSq = dx * dx + dy * dy + dz * dz;
+        return distSq <= PARALLAX_NEAR_RADIUS_SQ ? nearMoved : farMoved;
     }
 
     static boolean isSupported() {
@@ -144,6 +192,10 @@ final class TranslucentBatch {
         generation++;
         usedVertices = 0;
         usedInstances = 0;
+        uploadedCount = 0;
+        pendingVboCount = 0;
+        pendingEboCount = 0;
+        pendingOffCount = 0;
     }
 
     /**
@@ -155,7 +207,7 @@ final class TranslucentBatch {
      * @return faux s'il faut utiliser le dessin section par section
      */
     static boolean reserve(int missingVertices, int missingInstances, int visibleVertices, int visibleCount) {
-        if (visibleCount > MAX_INSTANCES) {
+        if (visibleCount < 0 || visibleCount > MAX_INSTANCES || visibleVertices < 0 || visibleVertices > MAX_VERTICES) {
             return false;
         }
         if (vao > 0 && usedVertices + missingVertices <= capacity && usedInstances + missingInstances <= MAX_INSTANCES) {
@@ -207,7 +259,7 @@ final class TranslucentBatch {
         capacity = vertices;
     }
 
-    /** Place la section dans les tampons communs, ou met à jour ce qui a changé. */
+    /** Place la section dans les tampons communs, ou met en file ce qui a changé (flush groupé via {@link #flushCopies}). */
     static void place(Slot slot, int srcVbo, int srcEbo, int vertexCount, int vertexVersion, int indexVersion,
                       int posX, int posY, int posZ) {
         boolean fresh = !isPlaced(slot, vertexCount);
@@ -222,37 +274,157 @@ final class TranslucentBatch {
             usedVertices += slot.vertexCapacity;
         }
         if (fresh || slot.vertexVersion != vertexVersion) {
-            copy(srcVbo, vbo, (long) slot.firstVertex * VERTEX_BYTES, (long) vertexCount * VERTEX_BYTES);
+            queueVboCopy(srcVbo, (long) slot.firstVertex * VERTEX_BYTES, (long) vertexCount * VERTEX_BYTES);
             slot.vertexVersion = vertexVersion;
         }
         if (fresh || slot.indexVersion != indexVersion) {
-            copy(srcEbo, ebo, (long) slot.firstVertex * INDEX_BYTES_PER_VERTEX, (long) vertexCount * INDEX_BYTES_PER_VERTEX);
+            queueEboCopy(srcEbo, (long) slot.firstVertex * INDEX_BYTES_PER_VERTEX, (long) vertexCount * INDEX_BYTES_PER_VERTEX);
             slot.indexVersion = indexVersion;
         }
         if (fresh || slot.posX != posX || slot.posY != posY || slot.posZ != posZ) {
-            OFFSET.clear();
-            OFFSET.put((float) (posX - anchorX)).put((float) posY).put((float) (posZ - anchorZ)).flip();
-            GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, offsetVbo);
-            GL15.glBufferSubData(GL31.GL_COPY_WRITE_BUFFER, (long) slot.instance * OFFSET_BYTES, OFFSET);
-            GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, 0);
+            queueOffsetUpdate(slot.instance, (float) (posX - anchorX), (float) posY, (float) (posZ - anchorZ));
             slot.posX = posX;
             slot.posY = posY;
             slot.posZ = posZ;
         }
     }
 
-    private static void copy(int src, int dst, long dstOffset, long bytes) {
-        GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, src);
-        GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, dst);
-        GL31.glCopyBufferSubData(GL31.GL_COPY_READ_BUFFER, GL31.GL_COPY_WRITE_BUFFER, 0L, dstOffset, bytes);
-        GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, 0);
-        GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, 0);
+    private static void queueVboCopy(int src, long dstOffset, long bytes) {
+        int idx = pendingVboCount;
+        if (idx == pendingVboSrc.length) {
+            int nextCap = idx << 1;
+            pendingVboSrc = Arrays.copyOf(pendingVboSrc, nextCap);
+            pendingVboDst = Arrays.copyOf(pendingVboDst, nextCap);
+            pendingVboLen = Arrays.copyOf(pendingVboLen, nextCap);
+        }
+        pendingVboSrc[idx] = src;
+        pendingVboDst[idx] = dstOffset;
+        pendingVboLen[idx] = bytes;
+        pendingVboCount = idx + 1;
+    }
+
+    private static void queueEboCopy(int src, long dstOffset, long bytes) {
+        int idx = pendingEboCount;
+        if (idx == pendingEboSrc.length) {
+            int nextCap = idx << 1;
+            pendingEboSrc = Arrays.copyOf(pendingEboSrc, nextCap);
+            pendingEboDst = Arrays.copyOf(pendingEboDst, nextCap);
+            pendingEboLen = Arrays.copyOf(pendingEboLen, nextCap);
+        }
+        pendingEboSrc[idx] = src;
+        pendingEboDst[idx] = dstOffset;
+        pendingEboLen[idx] = bytes;
+        pendingEboCount = idx + 1;
+    }
+
+    private static void queueOffsetUpdate(int instance, float ox, float oy, float oz) {
+        int idx = pendingOffCount;
+        if (idx == pendingOffInst.length) {
+            int nextCap = idx << 1;
+            pendingOffInst = Arrays.copyOf(pendingOffInst, nextCap);
+            pendingOffX = Arrays.copyOf(pendingOffX, nextCap);
+            pendingOffY = Arrays.copyOf(pendingOffY, nextCap);
+            pendingOffZ = Arrays.copyOf(pendingOffZ, nextCap);
+        }
+        pendingOffInst[idx] = instance;
+        pendingOffX[idx] = ox;
+        pendingOffY[idx] = oy;
+        pendingOffZ[idx] = oz;
+        pendingOffCount = idx + 1;
+    }
+
+    /**
+     * Vide toutes les copies GPU en attente avec 1 seul glBindBuffer(GL_COPY_WRITE_BUFFER) par passe
+     * (vbo, puis ebo, puis offsetVbo avec fusion des plages d'instances contiguës).
+     */
+    static void flushCopies() {
+        int vboN = pendingVboCount;
+        int eboN = pendingEboCount;
+        int offN = pendingOffCount;
+        if (vboN == 0 && eboN == 0 && offN == 0) {
+            return;
+        }
+        boolean readBound = false;
+        boolean writeBound = false;
+        try {
+            if (vboN > 0 && vbo > 0) {
+                GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, vbo);
+                writeBound = true;
+                int lastRead = -1;
+                for (int i = 0; i < vboN; i++) {
+                    int src = pendingVboSrc[i];
+                    if (src != lastRead) {
+                        GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, src);
+                        readBound = true;
+                        lastRead = src;
+                    }
+                    GL31.glCopyBufferSubData(
+                            GL31.GL_COPY_READ_BUFFER, GL31.GL_COPY_WRITE_BUFFER,
+                            0L, pendingVboDst[i], pendingVboLen[i]
+                    );
+                }
+            }
+            if (eboN > 0 && ebo > 0) {
+                GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, ebo);
+                writeBound = true;
+                int lastRead = -1;
+                for (int i = 0; i < eboN; i++) {
+                    int src = pendingEboSrc[i];
+                    if (src != lastRead) {
+                        GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, src);
+                        readBound = true;
+                        lastRead = src;
+                    }
+                    GL31.glCopyBufferSubData(
+                            GL31.GL_COPY_READ_BUFFER, GL31.GL_COPY_WRITE_BUFFER,
+                            0L, pendingEboDst[i], pendingEboLen[i]
+                    );
+                }
+            }
+            if (offN > 0 && offsetVbo > 0) {
+                GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, offsetVbo);
+                writeBound = true;
+                int i = 0;
+                while (i < offN) {
+                    int startInst = pendingOffInst[i];
+                    int runEnd = i + 1;
+                    while (runEnd < offN && pendingOffInst[runEnd] == startInst + (runEnd - i)) {
+                        runEnd++;
+                    }
+                    int runCount = runEnd - i;
+                    int neededFloats = runCount * 3;
+                    if (offsetUploadBuf.capacity() < neededFloats) {
+                        int nextFloats = Math.max(neededFloats, offsetUploadBuf.capacity() << 1);
+                        offsetUploadBuf = BufferUtils.createFloatBuffer(nextFloats);
+                    }
+                    offsetUploadBuf.clear();
+                    for (int k = i; k < runEnd; k++) {
+                        offsetUploadBuf.put(pendingOffX[k]).put(pendingOffY[k]).put(pendingOffZ[k]);
+                    }
+                    offsetUploadBuf.flip();
+                    GL15.glBufferSubData(
+                            GL31.GL_COPY_WRITE_BUFFER, (long) startInst * OFFSET_BYTES, offsetUploadBuf
+                    );
+                    i = runEnd;
+                }
+            }
+        } finally {
+            pendingVboCount = 0;
+            pendingEboCount = 0;
+            pendingOffCount = 0;
+            if (readBound) {
+                GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, 0);
+            }
+            if (writeBound) {
+                GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, 0);
+            }
+        }
     }
 
     static void setCommand(int index, Slot slot, int vertexCount) {
         int needed = (index + 1) * CMD_INTS;
         if (current.length < needed) {
-            current = java.util.Arrays.copyOf(current, needed * 2);
+            current = Arrays.copyOf(current, needed * 2);
         }
         writeCommand(current, index, vertexCount, slot.firstVertex, slot.instance);
     }
@@ -263,13 +435,18 @@ final class TranslucentBatch {
      * @return faux si les commandes n'ont pas pu être envoyées : rien n'est dessiné
      */
     static boolean draw(int count) {
+        if (pendingVboCount > 0 || pendingEboCount > 0 || pendingOffCount > 0) {
+            flushCopies();
+        }
         int ints = count * CMD_INTS;
         if (!ChunkRegionManager.isIndirectOffsetValid(uploadedToken) || !sameAsUploaded(ints)) {
             if (commands.capacity() < ints * 4) {
                 commands = newCommandBuffer(count * 2);
+                commandsInt = commands.asIntBuffer();
             }
             commands.clear();
-            commands.asIntBuffer().put(current, 0, ints);
+            commandsInt.clear();
+            commandsInt.put(current, 0, ints);
             commands.limit(ints * 4);
             uploadedOffset = ChunkRegionManager.uploadIndirectCommandsToRing(commands, count);
             if (uploadedOffset < 0L) {
@@ -324,6 +501,11 @@ final class TranslucentBatch {
         destroyBuffers();
         anchored = false;
         uploadedCount = 0;
+        uploadedOffset = -1L;
+        uploadedToken[0] = -1;
+        uploadedToken[1] = -1;
+        uploadedToken[2] = -1;
+        uploadedToken[3] = -1;
         reset();
     }
 }

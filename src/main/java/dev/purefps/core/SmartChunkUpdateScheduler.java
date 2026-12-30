@@ -4,9 +4,11 @@ import dev.purefps.config.PureFPSConfig;
 import dev.purefps.config.PureFPSProfile;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.renderer.ViewFrustum;
+import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.chunk.ChunkRenderDispatcher;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
 import net.minecraft.client.renderer.chunk.RenderChunk;
+import net.minecraft.client.renderer.chunk.SetVisibility;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.boss.EntityDragon;
 import net.minecraft.entity.boss.EntityWither;
@@ -16,13 +18,17 @@ import net.minecraft.entity.monster.EntityCreeper;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.projectile.EntityFireball;
 import net.minecraft.entity.projectile.EntityWitherSkull;
+import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.BlockPos;
+import net.minecraft.util.EnumFacing;
+import net.minecraft.util.EnumWorldBlockLayer;
 import net.minecraft.util.MathHelper;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
@@ -59,10 +65,76 @@ public final class SmartChunkUpdateScheduler {
     private static final long IN_FLIGHT_BAKE_COOLDOWN_MS = 500L;
     private static final long PERIMETER_NEIGHBOR_WAIT_MS = 650L;
 
-    private static final int INITIAL_SCAN_SLOTS_PER_FRAME = 128;
-    private static final int INITIAL_DISPATCH_MAX_PER_FRAME = 6;
-    private static final int INITIAL_DISPATCH_MIN_PER_FRAME = 2;
+    private static final int INITIAL_SCAN_SLOTS_PER_FRAME = 512;
+    private static final int INITIAL_DISPATCH_MAX_PER_FRAME = 16;
+    private static final int INITIAL_DISPATCH_MIN_PER_FRAME = 4;
+    private static final int RING_NEAR_MAX_CHUNKS = 6;
+    private static final int RING_MID_MAX_CHUNKS = 11;
     private static final int MAX_DESTRUCTIVE_ENTITIES = 256;
+
+    /**
+     * Singleton immuable pour les sous-chunks 100 % air (visibilité ouverte 6 faces, 0 géométrie, 0 TE) :
+     * évite de laisser ~12 000 sections d'air à RD=16 en CompiledChunk.DUMMY (qui retourne isVisible() == false
+     * et bloquait le BFS 360° ou créait des milliers de tâches worker inutiles lors du Freelook).
+     */
+    public static final CompiledChunk EMPTY_OPEN_COMPILED_CHUNK = new EmptyOpenCompiledChunk();
+
+    private static final class EmptyOpenCompiledChunk extends CompiledChunk {
+        EmptyOpenCompiledChunk() {
+            super();
+            super.setVisibility(IslandCoreCuller.allOpenVisibility());
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return true;
+        }
+
+        @Override
+        public boolean isLayerEmpty(EnumWorldBlockLayer layer) {
+            return true;
+        }
+
+        @Override
+        public boolean isLayerStarted(EnumWorldBlockLayer layer) {
+            return false;
+        }
+
+        @Override
+        public List<TileEntity> getTileEntities() {
+            return Collections.emptyList();
+        }
+
+        @Override
+        public boolean isVisible(EnumFacing facing1, EnumFacing facing2) {
+            return true;
+        }
+
+        @Override
+        protected void setLayerUsed(EnumWorldBlockLayer layer) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void setLayerStarted(EnumWorldBlockLayer layer) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void addTileEntity(TileEntity tileEntityIn) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void setVisibility(SetVisibility visibility) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void setState(WorldRenderer.State stateIn) {
+            throw new UnsupportedOperationException();
+        }
+    }
 
     private static final ArrayList<Entity> DESTRUCTIVE_ENTITIES = new ArrayList<Entity>(32);
 
@@ -82,7 +154,7 @@ public final class SmartChunkUpdateScheduler {
     private static final AtomicLongArray STATIC_LIGHT_LAST_MS = new AtomicLongArray(LIGHT_SIZE);
 
     // État accédé sur le thread principal de rendu (ou par les tests unitaires)
-    private static final int IN_FLIGHT_SIZE = 512;
+    private static final int IN_FLIGHT_SIZE = 2048;
     private static final int IN_FLIGHT_MASK = IN_FLIGHT_SIZE - 1;
     private static final long[] IN_FLIGHT_BAKE_KEYS = new long[IN_FLIGHT_SIZE];
     private static final long[] IN_FLIGHT_BAKE_EXPIRY = new long[IN_FLIGHT_SIZE];
@@ -92,11 +164,23 @@ public final class SmartChunkUpdateScheduler {
     private static volatile int activePlayerCount = 0;
 
     private static int initialBakeCursor = 0;
+    private static int initialBakeColCursor = 0;
+    private static int radialRingStage = 0;
+    private static int radialRingScannedSlots = 0;
+    private static boolean radialRingSawPendingInStage = false;
     private static volatile int cleanSweepSlots = 0;
+    private static volatile int pendingDirtySubchunks = 0;
     private static volatile boolean initialBakePending = true;
+    private static volatile boolean airPromotedToOpen = false;
     private static volatile long lastChunkLoadMs = 0L;
     private static final AtomicInteger TERRAIN_MUTATION_REVISION = new AtomicInteger(1);
     private static long lastEntitySnapshotMs = 0L;
+
+    // Télémétrie légère du ChunkRenderDispatcher (mise à jour par MixinChunkRenderDispatcher)
+    private static volatile int dispatcherQueuedUpdates = 0;
+    private static volatile int dispatcherQueueCapacity = 512;
+    private static volatile int dispatcherFreeBuilders = 4;
+    private static volatile int dispatcherPendingUploads = 0;
 
     static {
         clear();
@@ -127,10 +211,18 @@ public final class SmartChunkUpdateScheduler {
         Arrays.fill(IN_FLIGHT_BAKE_EXPIRY, 0L);
         activePlayerCount = 0;
         initialBakeCursor = 0;
+        initialBakeColCursor = 0;
+        radialRingStage = 0;
+        radialRingScannedSlots = 0;
+        radialRingSawPendingInStage = false;
         cleanSweepSlots = 0;
+        pendingDirtySubchunks = 0;
         initialBakePending = true;
+        airPromotedToOpen = false;
         lastChunkLoadMs = System.currentTimeMillis();
         lastEntitySnapshotMs = 0L;
+        dispatcherQueuedUpdates = 0;
+        dispatcherPendingUploads = 0;
         TERRAIN_MUTATION_REVISION.incrementAndGet();
         synchronized (DESTRUCTIVE_ENTITIES) {
             DESTRUCTIVE_ENTITIES.clear();
@@ -184,9 +276,37 @@ public final class SmartChunkUpdateScheduler {
         }
     }
 
-    public static void onViewFrustumShifted() {
+    public static void updateDispatcherTelemetry(int queuedUpdates, int queueCapacity, int freeBuilders, int pendingUploads) {
+        dispatcherQueuedUpdates = Math.max(0, queuedUpdates);
+        if (queueCapacity > 0) {
+            dispatcherQueueCapacity = queueCapacity;
+        }
+        dispatcherFreeBuilders = Math.max(0, freeBuilders);
+        dispatcherPendingUploads = Math.max(0, pendingUploads);
+    }
+
+    public static boolean consumeAirPromotedToOpen() {
+        if (!airPromotedToOpen) {
+            return false;
+        }
+        airPromotedToOpen = false;
+        return true;
+    }
+
+    public static int getPendingDirtySubchunksEstimate() {
+        return pendingDirtySubchunks;
+    }
+
+    private static void wakeBackgroundSweep() {
+        radialRingStage = 0;
+        radialRingScannedSlots = 0;
+        radialRingSawPendingInStage = false;
         cleanSweepSlots = 0;
         initialBakePending = true;
+    }
+
+    public static void onViewFrustumShifted() {
+        wakeBackgroundSweep();
     }
 
     public static boolean hasPendingInitialBake() {
@@ -211,8 +331,7 @@ public final class SmartChunkUpdateScheduler {
         long now = System.currentTimeMillis();
         long expiry = now + INITIAL_COLUMN_GRACE_MS;
         lastChunkLoadMs = now;
-        cleanSweepSlots = 0;
-        initialBakePending = true;
+        wakeBackgroundSweep();
         TERRAIN_MUTATION_REVISION.incrementAndGet();
 
         putTtlLockFree(INITIAL_COL_KEYS, INITIAL_COL_EXPIRY, COL_TABLE_MASK, packColumnKey(chunkX, chunkZ), expiry);
@@ -237,6 +356,9 @@ public final class SmartChunkUpdateScheduler {
         }
         long ttl = (isBed || containsBedLockFree(packSubchunkKey(cx, cy, cz))) ? BED_MOD_TTL_MS : DYNAMIC_MOD_TTL_MS;
         markUrgentWithNeighbors(cx, cy, cz, now + ttl);
+        if (!initialBakePending) {
+            wakeBackgroundSweep();
+        }
     }
 
     /**
@@ -245,6 +367,9 @@ public final class SmartChunkUpdateScheduler {
     public static void markExplosion(double x, double y, double z, float strength, List<BlockPos> affectedPositions) {
         long expiry = System.currentTimeMillis() + EXPLOSION_TTL_MS;
         TERRAIN_MUTATION_REVISION.incrementAndGet();
+        if (!initialBakePending) {
+            wakeBackgroundSweep();
+        }
         if (Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)) {
             int centerCx = MathHelper.floor_double(x) >> 4;
             int centerCy = MathHelper.floor_double(y) >> 4;
@@ -497,13 +622,22 @@ public final class SmartChunkUpdateScheduler {
                 int cz = pos.getZ() >> 4;
 
                 // Ne compile jamais un EmptyChunk pas encore arrivé du serveur (évite de figer un maillage vide)
-                if (world != null && !isClientChunkLoaded(world, cx, cz)) {
+                Chunk loadedChunk = (world != null) ? world.getChunkFromChunkCoords(cx, cz) : null;
+                if (world != null && (loadedChunk == null || loadedChunk.isEmpty())) {
                     rc.setNeedsUpdate(false);
                     it.remove();
                     continue;
                 }
 
                 boolean uncompiled = (rc.getCompiledChunk() == CompiledChunk.DUMMY);
+                // Promotion O(1) des sous-chunks d'air vides même dans le frustum (0 tâche worker inutile)
+                if (uncompiled && loadedChunk != null && isAirSection(loadedChunk, cy)) {
+                    rc.setCompiledChunk(EMPTY_OPEN_COMPILED_CHUNK);
+                    rc.setNeedsUpdate(false);
+                    it.remove();
+                    airPromotedToOpen = true;
+                    continue;
+                }
                 if (!uncompiled && !shouldRebuildCompiledSubchunk(cx, cy, cz, nowMs)) {
                     rc.setNeedsUpdate(false);
                     it.remove();
@@ -531,18 +665,32 @@ public final class SmartChunkUpdateScheduler {
         }
 
         if (!menuDimmed && initialBakePending) {
-            stepInitialFullMapBake(viewFrustum, world, dispatcher, effectiveDeadline, nowMs);
+            stepInitialFullMapBake(chunksToUpdate, viewFrustum, world, dispatcher, viewer, effectiveDeadline, nowMs);
         }
     }
 
+    private static boolean isAirSection(Chunk chunk, int cy) {
+        if (cy < 0 || cy >= 16) {
+            return true;
+        }
+        ExtendedBlockStorage[] storages = chunk.getBlockStorageArray();
+        return storages == null || cy >= storages.length || storages[cy] == null || storages[cy].isEmpty();
+    }
+
     /**
-     * Pré-compile une seule fois les chunks hors frustum (360° autour du joueur) dès que leurs données
-     * réseau sont présentes, en sautant immédiatement les sous-chunks d'air (ExtendedBlockStorage null/vide).
+     * Pré-compile à 360° autour du joueur (anneaux radiaux proches -> moyens -> lointains RD=16) tous les
+     * sous-chunks chargés hors frustum pour un Freelook instantané sans pop-in ni déchargement :
+     * - Priorité 1 : chunks dans chunksToUpdate (frustum) — jamais court-circuités.
+     * - Priorité 2 : anneaux radiaux 360° (<=6, <=11, <=16+) avec budget doux par frame.
+     * - Promotion O(1) des ~12 000 sous-chunks d'air vers EMPTY_OPEN_COMPILED_CHUNK (6 faces ouvertes).
+     * - Ne bloque jamais sur rc.isNeedsUpdate() hors frustum et maintient un suivi exact pour canSkipDirtyScan.
      */
     private static void stepInitialFullMapBake(
+            Set<RenderChunk> chunksToUpdate,
             ViewFrustum viewFrustum,
             WorldClient world,
             ChunkRenderDispatcher dispatcher,
+            Entity viewer,
             long effectiveDeadline,
             long nowMs
     ) {
@@ -555,102 +703,357 @@ public final class SmartChunkUpdateScheduler {
         }
 
         int total = allChunks.length;
-        if (initialBakeCursor < 0 || initialBakeCursor >= total) {
-            initialBakeCursor = 0;
+        int viewerCx;
+        int viewerCz;
+        if (viewer != null && Double.isFinite(viewer.posX) && Double.isFinite(viewer.posZ)) {
+            viewerCx = MathHelper.floor_double(viewer.posX) >> 4;
+            viewerCz = MathHelper.floor_double(viewer.posZ) >> 4;
+        } else if (activePlayerCount > 0) {
+            viewerCx = activePlayerChunkX[0];
+            viewerCz = activePlayerChunkZ[0];
+        } else {
+            viewerCx = 0;
+            viewerCz = 0;
         }
-        int maxScan = Math.min(total, INITIAL_SCAN_SLOTS_PER_FRAME);
+
+        boolean frustumBacklog = (chunksToUpdate != null && !chunksToUpdate.isEmpty());
+        int queueCap = Math.max(64, dispatcherQueueCapacity);
+        int maxBgQueued = Math.max(24, queueCap >> 1);
+        int estQueued = dispatcherQueuedUpdates;
+        int maxDispatchThisFrame;
+        if (frustumBacklog || dispatcherPendingUploads >= 96 || estQueued >= maxBgQueued) {
+            maxDispatchThisFrame = 0;
+        } else {
+            int availQueue = maxBgQueued - estQueued;
+            int targetMax = (dispatcherFreeBuilders > 0) ? INITIAL_DISPATCH_MAX_PER_FRAME : INITIAL_DISPATCH_MIN_PER_FRAME;
+            maxDispatchThisFrame = Math.min(targetMax, availQueue);
+        }
+
         long sinceLoad = nowMs - lastChunkLoadMs;
         boolean perimeterSettled = sinceLoad < 0L || sinceLoad >= PERIMETER_NEIGHBOR_WAIT_MS;
         int dispatched = 0;
-
-        int cachedCx = Integer.MIN_VALUE;
-        int cachedCz = Integer.MIN_VALUE;
-        Chunk cachedChunk = null;
-        boolean cachedLoaded = false;
+        int pendingDirtySeen = 0;
         int sweep = cleanSweepSlots;
+        int ringLimit = (radialRingStage == 0)
+                ? RING_NEAR_MAX_CHUNKS
+                : (radialRingStage == 1 ? RING_MID_MAX_CHUNKS : Integer.MAX_VALUE);
 
-        for (int step = 0; step < maxScan; step++) {
-            int idx = initialBakeCursor;
-            initialBakeCursor = (idx + 1 < total) ? (idx + 1) : 0;
+        int colsTotal = ((total & 15) == 0) ? (total >>> 4) : 0;
+        int horiz = (colsTotal > 0) ? (int) Math.round(Math.sqrt((double) colsTotal)) : 0;
+        boolean columnMajor = (horiz > 0 && horiz * horiz * 16 == total);
 
-            RenderChunk rc = allChunks[idx];
-            if (rc == null || rc.getCompiledChunk() != CompiledChunk.DUMMY) {
-                if (sweep < total) {
-                    sweep++;
-                }
-                continue;
+        if (columnMajor) {
+            if (initialBakeColCursor < 0 || initialBakeColCursor >= colsTotal) {
+                initialBakeColCursor = 0;
             }
-            if (rc.isNeedsUpdate()) {
-                // Déjà pris en charge par chunksToUpdate (Passe 1)
+            int colsPerFrame = Math.min(colsTotal, Math.max(1, INITIAL_SCAN_SLOTS_PER_FRAME >>> 4));
+
+            for (int cStep = 0; cStep < colsPerFrame; cStep++) {
+                int col = initialBakeColCursor;
+                initialBakeColCursor = (col + 1 < colsTotal) ? (col + 1) : 0;
+                int lx = col % horiz;
+                int lz = col / horiz;
+                int colBase = (lz << 4) * horiz + lx;
+
+                // Balayage rapide : si les 16 sections de la colonne sont déjà compilées et propres -> 0 lookup Chunk !
+                boolean columnNeedsWork = false;
+                BlockPos samplePos = null;
+                for (int ly = 0; ly < 16; ly++) {
+                    RenderChunk rc = allChunks[colBase + ly * horiz];
+                    if (rc != null) {
+                        if (samplePos == null) {
+                            samplePos = rc.getPosition();
+                        }
+                        if (rc.getCompiledChunk() == CompiledChunk.DUMMY || rc.isNeedsUpdate()) {
+                            columnNeedsWork = true;
+                            break;
+                        }
+                    }
+                }
+                if (!columnNeedsWork || samplePos == null) {
+                    sweep = Math.min(total, sweep + 16);
+                    radialRingScannedSlots += 16;
+                    if (radialRingScannedSlots >= total) {
+                        if (radialRingStage < 2 && !radialRingSawPendingInStage) {
+                            radialRingStage++;
+                            ringLimit = (radialRingStage == 1) ? RING_MID_MAX_CHUNKS : Integer.MAX_VALUE;
+                        }
+                        radialRingScannedSlots = 0;
+                        radialRingSawPendingInStage = false;
+                    }
+                    continue;
+                }
+
+                int cx = samplePos.getX() >> 4;
+                int cz = samplePos.getZ() >> 4;
+                Chunk chunk = world.getChunkFromChunkCoords(cx, cz);
+                if (chunk == null || chunk.isEmpty()) {
+                    sweep = Math.min(total, sweep + 16);
+                    radialRingScannedSlots += 16;
+                    if (radialRingScannedSlots >= total) {
+                        if (radialRingStage < 2 && !radialRingSawPendingInStage) {
+                            radialRingStage++;
+                            ringLimit = (radialRingStage == 1) ? RING_MID_MAX_CHUNKS : Integer.MAX_VALUE;
+                        }
+                        radialRingScannedSlots = 0;
+                        radialRingSawPendingInStage = false;
+                    }
+                    continue;
+                }
+
+                ExtendedBlockStorage[] storages = chunk.getBlockStorageArray();
+                int ringDist = Math.max(Math.abs(cx - viewerCx), Math.abs(cz - viewerCz));
+                boolean inCurrentRing = (ringDist <= ringLimit);
+                boolean neighborsChecked = false;
+                boolean neighborsLoaded = false;
+
+                for (int ly = 0; ly < 16; ly++) {
+                    RenderChunk rc = allChunks[colBase + ly * horiz];
+                    radialRingScannedSlots++;
+                    if (rc == null) {
+                        if (sweep < total) {
+                            sweep++;
+                        }
+                        continue;
+                    }
+                    CompiledChunk cc = rc.getCompiledChunk();
+                    boolean isDummy = (cc == CompiledChunk.DUMMY);
+                    boolean needsUpd = rc.isNeedsUpdate();
+                    if (!isDummy && !needsUpd) {
+                        if (sweep < total) {
+                            sweep++;
+                        }
+                        continue;
+                    }
+
+                    // Fix L584 : ne sauter que si réellement pris en charge par chunksToUpdate (frustum Passe 1)
+                    if (chunksToUpdate != null && chunksToUpdate.contains(rc)) {
+                        sweep = 0;
+                        pendingDirtySeen++;
+                        if (inCurrentRing) {
+                            radialRingSawPendingInStage = true;
+                        }
+                        continue;
+                    }
+
+                    // Fix L614 : promouvoir en O(1) les sous-chunks 100 % air vers EMPTY_OPEN_COMPILED_CHUNK
+                    boolean airSection = (storages == null || ly >= storages.length
+                            || storages[ly] == null || storages[ly].isEmpty());
+                    if (airSection) {
+                        if (isDummy || shouldRebuildCompiledSubchunk(cx, ly, cz, nowMs)) {
+                            rc.setCompiledChunk(EMPTY_OPEN_COMPILED_CHUNK);
+                            rc.setNeedsUpdate(false);
+                            airPromotedToOpen = true;
+                        } else {
+                            rc.setNeedsUpdate(false);
+                            PureFPSConfig.throttledStaticUpdatesTotal++;
+                        }
+                        if (sweep < total) {
+                            sweep++;
+                        }
+                        continue;
+                    }
+
+                    if (!isDummy && !shouldRebuildCompiledSubchunk(cx, ly, cz, nowMs)) {
+                        // Chunk déjà compilé gelé hors frustum : efface le flag needsUpdate résiduel
+                        rc.setNeedsUpdate(false);
+                        PureFPSConfig.throttledStaticUpdatesTotal++;
+                        if (sweep < total) {
+                            sweep++;
+                        }
+                        continue;
+                    }
+
+                    sweep = 0;
+                    pendingDirtySeen++;
+                    if (!inCurrentRing) {
+                        continue;
+                    }
+                    radialRingSawPendingInStage = true;
+
+                    if (dispatched >= maxDispatchThisFrame) {
+                        continue;
+                    }
+
+                    if (!perimeterSettled) {
+                        if (!neighborsChecked) {
+                            neighborsChecked = true;
+                            neighborsLoaded = areCardinalNeighborsLoaded(world, cx, cz);
+                        }
+                        if (!neighborsLoaded) {
+                            continue;
+                        }
+                    }
+
+                    long subKey = packSubchunkKey(cx, ly, cz);
+                    if (isInFlightBake(subKey, nowMs)) {
+                        continue;
+                    }
+
+                    if (!dispatcher.updateChunkLater(rc)) {
+                        maxDispatchThisFrame = 0;
+                        continue;
+                    }
+                    markInFlightBake(subKey, nowMs + IN_FLIGHT_BAKE_COOLDOWN_MS);
+                    rc.setNeedsUpdate(false);
+                    dispatched++;
+
+                    if (dispatched >= INITIAL_DISPATCH_MIN_PER_FRAME
+                            && effectiveDeadline != 0L
+                            && (effectiveDeadline - System.nanoTime()) < 0L) {
+                        maxDispatchThisFrame = 0;
+                    }
+                }
+
+                if (radialRingScannedSlots >= total) {
+                    if (radialRingStage < 2 && !radialRingSawPendingInStage) {
+                        radialRingStage++;
+                        ringLimit = (radialRingStage == 1) ? RING_MID_MAX_CHUNKS : Integer.MAX_VALUE;
+                    }
+                    radialRingScannedSlots = 0;
+                    radialRingSawPendingInStage = false;
+                }
+                if (dispatched > 0 && maxDispatchThisFrame == 0) {
+                    break;
+                }
+            }
+        } else {
+            if (initialBakeCursor < 0 || initialBakeCursor >= total) {
+                initialBakeCursor = 0;
+            }
+            int maxScan = Math.min(total, INITIAL_SCAN_SLOTS_PER_FRAME);
+            int cachedCx = Integer.MIN_VALUE;
+            int cachedCz = Integer.MIN_VALUE;
+            Chunk cachedChunk = null;
+            boolean cachedLoaded = false;
+
+            for (int step = 0; step < maxScan; step++) {
+                int idx = initialBakeCursor;
+                initialBakeCursor = (idx + 1 < total) ? (idx + 1) : 0;
+                radialRingScannedSlots++;
+
+                RenderChunk rc = allChunks[idx];
+                if (rc == null) {
+                    if (sweep < total) {
+                        sweep++;
+                    }
+                    continue;
+                }
+                CompiledChunk cc = rc.getCompiledChunk();
+                boolean isDummy = (cc == CompiledChunk.DUMMY);
+                boolean needsUpd = rc.isNeedsUpdate();
+                if (!isDummy && !needsUpd) {
+                    if (sweep < total) {
+                        sweep++;
+                    }
+                    continue;
+                }
+                if (chunksToUpdate != null && chunksToUpdate.contains(rc)) {
+                    sweep = 0;
+                    pendingDirtySeen++;
+                    radialRingSawPendingInStage = true;
+                    continue;
+                }
+
+                BlockPos pos = rc.getPosition();
+                if (pos == null) {
+                    if (sweep < total) {
+                        sweep++;
+                    }
+                    continue;
+                }
+
+                int cx = pos.getX() >> 4;
+                int cy = pos.getY() >> 4;
+                int cz = pos.getZ() >> 4;
+
+                if (cx != cachedCx || cz != cachedCz) {
+                    cachedCx = cx;
+                    cachedCz = cz;
+                    cachedChunk = world.getChunkFromChunkCoords(cx, cz);
+                    cachedLoaded = (cachedChunk != null && !cachedChunk.isEmpty());
+                }
+
+                if (!cachedLoaded || cy < 0 || cy >= 16) {
+                    if (sweep < total) {
+                        sweep++;
+                    }
+                    continue;
+                }
+
+                if (isAirSection(cachedChunk, cy)) {
+                    if (isDummy || shouldRebuildCompiledSubchunk(cx, cy, cz, nowMs)) {
+                        rc.setCompiledChunk(EMPTY_OPEN_COMPILED_CHUNK);
+                        rc.setNeedsUpdate(false);
+                        airPromotedToOpen = true;
+                    } else {
+                        rc.setNeedsUpdate(false);
+                        PureFPSConfig.throttledStaticUpdatesTotal++;
+                    }
+                    if (sweep < total) {
+                        sweep++;
+                    }
+                    continue;
+                }
+
+                if (!isDummy && !shouldRebuildCompiledSubchunk(cx, cy, cz, nowMs)) {
+                    rc.setNeedsUpdate(false);
+                    PureFPSConfig.throttledStaticUpdatesTotal++;
+                    if (sweep < total) {
+                        sweep++;
+                    }
+                    continue;
+                }
+
                 sweep = 0;
-                continue;
-            }
-
-            BlockPos pos = rc.getPosition();
-            if (pos == null) {
-                if (sweep < total) {
-                    sweep++;
+                pendingDirtySeen++;
+                int ringDist = Math.max(Math.abs(cx - viewerCx), Math.abs(cz - viewerCz));
+                if (ringDist > ringLimit) {
+                    continue;
                 }
-                continue;
-            }
+                radialRingSawPendingInStage = true;
 
-            int cx = pos.getX() >> 4;
-            int cy = pos.getY() >> 4;
-            int cz = pos.getZ() >> 4;
-
-            if (cx != cachedCx || cz != cachedCz) {
-                cachedCx = cx;
-                cachedCz = cz;
-                cachedChunk = world.getChunkFromChunkCoords(cx, cz);
-                cachedLoaded = (cachedChunk != null && !cachedChunk.isEmpty());
-            }
-
-            if (!cachedLoaded || cy < 0 || cy >= 16) {
-                if (sweep < total) {
-                    sweep++;
+                if (dispatched >= maxDispatchThisFrame) {
+                    continue;
                 }
-                continue;
-            }
-
-            // Saute instantanément les sous-chunks 100 % air sans envoyer de tâche worker inutile
-            ExtendedBlockStorage[] storages = cachedChunk.getBlockStorageArray();
-            if (storages == null || cy >= storages.length || storages[cy] == null || storages[cy].isEmpty()) {
-                if (sweep < total) {
-                    sweep++;
+                if (!perimeterSettled && !areCardinalNeighborsLoaded(world, cx, cz)) {
+                    continue;
                 }
-                continue;
+
+                long subKey = packSubchunkKey(cx, cy, cz);
+                if (isInFlightBake(subKey, nowMs)) {
+                    continue;
+                }
+
+                if (!dispatcher.updateChunkLater(rc)) {
+                    maxDispatchThisFrame = 0;
+                    continue;
+                }
+                markInFlightBake(subKey, nowMs + IN_FLIGHT_BAKE_COOLDOWN_MS);
+                rc.setNeedsUpdate(false);
+                dispatched++;
+
+                if (dispatched >= INITIAL_DISPATCH_MIN_PER_FRAME
+                        && effectiveDeadline != 0L
+                        && (effectiveDeadline - System.nanoTime()) < 0L) {
+                    break;
+                }
             }
 
-            // Un chunk chargé non-vide encore DUMMY empêche l'endormissement du pré-bake 360°
-            sweep = 0;
-
-            if (!perimeterSettled && !areCardinalNeighborsLoaded(world, cx, cz)) {
-                continue;
-            }
-
-            long subKey = packSubchunkKey(cx, cy, cz);
-            if (isInFlightBake(subKey, nowMs)) {
-                continue;
-            }
-
-            if (!dispatcher.updateChunkLater(rc)) {
-                break;
-            }
-            markInFlightBake(subKey, nowMs + IN_FLIGHT_BAKE_COOLDOWN_MS);
-            rc.setNeedsUpdate(false);
-            dispatched++;
-
-            if (dispatched >= INITIAL_DISPATCH_MAX_PER_FRAME
-                    || (dispatched >= INITIAL_DISPATCH_MIN_PER_FRAME
-                    && effectiveDeadline != 0L
-                    && (effectiveDeadline - System.nanoTime()) < 0L)) {
-                break;
+            if (radialRingScannedSlots >= total) {
+                if (radialRingStage < 2 && !radialRingSawPendingInStage) {
+                    radialRingStage++;
+                }
+                radialRingScannedSlots = 0;
+                radialRingSawPendingInStage = false;
             }
         }
 
         cleanSweepSlots = sweep;
+        pendingDirtySubchunks = pendingDirtySeen;
         if (sweep >= total && (sinceLoad < 0L || sinceLoad >= 1_000L)) {
             initialBakePending = false;
+            radialRingStage = 2;
         }
     }
 
@@ -773,15 +1176,41 @@ public final class SmartChunkUpdateScheduler {
 
     private static boolean isInFlightBake(long key, long nowMs) {
         long safeKey = sanitizeKey(key);
-        int idx = PureFPSMath.mixHash64(safeKey) & IN_FLIGHT_MASK;
-        return IN_FLIGHT_BAKE_KEYS[idx] == safeKey && IN_FLIGHT_BAKE_EXPIRY[idx] >= nowMs;
+        int slot = PureFPSMath.mixHash64(safeKey) & IN_FLIGHT_MASK;
+        for (int probe = 0; probe < 4; probe++) {
+            int idx = (slot + probe) & IN_FLIGHT_MASK;
+            long k = IN_FLIGHT_BAKE_KEYS[idx];
+            if (k == EMPTY_KEY) {
+                return false;
+            }
+            if (k == safeKey) {
+                return IN_FLIGHT_BAKE_EXPIRY[idx] >= nowMs;
+            }
+        }
+        return false;
     }
 
     private static void markInFlightBake(long key, long expiryMs) {
         long safeKey = sanitizeKey(key);
-        int idx = PureFPSMath.mixHash64(safeKey) & IN_FLIGHT_MASK;
-        IN_FLIGHT_BAKE_KEYS[idx] = safeKey;
-        IN_FLIGHT_BAKE_EXPIRY[idx] = expiryMs;
+        int slot = PureFPSMath.mixHash64(safeKey) & IN_FLIGHT_MASK;
+        int oldestIdx = slot;
+        long oldestExp = Long.MAX_VALUE;
+        for (int probe = 0; probe < 4; probe++) {
+            int idx = (slot + probe) & IN_FLIGHT_MASK;
+            long k = IN_FLIGHT_BAKE_KEYS[idx];
+            if (k == safeKey || k == EMPTY_KEY) {
+                IN_FLIGHT_BAKE_KEYS[idx] = safeKey;
+                IN_FLIGHT_BAKE_EXPIRY[idx] = expiryMs;
+                return;
+            }
+            long exp = IN_FLIGHT_BAKE_EXPIRY[idx];
+            if (exp < oldestExp) {
+                oldestExp = exp;
+                oldestIdx = idx;
+            }
+        }
+        IN_FLIGHT_BAKE_KEYS[oldestIdx] = safeKey;
+        IN_FLIGHT_BAKE_EXPIRY[oldestIdx] = expiryMs;
     }
 
     private static boolean isTtlActive(AtomicLongArray keys, AtomicLongArray expiry, int mask, long key, long nowMs) {

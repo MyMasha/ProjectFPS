@@ -6,10 +6,12 @@ import com.google.common.util.concurrent.ListenableFutureTask;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.ChunkRegionManager;
 import dev.purefps.core.ChunkUploadTask;
+import dev.purefps.core.SmartChunkUpdateScheduler;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.RegionRenderCacheBuilder;
 import net.minecraft.client.renderer.WorldRenderer;
+import net.minecraft.client.renderer.chunk.ChunkCompileTaskGenerator;
 import net.minecraft.client.renderer.chunk.ChunkRenderDispatcher;
 import net.minecraft.client.renderer.chunk.ChunkRenderWorker;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
@@ -21,6 +23,7 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
@@ -52,11 +55,18 @@ public abstract class MixinChunkRenderDispatcher {
 
     @Shadow
     @Final
+    private BlockingQueue<ChunkCompileTaskGenerator> queueChunkUpdates;
+
+    @Shadow
+    @Final
     private BlockingQueue<RegionRenderCacheBuilder> queueFreeRenderBuilders;
 
     @Shadow
     @Final
     private Queue<ListenableFutureTask<?>> queueChunkUploads;
+
+    @Unique
+    private int purefps$updateQueueCapacity;
 
     @Shadow
     private void uploadDisplayList(WorldRenderer worldRendererIn, int list, RenderChunk chunkRenderer) {
@@ -78,7 +88,7 @@ public abstract class MixinChunkRenderDispatcher {
     )
     private int purefps$expandChunkUpdateQueue(int defaultCapacity) {
         if (PureFPSConfig.enabled && PureFPSConfig.multiThreadedChunkBuild) {
-            return Math.max(defaultCapacity, 256);
+            return Math.max(defaultCapacity, 512);
         }
         return defaultCapacity;
     }
@@ -102,6 +112,7 @@ public abstract class MixinChunkRenderDispatcher {
     private void purefps$spawnExtraChunkWorkers(CallbackInfo ci) {
         int targetWorkers = Math.max(1, PureFPSConfig.resolveChunkWorkerThreads());
         int targetBuilders = Math.max(5, targetWorkers + 4);
+        this.purefps$updateQueueCapacity = (PureFPSConfig.enabled && PureFPSConfig.multiThreadedChunkBuild) ? 512 : 100;
 
         if (this.queueFreeRenderBuilders != null) {
             int extraBuilders = targetBuilders - 5;
@@ -134,31 +145,33 @@ public abstract class MixinChunkRenderDispatcher {
     @Overwrite
     public boolean runChunkUploads(long finishTimeNano) {
         long startNs = System.nanoTime();
-        dev.purefps.core.ChunkRegionManager.drainPendingEmptyLayerChecks();
+        ChunkRegionManager.drainPendingEmptyLayerChecks();
         if (this.queueChunkUploads == null) {
             return false;
         }
         boolean uploadedAny = false;
         int uploadsCount = 0;
+        int remainingUploads = 0;
         boolean initialBake = false;
         boolean hasDeadline = (finishTimeNano != 0L);
         long effectiveDeadline = finishTimeNano;
         int maxUploads = 28;
         if (PureFPSConfig.enabled) {
-            initialBake = dev.purefps.core.SmartChunkUpdateScheduler.hasPendingInitialBake();
-            long budgetNs = initialBake ? 1_200_000L : 750_000L;
+            initialBake = SmartChunkUpdateScheduler.hasPendingInitialBake();
+            // Budget borné pour préserver les 1 % lows pendant le pré-bake 360° à RD=16
+            long budgetNs = initialBake ? 900_000L : 500_000L;
             long autonomousDeadline = startNs + budgetNs;
             if (!hasDeadline || (autonomousDeadline - effectiveDeadline) < 0L) {
                 effectiveDeadline = autonomousDeadline;
                 hasDeadline = true;
             }
-            maxUploads = initialBake ? 20 : 12;
+            maxUploads = initialBake ? 16 : 8;
         }
 
         try {
             long maxTaskNs = 0L;
             while (true) {
-                // Garantit au moins 1 upload si la file est non vide (zéro starvation),
+                // Garantit au moins 1 upload si la file est non vide (zéro starvation, drains stopChunkUpdates(0L)),
                 // puis coupe strictement dès que le budget restant est épuisé ou insuffisant.
                 if (uploadsCount > 0) {
                     if (!hasDeadline) {
@@ -179,6 +192,7 @@ public abstract class MixinChunkRenderDispatcher {
                 ListenableFutureTask<?> task;
                 synchronized (this.queueChunkUploads) {
                     task = this.queueChunkUploads.poll();
+                    remainingUploads = this.queueChunkUploads.size();
                 }
                 if (task == null) {
                     break;
@@ -196,6 +210,10 @@ public abstract class MixinChunkRenderDispatcher {
         } finally {
             // Un seul flush groupé de toutes les copies staging -> arènes par frame
             ChunkRegionManager.flushPendingArenaUploads();
+            int queuedUpdates = (this.queueChunkUpdates != null) ? this.queueChunkUpdates.size() : 0;
+            int freeBuilders = (this.queueFreeRenderBuilders != null) ? this.queueFreeRenderBuilders.size() : 0;
+            int cap = (this.purefps$updateQueueCapacity > 0) ? this.purefps$updateQueueCapacity : 512;
+            SmartChunkUpdateScheduler.updateDispatcherTelemetry(queuedUpdates, cap, freeBuilders, remainingUploads);
         }
         return uploadedAny;
     }

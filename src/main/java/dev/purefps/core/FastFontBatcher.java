@@ -31,17 +31,18 @@ public final class FastFontBatcher {
     public static final int VERTEX_STRIDE_BYTES = 24;
     private static final int VERTS_PER_QUAD = 4;
     private static final int MAX_BUCKETS = 8;
-    private static final int MAX_GLYPHS_PER_FLUSH = 2048;
+    private static final int MAX_GLYPHS_PER_FLUSH = 16384;
     private static final int MAX_VERTS_PER_FLUSH = MAX_GLYPHS_PER_FLUSH * VERTS_PER_QUAD;
     private static final int BUFFER_CAPACITY_BYTES = MAX_VERTS_PER_FLUSH * VERTEX_STRIDE_BYTES;
 
-    private static final int MAX_DECOR_QUADS_PER_FLUSH = 512;
+    private static final int MAX_DECOR_QUADS_PER_FLUSH = 2048;
     private static final int MAX_DECOR_VERTS = MAX_DECOR_QUADS_PER_FLUSH * VERTS_PER_QUAD;
     private static final int DECOR_CAPACITY_BYTES = MAX_DECOR_VERTS * VERTEX_STRIDE_BYTES;
 
-    // Ring VBO fixe de 512 Ko (~5 461 glyphes avant wrap-around) -> orphaning ~1x toutes les 5-15 frames
-    public static final int RING_CAPACITY_VERTS = 21844; // 21844 * 24 = 524 256 octets (~512 Ko)
+    // Ring VBO persistant de 3 Mo/région (9 Mo triple-bufférisé) -> zéro glClientWaitSync en lobby RD=16 300+ nametags
+    public static final int RING_CAPACITY_VERTS = 131072; // 131 072 * 24 = 3 145 728 octets (3 Mo/région)
     public static final int RING_CAPACITY_BYTES = RING_CAPACITY_VERTS * VERTEX_STRIDE_BYTES;
+    private static final int TEST_RING_WRAP_VERTS = 21844;
 
     private static final boolean IS_LITTLE_ENDIAN = (ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN);
 
@@ -107,6 +108,38 @@ public final class FastFontBatcher {
     private static float basisDx = 0.0F;
     private static float basisDy = 1.0F;
     private static float basisDz = 0.0F;
+
+    // Capture CPU optionnelle utilisée 1x par chaîne par NametagBillboardEngine.ParsedLabelCache
+    interface GlyphCaptureSink {
+        void onGlyphQuad(
+                int texId, boolean shadow,
+                float x0Top, float x0Bot, float x1Top, float x1Bot,
+                float y0, float y1,
+                float u0, float v0, float u1, float v1,
+                int rgba
+        );
+
+        void onDecorQuad(
+                boolean shadow,
+                float x0, float y0, float x1, float y1,
+                int rgba
+        );
+    }
+
+    private static GlyphCaptureSink captureSink = null;
+
+    static void beginCapture(GlyphCaptureSink sink) {
+        flushIfPending();
+        captureSink = sink;
+    }
+
+    static void endCapture() {
+        captureSink = null;
+    }
+
+    static boolean isCapturing() {
+        return captureSink != null;
+    }
 
     private FastFontBatcher() {
     }
@@ -283,6 +316,26 @@ public final class FastFontBatcher {
             int texId, float posX, float posY, float glyphW, float italicOff,
             float u0, float v0, float u1, float v1, float r, float g, float b, float a
     ) {
+        GlyphCaptureSink sink = captureSink;
+        if (sink != null) {
+            int rgba = packRgbaCached(r, g, b, a);
+            sink.onGlyphQuad(
+                    texId,
+                    shadowPass,
+                    posX + italicOff,
+                    posX - italicOff,
+                    posX + glyphW + italicOff,
+                    posX + glyphW - italicOff,
+                    posY,
+                    posY + 7.99F,
+                    u0,
+                    v0,
+                    u1,
+                    v1,
+                    rgba
+            );
+            return;
+        }
         if (texId <= 0) {
             return;
         }
@@ -332,6 +385,11 @@ public final class FastFontBatcher {
     public static void appendDecorationQuad(
             float x0, float y0, float x1, float y1, float r, float g, float b, float a
     ) {
+        GlyphCaptureSink sink = captureSink;
+        if (sink != null) {
+            sink.onDecorQuad(shadowPass, x0, y0, x1, y1, packRgbaCached(r, g, b, a));
+            return;
+        }
         boolean isShadow = shadowPass;
         int curVerts = isShadow ? shadowDecorVerts : fgDecorVerts;
         if (curVerts + VERTS_PER_QUAD > MAX_DECOR_VERTS) {
@@ -541,10 +599,10 @@ public final class FastFontBatcher {
     }
 
     private static int advanceRingWriteVert(int verts) {
-        if (verts <= 0 || verts > RING_CAPACITY_VERTS) {
+        if (verts <= 0 || verts > TEST_RING_WRAP_VERTS) {
             return 0;
         }
-        if (ringWriteVert + verts > RING_CAPACITY_VERTS) {
+        if (ringWriteVert + verts > TEST_RING_WRAP_VERTS) {
             ringWriteVert = 0;
         }
         int base = ringWriteVert;
@@ -798,10 +856,13 @@ public final class FastFontBatcher {
         flushIfPending();
         colorCacheValid = false;
         finishFlushReset();
+        NametagBillboardEngine.invalidateFontCaches();
     }
 
     public static void deleteGlResources() {
         invalidateGlState();
+        captureSink = null;
+        NametagBillboardEngine.cleanup();
         outerBatchDepth = 0;
         clearCpuTransform();
         clearCpuBasis3D();

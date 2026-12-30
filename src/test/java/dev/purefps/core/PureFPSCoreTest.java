@@ -1203,12 +1203,12 @@ public class PureFPSCoreTest {
 
     @Test
     public void testLowLatencyAudioPipeline445() throws Exception {
-        // 1. Profil OpenAL Soft WASAPI basse latence (~20 ms au lieu des ~93-180 ms par défaut de OpenAL Soft 1.15.1)
+        // 1. Profil OpenAL Soft WASAPI stable (4x512 = ~42 ms à 48 kHz, zéro underrun Bluetooth/USB/Voicemeeter)
         String ini = dev.purefps.client.audio.LowLatencyAudioConfigurator.buildAlsoftIniContent();
         assertTrue(ini.contains("[general]"));
         assertTrue(ini.contains("drivers = mmdevapi,dsound"));
-        assertTrue(ini.contains("periods = 3"));
-        assertTrue(ini.contains("period_size = 320"));
+        assertTrue(ini.contains("periods = 4"));
+        assertTrue(ini.contains("period_size = 512"));
         assertTrue(ini.contains("sources = 256"));
         assertEquals(64, dev.purefps.client.audio.LowLatencyAudioConfigurator.TARGET_NORMAL_CHANNELS);
         assertEquals(8, dev.purefps.client.audio.LowLatencyAudioConfigurator.TARGET_STREAMING_CHANNELS);
@@ -1350,6 +1350,56 @@ public class PureFPSCoreTest {
                 }
                 for (Object annObj : mn.visibleAnnotations) {
                     org.spongepowered.asm.lib.tree.AnnotationNode an = (org.spongepowered.asm.lib.tree.AnnotationNode) annObj;
+                    if ("Lorg/spongepowered/asm/mixin/injection/Redirect;".equals(an.desc) && an.values != null) {
+                        boolean targetsNew = false;
+                        for (int i = 0; i + 1 < an.values.size(); i += 2) {
+                            if ("at".equals(String.valueOf(an.values.get(i)))) {
+                                Object val = an.values.get(i + 1);
+                                java.util.List<?> ats = (val instanceof java.util.List)
+                                        ? (java.util.List<?>) val
+                                        : java.util.Collections.singletonList(val);
+                                for (Object atItem : ats) {
+                                    if (atItem instanceof org.spongepowered.asm.lib.tree.AnnotationNode) {
+                                        org.spongepowered.asm.lib.tree.AnnotationNode atNode =
+                                                (org.spongepowered.asm.lib.tree.AnnotationNode) atItem;
+                                        if (atNode.values != null) {
+                                            for (int j = 0; j + 1 < atNode.values.size(); j += 2) {
+                                                if ("value".equals(String.valueOf(atNode.values.get(j)))
+                                                        && "NEW".equals(String.valueOf(atNode.values.get(j + 1)))) {
+                                                    targetsNew = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (targetsNew && mn.instructions != null) {
+                            for (org.spongepowered.asm.lib.tree.AbstractInsnNode insn = mn.instructions.getFirst();
+                                    insn != null;
+                                    insn = insn.getNext()) {
+                                if (insn.getOpcode() == org.spongepowered.asm.lib.Opcodes.ACONST_NULL) {
+                                    org.spongepowered.asm.lib.tree.AbstractInsnNode next = insn.getNext();
+                                    while (next != null && next.getOpcode() < 0) {
+                                        next = next.getNext();
+                                    }
+                                    if (next != null && next.getOpcode() == org.spongepowered.asm.lib.Opcodes.GOTO
+                                            && next instanceof org.spongepowered.asm.lib.tree.JumpInsnNode) {
+                                        next = ((org.spongepowered.asm.lib.tree.JumpInsnNode) next).label.getNext();
+                                        while (next != null && next.getOpcode() < 0) {
+                                            next = next.getNext();
+                                        }
+                                    }
+                                    assertFalse(
+                                            "Mixin 0.7.11 forbids @Redirect(NEW) returning null (throws NPE at runtime) in "
+                                                    + mixinSimpleName + "::" + mn.name,
+                                            next != null && next.getOpcode() == org.spongepowered.asm.lib.Opcodes.ARETURN
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if (!"Lorg/spongepowered/asm/mixin/injection/Inject;".equals(an.desc) || an.values == null) {
                         continue;
                     }
@@ -3860,5 +3910,541 @@ public class PureFPSCoreTest {
         dev.purefps.module.MashModules.reloadIfChangedOnDisk();
         assertTrue(new File(json.getPath() + ".corrupt.bak").isFile());
         assertEquals("Un fichier illisible ne change pas les réglages en mémoire", before, crosshair.isEnabled());
+    }
+
+    @Test
+    public void testGlobalHudScaleBoundsEffectiveScaleFontAtlasAndNonDestructiveResolutionMapping() {
+        dev.purefps.module.MashModules.ensureRegistered();
+        float prevGlobalScale = PureFPSConfig.globalHudScale;
+        dev.purefps.module.MashModule fpsMod = dev.purefps.module.MashModules.getById("hud_fps");
+        dev.purefps.module.MashModule armorMod = dev.purefps.module.MashModules.getById("hud_armor");
+        assertNotNull(fpsMod);
+        assertNotNull(armorMod);
+
+        float prevFpsScale = fpsMod.getScale();
+        float prevFpsX = fpsMod.getHudX();
+        float prevFpsY = fpsMod.getHudY();
+        float prevArmorX = armorMod.getHudX();
+        float prevArmorY = armorMod.getHudY();
+        try {
+            // 1. Bornes globalHudScale [0.50 .. 2.00] + NaN/Inf + presets + reset
+            PureFPSConfig.setGlobalHudScale(0.10F);
+            assertEquals(0.50F, PureFPSConfig.globalHudScale, 1e-4F);
+            PureFPSConfig.setGlobalHudScale(5.50F);
+            assertEquals(2.00F, PureFPSConfig.globalHudScale, 1e-4F);
+            PureFPSConfig.setGlobalHudScale(Float.NaN);
+            assertEquals(1.00F, PureFPSConfig.globalHudScale, 1e-4F);
+            PureFPSConfig.setGlobalHudScale(Float.POSITIVE_INFINITY);
+            assertEquals(1.00F, PureFPSConfig.globalHudScale, 1e-4F);
+
+            float[] presets = {0.75F, 1.00F, 1.25F, 1.50F};
+            for (float p : presets) {
+                PureFPSConfig.setGlobalHudScale(p);
+                assertEquals(p, PureFPSConfig.globalHudScale, 1e-4F);
+            }
+
+            // 2. getEffectiveHudScale() = clamp(local * global, 0.35, 3.0) + hitboxes alignées
+            fpsMod.setBaseHudSize(80.0F, 18.0F);
+            fpsMod.hudScale.set(1.50F);
+            PureFPSConfig.setGlobalHudScale(1.50F);
+            assertEquals(2.25F, fpsMod.getEffectiveHudScale(), 1e-4F);
+            assertEquals(80.0F * 2.25F, fpsMod.getScaledHudW(), 1e-3F);
+            assertEquals(18.0F * 2.25F, fpsMod.getScaledHudH(), 1e-3F);
+            assertEquals(fpsMod.getScaledHudW(), fpsMod.getScaledHudWidth(), 1e-4F);
+            assertEquals(fpsMod.getScaledHudH(), fpsMod.getScaledHudHeight(), 1e-4F);
+
+            // Plafond supérieur 3.0F (2.0 * 2.0 = 4.0 -> clamp 3.0)
+            fpsMod.hudScale.set(2.00F);
+            PureFPSConfig.setGlobalHudScale(2.00F);
+            assertEquals(3.00F, fpsMod.getEffectiveHudScale(), 1e-4F);
+            // Plancher inférieur 0.35F (0.5 * 0.5 = 0.25 -> clamp 0.35)
+            fpsMod.hudScale.set(0.50F);
+            PureFPSConfig.setGlobalHudScale(0.50F);
+            assertEquals(0.35F, fpsMod.getEffectiveHudScale(), 1e-4F);
+
+            // Reset globalHudScale -> 1.0F + invalide HudCache
+            HudCache.markDirty();
+            dev.purefps.module.MashModules.resetGlobalHudScale();
+            assertEquals(1.00F, PureFPSConfig.globalHudScale, 1e-4F);
+            assertFalse("resetGlobalHudScale doit invalider HudCache", HudCache.isContentValidForTest());
+
+            // 3. Projection multi-résolutions non-destructive (480x270 guiScale=4, 640x360 guiScale=3, 1920x1080 guiScale=1)
+            fpsMod.hudScale.set(1.00F);
+            fpsMod.setHudPos(242.5F, 118.0F);
+            armorMod.setHudPos(492.0F, 468.0F);
+            armorMod.setBaseHudSize(86.0F, 22.0F);
+
+            // En 960x540 (référence guiScale=2) -> positions exactes
+            assertEquals(242.5F, fpsMod.resolveScreenX(960.0F, 80.0F), 0.05F);
+            assertEquals(118.0F, fpsMod.resolveScreenY(540.0F, 18.0F), 0.05F);
+            assertEquals(492.0F, armorMod.resolveScreenX(960.0F, 86.0F), 0.05F);
+            assertEquals(468.0F, armorMod.resolveScreenY(540.0F, 22.0F), 0.05F);
+
+            // En 480x270 (1080p guiScale=Auto/4) -> réparti proportionnellement et JAMAIS empilé dans le coin bas-droit !
+            float armorX480 = armorMod.resolveScreenX(480.0F, 86.0F);
+            float armorY270 = armorMod.resolveScreenY(270.0F, 22.0F);
+            assertTrue("armorX en 480p doit rester proche du centre (~246), obtenu " + armorX480,
+                    armorX480 > 200.0F && armorX480 < 280.0F);
+            assertTrue("armorY en 270p doit rester dans l'écran sans écraser hudX/hudY",
+                    armorY270 >= 1.0F && armorY270 + 22.0F <= 270.0F);
+
+            // En 1920x1080 (guiScale=1) -> distribué sur tout l'écran (pas coincé dans le quart supérieur gauche)
+            assertEquals(984.0F, armorMod.resolveScreenX(1920.0F, 86.0F), 0.5F);
+            assertEquals(936.0F, armorMod.resolveScreenY(1080.0F, 22.0F), 0.5F);
+
+            // Même après setRenderedHudPos / projection à 2.0x sur petit écran, hudX / hudY restent INTACTS !
+            PureFPSConfig.setGlobalHudScale(2.00F);
+            float clampedX = armorMod.resolveScreenX(480.0F, armorMod.getScaledHudW());
+            float clampedY = armorMod.resolveScreenY(270.0F, armorMod.getScaledHudH());
+            armorMod.setRenderedHudPos(clampedX, clampedY);
+            assertEquals("hudX canonique ne doit jamais être écrasé par le clamping", 492.0F, armorMod.getHudX(), 0.01F);
+            assertEquals("hudY canonique ne doit jamais être écrasé par le clamping", 468.0F, armorMod.getHudY(), 0.01F);
+
+            // 4. Sélection dynamique d'atlas SmoothFontRenderer + cohérence métrique
+            dev.purefps.client.ui.SmoothFontRenderer fSmall =
+                    dev.purefps.client.ui.SmoothFontRenderer.selectHudAtlas(1.0F, 2.0F);
+            dev.purefps.client.ui.SmoothFontRenderer fBody =
+                    dev.purefps.client.ui.SmoothFontRenderer.selectHudAtlas(1.5F, 2.0F);
+            dev.purefps.client.ui.SmoothFontRenderer fSub =
+                    dev.purefps.client.ui.SmoothFontRenderer.selectHudAtlas(2.0F, 2.0F);
+            assertSame(dev.purefps.client.ui.SmoothFontRenderer.small(), fSmall);
+            assertSame(dev.purefps.client.ui.SmoothFontRenderer.body(), fBody);
+            assertSame(dev.purefps.client.ui.SmoothFontRenderer.subtitle(), fSub);
+            float smallH = fSmall.getHeight();
+            assertEquals(smallH, fBody.getHeight() * fBody.getHudMetricScaleRelativeToSmall(), 0.05F);
+            assertEquals(smallH, fSub.getHeight() * fSub.getHudMetricScaleRelativeToSmall(), 0.05F);
+        } finally {
+            PureFPSConfig.globalHudScale = prevGlobalScale;
+            PureFPSConfig.consumeDirty();
+            fpsMod.hudScale.set(prevFpsScale);
+            fpsMod.setHudPosSilent(prevFpsX, prevFpsY);
+            armorMod.setHudPosSilent(prevArmorX, prevArmorY);
+        }
+    }
+
+    @Test
+    public void testHudSnapEngineResolveHudOverlapsAtHighScaleAndEdgeGluePreservation() {
+        // 1. 5 widgets empilés en colonne gauche agrandis à 2.0x sur 960x540 -> 0 chevauchement + dans l'écran
+        java.util.List<dev.purefps.module.HudSnapEngine.Box> scaled2x = java.util.Arrays.asList(
+                new dev.purefps.module.HudSnapEngine.Box("hud_watermark", 8.0F, 8.0F, 216.0F, 36.0F),
+                new dev.purefps.module.HudSnapEngine.Box("hud_fps", 8.0F, 30.0F, 156.0F, 36.0F),
+                new dev.purefps.module.HudSnapEngine.Box("hud_cps", 8.0F, 52.0F, 172.0F, 36.0F),
+                new dev.purefps.module.HudSnapEngine.Box("hud_ping", 8.0F, 74.0F, 156.0F, 36.0F),
+                new dev.purefps.module.HudSnapEngine.Box("hud_sprint", 8.0F, 96.0F, 196.0F, 36.0F)
+        );
+        java.util.List<dev.purefps.module.HudSnapEngine.Box> resolved =
+                dev.purefps.module.HudSnapEngine.resolveHudOverlaps(scaled2x, 960.0F, 540.0F);
+        assertEquals(scaled2x.size(), resolved.size());
+        for (int i = 0; i < resolved.size(); i++) {
+            dev.purefps.module.HudSnapEngine.Box a = resolved.get(i);
+            assertTrue("Box " + a.id + " hors borne gauche/haut", a.x >= 1.0F && a.y >= 1.0F);
+            assertTrue("Box " + a.id + " hors borne droite/bas", a.x + a.w <= 960.0F && a.y + a.h <= 540.0F);
+            for (int j = i + 1; j < resolved.size(); j++) {
+                dev.purefps.module.HudSnapEngine.Box b = resolved.get(j);
+                assertFalse("Chevauchement résiduel entre " + a.id + " et " + b.id,
+                        dev.purefps.module.HudSnapEngine.boxesOverlap(a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h));
+            }
+        }
+        // Déterminisme strict : un second appel produit exactement les mêmes coordonnées
+        java.util.List<dev.purefps.module.HudSnapEngine.Box> resolved2 =
+                dev.purefps.module.HudSnapEngine.resolveHudOverlaps(scaled2x, 960.0F, 540.0F);
+        for (int i = 0; i < resolved.size(); i++) {
+            assertEquals(resolved.get(i).x, resolved2.get(i).x, 1e-4F);
+            assertEquals(resolved.get(i).y, resolved2.get(i).y, 1e-4F);
+        }
+
+        // 2. Petit écran 480x270 à 1.5x avec colonne verticale saturée -> déborde proprement en seconde colonne sans chevauchement
+        java.util.List<dev.purefps.module.HudSnapEngine.Box> tightScreen = new java.util.ArrayList<dev.purefps.module.HudSnapEngine.Box>();
+        for (int i = 0; i < 8; i++) {
+            tightScreen.add(new dev.purefps.module.HudSnapEngine.Box("w_" + i, 4.0F, 4.0F + i * 20.0F, 120.0F, 34.0F));
+        }
+        java.util.List<dev.purefps.module.HudSnapEngine.Box> tightResolved =
+                dev.purefps.module.HudSnapEngine.resolveHudOverlaps(tightScreen, 480.0F, 270.0F);
+        for (int i = 0; i < tightResolved.size(); i++) {
+            dev.purefps.module.HudSnapEngine.Box a = tightResolved.get(i);
+            assertTrue(a.x >= 1.0F && a.y >= 1.0F && a.x + a.w <= 480.0F && a.y + a.h <= 270.0F);
+            for (int j = i + 1; j < tightResolved.size(); j++) {
+                dev.purefps.module.HudSnapEngine.Box b = tightResolved.get(j);
+                assertFalse("Chevauchement sur petit écran entre " + a.id + " et " + b.id,
+                        dev.purefps.module.HudSnapEngine.boxesOverlap(a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h));
+            }
+        }
+
+        // 3. Widget épinglé (drag en cours) reste strictement immobile pendant que le voisin s'écarte
+        java.util.List<dev.purefps.module.HudSnapEngine.Box> pinnedCase = java.util.Arrays.asList(
+                new dev.purefps.module.HudSnapEngine.Box("hud_fps", 100.0F, 100.0F, 80.0F, 24.0F),
+                new dev.purefps.module.HudSnapEngine.Box("hud_dragged", 110.0F, 105.0F, 80.0F, 24.0F)
+        );
+        java.util.List<dev.purefps.module.HudSnapEngine.Box> pinnedResolved =
+                dev.purefps.module.HudSnapEngine.resolveHudOverlaps(pinnedCase, 960.0F, 540.0F, "hud_dragged");
+        assertEquals(110.0F, pinnedResolved.get(1).x, 1e-4F);
+        assertEquals(105.0F, pinnedResolved.get(1).y, 1e-4F);
+        assertFalse(dev.purefps.module.HudSnapEngine.boxesOverlap(
+                pinnedResolved.get(0).x, pinnedResolved.get(0).y, pinnedResolved.get(0).w, pinnedResolved.get(0).h,
+                pinnedResolved.get(1).x, pinnedResolved.get(1).y, pinnedResolved.get(1).w, pinnedResolved.get(1).h
+        ));
+
+        // 4. Widgets volontairement collés bord-à-bord (0px gap) ne sont PAS déplacés
+        java.util.List<dev.purefps.module.HudSnapEngine.Box> edgeGlued = java.util.Arrays.asList(
+                new dev.purefps.module.HudSnapEngine.Box("a", 100.0F, 80.0F, 70.0F, 20.0F),
+                new dev.purefps.module.HudSnapEngine.Box("b", 170.0F, 80.0F, 64.0F, 20.0F)
+        );
+        java.util.List<dev.purefps.module.HudSnapEngine.Box> gluedResolved =
+                dev.purefps.module.HudSnapEngine.resolveHudOverlaps(edgeGlued, 960.0F, 540.0F);
+        assertEquals(100.0F, gluedResolved.get(0).x, 1e-4F);
+        assertEquals(170.0F, gluedResolved.get(1).x, 1e-4F);
+    }
+
+    @Test
+    public void testGlobalHudStyleSyncOverrideApplyAllLegacyRadiusMigrationAndConfigPersistence() throws Exception {
+        dev.purefps.module.MashModules.ensureRegistered();
+        String prevModSnapshot = dev.purefps.module.MashModules.serializeToJsonString();
+
+        java.lang.reflect.Field fInit = PureFPSConfig.class.getDeclaredField("initialized");
+        java.lang.reflect.Field fConfigFile = PureFPSConfig.class.getDeclaredField("configFile");
+        java.lang.reflect.Field fLastMod = PureFPSConfig.class.getDeclaredField("loadedFileLastModified");
+        java.lang.reflect.Field fModFile = dev.purefps.module.MashModules.class.getDeclaredField("modulesFile");
+        fInit.setAccessible(true);
+        fConfigFile.setAccessible(true);
+        fLastMod.setAccessible(true);
+        fModFile.setAccessible(true);
+
+        boolean prevInit = fInit.getBoolean(null);
+        File prevConfigFile = (File) fConfigFile.get(null);
+        long prevLastMod = fLastMod.getLong(null);
+        File prevModFile = (File) fModFile.get(null);
+
+        float prevScale = PureFPSConfig.globalHudScale;
+        boolean prevAntiOverlap = PureFPSConfig.hudAntiOverlap;
+        boolean prevStyleEn = PureFPSConfig.globalHudStyleEnabled;
+        boolean prevBg = PureFPSConfig.globalHudBg;
+        int prevBgAlpha = PureFPSConfig.globalHudBgAlpha;
+        int prevBgCol = PureFPSConfig.globalHudBgColor;
+        boolean prevBorder = PureFPSConfig.globalHudBorder;
+        int prevBorderCol = PureFPSConfig.globalHudBorderColor;
+        float prevBorderW = PureFPSConfig.globalHudBorderWidth;
+        float prevRadius = PureFPSConfig.globalHudRadius;
+        boolean prevShadow = PureFPSConfig.globalHudShadow;
+        int prevTextCol = PureFPSConfig.globalHudTextColor;
+        int prevAccentCol = PureFPSConfig.globalHudAccentColor;
+        String prevTier = PureFPSConfig.adaptivePerformanceTier;
+
+        File tmpDir = java.nio.file.Files.createTempDirectory("purefps-ghud-test-").toFile();
+        File cfgDir = new File(tmpDir, "config");
+        File propsFile = new File(cfgDir, "purefps.properties");
+        File modsFile = new File(cfgDir, "mashclient_modules.json");
+
+        try {
+            fInit.setBoolean(null, false);
+            fConfigFile.set(null, null);
+            fLastMod.setLong(null, 0L);
+            PureFPSConfig.init(tmpDir);
+            dev.purefps.module.MashModules.init(tmpDir);
+
+            // 1. Vérifier que les 65 widgets HUD exposent hud_use_global (true) & hud_border_width (1.0px) & hud_radius (4.0px)
+            java.util.List<dev.purefps.module.MashModule> huds = dev.purefps.module.MashModules.getHudModules();
+            assertEquals(65, huds.size());
+            for (dev.purefps.module.MashModule h : huds) {
+                assertNotNull("hud_use_global manquant sur " + h.getId(), h.hudUseGlobal);
+                assertTrue("hud_use_global doit être true par défaut sur " + h.getId(), h.hudUseGlobal.get());
+                assertNotNull("hud_border_width manquant sur " + h.getId(), h.hudBorderWidth);
+                assertEquals(1.0F, h.hudBorderWidth.get(), 1e-4F);
+                assertEquals(4.0F, h.hudCornerRadius.get(), 1e-4F);
+            }
+
+            // 2. Migration JSON legacy 5.5 -> 4.0 vs choix explicite 5.5 conservé (zéro hack sentinelle runtime)
+            dev.purefps.module.MashModule fpsMod = dev.purefps.module.MashModules.getById("hud_fps");
+            dev.purefps.module.MashModule cpsMod = dev.purefps.module.MashModules.getById("hud_cps");
+            assertNotNull(fpsMod);
+            assertNotNull(cpsMod);
+            com.google.gson.JsonObject legacyJson = new com.google.gson.JsonParser()
+                    .parse("{\"enabled\":true,\"x\":10,\"y\":10,\"settings\":{\"hud_radius\":5.5}}")
+                    .getAsJsonObject();
+            fpsMod.fromJson(legacyJson);
+            assertEquals("Un fichier legacy sans hud_use_global doit migrer 5.5 -> 4.0", 4.0F, fpsMod.hudCornerRadius.get(), 1e-4F);
+            com.google.gson.JsonObject modernJson = new com.google.gson.JsonParser()
+                    .parse("{\"enabled\":true,\"x\":10,\"y\":10,\"settings\":{\"hud_use_global\":false,\"hud_radius\":5.5}}")
+                    .getAsJsonObject();
+            fpsMod.fromJson(modernJson);
+            assertEquals("Un choix moderne explicite 5.5px doit être conservé", 5.5F, fpsMod.hudCornerRadius.get(), 1e-4F);
+
+            // 3. Global Style ON + hud_use_global=true applique le global ; hud_use_global=false garde l'individuel
+            dev.purefps.client.ui.UiThemePalette theme = dev.purefps.client.ui.UiThemePalette.CARBON;
+            PureFPSConfig.globalHudStyleEnabled = true;
+            PureFPSConfig.globalHudBg = true;
+            PureFPSConfig.globalHudBgAlpha = 45;
+            PureFPSConfig.globalHudBgColor = 0xCC112233;
+            PureFPSConfig.globalHudBorder = true;
+            PureFPSConfig.globalHudBorderColor = 0xFF33AAFF;
+            PureFPSConfig.globalHudBorderWidth = 2.5F;
+            PureFPSConfig.globalHudRadius = 8.5F;
+            PureFPSConfig.globalHudShadow = false;
+            PureFPSConfig.globalHudTextColor = 0xFFEEEEEE;
+            PureFPSConfig.globalHudAccentColor = 0xFF22DD88;
+
+            fpsMod.hudUseGlobal.set(false);
+            fpsMod.hudBgOpacity.set(95.0F);
+            fpsMod.hudCornerRadius.set(2.0F);
+            fpsMod.hudBorderWidth.set(1.5F);
+            fpsMod.hudTextShadow.set(true);
+            fpsMod.hudTextColor.setArgb(0xFFFFAA00);
+
+            cpsMod.hudUseGlobal.set(true);
+            cpsMod.hudCornerRadius.set(1.0F);
+
+            // cpsMod hérite 100 % du global
+            assertTrue(dev.purefps.module.MashHudRenderer.isUsingGlobalStyle(cpsMod));
+            assertEquals(45.0F, dev.purefps.module.MashHudRenderer.resolveHudBgOpacity(cpsMod), 1e-4F);
+            assertEquals(0xCC112233, dev.purefps.module.MashHudRenderer.resolveHudBgBaseColor(cpsMod, theme));
+            assertEquals(0xFF33AAFF, dev.purefps.module.MashHudRenderer.resolveHudBorderColor(cpsMod, theme, 1.0F));
+            assertEquals(2.5F, dev.purefps.module.MashHudRenderer.resolveHudBorderWidth(cpsMod), 1e-4F);
+            assertEquals(8.5F, dev.purefps.module.MashHudRenderer.resolveHudCornerRadius(cpsMod), 1e-4F);
+            assertFalse(dev.purefps.module.MashHudRenderer.resolveHudTextShadow(cpsMod, theme));
+            assertEquals(0xFFEEEEEE, dev.purefps.module.MashHudRenderer.resolveHudTextColor(cpsMod, theme, 0L, 0, 1.0F));
+            assertEquals(0xFF22DD88, dev.purefps.module.MashHudRenderer.resolveHudAccentColor(cpsMod, theme, 0L, 1.0F));
+
+            // Épaisseur physique bordure proportionnelle à borderWidth * effectiveScale
+            dev.purefps.client.ui.NanoUiRenderer.setScaleFactor(2);
+            assertEquals(2.5F, dev.purefps.module.MashHudRenderer.resolveHudBorderPhysPx(cpsMod, 1.0F), 1e-4F);
+            assertEquals(5.0F, dev.purefps.module.MashHudRenderer.resolveHudBorderPhysPx(cpsMod, 2.0F), 1e-4F);
+
+            // fpsMod en override individuel (hud_use_global=false)
+            assertFalse(dev.purefps.module.MashHudRenderer.isUsingGlobalStyle(fpsMod));
+            assertEquals(95.0F, dev.purefps.module.MashHudRenderer.resolveHudBgOpacity(fpsMod), 1e-4F);
+            assertEquals(2.0F, dev.purefps.module.MashHudRenderer.resolveHudCornerRadius(fpsMod), 1e-4F);
+            assertEquals(1.5F, dev.purefps.module.MashHudRenderer.resolveHudBorderWidth(fpsMod), 1e-4F);
+            assertTrue(dev.purefps.module.MashHudRenderer.resolveHudTextShadow(fpsMod, theme));
+            assertEquals(0xFFFFAA00, dev.purefps.module.MashHudRenderer.resolveHudTextColor(fpsMod, theme, 0L, 0, 1.0F));
+
+            // 4. applyGlobalHudStyleToAll() synchronise les 65 widgets + invalide HudCache + sauve PureFPSConfig AVANT MashModules
+            dev.purefps.module.MashModules.applyGlobalHudStyleToAll();
+            assertTrue(PureFPSConfig.globalHudStyleEnabled);
+            assertFalse("applyGlobalHudStyleToAll doit invalider HudCache", HudCache.isContentValidForTest());
+            for (dev.purefps.module.MashModule h : huds) {
+                assertTrue("hud_use_global doit repasser à true sur " + h.getId(), h.usesGlobalHudStyle());
+                assertEquals(8.5F, h.hudCornerRadius.get(), 1e-4F);
+                assertEquals(2.5F, h.hudBorderWidth.get(), 1e-4F);
+            }
+            assertTrue(propsFile.isFile());
+            assertTrue(modsFile.isFile());
+            assertTrue("purefps.properties ne doit pas être strictement plus récent (+500ms) que mashclient_modules.json",
+                    propsFile.lastModified() <= modsFile.lastModified() + 10L);
+
+            // 5. Persistance complète save/reload des 14 nouvelles clés dans purefps.properties
+            PureFPSConfig.setGlobalHudScale(1.35F);
+            PureFPSConfig.hudAntiOverlap = false;
+            PureFPSConfig.setAdaptivePerformanceTier("low");
+            PureFPSConfig.save();
+
+            // Écraser en mémoire puis recharger depuis le disque
+            PureFPSConfig.globalHudScale = 1.0F;
+            PureFPSConfig.hudAntiOverlap = true;
+            PureFPSConfig.globalHudStyleEnabled = false;
+            PureFPSConfig.globalHudBg = false;
+            PureFPSConfig.globalHudBgAlpha = 10;
+            PureFPSConfig.globalHudBgColor = 0;
+            PureFPSConfig.globalHudBorder = false;
+            PureFPSConfig.globalHudBorderColor = 0;
+            PureFPSConfig.globalHudBorderWidth = 0.5F;
+            PureFPSConfig.globalHudRadius = 0.0F;
+            PureFPSConfig.globalHudShadow = true;
+            PureFPSConfig.globalHudTextColor = 0;
+            PureFPSConfig.globalHudAccentColor = 0;
+            PureFPSConfig.adaptivePerformanceTier = "high";
+
+            PureFPSConfig.load();
+            assertEquals(1.35F, PureFPSConfig.globalHudScale, 1e-4F);
+            assertFalse(PureFPSConfig.hudAntiOverlap);
+            assertTrue(PureFPSConfig.globalHudStyleEnabled);
+            assertTrue(PureFPSConfig.globalHudBg);
+            assertEquals(45, PureFPSConfig.globalHudBgAlpha);
+            assertEquals(0xCC112233, PureFPSConfig.globalHudBgColor);
+            assertTrue(PureFPSConfig.globalHudBorder);
+            assertEquals(0xFF33AAFF, PureFPSConfig.globalHudBorderColor);
+            assertEquals(2.5F, PureFPSConfig.globalHudBorderWidth, 1e-4F);
+            assertEquals(8.5F, PureFPSConfig.globalHudRadius, 1e-4F);
+            assertFalse(PureFPSConfig.globalHudShadow);
+            assertEquals(0xFFEEEEEE, PureFPSConfig.globalHudTextColor);
+            assertEquals(0xFF22DD88, PureFPSConfig.globalHudAccentColor);
+            assertEquals("low", PureFPSConfig.adaptivePerformanceTier);
+            assertEquals(AdaptivePerformanceTuner.HardwareTier.LOW, AdaptivePerformanceTuner.getEffectiveTier());
+        } finally {
+            dev.purefps.module.MashModules.deserializeFromJsonStringForTest(prevModSnapshot);
+            PureFPSConfig.globalHudScale = prevScale;
+            PureFPSConfig.hudAntiOverlap = prevAntiOverlap;
+            PureFPSConfig.globalHudStyleEnabled = prevStyleEn;
+            PureFPSConfig.globalHudBg = prevBg;
+            PureFPSConfig.globalHudBgAlpha = prevBgAlpha;
+            PureFPSConfig.globalHudBgColor = prevBgCol;
+            PureFPSConfig.globalHudBorder = prevBorder;
+            PureFPSConfig.globalHudBorderColor = prevBorderCol;
+            PureFPSConfig.globalHudBorderWidth = prevBorderW;
+            PureFPSConfig.globalHudRadius = prevRadius;
+            PureFPSConfig.globalHudShadow = prevShadow;
+            PureFPSConfig.globalHudTextColor = prevTextCol;
+            PureFPSConfig.globalHudAccentColor = prevAccentCol;
+            PureFPSConfig.adaptivePerformanceTier = prevTier;
+            PureFPSConfig.sanitizeAll();
+            PureFPSConfig.consumeDirty();
+            fInit.setBoolean(null, prevInit);
+            fConfigFile.set(null, prevConfigFile);
+            fLastMod.setLong(null, prevLastMod);
+            fModFile.set(null, prevModFile);
+            PureFPSIo.deleteQuietly(propsFile);
+            PureFPSIo.deleteQuietly(modsFile);
+            PureFPSIo.deleteQuietly(cfgDir);
+            PureFPSIo.deleteQuietly(tmpDir);
+        }
+    }
+
+    @Test
+    public void testAudioFixesSerializationByteBufferDoubleNullUnfocusedMuteAndMonotonicLimiter() throws Exception {
+        // 1. INI OpenAL Soft 4x512 stable
+        String ini = dev.purefps.client.audio.LowLatencyAudioConfigurator.buildAlsoftIniContent();
+        assertTrue(ini.contains("periods = 4"));
+        assertTrue(ini.contains("period_size = 512"));
+
+        // 2. Sérialisation anti-chevauchement des reloads SoundManager
+        dev.purefps.client.audio.LowLatencyAudioConfigurator.clearReloadInProgressIfIdle();
+        assertFalse(dev.purefps.client.audio.LowLatencyAudioConfigurator.isReloadInProgress());
+        try {
+            assertFalse("Premier reload doit acquérir le verrou sans différer",
+                    dev.purefps.client.audio.LowLatencyAudioConfigurator.tryDeferOverlappingReload(null));
+            assertTrue(dev.purefps.client.audio.LowLatencyAudioConfigurator.isReloadInProgress());
+            assertTrue("Un second reload concurrent doit être différé/coalescé",
+                    dev.purefps.client.audio.LowLatencyAudioConfigurator.tryDeferOverlappingReload(null));
+        } finally {
+            dev.purefps.client.audio.LowLatencyAudioConfigurator.clearReloadInProgressIfIdle();
+        }
+        assertFalse(dev.purefps.client.audio.LowLatencyAudioConfigurator.isReloadInProgress());
+
+        // 3. Parsing UTF-8 ByteBuffer double-null (\0\0) multi-périphériques (fix Bug Audio #2)
+        java.lang.reflect.Method parseMethod = dev.purefps.client.audio.LowLatencyAudioConfigurator.class
+                .getDeclaredMethod("readDoubleNullUtf8FromByteBuffer", ByteBuffer.class, java.util.List.class);
+        parseMethod.setAccessible(true);
+        byte[] multiDevicesBytes = "OpenAL Soft on Speakers (Realtek)\0OpenAL Soft on Casque USB (Édition)\0HDMI Audio\0\0"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        ByteBuffer directBuf = ByteBuffer.allocateDirect(multiDevicesBytes.length);
+        directBuf.put(multiDevicesBytes);
+        directBuf.flip();
+        java.util.List<String> parsedDevices = new java.util.ArrayList<String>();
+        boolean sawDoubleNull = (Boolean) parseMethod.invoke(null, directBuf, parsedDevices);
+        assertTrue("Doit détecter le terminateur double-null \\0\\0", sawDoubleNull);
+        assertEquals(3, parsedDevices.size());
+        assertEquals("OpenAL Soft on Speakers (Realtek)", parsedDevices.get(0));
+        assertEquals("OpenAL Soft on Casque USB (Édition)", parsedDevices.get(1));
+        assertEquals("HDMI Audio", parsedDevices.get(2));
+
+        // 4. Mute hors-focus non-destructif (Bug Audio #7) : AL_GAIN uniquement, JAMAIS GameSettings/options.txt
+        boolean prevEnabled = PureFPSConfig.enabled;
+        boolean prevMuteFlag = dev.purefps.module.MashFlags.muteUnfocusedAudio;
+        try {
+            PureFPSConfig.enabled = true;
+            dev.purefps.module.MashFlags.muteUnfocusedAudio = true;
+
+            dev.purefps.module.MashHudRenderer.updateUnfocusedMute(false, 0.75F);
+            assertTrue(dev.purefps.client.audio.LowLatencyAudioConfigurator.isUnfocusedMuted());
+            assertTrue(dev.purefps.client.audio.MashAudioEngine.isUnfocusedMuted());
+
+            dev.purefps.module.MashHudRenderer.updateUnfocusedMute(true, 0.75F);
+            assertFalse(dev.purefps.client.audio.LowLatencyAudioConfigurator.isUnfocusedMuted());
+            assertFalse(dev.purefps.client.audio.MashAudioEngine.isUnfocusedMuted());
+
+            // API directe LowLatencyAudioConfigurator.setUnfocusedMuted
+            dev.purefps.client.audio.LowLatencyAudioConfigurator.setUnfocusedMuted(true);
+            assertTrue(dev.purefps.client.audio.LowLatencyAudioConfigurator.isUnfocusedMuted());
+            dev.purefps.client.audio.LowLatencyAudioConfigurator.setUnfocusedMuted(false);
+            assertFalse(dev.purefps.client.audio.LowLatencyAudioConfigurator.isUnfocusedMuted());
+        } finally {
+            dev.purefps.client.audio.LowLatencyAudioConfigurator.setUnfocusedMuted(false);
+            dev.purefps.module.MashFlags.muteUnfocusedAudio = prevMuteFlag;
+            PureFPSConfig.enabled = prevEnabled;
+        }
+
+        // 5. Limiteur monotone (fonctionne même quand playTime est gelé en pause)
+        dev.purefps.client.audio.LowLatencyAudioConfigurator.resetLimiterState();
+        long t0 = System.nanoTime();
+        for (int i = 0; i < 3; i++) {
+            assertTrue(dev.purefps.client.audio.LowLatencyAudioConfigurator.allowSoundOnMonotonicWindow(t0, "minecraft:gui.button.press", 3));
+        }
+        assertFalse(dev.purefps.client.audio.LowLatencyAudioConfigurator.allowSoundOnMonotonicWindow(t0 + 1_000_000L, "minecraft:gui.button.press", 3));
+        assertTrue("La fenêtre monotone suivante (+60 ms) doit autoriser à nouveau les clics",
+                dev.purefps.client.audio.LowLatencyAudioConfigurator.allowSoundOnMonotonicWindow(t0 + 60_000_000L, "minecraft:gui.button.press", 3));
+    }
+
+    @Test
+    public void testAdaptivePerformanceTunerTiersCommandsAnd167ModulesIntegrity() {
+        String prevTier = PureFPSConfig.adaptivePerformanceTier;
+        float prevScale = PureFPSConfig.globalHudScale;
+        boolean prevSync = PureFPSConfig.globalHudStyleEnabled;
+        try {
+            AdaptivePerformanceTuner.resetForTest();
+
+            // 1. Classification matérielle pure LOW / MID / HIGH
+            assertEquals(AdaptivePerformanceTuner.HardwareTier.LOW,
+                    AdaptivePerformanceTuner.detectHardwareTier("Intel(R) UHD Graphics 630", "4.6.0", 8, 4_000_000_000L, false));
+            assertEquals(AdaptivePerformanceTuner.HardwareTier.LOW,
+                    AdaptivePerformanceTuner.detectHardwareTier("NVIDIA GeForce GTX 1060", "4.6.0", 4, 4_000_000_000L, false));
+            assertEquals(AdaptivePerformanceTuner.HardwareTier.LOW,
+                    AdaptivePerformanceTuner.detectHardwareTier("NVIDIA GeForce RTX 3060", "4.6.0", 12, 1_900_000_000L, false));
+            assertEquals(AdaptivePerformanceTuner.HardwareTier.MID,
+                    AdaptivePerformanceTuner.detectHardwareTier("NVIDIA GeForce GTX 1660", "4.6.0", 6, 3_800_000_000L, false));
+            assertEquals(AdaptivePerformanceTuner.HardwareTier.HIGH,
+                    AdaptivePerformanceTuner.detectHardwareTier("NVIDIA GeForce RTX 4070", "4.6.0", 16, 4_000_000_000L, false));
+
+            // 2. Câblage PureFPSConfig.adaptivePerformanceTier -> AdaptivePerformanceTuner (auto / low / mid / high)
+            PureFPSConfig.setAdaptivePerformanceTier("low");
+            assertEquals("low", PureFPSConfig.adaptivePerformanceTier);
+            assertEquals(AdaptivePerformanceTuner.HardwareTier.LOW, AdaptivePerformanceTuner.getEffectiveTier());
+            assertTrue(AdaptivePerformanceTuner.shouldRecommendGpuFramePacer(AdaptivePerformanceTuner.HardwareTier.LOW, false));
+            assertFalse(AdaptivePerformanceTuner.shouldRecommendGpuFramePacer(AdaptivePerformanceTuner.HardwareTier.LOW, true));
+
+            PureFPSConfig.setAdaptivePerformanceTier("mid");
+            assertEquals(AdaptivePerformanceTuner.HardwareTier.MID, AdaptivePerformanceTuner.getEffectiveTier());
+
+            PureFPSConfig.setAdaptivePerformanceTier("high");
+            assertEquals(AdaptivePerformanceTuner.HardwareTier.HIGH, AdaptivePerformanceTuner.getEffectiveTier());
+
+            PureFPSConfig.setAdaptivePerformanceTier("invalid_value");
+            assertEquals("auto", PureFPSConfig.adaptivePerformanceTier);
+            assertEquals(AdaptivePerformanceTuner.PerformanceTierMode.AUTO, AdaptivePerformanceTuner.getModeOverride());
+
+            // 3. Nouvelles sous-commandes PureFPSCommand : hudscale, hudsync, tier
+            dev.purefps.command.PureFPSCommand cmd = new dev.purefps.command.PureFPSCommand();
+            assertNotNull(cmd.getSubcommand("hudscale"));
+            assertNotNull(cmd.getSubcommand("hudsync"));
+            assertNotNull(cmd.getSubcommand("tier"));
+
+            cmd.processCommand(null, new String[]{"hudscale", "1.45"});
+            assertEquals(1.45F, PureFPSConfig.globalHudScale, 1e-4F);
+            cmd.processCommand(null, new String[]{"hudscale", "reset"});
+            assertEquals(1.00F, PureFPSConfig.globalHudScale, 1e-4F);
+
+            cmd.processCommand(null, new String[]{"hudsync", "on"});
+            assertTrue(PureFPSConfig.globalHudStyleEnabled);
+            cmd.processCommand(null, new String[]{"hudsync", "off"});
+            assertFalse(PureFPSConfig.globalHudStyleEnabled);
+
+            cmd.processCommand(null, new String[]{"tier", "high"});
+            assertEquals("high", PureFPSConfig.adaptivePerformanceTier);
+            assertEquals(AdaptivePerformanceTuner.HardwareTier.HIGH, AdaptivePerformanceTuner.getEffectiveTier());
+            cmd.processCommand(null, new String[]{"tier", "auto"});
+            assertEquals("auto", PureFPSConfig.adaptivePerformanceTier);
+
+            // 4. Intégrité stricte des 167 modules (65 HUD + 102 non-HUD, incluant pvp_freelook) + traductions EN
+            dev.purefps.module.MashModules.ensureRegistered();
+            assertEquals(167, dev.purefps.module.MashModules.getAll().size());
+            assertEquals(65, dev.purefps.module.MashModules.getHudModules().size());
+            assertNotNull(dev.purefps.module.MashModules.getById("pvp_freelook"));
+            assertEquals("Use Global Style", dev.purefps.module.MashEnglishCatalog.translateSettingName("hud_use_global", "Style global"));
+            assertEquals("Border Width", dev.purefps.module.MashEnglishCatalog.translateSettingName("hud_border_width", "Épaisseur bordure"));
+        } finally {
+            PureFPSConfig.globalHudScale = prevScale;
+            PureFPSConfig.globalHudStyleEnabled = prevSync;
+            PureFPSConfig.setAdaptivePerformanceTier(prevTier);
+            PureFPSConfig.consumeDirty();
+            AdaptivePerformanceTuner.resetForTest();
+            AdaptivePerformanceTuner.setModeOverride(PureFPSConfig.adaptivePerformanceTier);
+        }
     }
 }
