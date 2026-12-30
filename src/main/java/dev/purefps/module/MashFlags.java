@@ -213,6 +213,7 @@ public final class MashFlags {
     public static float bowChargeRadius = 10.0F;
     public static float hudComboResetMs = 4000.0F;
     public static boolean hudMouseStrokerEnabled = false;
+    public static volatile boolean hudMusic = false;
 
     private MashFlags() {
     }

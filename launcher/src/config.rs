@@ -3661,7 +3661,7 @@ mod tests {
     }
 
     #[test]
-    fn test_embedded_ui_html_contract_themes_sfx_mouse_and_167_modules() {
+    fn test_embedded_ui_html_contract_themes_sfx_mouse_and_168_modules() {
         const UI_HTML: &str = include_str!("ui.html");
 
         // 1. All 6 canonical UI themes must be defined in CSS + JS and wired to `set_theme`
@@ -3683,7 +3683,7 @@ mod tests {
         assert!(UI_HTML.contains("e.button === 1 ? -98"));
         assert!(UI_HTML.contains("Recommended: Borderless with the +1px option on."));
 
-        // 3. Embedded MASH_CATALOG must expose exactly 167 unique modules with expected category totals
+        // 3. Embedded MASH_CATALOG must expose exactly 168 unique modules with expected category totals
         let cat_marker = "const MASH_CATALOG = ";
         let cat_start = UI_HTML
             .find(cat_marker)
@@ -3714,7 +3714,7 @@ mod tests {
         let modules = catalog["modules"]
             .as_array()
             .expect("MASH_CATALOG.modules must be an array");
-        assert_eq!(modules.len(), 167, "MASH_CATALOG must contain exactly 167 modules");
+        assert_eq!(modules.len(), 168, "MASH_CATALOG must contain exactly 168 modules");
 
         let mut seen_ids = std::collections::HashSet::with_capacity(modules.len());
         let mut cat_counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -3724,7 +3724,7 @@ mod tests {
             assert!(seen_ids.insert(id), "duplicate module id in MASH_CATALOG: {id}");
             *cat_counts.entry(cat).or_insert(0) += 1;
         }
-        assert_eq!(cat_counts.get("HUD").copied(), Some(65));
+        assert_eq!(cat_counts.get("HUD").copied(), Some(66));
         assert_eq!(cat_counts.get("PVP").copied(), Some(22));
         assert_eq!(cat_counts.get("VISUAL").copied(), Some(24));
         assert_eq!(cat_counts.get("HYPIXEL").copied(), Some(12));
@@ -3732,8 +3732,30 @@ mod tests {
         assert_eq!(cat_counts.get("ENGINE").copied(), Some(28));
         assert!(seen_ids.contains("wld_waypoints_local"));
         assert!(seen_ids.contains("wld_disconnect_confirm"));
+        assert!(seen_ids.contains("hud_music"));
 
-        // 4. Embedded MASH_EN_DESC must cover the exact same 167 module IDs
+        let hud_music = modules
+            .iter()
+            .find(|m| m["id"].as_str() == Some("hud_music"))
+            .expect("hud_music entry missing in MASH_CATALOG");
+        assert_eq!(hud_music["cat"].as_str(), Some("HUD"));
+        assert_eq!(hud_music["en"].as_str(), Some("Music"));
+        assert_eq!(hud_music["fr"].as_str(), Some("Musique"));
+        assert_eq!(hud_music["def"].as_i64(), Some(0));
+        assert_eq!(hud_music["hud"].as_i64(), Some(1));
+        let music_setting_ids: Vec<&str> = hud_music["s"]
+            .as_array()
+            .expect("hud_music.s must be an array")
+            .iter()
+            .filter_map(|s| s.get(1).and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(
+            music_setting_ids,
+            vec!["show_lyrics", "show_progress", "show_artist", "compact_mode"]
+        );
+        assert!(UI_HTML.contains("hud_music: [8, 224,"));
+
+        // 4. Embedded MASH_EN_DESC must cover the exact same 168 module IDs
         let desc_marker = "const MASH_EN_DESC = ";
         let desc_start = UI_HTML
             .find(desc_marker)
@@ -3749,7 +3771,11 @@ mod tests {
         let en_desc_obj = en_desc
             .as_object()
             .expect("MASH_EN_DESC must be a JSON object");
-        assert_eq!(en_desc_obj.len(), 167);
+        assert_eq!(en_desc_obj.len(), 168);
+        assert_eq!(
+            en_desc_obj.get("hud_music").and_then(serde_json::Value::as_str),
+            Some("Displays Spotify / Apple Music title, artist, progress bar and live synced lyrics")
+        );
         for &id in &seen_ids {
             assert!(en_desc_obj.contains_key(id), "MASH_EN_DESC missing {id}");
         }

@@ -8,6 +8,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import dev.purefps.client.MusicHudBridge;
 import dev.purefps.client.ui.NanoUiRenderer;
 import dev.purefps.config.PureFPSConfig;
 import dev.purefps.core.BorderlessWindowHelper;
@@ -29,7 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Registre central des 167 modules MashClient (65 HUD + 22 PvP + 24 Visuel + 12 Hypixel + 16 Monde + 28 Performance).
+ * Registre central des 168 modules MashClient (66 HUD + 22 PvP + 24 Visuel + 12 Hypixel + 16 Monde + 28 Performance).
  * Synchronisation directe O(1) avec PureFPSConfig et MashFlags.
  */
 public final class MashModules {
@@ -118,6 +119,7 @@ public final class MashModules {
     public static void init(File mcDataDir) {
         ensureRegistered();
         if (mcDataDir != null) {
+            MusicHudBridge.setMcDataDir(mcDataDir);
             File cfgDir = new File(mcDataDir, "config");
             if (!cfgDir.exists()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -394,7 +396,7 @@ public final class MashModules {
     }
 
     /**
-     * Active le style HUD global, bascule les 65 widgets HUD sur {@code hud_use_global = true},
+     * Active le style HUD global, bascule les 66 widgets HUD sur {@code hud_use_global = true},
      * synchronise leurs réglages communs, invalide {@link HudCache} et persiste dans le bon ordre.
      */
     public static void applyGlobalHudStyleToAll() {
@@ -1266,6 +1268,8 @@ public final class MashModules {
         MashFlags.bowChargeRadius = num("pvp_bow_charge_tint", "radius", 10.0F);
         MashFlags.hudComboResetMs = num("hud_combo", "reset_sec", 4.0F) * 1000.0F;
         MashFlags.hudMouseStrokerEnabled = isOn("hud_mouse_stroker");
+        MashFlags.hudMusic = isOn("hud_music");
+        MusicHudBridge.onFlagUpdated(MashFlags.hudMusic);
 
         rebuildEnabledHudModules();
         HudCache.markDirty();
@@ -1361,7 +1365,7 @@ public final class MashModules {
     }
 
     // =========================================================================
-    // 1. 65 MODULES HUD
+    // 1. 66 MODULES HUD
     // =========================================================================
     private static void registerHudModules() {
         MashModule m;
@@ -1519,6 +1523,12 @@ public final class MashModules {
 
         m = regHud("hud_custom_label", "Texte libre", "Étiquette personnalisable à l'écran", "custom text label badge", false, 608, 184, 108, 19);
         m.addSetting(new MashSetting.ModeSetting("preset_label", "Texte", "Libellé affiché", 0, "MashClient", "MASH • FPS", "GG • FairPlay", "PvP"));
+
+        m = regHud("hud_music", "Musique", "Affiche titre, artiste, progression et paroles synchronisées (Spotify / Apple Music)", "music musique spotify apple music lyrics paroles now playing audio song track titre", false, 8, 224, 184, 48);
+        m.addSetting(new MashSetting.BooleanSetting("show_lyrics", "Afficher les paroles", "Affiche les paroles synchronisées en direct sous le titre", true));
+        m.addSetting(new MashSetting.BooleanSetting("show_progress", "Barre de progression", "Affiche la barre et le minutage du morceau", true));
+        m.addSetting(new MashSetting.BooleanSetting("show_artist", "Afficher l'artiste", "Affiche le nom de l'artiste sous le titre", true));
+        m.addSetting(new MashSetting.BooleanSetting("compact_mode", "Mode compact", "Format condensé sur moins de hauteur", false));
     }
 
     // =========================================================================

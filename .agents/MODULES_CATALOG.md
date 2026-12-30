@@ -1,29 +1,29 @@
-# Catalogue des Modules — 167 Modules Réels (Zéro Placebo)
+# Catalogue des Modules — 168 Modules Réels (Zéro Placebo)
 
-MashClient embarque exactement **167 modules 100 % câblés et fonctionnels** : **65 modules HUD** + **102 modules non-HUD** (`22 PvP`, `24 Visual`, `12 Hypixel`, `16 World`, `28 Engine`).
+MashClient embarque exactement **168 modules 100 % câblés et fonctionnels** : **66 modules HUD** + **102 modules non-HUD** (`22 PvP`, `24 Visual`, `12 Hypixel`, `16 World`, `28 Engine`).
 
 > **Politique Zéro Placebo** : les **38 anciens modules non implémentés** ont été supprimés de `MashModules.java`, `MashEnglishCatalog.java` et `launcher/src/ui.html`. Les 2 modules `wld_waypoints_local` (coordonnées de mort) et `wld_disconnect_confirm` (confirmation de déconnexion) sont bel et bien implémentés et câblés via `dev.purefps.client.ComfortModules`. **Il est strictement interdit d'ajouter un module déclaratif sans consommateur runtime réel.**
 
 ---
 
-## 1. Répartition Officielle des 167 Modules
+## 1. Répartition Officielle des 168 Modules
 
 | Catégorie (`MashCategory`) | Préfixe | Nombre | Consommateur principal |
 | :--- | :--- | :---: | :--- |
-| **HUD** | `hud_` | **65** | `MashHudRenderer.emitHudWidget(...)` |
+| **HUD** | `hud_` | **66** | `MashHudRenderer.emitHudWidget(...)` (+ `MusicHudBridge` pour `hud_music`) |
 | **PvP** | `pvp_` | **22** | `ClientEventBridge`, `ComfortModules` (`pvp_hitbox`), `ZoomController`, `MashHudRenderer`, Mixins (`EntityRenderer`, `ItemRenderer`, `RenderManager`, `RendererLivingEntity`, `GuiIngame`, `EffectRenderer`, `Entity`, `Minecraft`, `SoundManager`) |
 | **Visual** | `vis_` | **24** | `ComfortModules` (`vis_block_overlay`, `vis_bossbar`), `FastNametagRenderer`, `TntTimerRenderer`, `FastScoreboardRenderer`, `MenuCursorRenderer`, Mixins (`RenderGlobal`, `EntityRenderer`, `World`, `GuiIngame`, `GuiPlayerTabOverlay`, `LayerCape`, `LayerArmorBase`, `TileEntitySignRenderer`, `RenderEntityItem`, `GuiContainer`, `EffectRenderer`) |
 | **Hypixel** | `hyp_` | **12** | `HypixelChatTabsHelper`, `FastFontCaches`, `FastNametagRenderer`, `LowLatencyAudioConfigurator`, Mixins (`GuiNewChat`, `GuiChat`, `GuiPlayerTabOverlay`, `RenderEntityItem`) |
 | **World** | `wld_` | **16** | `ComfortModules` (`wld_waypoints_local`, `wld_disconnect_confirm`, `wld_chunk_borders`), `BorderlessWindowHelper`, `AsyncScreenshotManager`, `LowLatencyAudioConfigurator`, `ClientEventBridge`, `MashHudRenderer`, Mixins (`Minecraft`, `ScreenShotHelper`, `SoundManager`, `GuiOverlayDebug`, `RenderGlobal`) |
 | **Engine** | `eng_` | **28** | `PureFPSConfig` → moteurs `dev.purefps.core.*` & Mixins de performance |
-| **TOTAL** | — | **167** | **100 % câblés & paritaires Java / Rust / HTML** |
+| **TOTAL** | — | **168** | **100 % câblés & paritaires Java / Rust / HTML** |
 
 ---
 
-## 2. Liste Canonique des 167 IDs de Modules
+## 2. Liste Canonique des 168 IDs de Modules
 
-### 2.1 HUD (65)
-`hud_watermark`, `hud_fps`, `hud_cps`, `hud_ping`, `hud_sprint`, `hud_keystrokes`, `hud_armor`, `hud_potions`, `hud_coords`, `hud_direction`, `hud_reach`, `hud_combo`, `hud_speed`, `hud_clock`, `hud_game_time`, `hud_memory`, `hud_frametime`, `hud_fps_graph`, `hud_cps_graph`, `hud_server_ip`, `hud_tps`, `hud_pack_display`, `hud_biome`, `hud_held_item`, `hud_arrow_count`, `hud_pot_count`, `hud_gapple_count`, `hud_pearl_count`, `hud_soup_count`, `hud_totem_block`, `hud_fireball_count`, `hud_bw_resources`, `hud_session_timer`, `hud_stopwatch`, `hud_pitch_yaw`, `hud_light_level`, `hud_saturation`, `hud_absorption`, `hud_xp_info`, `hud_day_counter`, `hud_chunk_coords`, `hud_entity_count`, `hud_vbo_stats`, `hud_cps_ratio`, `hud_hit_counter`, `hud_damage_taken`, `hud_target_hud`, `hud_mouse_stroker`, `hud_wasd_mini`, `hud_sneak_badge`, `hud_fly_speed`, `hud_ping_graph`, `hud_packet_rate`, `hud_weather_badge`, `hud_moon_phase`, `hud_durability_helmet`, `hud_durability_chest`, `hud_durability_legs`, `hud_durability_boots`, `hud_weapon_dura`, `hud_hotbar_mirror`, `hud_inventory_grid`, `hud_pearl_cooldown`, `hud_gapple_cooldown`, `hud_custom_label`
+### 2.1 HUD (66)
+`hud_watermark`, `hud_fps`, `hud_cps`, `hud_ping`, `hud_sprint`, `hud_keystrokes`, `hud_armor`, `hud_potions`, `hud_coords`, `hud_direction`, `hud_reach`, `hud_combo`, `hud_speed`, `hud_clock`, `hud_game_time`, `hud_memory`, `hud_frametime`, `hud_fps_graph`, `hud_cps_graph`, `hud_server_ip`, `hud_tps`, `hud_pack_display`, `hud_biome`, `hud_held_item`, `hud_arrow_count`, `hud_pot_count`, `hud_gapple_count`, `hud_pearl_count`, `hud_soup_count`, `hud_totem_block`, `hud_fireball_count`, `hud_bw_resources`, `hud_session_timer`, `hud_stopwatch`, `hud_pitch_yaw`, `hud_light_level`, `hud_saturation`, `hud_absorption`, `hud_xp_info`, `hud_day_counter`, `hud_chunk_coords`, `hud_entity_count`, `hud_vbo_stats`, `hud_cps_ratio`, `hud_hit_counter`, `hud_damage_taken`, `hud_target_hud`, `hud_mouse_stroker`, `hud_wasd_mini`, `hud_sneak_badge`, `hud_fly_speed`, `hud_ping_graph`, `hud_packet_rate`, `hud_weather_badge`, `hud_moon_phase`, `hud_durability_helmet`, `hud_durability_chest`, `hud_durability_legs`, `hud_durability_boots`, `hud_weapon_dura`, `hud_hotbar_mirror`, `hud_inventory_grid`, `hud_pearl_cooldown`, `hud_gapple_cooldown`, `hud_custom_label`, `hud_music`
 
 ### 2.2 PvP (22)
 `pvp_crosshair`, `pvp_fov`, `pvp_zoom`, `pvp_toggle_sprint`, `pvp_hit_color`, `pvp_low_fire`, `pvp_no_hurtcam`, `pvp_viewmodel`, `pvp_old_animations`, `pvp_hitbox`, `pvp_particles_mult`, `pvp_freelook`, `pvp_snaplook`, `pvp_bow_charge_tint`, `pvp_damage_tint`, `pvp_minimal_bobbing`, `pvp_sound_hit_confirm`, `pvp_cursor_lock_fix`, `pvp_sprint_particles`, `pvp_bow_trajectory_fov`, `pvp_clean_water_overlay`, `pvp_clean_pumpkin`

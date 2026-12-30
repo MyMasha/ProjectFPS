@@ -21,7 +21,7 @@ ProjectFPS/
 └── .github/workflows/             # ci.yml (mod + launcher + Inno Setup) et release.yml
 ```
 
-> **Alignement de version** : la version courante (`1.0.18`) doit rester cohérente entre `gradle.properties` (`version=`), `PureFPSMod.VERSION`, `launcher/Cargo.toml` (`version = "..."`), et l'affichage Launcher (`ui.html`).
+> **Alignement de version** : la version courante (`1.0.19`) doit rester cohérente entre `gradle.properties` (`version=`), `PureFPSMod.VERSION`, `launcher/Cargo.toml` (`version = "..."`), et l'affichage Launcher (`ui.html`).
 
 ---
 
@@ -31,7 +31,7 @@ ProjectFPS/
 | :--- | :--- | :--- |
 | `dev.purefps` | Point d'entrée Forge `@Mod(clientSideOnly = true)` | `PureFPSMod` (`preInit`: Watchdog, TLS moderne, préchargement Zink, OpenAL low-latency, `PureFPSConfig.init`, `MashModules.init`, `MashAudioEngine.ensurePrewarmed`; `init`: `ClientEventBridge`, `ComfortModules`, `PureFPSCommand`, fenêtre/icône). |
 | `dev.purefps.config` | Configuration statique O(1) et profils perf | `PureFPSConfig` (champs statiques directs + `uiTheme`, `sfxEnabled`, `hudCache`, `displayMode`, lecture/écriture atomique `purefps.properties`), `PureFPSProfile` (`FPS`, `BALANCED`, `QUALITY`, `CUSTOM`). |
-| `dev.purefps.module` | Registre des 167 modules, settings, flags hot-path et HUD | `MashModules` (registre + JSON + sync bidirectionnelle), `MashModule`, `MashCategory`, `MashSetting` (`Boolean`, `Number`, `Mode`, `Keybind`, `Color`), `MashEnglishCatalog`, `MashFlags` (champs primitifs `volatile` O(1) pour Mixins), `MashHudRenderer` (65 widgets HUD + réticule + vignette + arc), `HudSnapEngine`. |
+| `dev.purefps.module` | Registre des 168 modules, settings, flags hot-path et HUD | `MashModules` (registre + JSON + sync bidirectionnelle), `MashModule`, `MashCategory`, `MashSetting` (`Boolean`, `Number`, `Mode`, `Keybind`, `Color`), `MashEnglishCatalog`, `MashFlags` (champs primitifs `volatile` O(1) pour Mixins), `MashHudRenderer` (66 widgets HUD + réticule + vignette + arc), `HudSnapEngine`. |
 | `dev.purefps.client` | Événements Forge gameplay, modules de confort, inputs et caméra | `ClientEventBridge` (clavier/souris, Freelook Hold/Toggle, Snaplook, Toggle Sprint/Sneak, resync mouvement sortie GUI, AutoGG, debounce sauvegarde, reset session), `ComfortModules` (modules autonomes sur `EVENT_BUS` : `vis_block_overlay`, `wld_chunk_borders`, `pvp_hitbox`, `vis_bossbar`, `wld_waypoints_local` coordonnées de mort, `wld_disconnect_confirm` confirmation de déconnexion), `CpsTracker`, `ZoomController`. |
 | `dev.purefps.client.audio` | Audio procédural & OpenAL basse latence | `MashAudioEngine` (8 clips PCM 44.1 kHz stéréo 16-bit + OpenAL 2D + fallback `Clip`), `LowLatencyAudioConfigurator` (`mashclient_alsoft.ini` WASAPI, switch périphérique, limiteur rafales, volumes modules). |
 | `dev.purefps.client.ui` | Moteur UI GPU vectoriel, polices HD et thèmes | `UiThemePalette` (6 palettes officielles), `NanoUiRenderer` (SDF GLSL 1.20 + ring VBO persistant + viewport Bureau `1280×720` + icônes SDF), `SmoothFontRenderer` (atlas TrueType 270 glyphes + ring VBO), `HypixelChatTabsHelper`, `ResourcePackBrowserHelper`. |
@@ -51,7 +51,7 @@ ProjectFPS/
 | `main.rs` | Boucle événementielle `tao` (frameless `1240×780`, min `1024×680`, DPI Per-Monitor V2) + `wry` Edge WebView2, dispatch des commandes IPC (`IpcContext`), gestion Singularity Curtain, suspension en System Tray (`window.__mashSetSuspended(true)` -> 0 % GPU/CPU en jeu), modes CLI (`--qa-launch`, `--live-prof-launch`, `--after-update`). |
 | `events.rs` | Protocole typé `IpcCommand::parse_and_validate` (validation stricte : payload max 2 Mio, anti-NUL, anti-traversal `.jar`, allowlist crash reports, `SetTheme`, `SetSetting`, etc.) et événements `AppEvent`. |
 | `config.rs` | Persistance `%APPDATA%\.PureFPS\` : `LauncherPrefs` (`launcher.json`), `AccountStore` (`accounts.json`, chiffrement **Windows DPAPI** `dpapi:...` + zeroization mémoire), `custom_profiles.json`, `PureClientSettings` (`for_each_pure_setting!` pour `purefps.properties`, incluant `ui_theme` et `sfx_enabled`), sync bidirectionnelle `define_module_bidirectional_sync!` (`mashclient_modules.json`), `options.txt`, `splash.properties`. |
-| `ui.html` | Application frontend autonome embarquée via `include_str!("ui.html")` : 5 vues (`play`, `modules`, `mods`, `engine`, `system`), 7 modales (`quick-servers`, `account`, `hud-studio`, `save-profile`, `module-settings`, `crash`, `confirm`), catalogue `MASH_CATALOG` (167 modules), 6 thèmes `[data-theme]`, shader WebGL2 Trou Noir, moteur Web Audio `MashSfx`. |
+| `ui.html` | Application frontend autonome embarquée via `include_str!("ui.html")` : 5 vues (`play`, `modules`, `mods`, `engine`, `system`), 7 modales (`quick-servers`, `account`, `hud-studio`, `save-profile`, `module-settings`, `crash`, `confirm`), catalogue `MASH_CATALOG` (168 modules), 6 thèmes `[data-theme]`, shader WebGL2 Trou Noir, moteur Web Audio `MashSfx`. |
 | `i18n.rs` | Traduction anglaise centralisée (`to_english`, `translate_json`) par table de modèles `PHRASES` à placeholders `{}` imbriqués : traduit automatiquement les messages FR du backend Rust juste avant l'envoi JSON vers WebView2 (repli sur le texte original si non mappé). |
 | `platform/ui.rs` & `platform/mod.rs` | Services natifs Win32 : dialogues fichiers `comdlg32.dll` sur workers COM STA, System Tray (`Shell_NotifyIconW`, thread dédié `mashclient-tray`, reprise `TaskbarCreated`), mutex instance unique `Local\MashClient_SingleInstance_Mutex`. |
 | `runner.rs` & `runtimes.rs` | Résolution/téléchargement Java 8 (Temurin), lancement JVM Forge 1.8.9, déploiement mod + bundle Vulkan/Zink (SHA-256 fail-closed, `javaw.exe.local`, patch PE64/IAT), génération `mashclient_alsoft.ini` + `ALSOFT_*`, gestion `EphemeralSessionBridge`. |
@@ -68,7 +68,7 @@ ProjectFPS/
 ├── webview2-cache\                # Profil Edge WebView2 isolé
 ├── config\
 │   ├── purefps.properties         # Configuration moteur/globale (uiTheme, sfxEnabled, profil, culling...)
-│   ├── mashclient_modules.json    # État & settings des 167 modules + positions HUD
+│   ├── mashclient_modules.json    # État & settings des 168 modules + positions HUD
 │   ├── mashclient_alsoft.ini      # Profil OpenAL Soft WASAPI basse latence
 │   └── splash.properties          # enabled=false, background=0x000000 (supprime wglShareLists Forge)
 ├── options.txt                    # Options Minecraft 1.8.9 (useVbo:true, enableVsync:false...)
@@ -90,7 +90,7 @@ ProjectFPS/
                                                                               │
                                                            (1) purefps.properties  (2) mashclient_modules.json
                                                                               ▼
-  [Java PureFPSConfig]  <--(syncFromPureConfig / pushModuleToPureConfig)-->  [Java MashModules (167)]
+  [Java PureFPSConfig]  <--(syncFromPureConfig / pushModuleToPureConfig)-->  [Java MashModules (168)]
          │                                                                            │
          └──────────────────────────> [MashFlags (volatile O(1))] <───────────────────┘
                                                   │

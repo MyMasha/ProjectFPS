@@ -453,6 +453,7 @@ public abstract class MixinMinecraft {
         try { dev.purefps.core.SkyColorCache.invalidate(); } catch (Throwable ignored) {}
         try { dev.purefps.core.RenderHelperCache.reset(); } catch (Throwable ignored) {}
         try { dev.purefps.client.audio.MashAudioEngine.shutdown(); } catch (Throwable ignored) {}
+        try { dev.purefps.client.MusicHudBridge.shutdown(); } catch (Throwable ignored) {}
         try { dev.purefps.client.ClientEventBridge.restoreTransientCameraPerspectives((Minecraft) (Object) this); } catch (Throwable ignored) {}
         try { dev.purefps.client.ZoomController.reset((Minecraft) (Object) this); } catch (Throwable ignored) {}
         PureFPSConfig.save();

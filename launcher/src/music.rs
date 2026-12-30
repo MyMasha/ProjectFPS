@@ -5,6 +5,7 @@
 //! - Récupération asynchrone non-bloquante des paroles synchronisées (LRC) / texte via `https://lrclib.net`
 //!   (allowlist HTTPS stricte + timeout 5s + réponse bornée <= 256 Ko)
 //! - Cache disque atomique `<game_dir>/cache/lyrics/<fnv1a64_hex>.json` (TTL 30 jours)
+//! - Pont temps réel atomique `<game_dir>/cache/now_playing.json` (léger, sans pochette) lu par le HUD Minecraft
 //! - Compilation cross-platform propre (stub `available: false` hors Windows).
 
 use crate::events::AppEvent;
@@ -979,6 +980,94 @@ pub fn save_cached_lyrics(
 }
 
 // ============================================================================
+// Pont temps réel atomique `<game_dir>/cache/now_playing.json` (HUD in-game)
+// ============================================================================
+
+/// Calcule le chemin du fichier pont temps réel `<game_dir>/cache/now_playing.json`
+/// consommé par le HUD Minecraft (`MusicHudBridge.java`).
+pub fn now_playing_path(game_dir: &Path) -> PathBuf {
+    game_dir.join("cache").join("now_playing.json")
+}
+
+/// Charge JSON légère écrite dans `<game_dir>/cache/now_playing.json` (volontairement
+/// sans `cover_data_url` afin de rester légère et instantanée à relire côté Java).
+#[derive(Debug, Serialize)]
+struct NowPlayingBridgePayload<'a> {
+    enabled: bool,
+    playing: bool,
+    status: MusicPlaybackStatus,
+    source: MusicSource,
+    source_label: &'a str,
+    title: &'a str,
+    artist: &'a str,
+    album: &'a str,
+    position_ms: u64,
+    duration_ms: u64,
+    updated_at_ms: u64,
+    lyrics_status: LyricsStatus,
+    synced_lyrics: &'a [LyricLine],
+    plain_lyrics: &'a str,
+}
+
+/// Écrit atomiquement `<game_dir>/cache/now_playing.json` (fichier temporaire + `rename` via `fs_utils`)
+/// sans `cover_data_url` pour alimenter le module HUD `hud_music` en direct dans Minecraft.
+pub fn write_now_playing_atomic(
+    game_dir: &Path,
+    snapshot: &MusicStateSnapshot,
+) -> Result<(), String> {
+    if game_dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let path = now_playing_path(game_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Création dossier cache now_playing impossible: {e}"))?;
+    }
+    let payload = NowPlayingBridgePayload {
+        enabled: snapshot.enabled,
+        playing: snapshot.playing,
+        status: snapshot.status,
+        source: snapshot.source,
+        source_label: &snapshot.source_label,
+        title: &snapshot.title,
+        artist: &snapshot.artist,
+        album: &snapshot.album,
+        position_ms: snapshot.position_ms,
+        duration_ms: snapshot.duration_ms,
+        updated_at_ms: snapshot.updated_at_ms,
+        lyrics_status: snapshot.lyrics_status,
+        synced_lyrics: &snapshot.synced_lyrics,
+        plain_lyrics: &snapshot.plain_lyrics,
+    };
+    let json = serde_json::to_string(&payload)
+        .map_err(|e| format!("Sérialisation now_playing impossible: {e}"))?;
+    write_text_atomic(&path, &json, false)
+        .map_err(|e| format!("Écriture atomique now_playing impossible: {e}"))
+}
+
+/// Persiste de manière sérialisée (anti-course) le dernier `MusicStateSnapshot` dans
+/// `<game_dir>/cache/now_playing.json` si le dossier de jeu existe ; ne panique jamais.
+fn persist_latest_now_playing(
+    shared: &Mutex<SharedMusicState>,
+    game_dir: &Mutex<PathBuf>,
+    io_lock: &Mutex<()>,
+) {
+    let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = shared
+        .lock()
+        .map(|s| s.snapshot.clone())
+        .unwrap_or_else(|e| e.into_inner().snapshot.clone());
+    let dir = game_dir
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+    if !dir.is_dir() {
+        return;
+    }
+    let _ = write_now_playing_atomic(&dir, &snapshot);
+}
+
+// ============================================================================
 // Encodage PowerShell `-EncodedCommand` (UTF-16LE + Base64 pur Rust)
 // ============================================================================
 
@@ -1284,7 +1373,7 @@ while ($true) {
         if ($null -eq $ln) { break }
         $c = $ln.Trim([char]0xFEFF, ' ', "`t", "`r", "`n").ToLowerInvariant()
         if ($c -eq 'quit') { break }
-        if ($c -eq 'mode background') { $iv = 3000 }
+        if ($c -eq 'mode background') { $iv = 2000 }
         elseif ($c -eq 'mode active') { $iv = 1000; Poll $true; $sw.Restart() }
         elseif ($c -eq 'poll') { Poll $true; $sw.Restart() }
         elseif ($c -eq 'play_pause' -or $c -eq 'next' -or $c -eq 'previous') {
@@ -1472,7 +1561,7 @@ impl SharedMusicState {
             let elapsed_ms = updated_at_ms.saturating_sub(prev_updated);
             let expected_pos = prev_position.saturating_add(elapsed_ms);
             let drift = position_ms.abs_diff(expected_pos);
-            drift >= 1_000 || self.last_emit.elapsed() >= Duration::from_millis(2_500)
+            drift >= 1_000 || self.last_emit.elapsed() >= Duration::from_millis(1_900)
         } else {
             position_ms.abs_diff(prev_position) >= 250
         };
@@ -1555,11 +1644,13 @@ impl SmtcWorkerHandle {
 pub struct MusicBridge {
     shared: Arc<Mutex<SharedMusicState>>,
     game_dir: Arc<Mutex<PathBuf>>,
+    now_playing_io_lock: Arc<Mutex<()>>,
     proxy: EventLoopProxy<AppEvent>,
     lyrics_tx: Mutex<Option<mpsc::Sender<LyricsJob>>>,
     #[cfg(target_os = "windows")]
     worker: Mutex<Option<SmtcWorkerHandle>>,
-    background_mode: AtomicBool,
+    background_mode: Arc<AtomicBool>,
+    stopped: AtomicBool,
 }
 
 impl MusicBridge {
@@ -1568,11 +1659,13 @@ impl MusicBridge {
         Self {
             shared: Arc::new(Mutex::new(SharedMusicState::new(enabled))),
             game_dir: Arc::new(Mutex::new(game_dir)),
+            now_playing_io_lock: Arc::new(Mutex::new(())),
             proxy,
             lyrics_tx: Mutex::new(None),
             #[cfg(target_os = "windows")]
             worker: Mutex::new(None),
-            background_mode: AtomicBool::new(false),
+            background_mode: Arc::new(AtomicBool::new(false)),
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -1584,15 +1677,30 @@ impl MusicBridge {
             .map(|s| s.snapshot.enabled)
             .unwrap_or(false);
         if enabled {
+            self.stopped.store(false, Ordering::Release);
             self.ensure_started();
         }
+        persist_latest_now_playing(&self.shared, &self.game_dir, &self.now_playing_io_lock);
     }
 
-    /// Met à jour le dossier de jeu actif utilisé pour `<game_dir>/cache/lyrics/`.
+    /// Met à jour le dossier de jeu actif utilisé pour `<game_dir>/cache/lyrics/` et `<game_dir>/cache/now_playing.json`.
     pub fn set_game_dir(&self, game_dir: PathBuf) {
-        if let Ok(mut g) = self.game_dir.lock() {
-            *g = game_dir;
+        let prev_dir = {
+            let mut g = self.game_dir.lock().unwrap_or_else(|e| e.into_inner());
+            if *g == game_dir {
+                return;
+            }
+            std::mem::replace(&mut *g, game_dir)
+        };
+        if now_playing_path(&prev_dir).is_file() {
+            let idle = MusicStateSnapshot::idle(false, cfg!(target_os = "windows"));
+            let _io_guard = self
+                .now_playing_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = write_now_playing_atomic(&prev_dir, &idle);
         }
+        persist_latest_now_playing(&self.shared, &self.game_dir, &self.now_playing_io_lock);
     }
 
     /// Active ou désactive le module musique à chaud (arrêt propre du worker PowerShell si désactivé).
@@ -1607,9 +1715,11 @@ impl MusicBridge {
                 state.last_emit = Instant::now();
                 state.snapshot = snap.clone();
             }
+            persist_latest_now_playing(&self.shared, &self.game_dir, &self.now_playing_io_lock);
             return snap;
         }
 
+        self.stopped.store(false, Ordering::Release);
         let snap = {
             let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if !state.snapshot.enabled {
@@ -1620,6 +1730,7 @@ impl MusicBridge {
             }
             state.snapshot.clone()
         };
+        persist_latest_now_playing(&self.shared, &self.game_dir, &self.now_playing_io_lock);
         self.ensure_started();
         snap
     }
@@ -1703,6 +1814,11 @@ impl MusicBridge {
                     }
                 };
                 if let Some((snap, job)) = job_and_snap {
+                    persist_latest_now_playing(
+                        &self.shared,
+                        &self.game_dir,
+                        &self.now_playing_io_lock,
+                    );
                     let _ = self.proxy.send_event(AppEvent::MusicStateChanged(snap));
                     self.dispatch_lyrics_job(job);
                 }
@@ -1722,9 +1838,21 @@ impl MusicBridge {
         }
     }
 
-    /// Arrête proprement le worker SMTC et le thread paroles (idempotent, appelé au shutdown et au `Drop`).
+    /// Arrête proprement le worker SMTC et le thread paroles (idempotent, appelé au shutdown et au `Drop`)
+    /// et réinitialise proprement `<game_dir>/cache/now_playing.json` en `playing: false, status: "idle"`.
     pub fn shutdown(&self) {
         self.stop_workers();
+        let idle = MusicStateSnapshot::idle(false, cfg!(target_os = "windows"));
+        if let Ok(mut state) = self.shared.lock() {
+            state.generation = state.generation.wrapping_add(1);
+            state.track_key.clear();
+            state.has_emitted = true;
+            state.last_emit = Instant::now();
+            state.snapshot = idle;
+        }
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            persist_latest_now_playing(&self.shared, &self.game_dir, &self.now_playing_io_lock);
+        }
     }
 
     fn stop_workers(&self) {
@@ -1746,8 +1874,12 @@ impl MusicBridge {
         }
         let (tx, rx) = mpsc::channel::<LyricsJob>();
         let shared = Arc::clone(&self.shared);
+        let game_dir = Arc::clone(&self.game_dir);
+        let now_playing_io_lock = Arc::clone(&self.now_playing_io_lock);
         let proxy = self.proxy.clone();
-        std::thread::spawn(move || run_lyrics_worker_loop(rx, shared, proxy));
+        std::thread::spawn(move || {
+            run_lyrics_worker_loop(rx, shared, game_dir, now_playing_io_lock, proxy)
+        });
         *guard = Some(tx.clone());
         Some(tx)
     }
@@ -1765,6 +1897,7 @@ impl MusicBridge {
             state.snapshot = snap.clone();
             state.has_emitted = true;
         }
+        persist_latest_now_playing(&self.shared, &self.game_dir, &self.now_playing_io_lock);
         let _ = self.proxy.send_event(AppEvent::MusicStateChanged(snap));
     }
 
@@ -1792,8 +1925,9 @@ impl MusicBridge {
 
         let shared = Arc::clone(&self.shared);
         let game_dir = Arc::clone(&self.game_dir);
+        let now_playing_io_lock = Arc::clone(&self.now_playing_io_lock);
         let proxy = self.proxy.clone();
-        let initial_bg = self.background_mode.load(Ordering::Acquire);
+        let background_mode = Arc::clone(&self.background_mode);
 
         std::thread::spawn(move || {
             run_windows_smtc_supervisor(
@@ -1802,9 +1936,10 @@ impl MusicBridge {
                 child_arc,
                 shared,
                 game_dir,
+                now_playing_io_lock,
                 lyrics_tx,
                 proxy,
-                initial_bg,
+                background_mode,
             );
         });
     }
@@ -1819,6 +1954,8 @@ impl Drop for MusicBridge {
 fn run_lyrics_worker_loop(
     rx: mpsc::Receiver<LyricsJob>,
     shared: Arc<Mutex<SharedMusicState>>,
+    game_dir: Arc<Mutex<PathBuf>>,
+    now_playing_io_lock: Arc<Mutex<()>>,
     proxy: EventLoopProxy<AppEvent>,
 ) {
     while let Ok(mut job) = rx.recv() {
@@ -1880,6 +2017,7 @@ fn run_lyrics_worker_loop(
             .ok()
             .and_then(|mut state| state.apply_lyrics_result(job.generation, parsed));
         if let Some(snap) = maybe_snap {
+            persist_latest_now_playing(&shared, &game_dir, &now_playing_io_lock);
             let _ = proxy.send_event(AppEvent::MusicStateChanged(snap));
         }
     }
@@ -1930,9 +2068,10 @@ fn run_windows_smtc_supervisor(
     child_arc: Arc<Mutex<Option<std::process::Child>>>,
     shared: Arc<Mutex<SharedMusicState>>,
     game_dir: Arc<Mutex<PathBuf>>,
+    now_playing_io_lock: Arc<Mutex<()>>,
     lyrics_tx: mpsc::Sender<LyricsJob>,
     proxy: EventLoopProxy<AppEvent>,
-    initial_background: bool,
+    background_mode: Arc<AtomicBool>,
 ) {
     use std::io::{BufReader, Write};
     use std::os::windows::process::CommandExt;
@@ -1968,6 +2107,7 @@ fn run_windows_smtc_supervisor(
                 state.has_emitted = true;
                 state.snapshot.clone()
             };
+            persist_latest_now_playing(&shared, &game_dir, &now_playing_io_lock);
             let _ = proxy.send_event(AppEvent::MusicStateChanged(unavailable));
             return;
         };
@@ -1983,7 +2123,7 @@ fn run_windows_smtc_supervisor(
             return;
         };
 
-        if initial_background {
+        if background_mode.load(Ordering::Acquire) {
             let _ = child_stdin.write_all(b"mode background\n");
             let _ = child_stdin.flush();
         }
@@ -2021,6 +2161,7 @@ fn run_windows_smtc_supervisor(
                             state.apply_worker_message(msg, &dir)
                         };
                         if let Some(snap) = emit_snap {
+                            persist_latest_now_playing(&shared, &game_dir, &now_playing_io_lock);
                             let _ = proxy.send_event(AppEvent::MusicStateChanged(snap));
                         }
                         if let Some(job) = lyrics_job {
@@ -2063,6 +2204,7 @@ fn run_windows_smtc_supervisor(
                 state.has_emitted = true;
                 state.snapshot.clone()
             };
+            persist_latest_now_playing(&shared, &game_dir, &now_playing_io_lock);
             let _ = proxy.send_event(AppEvent::MusicStateChanged(unavailable));
             return;
         };
@@ -2501,6 +2643,102 @@ Not a timestamp line
             primary_artist_for_search("Daft Punk & Pharrell Williams"),
             "Daft Punk"
         );
+    }
+
+    #[test]
+    fn test_now_playing_bridge_atomic_write_omits_cover_and_resets_idle() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mashclient_now_playing_bridge_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let snap = MusicStateSnapshot {
+            enabled: true,
+            available: true,
+            playing: true,
+            status: MusicPlaybackStatus::Playing,
+            source: MusicSource::Spotify,
+            source_label: "Spotify".to_owned(),
+            title: "Track Title".to_owned(),
+            artist: "Artist Name".to_owned(),
+            album: "Album Name".to_owned(),
+            position_ms: 42_500,
+            duration_ms: 198_000,
+            updated_at_ms: 1_735_570_000_000,
+            cover_data_url: Some("data:image/png;base64,iVBORw0KGgo=".to_owned()),
+            lyrics_status: LyricsStatus::Synced,
+            synced_lyrics: vec![LyricLine {
+                time_ms: 12_450,
+                text: "Line 1".to_owned(),
+            }],
+            plain_lyrics: "First line...".to_owned(),
+        };
+
+        write_now_playing_atomic(&tmp, &snap).unwrap();
+        let bridge_file = now_playing_path(&tmp);
+        assert!(is_regular_file(&bridge_file));
+        assert_eq!(bridge_file, tmp.join("cache").join("now_playing.json"));
+
+        // Aucun fichier temporaire résiduel dans `<game_dir>/cache/`
+        let cache_entries: Vec<_> = std::fs::read_dir(tmp.join("cache"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cache_entries, vec!["now_playing.json".to_owned()]);
+
+        let raw = std::fs::read_to_string(&bridge_file).unwrap();
+        assert!(raw.len() < 5 * 1024, "now_playing.json should stay lightweight");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj.len(), 14);
+        assert!(!obj.contains_key("cover_data_url"));
+        assert!(!obj.contains_key("available"));
+        assert_eq!(parsed["enabled"], true);
+        assert_eq!(parsed["playing"], true);
+        assert_eq!(parsed["status"], "playing");
+        assert_eq!(parsed["source"], "spotify");
+        assert_eq!(parsed["source_label"], "Spotify");
+        assert_eq!(parsed["title"], "Track Title");
+        assert_eq!(parsed["artist"], "Artist Name");
+        assert_eq!(parsed["album"], "Album Name");
+        assert_eq!(parsed["position_ms"], 42_500);
+        assert_eq!(parsed["duration_ms"], 198_000);
+        assert_eq!(parsed["updated_at_ms"], 1_735_570_000_000u64);
+        assert_eq!(parsed["lyrics_status"], "synced");
+        assert_eq!(parsed["synced_lyrics"][0]["time_ms"], 12_450);
+        assert_eq!(parsed["synced_lyrics"][0]["text"], "Line 1");
+        assert_eq!(parsed["plain_lyrics"], "First line...");
+
+        // Écriture atomique d'un état idle / désactivé (ex. Drop ou `enabled == false`)
+        let shared = Mutex::new(SharedMusicState::new(false));
+        let dir_mutex = Mutex::new(tmp.clone());
+        let io_lock = Mutex::new(());
+        persist_latest_now_playing(&shared, &dir_mutex, &io_lock);
+
+        let idle_raw = std::fs::read_to_string(&bridge_file).unwrap();
+        let idle_val: serde_json::Value = serde_json::from_str(&idle_raw).unwrap();
+        assert_eq!(idle_val["enabled"], false);
+        assert_eq!(idle_val["playing"], false);
+        assert_eq!(idle_val["status"], "idle");
+        assert_eq!(idle_val["source"], "none");
+        assert_eq!(idle_val["synced_lyrics"], serde_json::json!([]));
+
+        // Dossier inexistant : aucun panic et aucune création parasite
+        let missing = tmp.join("does_not_exist_dir");
+        let missing_mutex = Mutex::new(missing.clone());
+        persist_latest_now_playing(&shared, &missing_mutex, &io_lock);
+        assert!(!missing.exists());
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(SMTC_WORKER_SCRIPT.contains("mode background"));
+            assert!(SMTC_WORKER_SCRIPT.contains("$iv = 2000"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(target_os = "windows")]

@@ -2,6 +2,7 @@ package dev.purefps.module;
 
 import dev.purefps.client.ClientEventBridge;
 import dev.purefps.client.CpsTracker;
+import dev.purefps.client.MusicHudBridge;
 import dev.purefps.client.audio.LowLatencyAudioConfigurator;
 import dev.purefps.client.audio.MashAudioEngine;
 import dev.purefps.client.ui.NanoUiRenderer;
@@ -51,7 +52,7 @@ import java.util.Locale;
 
 /**
  * Moteur de rendu HUD unifié MashClient 4.1 :
- * - Dessine les 65 modules HUD déplaçables, le Curseur Personnalisé, l'Indicateur d'Arc et l'Alerte Vie Critique.
+ * - Dessine les 66 modules HUD déplaçables, le Curseur Personnalisé, l'Indicateur d'Arc et l'Alerte Vie Critique.
  * - Regroupe TOUTES les formes vectorielles SDF (cartes, graphes, keystrokes, curseur) en UN SEUL appel GPU NanoUiRenderer.
  * - Lorsqu'un élément HUD est sélectionné dans le menu RSHIFT, son opacité passe automatiquement en semi-transparence
  *   (~48 %) pour permettre un placement chirurgical tout en voyant à travers !
@@ -301,6 +302,26 @@ public final class MashHudRenderer {
     private static boolean cachedGappleCdEn = false;
     private static String cachedGappleCdText = "";
 
+    // Caches zéro-allocation pour hud_music (formatés au plus 1 fois/s ou sur changement de piste/ligne)
+    private static final int MUSIC_COLOR_SPOTIFY = 0xFF10B981;
+    private static final int MUSIC_COLOR_APPLE = 0xFFF43F5E;
+    private static long cachedMusicTimerPosSec = -1L;
+    private static long cachedMusicTimerDurSec = -1L;
+    private static boolean cachedMusicTimerCompact = false;
+    private static String cachedMusicTimerText = "";
+    private static String cachedMusicTitleRaw = null;
+    private static int cachedMusicTitleMaxWKey = -1;
+    private static boolean cachedMusicTitleSmooth = false;
+    private static String cachedMusicTitleFit = "";
+    private static String cachedMusicArtistRaw = null;
+    private static int cachedMusicArtistMaxWKey = -1;
+    private static boolean cachedMusicArtistSmooth = false;
+    private static String cachedMusicArtistFit = "";
+    private static String cachedMusicLyricRaw = null;
+    private static int cachedMusicLyricMaxWKey = -1;
+    private static boolean cachedMusicLyricSmooth = false;
+    private static String cachedMusicLyricFit = "";
+
     // Couleur par défaut de la touche pressée Keystrokes (suit le thème tant que non personnalisée)
     private static final int DEFAULT_KEYSTROKE_PRESSED_ARGB = 0xE6F5B85C;
 
@@ -316,6 +337,7 @@ public final class MashHudRenderer {
         MashSetting.BooleanSetting flag1;
         MashSetting.BooleanSetting flag2;
         MashSetting.BooleanSetting flag3;
+        MashSetting.BooleanSetting flag4;
         MashSetting.NumberSetting num1;
         MashSetting.ModeSetting mode1;
         MashSetting.ModeSetting mode2;
@@ -435,6 +457,12 @@ public final class MashHudRenderer {
             case "hud_custom_label":
                 ws.mode1 = mod.getSetting("preset_label", MashSetting.ModeSetting.class);
                 break;
+            case "hud_music":
+                ws.flag1 = mod.getSetting("show_lyrics", MashSetting.BooleanSetting.class);
+                ws.flag2 = mod.getSetting("show_progress", MashSetting.BooleanSetting.class);
+                ws.flag3 = mod.getSetting("show_artist", MashSetting.BooleanSetting.class);
+                ws.flag4 = mod.getSetting("compact_mode", MashSetting.BooleanSetting.class);
+                break;
             default:
                 break;
         }
@@ -543,6 +571,7 @@ public final class MashHudRenderer {
         int argb;
         boolean shadow;
         boolean centered;
+        boolean bold;
     }
 
     private static final List<QueuedText> TEXT_QUEUE = new ArrayList<>(128);
@@ -1251,7 +1280,9 @@ public final class MashHudRenderer {
                     try {
                         for (int i = 0; i < textQueueUsed; i++) {
                             QueuedText qt = TEXT_QUEUE.get(i);
-                            SmoothFontRenderer targetFont = SmoothFontRenderer.selectHudAtlas(qt.scale, activeGuiScaleFactor);
+                            SmoothFontRenderer targetFont = qt.bold
+                                    ? selectBoldHudAtlas(qt.scale, activeGuiScaleFactor)
+                                    : SmoothFontRenderer.selectHudAtlas(qt.scale, activeGuiScaleFactor);
                             if (targetFont != activeFont) {
                                 if (activeFont != null) {
                                     activeFont.endBatch();
@@ -1280,6 +1311,9 @@ public final class MashHudRenderer {
                             }
                             float drawX = qt.centered ? -fr.getStringWidth(qt.text) * 0.5F : 0.0F;
                             fr.drawString(qt.text, drawX, 0.5F, qt.argb, qt.shadow);
+                            if (qt.bold && ((qt.argb >>> 24) & 0xFF) >= 220) {
+                                fr.drawString(qt.text, drawX + 0.5F, 0.5F, qt.argb, false);
+                            }
                         } finally {
                             GlStateManager.popMatrix();
                         }
@@ -2173,6 +2207,9 @@ public final class MashHudRenderer {
             case "hud_gapple_cooldown":
                 drawCooldownBadge(mc, mod, ws, false, x, y, s, nowMs, lastGappleEatMs, 5.0F, en ? "Regen: " : "Régén: ", en ? "Regen: Ready" : "Régén: Prête", accentCol, textCol, shadow, preview, en, alphaMul);
                 return;
+            case "hud_music":
+                renderMusicWidget(mc, mod, ws, x, y, s, nowMs, accentCol, textCol, shadow, preview, alphaMul);
+                return;
             case "hud_custom_label":
             default: {
                 int idx = wsMode(ws.mode1, 0);
@@ -3042,6 +3079,318 @@ public final class MashHudRenderer {
         }
     }
 
+    private static void renderMusicWidget(
+            Minecraft mc, MashModule mod, WidgetSettings ws, float x, float y, float s, long nowMs,
+            int accentCol, int textCol, boolean shadow, boolean preview, float alphaMul
+    ) {
+        boolean showLyrics = wsBool(ws.flag1, true);
+        boolean showProgress = wsBool(ws.flag2, true);
+        boolean showArtist = wsBool(ws.flag3, true);
+        boolean compact = wsBool(ws.flag4, false);
+
+        float bw = compact ? 160.0F : 184.0F;
+        String title;
+        String artist;
+        String source;
+        String sourceLabel;
+        boolean playing;
+        long posMs;
+        long durationMs;
+        String lyricLine = "";
+
+        if (preview) {
+            title = "Blinding Lights";
+            artist = "The Weeknd";
+            source = "spotify";
+            sourceLabel = "Spotify";
+            playing = true;
+            posMs = 54_000L;
+            durationMs = 200_000L;
+            if (showLyrics) {
+                lyricLine = "You can turn me on with just a touch, baby";
+            }
+        } else {
+            MusicHudBridge.MusicSnapshot snap = MusicHudBridge.getSnapshot();
+            if (snap == null || MusicHudBridge.isExpired(snap, nowMs)) {
+                mod.setBaseHudSize(bw, compact ? 26.0F : 48.0F);
+                return;
+            }
+            posMs = MusicHudBridge.computeEffectivePositionMs(snap, nowMs);
+            if (posMs < 0L) {
+                mod.setBaseHudSize(bw, compact ? 26.0F : 48.0F);
+                return;
+            }
+            title = snap.title;
+            artist = snap.artist;
+            source = snap.source;
+            sourceLabel = snap.sourceLabel;
+            playing = snap.playing;
+            durationMs = snap.durationMs;
+            if (showLyrics) {
+                if (snap.hasSyncedLyrics()) {
+                    int lIdx = MusicHudBridge.findActiveLyricIndex(snap, posMs);
+                    lyricLine = (lIdx >= 0 && lIdx < snap.lyricTexts.length) ? snap.lyricTexts[lIdx] : "";
+                } else if (snap.isInstrumental()) {
+                    lyricLine = "Instrumental";
+                } else if (!snap.firstPlainLine.isEmpty()) {
+                    lyricLine = snap.firstPlainLine;
+                }
+            }
+        }
+
+        UiThemePalette theme = UiThemePalette.current();
+        int subtextCol = NanoUiRenderer.mulAlpha(theme.hudSubtext, alphaMul);
+
+        // Pastille source : Spotify #10B981, Apple Music #F43F5E, sinon accent du thème
+        int sourceRawCol = resolveMusicSourceColor(source, accentCol);
+        int sourceDotCol = (sourceRawCol == accentCol) ? accentCol : NanoUiRenderer.mulAlpha(sourceRawCol, alphaMul);
+
+        boolean hasProgress = showProgress && durationMs > 0L;
+        String displayArtist = (artist != null && !artist.isEmpty()) ? artist : sourceLabel;
+        boolean hasArtistRow = showArtist && !compact && ((displayArtist != null && !displayArtist.isEmpty()) || hasProgress);
+        boolean showRow1Timer = hasProgress && !hasArtistRow;
+        boolean hasLyricRow = showLyrics && lyricLine != null && !lyricLine.isEmpty();
+
+        float padX = compact ? 6.5F : 7.5F;
+        float padTop = compact ? 4.5F : 5.5F;
+        float padBot = compact ? 4.5F : 5.5F;
+        float row1H = compact ? 10.5F : 11.5F;
+        float row2H = 9.5F;
+        float barGapTop = compact ? 2.8F : 3.5F;
+        float barH = 2.5F;
+        float lyricGapBeforeLine = compact ? 3.5F : 4.5F;
+        float lyricGapAfterLine = compact ? 2.8F : 3.5F;
+        float lyricRowH = compact ? 9.5F : 10.5F;
+
+        float curY = padTop + row1H;
+        float row2Top = curY;
+        if (hasArtistRow) {
+            curY += row2H;
+        }
+        float barTop = curY + barGapTop;
+        if (hasProgress) {
+            curY = barTop + barH;
+        }
+        float hairlineY = curY + lyricGapBeforeLine;
+        float lyricTop = hairlineY + lyricGapAfterLine;
+        if (hasLyricRow) {
+            curY = lyricTop + lyricRowH;
+        }
+        float bh = curY + padBot;
+
+        mod.setBaseHudSize(bw, bh);
+        x = clampHudX(x, bw * s);
+        y = clampHudY(y, bh * s);
+        syncPreviewPosIfNeeded(mod, x, y);
+        drawHudCard(mod, x, y, bw, bh, s, alphaMul);
+
+        // Cache du timer par seconde entière (0 allocation par frame)
+        String timerText = "";
+        if (hasProgress) {
+            long posSec = posMs / 1000L;
+            long durSec = durationMs / 1000L;
+            if (posSec != cachedMusicTimerPosSec || durSec != cachedMusicTimerDurSec || compact != cachedMusicTimerCompact) {
+                cachedMusicTimerPosSec = posSec;
+                cachedMusicTimerDurSec = durSec;
+                cachedMusicTimerCompact = compact;
+                String posStr = MusicHudBridge.formatTimeMmSs(posMs);
+                if (compact) {
+                    cachedMusicTimerText = posStr;
+                } else {
+                    HUD_FMT_SB.setLength(0);
+                    HUD_FMT_SB.append(posStr).append(" / ").append(MusicHudBridge.formatTimeMmSs(durationMs));
+                    cachedMusicTimerText = HUD_FMT_SB.toString();
+                }
+            }
+            timerText = cachedMusicTimerText;
+        }
+
+        // Row 1 : pastille colorée source + Titre en gras + indicateur pause II (ou timer si compact/sans artiste)
+        float row1Y = y + padTop * s;
+        float dotCx = x + (padX + 2.2F) * s;
+        float dotCy = row1Y + row1H * 0.5F * s;
+        NanoUiRenderer.drawCircle(dotCx, dotCy, 2.85F * s, NanoUiRenderer.mulAlpha(sourceDotCol, playing ? 0.22F : 0.12F));
+        NanoUiRenderer.drawCircle(dotCx, dotCy, 1.75F * s, sourceDotCol);
+
+        float rightReserved = 0.0F;
+        if (!playing) {
+            float pauseBarW = 1.35F * s;
+            float pauseBarH = 5.6F * s;
+            float pauseGap = 1.35F * s;
+            float pauseRightX = x + (bw - padX) * s;
+            float pauseY = dotCy - pauseBarH * 0.5F;
+            NanoUiRenderer.drawRoundedRect(pauseRightX - pauseBarW, pauseY, pauseBarW, pauseBarH, 0.55F * s, subtextCol, 0, 0.0F);
+            NanoUiRenderer.drawRoundedRect(pauseRightX - pauseBarW * 2.0F - pauseGap, pauseY, pauseBarW, pauseBarH, 0.55F * s, subtextCol, 0, 0.0F);
+            rightReserved += 7.8F;
+        }
+
+        float timerRelScale = compact ? 0.76F : 0.78F;
+        float timerScale = s * timerRelScale;
+        if (showRow1Timer && !timerText.isEmpty()) {
+            float timerDrawW = measureTextWidth(mc, timerText, timerScale);
+            float timerRightX = x + (bw - padX - rightReserved) * s;
+            queueText(timerText, timerRightX - timerDrawW, centeredTextY(row1Y, row1H * s, timerScale), timerScale, subtextCol, false, false);
+            rightReserved += (timerDrawW / s) + 4.5F;
+        }
+
+        float titleRelScale = compact ? 0.90F : 0.96F;
+        float titleScale = s * titleRelScale;
+        float titleStartOff = padX + 7.5F;
+        float titleMaxUnscaled = Math.max(24.0F, bw - titleStartOff - padX - rightReserved);
+        String fitTitle = getCachedMusicTitleFit(mc, title, titleMaxUnscaled, titleRelScale);
+        queueTextBold(fitTitle, x + titleStartOff * s, centeredTextYBold(row1Y, row1H * s, titleScale), titleScale, textCol, shadow, false);
+
+        // Row 2 : Artiste + mm:ss / mm:ss aligné à droite
+        if (hasArtistRow) {
+            float metaRelScale = 0.80F;
+            float metaScale = s * metaRelScale;
+            float r2Y = y + row2Top * s;
+            float artistRightReserved = 0.0F;
+            if (hasProgress && !timerText.isEmpty()) {
+                float timerDrawW = measureTextWidth(mc, timerText, metaScale);
+                queueText(timerText, x + (bw - padX) * s - timerDrawW, centeredTextY(r2Y, row2H * s, metaScale), metaScale, subtextCol, false, false);
+                artistRightReserved = (timerDrawW / s) + 5.5F;
+            }
+            if (displayArtist != null && !displayArtist.isEmpty()) {
+                float artistMaxUnscaled = Math.max(20.0F, bw - padX * 2.0F - artistRightReserved);
+                String fitArtist = getCachedMusicArtistFit(mc, displayArtist, artistMaxUnscaled, metaRelScale);
+                queueText(fitArtist, x + padX * s, centeredTextY(r2Y, row2H * s, metaScale), metaScale, subtextCol, false, false);
+            }
+        }
+
+        // Barre de progression arrondie (2.5 px)
+        if (hasProgress) {
+            float barX = x + padX * s;
+            float barY = y + barTop * s;
+            float barW = (bw - padX * 2.0F) * s;
+            float barHScaled = barH * s;
+            float barR = barHScaled * 0.5F;
+            int trackRaw = theme.light ? 0x5294A3B8 : NanoUiRenderer.withAlpha(theme.hudBorder, 0x66);
+            int trackCol = NanoUiRenderer.mulAlpha(trackRaw, alphaMul);
+            NanoUiRenderer.drawRoundedRect(barX, barY, barW, barHScaled, barR, trackCol, 0, 0.0F);
+
+            float frac = NanoUiRenderer.clamp01((float) posMs / (float) Math.max(1L, durationMs));
+            if (frac > 0.004F) {
+                float fillW = Math.max(barHScaled, barW * frac);
+                int fillBot = NanoUiRenderer.lerpColor(accentCol, NanoUiRenderer.withAlpha(0x000000, (accentCol >>> 24) & 0xFF), 0.14F);
+                NanoUiRenderer.drawRoundedGradient(barX, barY, fillW, barHScaled, barR, accentCol, fillBot, 0, 0.0F);
+            }
+        }
+
+        // Paroles synchronisées : fin séparateur hairline + liseré accent gauche + ligne en cours
+        if (hasLyricRow) {
+            float lineX = x + padX * s;
+            float lineW = (bw - padX * 2.0F) * s;
+            float sepThick = Math.max(0.55F, 0.65F * s);
+            int sepCol = NanoUiRenderer.mulAlpha(theme.hudBorder, alphaMul * (theme.light ? 0.70F : 0.52F));
+            NanoUiRenderer.drawRoundedRect(lineX, y + hairlineY * s, lineW, sepThick, 0.0F, sepCol, 0, 0.0F);
+
+            float lRowY = y + lyricTop * s;
+            float stripeW = 1.8F * s;
+            float stripeH = (lyricRowH - 1.5F) * s;
+            NanoUiRenderer.drawRoundedRect(lineX, lRowY + 0.75F * s, stripeW, stripeH, stripeW * 0.5F, accentCol, 0, 0.0F);
+
+            float lyricRelScale = compact ? 0.78F : 0.84F;
+            float lyricScale = s * lyricRelScale;
+            float lyricMaxUnscaled = Math.max(24.0F, bw - padX * 2.0F - 5.2F);
+            String fitLyric = getCachedMusicLyricFit(mc, lyricLine, lyricMaxUnscaled, lyricRelScale);
+            int lyricCol = "Instrumental".equals(lyricLine) ? subtextCol : textCol;
+            queueText(fitLyric, x + (padX + 5.2F) * s, centeredTextY(lRowY, lyricRowH * s, lyricScale), lyricScale, lyricCol, shadow, false);
+        }
+    }
+
+    private static int resolveMusicSourceColor(String source, int fallbackAccent) {
+        if (source == null || source.isEmpty()) {
+            return fallbackAccent;
+        }
+        if ("spotify".equals(source) || source.contains("spotify")) {
+            return MUSIC_COLOR_SPOTIFY;
+        }
+        if ("apple_music".equals(source) || "apple".equals(source) || source.contains("apple") || source.contains("itunes")) {
+            return MUSIC_COLOR_APPLE;
+        }
+        return fallbackAccent;
+    }
+
+    private static String getCachedMusicTitleFit(Minecraft mc, String raw, float maxUnscaledW, float relScale) {
+        boolean smooth = useHudSmoothFont();
+        int key = Math.round(maxUnscaledW * 2.0F) * 31 + Math.round(relScale * 100.0F);
+        if (smooth == cachedMusicTitleSmooth && key == cachedMusicTitleMaxWKey
+                && (raw == cachedMusicTitleRaw || (raw != null && raw.equals(cachedMusicTitleRaw)))) {
+            return cachedMusicTitleFit;
+        }
+        cachedMusicTitleRaw = raw;
+        cachedMusicTitleMaxWKey = key;
+        cachedMusicTitleSmooth = smooth;
+        cachedMusicTitleFit = truncateHudText(mc, raw, maxUnscaledW, relScale, true);
+        return cachedMusicTitleFit;
+    }
+
+    private static String getCachedMusicArtistFit(Minecraft mc, String raw, float maxUnscaledW, float relScale) {
+        boolean smooth = useHudSmoothFont();
+        int key = Math.round(maxUnscaledW * 2.0F) * 31 + Math.round(relScale * 100.0F);
+        if (smooth == cachedMusicArtistSmooth && key == cachedMusicArtistMaxWKey
+                && (raw == cachedMusicArtistRaw || (raw != null && raw.equals(cachedMusicArtistRaw)))) {
+            return cachedMusicArtistFit;
+        }
+        cachedMusicArtistRaw = raw;
+        cachedMusicArtistMaxWKey = key;
+        cachedMusicArtistSmooth = smooth;
+        cachedMusicArtistFit = truncateHudText(mc, raw, maxUnscaledW, relScale, false);
+        return cachedMusicArtistFit;
+    }
+
+    private static String getCachedMusicLyricFit(Minecraft mc, String raw, float maxUnscaledW, float relScale) {
+        boolean smooth = useHudSmoothFont();
+        int key = Math.round(maxUnscaledW * 2.0F) * 31 + Math.round(relScale * 100.0F);
+        if (smooth == cachedMusicLyricSmooth && key == cachedMusicLyricMaxWKey
+                && (raw == cachedMusicLyricRaw || (raw != null && raw.equals(cachedMusicLyricRaw)))) {
+            return cachedMusicLyricFit;
+        }
+        cachedMusicLyricRaw = raw;
+        cachedMusicLyricMaxWKey = key;
+        cachedMusicLyricSmooth = smooth;
+        cachedMusicLyricFit = truncateHudText(mc, raw, maxUnscaledW, relScale, false);
+        return cachedMusicLyricFit;
+    }
+
+    private static String truncateHudText(Minecraft mc, String text, float maxUnscaledW, float relScale, boolean bold) {
+        if (text == null || text.isEmpty() || maxUnscaledW <= 0.0F || relScale <= 0.0F) {
+            return "";
+        }
+        if (useHudSmoothFont()) {
+            float effectiveScale = activeWidgetScale * relScale;
+            SmoothFontRenderer font = bold
+                    ? selectBoldHudAtlas(effectiveScale, activeGuiScaleFactor)
+                    : SmoothFontRenderer.selectHudAtlas(effectiveScale, activeGuiScaleFactor);
+            float denom = relScale * font.getHudMetricScaleRelativeToSmall();
+            float nativeMaxW = denom > 0.01F ? (maxUnscaledW / denom) : maxUnscaledW;
+            return font.trimToWidthEllipsis(text, nativeMaxW);
+        }
+        FontRenderer fr = mc != null ? mc.fontRendererObj : null;
+        if (fr == null) {
+            return text;
+        }
+        float nativeMaxW = maxUnscaledW / relScale;
+        if (fr.getStringWidth(text) <= nativeMaxW) {
+            return text;
+        }
+        String ell = fr.getCharWidth('\u2026') > 0 ? "\u2026" : "...";
+        int ellW = fr.getStringWidth(ell);
+        int limit = Math.max(4, (int) Math.floor(nativeMaxW) - ellW);
+        String cut = fr.trimStringToWidth(text, limit).trim();
+        return cut + ell;
+    }
+
+    private static SmoothFontRenderer selectBoldHudAtlas(float effectiveScale, float guiScaleFactor) {
+        float safeScale = (Float.isFinite(effectiveScale) && effectiveScale > 0.0F) ? effectiveScale : 1.0F;
+        float safeGui = (Float.isFinite(guiScaleFactor) && guiScaleFactor > 0.0F) ? guiScaleFactor : 1.0F;
+        if (safeScale * safeGui > 3.60F || safeScale > 1.80F) {
+            return SmoothFontRenderer.subtitle();
+        }
+        return SmoothFontRenderer.body();
+    }
+
     private static void drawStandardBadge(
             Minecraft mc, MashModule mod, float x, float y, float s,
             String text, int dotArgb, int textArgb, boolean shadow, boolean showDot, float alphaMul
@@ -3406,7 +3755,25 @@ public final class MashHudRenderer {
         return boxY + boxH * 0.5F - 4.0F * textScale;
     }
 
+    private static float centeredTextYBold(float boxY, float boxH, float textScale) {
+        if (useHudSmoothFont()) {
+            SmoothFontRenderer font = selectBoldHudAtlas(textScale, activeGuiScaleFactor);
+            float drawScale = textScale * font.getHudMetricScaleRelativeToSmall();
+            float capOffset = -font.getCenteredY(0.0F, 0.0F);
+            return boxY + boxH * 0.5F - capOffset * drawScale;
+        }
+        return boxY + boxH * 0.5F - 4.0F * textScale;
+    }
+
     private static void queueText(String text, float x, float y, float scale, int argb, boolean shadow, boolean centered) {
+        queueTextInternal(text, x, y, scale, argb, shadow, centered, false);
+    }
+
+    private static void queueTextBold(String text, float x, float y, float scale, int argb, boolean shadow, boolean centered) {
+        queueTextInternal(text, x, y, scale, argb, shadow, centered, true);
+    }
+
+    private static void queueTextInternal(String text, float x, float y, float scale, int argb, boolean shadow, boolean centered, boolean bold) {
         if (text == null || text.isEmpty() || !Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(scale) || scale <= 0.0F) {
             return;
         }
@@ -3424,6 +3791,7 @@ public final class MashHudRenderer {
         qt.argb = argb;
         qt.shadow = shadow;
         qt.centered = centered;
+        qt.bold = bold;
         textQueueUsed++;
     }
 

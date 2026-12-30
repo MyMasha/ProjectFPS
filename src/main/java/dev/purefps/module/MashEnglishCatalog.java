@@ -30,7 +30,7 @@ public final class MashEnglishCatalog {
 
     static {
         // =====================================================================
-        // 1. 65 HUD MODULES
+        // 1. 66 HUD MODULES
         // =====================================================================
         put("hud_watermark", "Watermark", "client logo brand badge title hud", "Displays the client watermark badge in the corner");
         put("hud_fps", "FPS Counter", "fps display frame rate frames per second", "Real-time frames per second counter");
@@ -97,6 +97,7 @@ public final class MashEnglishCatalog {
         put("hud_pearl_cooldown", "Ender Pearl Cooldown", "pearl timer enderpearl cooldown", "Cooldown timer after throwing an Ender Pearl");
         put("hud_gapple_cooldown", "Golden Apple Cooldown", "gapple timer regen timer", "Remaining regeneration timer after eating a Golden Apple");
         put("hud_custom_label", "Custom Text", "custom label custom tag text hud", "Customizable text badge on screen");
+        put("hud_music", "Music", "music musique spotify apple music now playing lyrics paroles song track audio player", "Displays Spotify / Apple Music title, artist, progress bar and live synced lyrics");
 
         // =====================================================================
         // 2. 22 PVP & CAMERA MODULES
@@ -437,6 +438,9 @@ public final class MashEnglishCatalog {
         putSettingName("Compatibilité capture Win10 (+1 px)", "Win10 Capture Compat (+1 px)");
         putSettingName("Capture DWM (+1 px)", "DWM Capture Compat (+1 px)");
         putSettingName("Mode", "Mode");
+        putSettingName("Afficher les paroles", "Show Synced Lyrics");
+        putSettingName("Barre de progression", "Show Progress Bar");
+        putSettingName("Afficher l'artiste", "Show Artist");
 
         // =====================================================================
         // 8. SETTING DESCRIPTIONS (FR -> EN)
@@ -702,6 +706,10 @@ public final class MashEnglishCatalog {
         putSettingDesc("Envoie automatiquement dans le canal sélectionné", "Automatically routes messages to the selected chat channel");
         putSettingDesc("Maintenir la touche ou basculer ON/OFF", "Hold key or toggle freelook ON/OFF");
         putSettingDesc("Empêche Independent Flip/MPO sous Vulkan Zink pour que Win+Shift+S, PrintScreen et Discord fonctionnent", "Prevents Independent Flip/MPO under Vulkan Zink so Win+Shift+S, PrintScreen and Discord work properly");
+        putSettingDesc("Affiche les paroles synchronisées en direct sous le titre", "Displays live synced lyrics below the track info");
+        putSettingDesc("Affiche la barre et le minutage du morceau", "Shows track progress bar and elapsed/total time");
+        putSettingDesc("Affiche le nom de l'artiste sous le titre", "Displays the artist name below the track title");
+        putSettingDesc("Format condensé sur moins de hauteur", "Condensed layout with reduced height");
 
         // =====================================================================
         // 9. MODE OPTIONS (FR -> EN)

@@ -1,30 +1,30 @@
-# Compatibilité Hypixel & Inventaire Exhaustif des 167 Modules MashClient
+# Compatibilité Hypixel & Inventaire Exhaustif des 168 Modules MashClient
 
-**Version auditée :** MashClient `v1.0.18` (Minecraft Forge `1.8.9`)  
+**Version auditée :** MashClient `v1.0.19` (Minecraft Forge `1.8.9`)  
 **Serveurs couverts par les règles Hypixel :** `hypixel.net` et `*.hypixel.net` (dont `mc.hypixel.net`)  
 **Sources de vérité :** `MashModules.java`, `MashEnglishCatalog.java`, `ClientEventBridge.java`, `MixinGuiNewChat.java`, `HypixelChatTabsHelper.java`, `TntTimerRenderer.java`
 
 ---
 
-## 1. Politique MashClient — 100 % des 167 Modules Actifs & Non Bloqués
+## 1. Politique MashClient — 100 % des 168 Modules Actifs & Non Bloqués
 
 MashClient applique trois principes stricts et transparents :
 
-1. **Zéro suppression, zéro blocage client :** **100 % des 167 modules (dont `pvp_freelook`) sont actifs, visibles, configurables et non bloqués par le client, y compris sur Hypixel** (`RSHIFT` et launcher Windows `MashClient.exe`). Aucun module n'est supprimé, masqué ni bloqué automatiquement selon l'adresse du serveur.
+1. **Zéro suppression, zéro blocage client :** **100 % des 168 modules (dont `pvp_freelook`) sont actifs, visibles, configurables et non bloqués par le client, y compris sur Hypixel** (`RSHIFT` et launcher Windows `MashClient.exe`). Aucun module n'est supprimé, masqué ni bloqué automatiquement selon l'adresse du serveur.
 2. **Avertissement transparent sur le règlement Hypixel :** les règles d'Hypixel interdisent *Perspective Mod / Freelook* (`pvp_freelook`) depuis août 2021. Bien que MashClient laisse `pvp_freelook` **débloqué partout (y compris sur `hypixel.net` / `*.hypixel.net`)**, son utilisation sur Hypixel se fait **strictement à vos propres risques** (désactivez le module dans `RSHIFT` ou dans le launcher si vous souhaitez respecter strictement les règles d'Hypixel).
-3. **Zéro paquet de triche & zéro placebo :** aucun des 167 modules ne modifie les paquets de mouvement, de combat ou de portée envoyés au serveur ; tous les 167 modules disposent d'un consommateur runtime réel (parité 100 % entre `MashModules.java`, `MashEnglishCatalog.java` et `launcher/src/ui.html`).
+3. **Zéro paquet de triche & zéro placebo :** aucun des 168 modules ne modifie les paquets de mouvement, de combat ou de portée envoyés au serveur ; tous les 168 modules disposent d'un consommateur runtime réel (parité 100 % entre `MashModules.java`, `MashEnglishCatalog.java` et `launcher/src/ui.html`).
 
-### Synthèse des 167 modules par catégorie
+### Synthèse des 168 modules par catégorie
 
 | Catégorie | Préfixe | Total | Défaut ON | Défaut OFF | Comportement sur `mc.hypixel.net` |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **HUD** | `hud_` | **65** | 6 | 59 | 65/65 **Autorisé** (widgets d'affichage passifs 100 % locaux) |
+| **HUD** | `hud_` | **66** | 6 | 60 | 66/66 **Autorisé** (widgets d'affichage passifs 100 % locaux) |
 | **PVP** | `pvp_` | **22** | 11 | 11 | 21 **Autorisé**, 1 **Débloqué — À vos risques sur Hypixel** (`pvp_freelook`, actif sans blocage client) |
 | **VISUAL** | `vis_` | **24** | 18 | 6 | 23 **Autorisé**, 1 **Adapté Hypixel** (`vis_tnt_timer` : détection auto BedWars `2.60 s`) |
 | **HYPIXEL** | `hyp_` | **12** | 6 | 6 | 1 **Spécifique Hypixel** (`hyp_autogg`), 1 **Adapté Hypixel** (`hyp_chat_tabs`), 10 **Dédié Hypixel (Autorisé)** |
 | **WORLD** | `wld_` | **16** | 11 | 5 | 16/16 **Autorisé** (fenêtre, audio, confort client, zéro altération gameplay) |
 | **ENGINE** | `eng_` | **28** | 28 | 0 | 28/28 **Autorisé** (optimisations OpenGL/Vulkan/CPU purement locales) |
-| **TOTAL** | — | **167** | **80** | **87** | **167/167 actifs et non bloqués** — **0 supprimé** — **1 à vos risques sur Hypixel (`pvp_freelook`)** |
+| **TOTAL** | — | **168** | **80** | **88** | **168/168 actifs et non bloqués** — **0 supprimé** — **1 à vos risques sur Hypixel (`pvp_freelook`)** |
 
 ### Légende des statuts Hypixel
 
@@ -55,7 +55,7 @@ La détection du serveur repose exclusivement sur `ClientEventBridge.isHypixelSe
 - **Avertissement règlement Hypixel :**
   - Hypixel interdit explicitement *Perspective Mod / Freelook* depuis août 2021 (vision périphérique 360° découplée de la direction de course — susceptible d'entraîner une sanction Watchdog ou modération).
   - **À utiliser à vos propres risques sur Hypixel.** Si vous souhaitez rester strictement conforme au règlement Hypixel, désactivez `pvp_freelook` dans le menu `RSHIFT` ou dans le launcher avant de jouer sur Hypixel.
-- **Note documentaire :** `README.md` et `docs/hypixel-modules-compatibility.md` sont alignés sur la version `v1.0.18` (167/167 modules actifs sans blocage client, avertissement explicite « À vos risques sur Hypixel » pour `pvp_freelook`).
+- **Note documentaire :** `README.md` et `docs/hypixel-modules-compatibility.md` sont alignés sur la version `v1.0.19` (168/168 modules actifs sans blocage client, avertissement explicite « À vos risques sur Hypixel » pour `pvp_freelook`).
 
 ### 2.3 `pvp_snaplook` (Snaplook / Vue arrière)
 
@@ -123,15 +123,15 @@ Pour éviter toute ambiguïté auprès des joueurs Hypixel :
 - **Zéro AutoText / macros clavier génériques :** aucun module d'envoi automatisé de commandes ou messages arbitraires par raccourci clavier n'existe dans MashClient (seul `hyp_autogg`, `OFF` par défaut, envoie `gg`/`gf`/`Good Game` sur bannière système de fin de partie Hypixel).
 - **Zéro Hypixel ModAPI / Lunar Apollo / Badlion Client API :** aucun canal réseau propriétaire (`hypixel:*`, `apollo:*`, `badlion:*`) n'est implémenté ; toutes les adaptations reposent sur `ServerData.serverIP` et la lecture passive du chat/scoreboard.
 - **Zéro module de triche ou d'automatisation gameplay :** aucun KillAura, modification de portée (*Reach hack*), Velocity/AntiKB, Autoclicker, FastPlace, Scaffold, InventoryWalk, AutoArmor, AutoTool, X-Ray, ESP, Tracers, Radar d'entités ou Minimap.
-- **Zéro module placebo :** les 38 anciens modules non implémentés ont été supprimés du projet ; 100 % des 167 modules listés ci-dessous sont réellement câblés.
+- **Zéro module placebo :** les 38 anciens modules non implémentés ont été supprimés du projet ; 100 % des 168 modules listés ci-dessous sont réellement câblés.
 
 ---
 
-## 3. Inventaire Complet des 167/167 Modules MashClient
+## 3. Inventaire Complet des 168/168 Modules MashClient
 
-### 3.1 HUD (`hud_*` — 65 modules)
+### 3.1 HUD (`hud_*` — 66 modules)
 
-Tous les 65 widgets HUD sont rendus localement via `MashHudRenderer.java` (mises en cache 4 Hz et FBO `HudCache`). Ils n'envoient aucun paquet de gameplay et sont **100 % autorisés sur Hypixel**.
+Tous les 66 widgets HUD sont rendus localement via `MashHudRenderer.java` (mises en cache 4 Hz et FBO `HudCache`). Ils n'envoient aucun paquet de gameplay et sont **100 % autorisés sur Hypixel**.
 
 | # | ID | Nom (EN / FR) | Défaut (ON/OFF) | Statut Hypixel | Notes / Impact |
 | :-: | :--- | :--- | :-: | :--- | :--- |
@@ -200,6 +200,7 @@ Tous les 65 widgets HUD sont rendus localement via `MashHudRenderer.java` (mises
 | 63 | `hud_pearl_cooldown` | Ender Pearl Cooldown / Délai Ender Pearl | OFF | Autorisé | Décompte visuel local configurable après un lancer d'Ender Pearl. |
 | 64 | `hud_gapple_cooldown` | Golden Apple Cooldown / Régénération Pomme | OFF | Autorisé | Décompte visuel local configurable après consommation d'une pomme d'or. |
 | 65 | `hud_custom_label` | Custom Text / Texte libre | OFF | Autorisé | Étiquette texte locale prédéfinie à l'écran. |
+| 66 | `hud_music` | Music / Musique | OFF | Autorisé | Affiche titre, artiste, barre de progression et paroles synchronisées (Spotify / Apple Music) via le pont local `cache/now_playing.json` (100 % client-side). |
 
 ### 3.2 PVP (`pvp_*` — 22 modules)
 
@@ -334,5 +335,5 @@ Tous les 28 modules moteur sont activés par défaut (`ON`), strictement dédié
 
 ## 4. Vérification de Parité
 
-- **Parité source Java (`MashModules.java` & `MashEnglishCatalog.java`) ↔ Documentation (`docs/hypixel-modules-compatibility.md`) :** **167/167 IDs exacts** (`65 HUD + 22 PVP + 24 VISUAL + 12 HYPIXEL + 16 WORLD + 28 ENGINE`), zéro module manquant, zéro doublon, zéro module supprimé, zéro blocage client.
-- **Alignement `README.md` (`v1.0.18`) :** `README.md` et `docs/hypixel-modules-compatibility.md` documentent conjointement les **167 modules actifs et non bloqués** (dont `pvp_freelook` avec l'avertissement explicite **Débloqué — À vos risques sur Hypixel**).
+- **Parité source Java (`MashModules.java` & `MashEnglishCatalog.java`) ↔ Documentation (`docs/hypixel-modules-compatibility.md`) :** **168/168 IDs exacts** (`66 HUD + 22 PVP + 24 VISUAL + 12 HYPIXEL + 16 WORLD + 28 ENGINE`), zéro module manquant, zéro doublon, zéro module supprimé, zéro blocage client.
+- **Alignement `README.md` (`v1.0.19`) :** `README.md` et `docs/hypixel-modules-compatibility.md` documentent conjointement les **168 modules actifs et non bloqués** (dont `pvp_freelook` avec l'avertissement explicite **Débloqué — À vos risques sur Hypixel**).

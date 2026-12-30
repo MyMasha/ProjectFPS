@@ -685,8 +685,8 @@ public class PureFPSCoreTest {
             java.util.List<dev.purefps.module.MashModule> all = dev.purefps.module.MashModules.getAll();
             java.util.List<dev.purefps.module.MashModule> huds = dev.purefps.module.MashModules.getHudModules();
 
-            assertEquals("MashClient must expose exactly 167 modules (65 HUD + 102 real non-HUD)", 167, all.size());
-            assertEquals("MashClient must expose 65 draggable HUD widgets", 65, huds.size());
+            assertEquals("MashClient must expose exactly 168 modules (66 HUD + 102 real non-HUD)", 168, all.size());
+            assertEquals("MashClient must expose 66 draggable HUD widgets", 66, huds.size());
             assertEquals("MashClient must expose 102 real non-HUD modules", 102, all.size() - huds.size());
 
             // Vérification des sous-paramètres clés demandés (Curseur, FOV PvP de base, Molette Zoom)
@@ -802,8 +802,8 @@ public class PureFPSCoreTest {
         dev.purefps.module.MashModules.init(tempDir);
 
         java.util.List<dev.purefps.module.MashModule> all = dev.purefps.module.MashModules.getAll();
-        assertEquals(167, all.size());
-        assertEquals(167, dev.purefps.module.MashEnglishCatalog.getAllEntries().size());
+        assertEquals(168, all.size());
+        assertEquals(168, dev.purefps.module.MashEnglishCatalog.getAllEntries().size());
         for (dev.purefps.module.MashModule mod : all) {
             dev.purefps.module.MashEnglishCatalog.Entry entry = dev.purefps.module.MashEnglishCatalog.lookup(mod.getId());
             assertNotNull("Catalogue anglais manquant pour " + mod.getId(), entry);
@@ -837,7 +837,11 @@ public class PureFPSCoreTest {
                 {"Zoom", "pvp_zoom"},
                 {"FOV Changer", "pvp_fov"},
                 {"Custom Mouse Pointer", "vis_custom_pointer"},
-                {"custom cursor", "vis_custom_pointer"}
+                {"custom cursor", "vis_custom_pointer"},
+                {"musi", "hud_music"},
+                {"Music", "hud_music"},
+                {"spotify", "hud_music"},
+                {"lyrics", "hud_music"}
         };
 
         for (String[] pair : expectedTopMatches) {
@@ -3594,8 +3598,8 @@ public class PureFPSCoreTest {
             for (dev.purefps.module.MashModule mod : dev.purefps.module.MashModules.getAll()) {
                 assertTrue("Duplicate module ID: " + mod.getId(), allIds.add(mod.getId()));
             }
-            assertEquals(167, allIds.size());
-            assertEquals(65, dev.purefps.module.MashModules.getHudModules().size());
+            assertEquals(168, allIds.size());
+            assertEquals(66, dev.purefps.module.MashModules.getHudModules().size());
             for (String placeboId : removedPlacebos) {
                 assertNull("Removed placebo module must not be registered: " + placeboId,
                         dev.purefps.module.MashModules.getById(placeboId));
@@ -3615,7 +3619,7 @@ public class PureFPSCoreTest {
     }
 
     @Test
-    public void testLauncherUiHtmlMashCatalogParity167() throws Exception {
+    public void testLauncherUiHtmlMashCatalogParity168() throws Exception {
         File uiHtml = new File("launcher/src/ui.html");
         if (!uiHtml.isFile()) {
             return;
@@ -3677,8 +3681,8 @@ public class PureFPSCoreTest {
             assertTrue("Duplicate module ID in Java MashModules: " + mod.getId(), javaIds.add(mod.getId()));
         }
 
-        assertEquals("Java MashModules must expose 167 IDs", 167, javaIds.size());
-        assertEquals("Launcher MASH_CATALOG must expose 167 IDs", 167, uiIds.size());
+        assertEquals("Java MashModules must expose 168 IDs", 168, javaIds.size());
+        assertEquals("Launcher MASH_CATALOG must expose 168 IDs", 168, uiIds.size());
 
         java.util.Set<String> missingInUi = new java.util.LinkedHashSet<String>(javaIds);
         missingInUi.removeAll(uiIds);
@@ -4141,9 +4145,9 @@ public class PureFPSCoreTest {
             PureFPSConfig.init(tmpDir);
             dev.purefps.module.MashModules.init(tmpDir);
 
-            // 1. Vérifier que les 65 widgets HUD exposent hud_use_global (true) & hud_border_width (1.0px) & hud_radius (4.0px)
+            // 1. Vérifier que les 66 widgets HUD exposent hud_use_global (true) & hud_border_width (1.0px) & hud_radius (4.0px)
             java.util.List<dev.purefps.module.MashModule> huds = dev.purefps.module.MashModules.getHudModules();
-            assertEquals(65, huds.size());
+            assertEquals(66, huds.size());
             for (dev.purefps.module.MashModule h : huds) {
                 assertNotNull("hud_use_global manquant sur " + h.getId(), h.hudUseGlobal);
                 assertTrue("hud_use_global doit être true par défaut sur " + h.getId(), h.hudUseGlobal.get());
@@ -4216,7 +4220,7 @@ public class PureFPSCoreTest {
             assertTrue(dev.purefps.module.MashHudRenderer.resolveHudTextShadow(fpsMod, theme));
             assertEquals(0xFFFFAA00, dev.purefps.module.MashHudRenderer.resolveHudTextColor(fpsMod, theme, 0L, 0, 1.0F));
 
-            // 4. applyGlobalHudStyleToAll() synchronise les 65 widgets + invalide HudCache + sauve PureFPSConfig AVANT MashModules
+            // 4. applyGlobalHudStyleToAll() synchronise les 66 widgets + invalide HudCache + sauve PureFPSConfig AVANT MashModules
             dev.purefps.module.MashModules.applyGlobalHudStyleToAll();
             assertTrue(PureFPSConfig.globalHudStyleEnabled);
             assertFalse("applyGlobalHudStyleToAll doit invalider HudCache", HudCache.isContentValidForTest());
@@ -4431,10 +4435,10 @@ public class PureFPSCoreTest {
             cmd.processCommand(null, new String[]{"tier", "auto"});
             assertEquals("auto", PureFPSConfig.adaptivePerformanceTier);
 
-            // 4. Intégrité stricte des 167 modules (65 HUD + 102 non-HUD, incluant pvp_freelook) + traductions EN
+            // 4. Intégrité stricte des 168 modules (66 HUD + 102 non-HUD, incluant pvp_freelook & hud_music) + traductions EN
             dev.purefps.module.MashModules.ensureRegistered();
-            assertEquals(167, dev.purefps.module.MashModules.getAll().size());
-            assertEquals(65, dev.purefps.module.MashModules.getHudModules().size());
+            assertEquals(168, dev.purefps.module.MashModules.getAll().size());
+            assertEquals(66, dev.purefps.module.MashModules.getHudModules().size());
             assertNotNull(dev.purefps.module.MashModules.getById("pvp_freelook"));
             assertEquals("Use Global Style", dev.purefps.module.MashEnglishCatalog.translateSettingName("hud_use_global", "Style global"));
             assertEquals("Border Width", dev.purefps.module.MashEnglishCatalog.translateSettingName("hud_border_width", "Épaisseur bordure"));
@@ -4470,5 +4474,170 @@ public class PureFPSCoreTest {
         assertFalse(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(true, true, true, false, true));
         assertFalse(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(false, true, true, true, false));
         assertFalse(dev.purefps.client.ClientEventBridge.shouldActivateFreelook(true, false, true, true, false));
+    }
+
+    @Test
+    public void testMusicHudBridgeParsingAndSyncedLyricLookup() throws Exception {
+        String prevModSnapshot = dev.purefps.module.MashModules.serializeToJsonString();
+        File tmpMc = java.nio.file.Files.createTempDirectory("mashclient_music_test_").toFile();
+        File cacheDir = new File(tmpMc, dev.purefps.client.MusicHudBridge.CACHE_DIR_NAME);
+        File nowPlayingFile = new File(cacheDir, dev.purefps.client.MusicHudBridge.CACHE_FILE_NAME);
+        try {
+            dev.purefps.client.MusicHudBridge.resetForTest();
+            dev.purefps.module.MashModules.ensureRegistered();
+
+            // 1. Enregistrement complet du 168e module hud_music + ses 4 réglages + recherche bilingue
+            dev.purefps.module.MashModule musicMod = dev.purefps.module.MashModules.getById("hud_music");
+            assertNotNull("hud_music doit être enregistré", musicMod);
+            assertEquals(dev.purefps.module.MashCategory.HUD, musicMod.getCategory());
+            assertTrue(musicMod.isHudWidget());
+            assertFalse("hud_music doit être désactivé par défaut", musicMod.isDefaultEnabled());
+            assertEquals(8.0F, musicMod.getDefaultHudX(), 0.01F);
+            assertEquals(224.0F, musicMod.getDefaultHudY(), 0.01F);
+            assertEquals("Musique", musicMod.getName());
+            assertEquals("Music", musicMod.getEnglishName());
+
+            dev.purefps.module.MashSetting.BooleanSetting showLyrics =
+                    musicMod.getSetting("show_lyrics", dev.purefps.module.MashSetting.BooleanSetting.class);
+            dev.purefps.module.MashSetting.BooleanSetting showProgress =
+                    musicMod.getSetting("show_progress", dev.purefps.module.MashSetting.BooleanSetting.class);
+            dev.purefps.module.MashSetting.BooleanSetting showArtist =
+                    musicMod.getSetting("show_artist", dev.purefps.module.MashSetting.BooleanSetting.class);
+            dev.purefps.module.MashSetting.BooleanSetting compactMode =
+                    musicMod.getSetting("compact_mode", dev.purefps.module.MashSetting.BooleanSetting.class);
+            assertNotNull(showLyrics);
+            assertNotNull(showProgress);
+            assertNotNull(showArtist);
+            assertNotNull(compactMode);
+            assertTrue(showLyrics.get());
+            assertTrue(showProgress.get());
+            assertTrue(showArtist.get());
+            assertFalse(compactMode.get());
+
+            assertEquals("Show Synced Lyrics",
+                    dev.purefps.module.MashEnglishCatalog.translateSettingName("show_lyrics", showLyrics.getName()));
+            assertEquals("Show Progress Bar",
+                    dev.purefps.module.MashEnglishCatalog.translateSettingName("show_progress", showProgress.getName()));
+            assertEquals("Show Artist",
+                    dev.purefps.module.MashEnglishCatalog.translateSettingName("show_artist", showArtist.getName()));
+            assertEquals("Compact Mode",
+                    dev.purefps.module.MashEnglishCatalog.translateSettingName("compact_mode", compactMode.getName()));
+
+            String[] queries = {"musi", "music", "musique", "spotify", "apple music", "lyrics", "paroles"};
+            for (String q : queries) {
+                java.util.List<dev.purefps.module.MashModule> hits = dev.purefps.module.MashModules.search(q);
+                assertFalse("Aucun résultat pour '" + q + "'", hits.isEmpty());
+                assertEquals("hud_music doit être en tête pour '" + q + "'", "hud_music", hits.get(0).getId());
+            }
+
+            // Flag O(1) MashFlags.hudMusic synchronisé avec l'activation du module
+            musicMod.setEnabled(false);
+            assertFalse(dev.purefps.module.MashFlags.hudMusic);
+            musicMod.setEnabled(true);
+            assertTrue(dev.purefps.module.MashFlags.hudMusic);
+            musicMod.setEnabled(false);
+            assertFalse(dev.purefps.module.MashFlags.hudMusic);
+
+            // 2. Parsing JSON now_playing.json (y compris tri automatique si synced_lyrics non trié)
+            long t0 = 1_735_570_000_000L;
+            String json = "{"
+                    + "\"enabled\": true,"
+                    + "\"playing\": true,"
+                    + "\"status\": \"playing\","
+                    + "\"source\": \"spotify\","
+                    + "\"source_label\": \"Spotify\","
+                    + "\"title\": \"Blinding Lights\","
+                    + "\"artist\": \"The Weeknd\","
+                    + "\"album\": \"After Hours\","
+                    + "\"position_ms\": 42500,"
+                    + "\"duration_ms\": 198000,"
+                    + "\"updated_at_ms\": " + t0 + ","
+                    + "\"lyrics_status\": \"synced\","
+                    + "\"synced_lyrics\": ["
+                    + "  {\"time_ms\": 48000, \"text\": \"I said, ooh, I'm blinded by the lights\"},"
+                    + "  {\"time_ms\": 12450, \"text\": \"I've been tryna call\"},"
+                    + "  {\"time_ms\": 42500, \"text\": \"You can turn me on with just a touch, baby\"}"
+                    + "],"
+                    + "\"plain_lyrics\": \"I've been tryna call\\nI've been on my own\""
+                    + "}";
+
+            dev.purefps.client.MusicHudBridge.MusicSnapshot snap = dev.purefps.client.MusicHudBridge.parseJson(json);
+            assertNotNull(snap);
+            assertTrue(snap.hasTrack());
+            assertTrue(snap.playing);
+            assertEquals("spotify", snap.source);
+            assertEquals("Spotify", snap.sourceLabel);
+            assertEquals("Blinding Lights", snap.title);
+            assertEquals("The Weeknd", snap.artist);
+            assertEquals("After Hours", snap.album);
+            assertEquals(42500L, snap.positionMs);
+            assertEquals(198000L, snap.durationMs);
+            assertEquals(t0, snap.updatedAtMs);
+            assertEquals("I've been tryna call", snap.firstPlainLine);
+            assertEquals(3, snap.lyricTimesMs.length);
+            assertEquals(12450L, snap.lyricTimesMs[0]);
+            assertEquals(42500L, snap.lyricTimesMs[1]);
+            assertEquals(48000L, snap.lyricTimesMs[2]);
+
+            // 3. Recherche binaire O(log N) des paroles synchronisées
+            assertEquals(-1, dev.purefps.client.MusicHudBridge.findActiveLyricIndex(snap, 0L));
+            assertEquals(-1, dev.purefps.client.MusicHudBridge.findActiveLyricIndex(snap, 12449L));
+            assertEquals(0, dev.purefps.client.MusicHudBridge.findActiveLyricIndex(snap, 12450L));
+            assertEquals(0, dev.purefps.client.MusicHudBridge.findActiveLyricIndex(snap, 42499L));
+            assertEquals(1, dev.purefps.client.MusicHudBridge.findActiveLyricIndex(snap, 42500L));
+            assertEquals(1, dev.purefps.client.MusicHudBridge.findActiveLyricIndex(snap, 47999L));
+            assertEquals(2, dev.purefps.client.MusicHudBridge.findActiveLyricIndex(snap, 48000L));
+            assertEquals(2, dev.purefps.client.MusicHudBridge.findActiveLyricIndex(snap, 198000L));
+
+            // 4. Interpolation de position & clamp à durationMs
+            assertFalse(dev.purefps.client.MusicHudBridge.isExpired(snap, t0 + 10_000L));
+            assertEquals(52500L, dev.purefps.client.MusicHudBridge.computeEffectivePositionMs(snap, t0 + 10_000L));
+            assertEquals(198000L, dev.purefps.client.MusicHudBridge.computeEffectivePositionMs(snap, t0 + 500_000L));
+
+            // Pause non expirée (<= 180s) vs expirée (> 180s)
+            String pausedJson = json.replace("\"playing\": true", "\"playing\": false")
+                    .replace("\"status\": \"playing\"", "\"status\": \"paused\"");
+            dev.purefps.client.MusicHudBridge.MusicSnapshot pausedSnap = dev.purefps.client.MusicHudBridge.parseJson(pausedJson);
+            assertNotNull(pausedSnap);
+            assertTrue(pausedSnap.hasTrack());
+            assertFalse(dev.purefps.client.MusicHudBridge.isExpired(pausedSnap, t0 + 60_000L));
+            assertEquals(42500L, dev.purefps.client.MusicHudBridge.computeEffectivePositionMs(pausedSnap, t0 + 60_000L));
+            assertTrue(dev.purefps.client.MusicHudBridge.isExpired(pausedSnap, t0 + 180_001L));
+            assertEquals(-1L, dev.purefps.client.MusicHudBridge.computeEffectivePositionMs(pausedSnap, t0 + 180_001L));
+
+            // Format mm:ss (cache 0..599s + au-delà)
+            assertEquals("00:00", dev.purefps.client.MusicHudBridge.formatTimeMmSs(-100L));
+            assertEquals("00:00", dev.purefps.client.MusicHudBridge.formatTimeMmSs(0L));
+            assertEquals("00:42", dev.purefps.client.MusicHudBridge.formatTimeMmSs(42_500L));
+            assertEquals("03:18", dev.purefps.client.MusicHudBridge.formatTimeMmSs(198_000L));
+            assertEquals("10:05", dev.purefps.client.MusicHudBridge.formatTimeMmSs(605_000L));
+
+            // 5. Polling zéro-lecture si fichier inchangé + rechargement si modifié + purge si supprimé
+            assertTrue(cacheDir.mkdirs());
+            assertTrue(PureFPSIo.writeAtomicUtf8(nowPlayingFile, json));
+            assertTrue("Premier poll doit charger now_playing.json", dev.purefps.client.MusicHudBridge.pollFileNow(nowPlayingFile));
+            assertNotNull(dev.purefps.client.MusicHudBridge.getSnapshot());
+            assertEquals("Blinding Lights", dev.purefps.client.MusicHudBridge.getSnapshot().title);
+            assertFalse("Second poll sans changement mtime/taille doit éviter toute relecture",
+                    dev.purefps.client.MusicHudBridge.pollFileNow(nowPlayingFile));
+
+            String appleJson = json.replace("\"spotify\"", "\"apple_music\"")
+                    .replace("\"Spotify\"", "\"Apple Music\"")
+                    .replace("\"Blinding Lights\"", "\"Starboy\"");
+            assertTrue(PureFPSIo.writeAtomicUtf8(nowPlayingFile, appleJson));
+            assertTrue("Poll après modification doit recharger", dev.purefps.client.MusicHudBridge.pollFileNow(nowPlayingFile));
+            assertEquals("Starboy", dev.purefps.client.MusicHudBridge.getSnapshot().title);
+            assertEquals("apple_music", dev.purefps.client.MusicHudBridge.getSnapshot().source);
+
+            PureFPSIo.deleteQuietly(nowPlayingFile);
+            assertTrue("Suppression du fichier doit purger le snapshot", dev.purefps.client.MusicHudBridge.pollFileNow(nowPlayingFile));
+            assertNull(dev.purefps.client.MusicHudBridge.getSnapshot());
+        } finally {
+            dev.purefps.client.MusicHudBridge.resetForTest();
+            dev.purefps.module.MashModules.deserializeFromJsonStringForTest(prevModSnapshot);
+            PureFPSIo.deleteQuietly(nowPlayingFile);
+            PureFPSIo.deleteQuietly(cacheDir);
+            PureFPSIo.deleteQuietly(tmpMc);
+        }
     }
 }

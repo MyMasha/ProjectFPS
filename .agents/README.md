@@ -1,4 +1,4 @@
-# MashClient / ProjectFPS — Guide Agent (`.agents/` — v1.0.18)
+# MashClient / ProjectFPS — Guide Agent (`.agents/` — v1.0.19)
 
 Bienvenue dans **ProjectFPS (MashClient)** — client Minecraft Forge **1.8.9** haute performance orienté PvP/Hypixel, couplé à un **Launcher Bureau natif Windows (Rust + WebView2)** avec transition sans couture (*Singularity Curtain*) et support optionnel **Vulkan/Zink (Mesa3D 26.3.0)**.
 
@@ -11,7 +11,7 @@ Ce dossier `.agents/` est le point d'entrée canonique unique pour tout agent in
 À lire en premier pour reprendre le dépôt dans l'ordre :
 
 1. **[`regles.md`](regles.md)** : règles avec le propriétaire, vérifications avant push et procédure de publication.
-2. **[`etat.md`](etat.md)** : état vivant (**v1.0.18**), historique 1.0.12–1.0.18, mesures de référence (dont **1784.86 FPS** à RD=8 et **1773.60 FPS** à RD=16 360° en 1.0.17) et carte rapide « où se trouve quoi ».
+2. **[`etat.md`](etat.md)** : état vivant (**v1.0.19**), historique 1.0.12–1.0.19, mesures de référence (dont **1784.86 FPS** à RD=8 et **1773.60 FPS** à RD=16 360° en 1.0.17) et carte rapide « où se trouve quoi ».
 3. Une tâche prioritaire ci-dessous (et les guides d'ingénierie correspondants en §2) :
 
 | Ordre | Tâche | État |
@@ -34,7 +34,7 @@ Ce dossier `.agents/` est le point d'entrée canonique unique pour tout agent in
 | Document | Quand le lire ? | Contenu clé |
 | :--- | :--- | :--- |
 | **[regles.md](regles.md)** | **Toujours en premier** | Communication en français simple, règles FPS/mesures, discipline OpenGL + Vulkan, commandes pré-push et procédure de release. |
-| **[etat.md](etat.md)** | Avant toute optimisation ou reprise de session | Bilan v1.0.18, historique 1.0.12–1.0.18, mesures sur le PC de référence (1784.86 FPS RD=8 / 1773.60 FPS RD=16), répartition `[Image]`/`[Monde]` et table « où se trouve quoi ». |
+| **[etat.md](etat.md)** | Avant toute optimisation ou reprise de session | Bilan v1.0.19, historique 1.0.12–1.0.19, mesures sur le PC de référence (1784.86 FPS RD=8 / 1773.60 FPS RD=16), répartition `[Image]`/`[Monde]` et table « où se trouve quoi ». |
 | **[taches/](taches/01-atteindre-1600-fps.md)** | Pour choisir ou faire avancer un chantier ouvert | 6 fiches détaillées (`01-atteindre-1600-fps.md` → `06-erreurs-silencieuses.md`). |
 
 ### 2.2 Guides Techniques d'Ingénierie & Invariants
@@ -43,7 +43,7 @@ Ce dossier `.agents/` est le point d'entrée canonique unique pour tout agent in
 | :--- | :--- | :--- |
 | **[ARCHITECTURE.md](ARCHITECTURE.md)** | Avant toute modification cross-couche, config ou lifecycle | Carte des 179 classes Java (dont `FrameCost`, `HudCache`, `TranslucentBatch`, `ComfortModules`, `MashLog`) & 16 modules Rust (dont `i18n.rs`), flux de persistance bidirectionnel, **ordre strict de sauvegarde** et cycle de vie d'une frame. |
 | **[RENDERING_INVARIANTS.md](RENDERING_INVARIANTS.md)** | **OBLIGATOIRE** avant de toucher `core/` ou `mixin/` | Les 10 invariants OpenGL/Mixin critiques découverts et corrigés (VAO unbind, `FastFontBatcher`, Display Lists, `camY` terrain, `OcclusionCuller`, `renderedStamp`, Freelook, `alphaFunc`). |
-| **[MODULES_CATALOG.md](MODULES_CATALOG.md)** | Avant d'ajouter, modifier ou déboguer un module | Architecture des **167 modules réels** (65 HUD + 102 non-HUD, incluant `wld_waypoints_local` et `wld_disconnect_confirm` via `ComfortModules.java`), zéro module placebo (38 ex-placebos retirés), checklist 6 étapes, contrat Freelook & autorité des toggles. |
+| **[MODULES_CATALOG.md](MODULES_CATALOG.md)** | Avant d'ajouter, modifier ou déboguer un module | Architecture des **168 modules réels** (66 HUD + 102 non-HUD, incluant `hud_music`, `wld_waypoints_local` et `wld_disconnect_confirm`), zéro module placebo (38 ex-placebos retirés), checklist 6 étapes, contrat Freelook & autorité des toggles. |
 | **[UI_AND_THEMES.md](UI_AND_THEMES.md)** | Avant de toucher l'UI in-game, le HUD ou `ui.html` | Design system « Opti Client », grille 4 colonnes (`getGridColumns()`), les **6 thèmes officiels** et la synchronisation Java (`UiThemePalette`) ↔ Rust (`SetTheme`) ↔ CSS (`[data-theme]`) ↔ Shader. |
 | **[AUDIO_SYSTEM.md](AUDIO_SYSTEM.md)** | Avant de toucher un son UI, OpenAL ou `MashSfx` | Guide DSP anti-IA-slop (bruit passe-bande + thock amorti, 0 LSB en fin de clip, crossfade overlap-add), recettes exactes et synchro Master Volume / `sfxEnabled` / `blackHoleMenuSound`. |
 | **[BUILD_AND_TEST.md](BUILD_AND_TEST.md)** | Pour compiler, tester, déboguer un Mixin ou packager | Commandes PowerShell exactes JDK 17 + JDK 8 Gradle, Cargo, Inno Setup, QA harness verrouillé, inspection `javap` Forge 1.8.9 et pièges Java 8. |
@@ -72,7 +72,7 @@ Ce dossier `.agents/` est le point d'entrée canonique unique pour tout agent in
 5. **Zéro `FastFontBatcher.beginOuterBatch()` global dans `MixinRenderGlobal.renderEntities()`** : chaque passe texte 3D (`FastNametagRenderer`, `TntTimerRenderer`, `TileEntityBatcher`, `MixinTileEntitySignRenderer`) ouvre/ferme son propre scope et appelle `FastFontBatcher.flushIfPending()` avant tout `pushMatrix()` et avant tout `popMatrix()` / changement d'état GL.
 6. **Pieds (`viewY`) vs Caméra réelle (`camY`)** : `ChunkRenderContainer` transporte les pieds interpolés (`viewY`) pour les translations OpenGL ; tout culling directionnel (`ChunkRegionManager.renderLayer`) ou raymarch (`OcclusionCuller`) doit utiliser la **vraie position caméra** (`view + ActiveRenderInfo.getPosition()` ou `viewY + eyeHeight`).
 7. **Zéro Display List redirigée vers le ring VBO** : encadrer toute compilation `GL11.glNewList(..., GL_COMPILE)` par `ImmediateVboUploader.beginCompileDisplayList()` / `endCompileDisplayList()`.
-8. **Zéro module placebo & parité stricte des 167 IDs** : tout module déclaré dans `MashModules.java` doit avoir un effet runtime réel, une entrée EN dans `MashEnglishCatalog.java`, et une parité exacte avec `launcher/src/ui.html` (`MASH_CATALOG`) et `launcher/src/config.rs`.
+8. **Zéro module placebo & parité stricte des 168 IDs** : tout module déclaré dans `MashModules.java` doit avoir un effet runtime réel, une entrée EN dans `MashEnglishCatalog.java`, et une parité exacte avec `launcher/src/ui.html` (`MASH_CATALOG`) et `launcher/src/config.rs`.
 9. **Aucun toggle bloqué par un `||` fantôme** : quand un module est OFF, son comportement doit réellement se couper (ne pas garder un `|| PureFPSConfig.fastPlayerRendering` / `limitDistantGlint` / `fastSignText` qui contourne le toggle).
 10. **Zéro fichier verrouillé modifié dans `qa_benchmarks_locked/`** : la suite benchmark vérifie `CHECKSUMS.sha256` avant chaque exécution ; ne modifie jamais `qa_harness.jar`, `qa_criteria.json` ou `run_qa_suite.ps1`.
 
